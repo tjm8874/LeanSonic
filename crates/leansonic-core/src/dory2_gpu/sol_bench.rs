@@ -3455,4 +3455,402 @@ mod tests {
             (mnn / maa - 1.0) * 100.0
         );
     }
+
+    /// Dual-Blackwell verification & ABBA benchmark for Batch B (`#1477`, `#1485`, `#1479`):
+    /// - `#1477`: `auto -> JSON -> JSON -> JSON` exact-hit `first_logits` selection (`0-ULP` + hits)
+    /// - `#1485`: `max_tokens=1` zero-restore host answer (`N=12` ABBA vs live-KV & full-H2D restore)
+    /// - `#1479`: `19,600`-token GPU Row-7 prompt-end resend (`0-ULP` vs cold, `+0 B` VRAM, invalidation controls, `N=12` ABBA)
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1477/#1479/#1485)"]
+    fn gpu_1477_1479_1485_dual_blackwell_verify_and_abba() {
+        let gguf = match std::env::var("DORY2_TEST_GGUF") {
+            Ok(p) if !p.is_empty() => p,
+            _ => "/models/canonical/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf"
+                .to_string(),
+        };
+        let mode = std::env::var("DORY2_B_MODE").unwrap_or_else(|_| "all".to_string());
+        let n_pairs: usize = std::env::var("DORY2_B_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let max_ctx: usize = if mode == "1479" || mode == "all" || mode == "sanitizer" {
+            20_480
+        } else {
+            8_192
+        };
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), max_ctx)
+            .expect("load Dory2 GGUF");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_draft_loops(1).unwrap();
+        let (vram_free_start, _) = eng.ctx.mem_info().unwrap();
+
+        let make_prompt = |tok: &super::super::Dory2Tokenizer, target_len: usize| -> Vec<u32> {
+            let seed = "NVIDIA Blackwell Tensor Core architecture combines warp-group matrix multiply-accumulate instructions with shared memory swizzling and exact deterministic floating-point reductions for large language model inference. ";
+            let base = tok.encode(seed);
+            let mut out = Vec::with_capacity(target_len + 16);
+            while out.len() < target_len {
+                out.extend_from_slice(&base);
+            }
+            out.truncate(target_len);
+            out
+        };
+
+        let med_fn = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        // ------------------------------------------------------------------
+        // 1. Issue `#1477`: auto -> JSON -> JSON -> JSON non-shadowing & 0-ULP
+        // ------------------------------------------------------------------
+        if mode == "all" || mode == "1477" || mode == "sanitizer" {
+            let p4849 = make_prompt(eng.tokenizer(), 4_849);
+            let mut cache = Dory2PrefixCache::new(8);
+            // Step 1: auto (sync_draft=true, need_first_logits=false) -> saves A (draft=true, logits=None)
+            let (ft_a, c_a, fl_a) = eng
+                .prefill_with_prefix_cache_for_grammar(&p4849, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(c_a, 0);
+            assert!(fl_a.is_none());
+            // Step 2: strict JSON (sync_draft=false, need_first_logits=true) -> cold & saves B (draft=false, logits=Some)
+            let t_cold0 = std::time::Instant::now();
+            let (ft_b1, c_b1, fl_b1) = eng
+                .prefill_with_prefix_cache_for_grammar(&p4849, false, true, &mut cache)
+                .unwrap();
+            let cold_json_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(ft_a, ft_b1);
+            assert_eq!(c_b1, 0);
+            let ref_logits = fl_b1.expect("#1477 step 2 must return exact first_logits");
+            assert_eq!(cache.full_entry_count(), 2, "both A and B co-resident");
+            // Step 3 & Step 4: repeated strict JSON MUST hit B directly (not shadowed by A!)
+            let mut hit_ms = Vec::new();
+            for step in 0..n_pairs.min(6) {
+                let t0 = std::time::Instant::now();
+                let (ft_hit, c_hit, fl_hit) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p4849, false, true, &mut cache)
+                    .unwrap();
+                hit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(c_hit, p4849.len(), "#1477 JSON repeat {step} MUST hit B!");
+                assert_eq!(ft_hit, ft_b1);
+                let got_logits = fl_hit.expect("#1477 repeat must return first_logits");
+                assert_eq!(
+                    got_logits.len(),
+                    ref_logits.len(),
+                    "#1477 first_logits len mismatch"
+                );
+                for (i, (&g, &r)) in got_logits.iter().zip(ref_logits.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        r.to_bits(),
+                        "#1477 first_logits bit diff at vocab idx {i}"
+                    );
+                }
+            }
+            let med_hit = med_fn(&mut hit_ms);
+            eprintln!(
+                "[#1477 VERIFY plen=4849] auto->JSON->JSONx{} | cold_json={cold_json_ms:.2} ms -> hit_B={med_hit:.3} ms ({:.1}x speedup, 0-ULP bit-exact)",
+                n_pairs.min(6),
+                cold_json_ms / med_hit.max(1e-6),
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 2. Issue `#1485`: max_tokens == 1 zero-restore host answer ABBA
+        // ------------------------------------------------------------------
+        if mode == "all" || mode == "1485" || mode == "sanitizer" {
+            let p4849 = make_prompt(eng.tokenizer(), 4_849);
+            let mut cache = Dory2PrefixCache::new(8);
+            let (ft_ref, _, fl_ref) = eng
+                .prefill_with_prefix_cache_for_grammar(&p4849, true, true, &mut cache)
+                .unwrap();
+            let fl_ref = fl_ref.unwrap();
+
+            // Verify host answer bit-exact & zero GPU state mutation
+            let eng_id = eng.engine_id();
+            let snap = cache
+                .find_exact_full_for_grammar(&p4849, 4, Dory2KvMode::PerLoop, true, true)
+                .expect("#1485 exact snap must exist");
+            assert_eq!(snap.origin_engine_id, eng_id);
+            assert_eq!(snap.first_tok, ft_ref);
+            assert_eq!(snap.first_logits.as_ref().unwrap(), &fl_ref);
+
+            if mode != "sanitizer" {
+                for live_kv_on in [true, false] {
+                    eng.set_live_kv_reuse_enabled(live_kv_on);
+                    let mut a_ms = Vec::with_capacity(n_pairs);
+                    let mut b_ms = Vec::with_capacity(n_pairs);
+                    let mut wins = 0usize;
+                    for r in 0..n_pairs {
+                        let run_a = |e: &mut Dory2GpuEngine, c: &mut Dory2PrefixCache| -> f64 {
+                            let t0 = std::time::Instant::now();
+                            let (ft, cached, _) = e
+                                .prefill_with_prefix_cache_for_grammar(&p4849, true, true, c)
+                                .unwrap();
+                            assert_eq!(ft, ft_ref);
+                            assert_eq!(cached, p4849.len());
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        };
+                        let run_b = |e: &Dory2GpuEngine, c: &Dory2PrefixCache| -> f64 {
+                            let t0 = std::time::Instant::now();
+                            let s = c
+                                .find_exact_full_for_grammar(
+                                    &p4849,
+                                    4,
+                                    Dory2KvMode::PerLoop,
+                                    true,
+                                    true,
+                                )
+                                .unwrap();
+                            assert_eq!(s.origin_engine_id, e.engine_id());
+                            assert_eq!(s.first_tok, ft_ref);
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        };
+                        let (ta, tb) = if r % 2 == 0 {
+                            let ta = run_a(&mut eng, &mut cache);
+                            let tb = run_b(&eng, &cache);
+                            (ta, tb)
+                        } else {
+                            let tb = run_b(&eng, &cache);
+                            let ta = run_a(&mut eng, &mut cache);
+                            (ta, tb)
+                        };
+                        if tb < ta {
+                            wins += 1;
+                        }
+                        a_ms.push(ta);
+                        b_ms.push(tb);
+                    }
+                    let ma = med_fn(&mut a_ms);
+                    let mb = med_fn(&mut b_ms);
+                    eprintln!(
+                        "[#1485 ABBA plen=4849 live_kv={live_kv_on} N={n_pairs}] restore={ma:.3} ms -> host_max1={mb:.4} ms (saved={:.3} ms, {wins}/{n_pairs} wins, 0-ULP)",
+                        ma - mb
+                    );
+                }
+                eng.set_live_kv_reuse_enabled(true);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 3. Issue `#1479`: 19,600-token GPU Row-7 resend (0-ULP + ABBA + +0 B VRAM)
+        // ------------------------------------------------------------------
+        if mode == "all" || mode == "1479" || mode == "sanitizer" {
+            let p16384 = make_prompt(eng.tokenizer(), 16_384);
+            let p19600 = make_prompt(eng.tokenizer(), 19_600);
+
+            // Boundary control: 16,384 MUST NOT trigger Row-7 save
+            let mut boundary_cache = Dory2PrefixCache::new(4);
+            eng.reset_live_kv_stats();
+            let _ = eng
+                .prefill_with_prefix_cache_for_grammar(&p16384, true, false, &mut boundary_cache)
+                .unwrap();
+            assert_eq!(
+                eng.live_kv_stats().row7_resend_saves,
+                0,
+                "#1479: 16,384 must NOT save to Row 7"
+            );
+
+            // Reference cold 19,600 + 128-token loop_draft decode (genuinely empty cache!)
+            let mut empty_cache = Dory2PrefixCache::new(4);
+            eng.set_row7_resend_enabled(false);
+            let (ft_cold, c_cold, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600, true, false, &mut empty_cache)
+                .unwrap();
+            assert_eq!(c_cold, 0);
+            let cancel = AtomicBool::new(false);
+            let (toks_cold, stopped_cold, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    ft_cold,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+
+            // Enable Row-7 resend: cold save -> decode 128 -> exact resend -> decode 128 -> 0-ULP!
+            eng.set_row7_resend_enabled(true);
+            eng.reset_live_kv_stats();
+            let (vram_before_r7, _) = eng.ctx.mem_info().unwrap();
+            let (ft_r7_1, c_r7_1, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600, true, false, &mut empty_cache)
+                .unwrap();
+            assert_eq!(c_r7_1, 0);
+            assert_eq!(ft_r7_1, ft_cold);
+            assert_eq!(eng.live_kv_stats().row7_resend_saves, 1);
+            let (toks_r7_1, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    ft_r7_1,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(
+                toks_r7_1, toks_cold,
+                "#1479 initial decode after Row-7 save diverged"
+            );
+
+            // Exact resend after 128 tokens generated (with loop_draft + Suffix)!
+            let (ft_r7_hit, c_r7_hit, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600, true, false, &mut empty_cache)
+                .unwrap();
+            assert_eq!(c_r7_hit, p19600.len(), "#1479 resend MUST hit Row 7!");
+            assert_eq!(ft_r7_hit, ft_cold);
+            assert_eq!(eng.live_kv_stats().row7_resend_hits, 1);
+            let (toks_r7_hit, stopped_hit, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    ft_r7_hit,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(stopped_hit, stopped_cold);
+            assert_eq!(
+                toks_r7_hit, toks_cold,
+                "#1479 128-token decode after Row-7 resend MUST be 0-ULP bit-exact vs cold!"
+            );
+
+            // Forced invalidation controls
+            eng.invalidate_row7_resend();
+            assert!(
+                !eng.can_hit_row7_resend(&p19600, 4, Dory2KvMode::PerLoop, true, false),
+                "#1479 explicit invalidation must fail closed"
+            );
+
+            let (vram_after_r7, _) = eng.ctx.mem_info().unwrap();
+            let vram_delta_r7 = vram_before_r7.abs_diff(vram_after_r7);
+            eprintln!(
+                "[#1479 VERIFY plen=19600] 0-ULP 128-tok decode EXACT | VRAM_delta={vram_delta_r7} B"
+            );
+
+            // ABBA N pairs (19,600 resend TTFT & 128-tok E2E)
+            if mode != "sanitizer" {
+                let abba_pairs = std::env::var("DORY2_1479_PAIRS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(n_pairs);
+                // Re-populate Row 7 once before ABBA timing
+                let _ = eng
+                    .prefill_with_prefix_cache_for_grammar(&p19600, true, false, &mut empty_cache)
+                    .unwrap();
+                let mut ttft_a = Vec::with_capacity(abba_pairs);
+                let mut ttft_b = Vec::with_capacity(abba_pairs);
+                let mut e2e_a = Vec::with_capacity(abba_pairs);
+                let mut e2e_b = Vec::with_capacity(abba_pairs);
+                let mut wins_ttft = 0usize;
+                let mut wins_e2e = 0usize;
+                for r in 0..abba_pairs {
+                    let run_cold =
+                        |e: &mut Dory2GpuEngine, c: &mut Dory2PrefixCache| -> (f64, f64) {
+                            e.set_row7_resend_enabled(false);
+                            let t0 = std::time::Instant::now();
+                            let (ft, _, _) = e
+                                .prefill_with_prefix_cache_for_grammar(&p19600, true, false, c)
+                                .unwrap();
+                            let ttft = t0.elapsed().as_secs_f64() * 1000.0;
+                            let (toks, _, _) = e
+                                .decode_loop_draft_streaming_with_options_1473(
+                                    ft,
+                                    128,
+                                    4,
+                                    &DORY2_STOP_TOKENS,
+                                    &cancel,
+                                    true,
+                                    None,
+                                    |_| {},
+                                )
+                                .unwrap();
+                            let e2e = t0.elapsed().as_secs_f64() * 1000.0;
+                            assert_eq!(toks, toks_cold);
+                            (ttft, e2e)
+                        };
+                    let run_row7 = |e: &mut Dory2GpuEngine,
+                                    c: &mut Dory2PrefixCache|
+                     -> (f64, f64) {
+                        e.set_row7_resend_enabled(true);
+                        if !e.can_hit_row7_resend(&p19600, 4, Dory2KvMode::PerLoop, true, false) {
+                            let _ = e
+                                .prefill_with_prefix_cache_for_grammar(&p19600, true, false, c)
+                                .unwrap();
+                        }
+                        let t0 = std::time::Instant::now();
+                        let (ft, cached, _) = e
+                            .prefill_with_prefix_cache_for_grammar(&p19600, true, false, c)
+                            .unwrap();
+                        let ttft = t0.elapsed().as_secs_f64() * 1000.0;
+                        assert_eq!(cached, p19600.len());
+                        let (toks, _, _) = e
+                            .decode_loop_draft_streaming_with_options_1473(
+                                ft,
+                                128,
+                                4,
+                                &DORY2_STOP_TOKENS,
+                                &cancel,
+                                true,
+                                None,
+                                |_| {},
+                            )
+                            .unwrap();
+                        let e2e = t0.elapsed().as_secs_f64() * 1000.0;
+                        assert_eq!(toks, toks_cold);
+                        (ttft, e2e)
+                    };
+                    let ((ta, ea), (tb, eb)) = if r % 2 == 0 {
+                        let a = run_cold(&mut eng, &mut empty_cache);
+                        let b = run_row7(&mut eng, &mut empty_cache);
+                        (a, b)
+                    } else {
+                        let b = run_row7(&mut eng, &mut empty_cache);
+                        let a = run_cold(&mut eng, &mut empty_cache);
+                        (a, b)
+                    };
+                    if tb < ta {
+                        wins_ttft += 1;
+                    }
+                    if eb < ea {
+                        wins_e2e += 1;
+                    }
+                    ttft_a.push(ta);
+                    ttft_b.push(tb);
+                    e2e_a.push(ea);
+                    e2e_b.push(eb);
+                }
+                let mta = med_fn(&mut ttft_a);
+                let mtb = med_fn(&mut ttft_b);
+                let mea = med_fn(&mut e2e_a);
+                let meb = med_fn(&mut e2e_b);
+                eprintln!(
+                    "[#1479 ABBA plen=19600 gen=128 N={abba_pairs}] TTFT: {mta:.2} -> {mtb:.3} ms ({:.2}% faster, {:.1}x, {wins_ttft}/{abba_pairs}) | E2E: {mea:.2} -> {meb:.2} ms ({:.2}% faster, {wins_e2e}/{abba_pairs})",
+                    (mta - mtb) / mta * 100.0,
+                    mta / mtb.max(1e-6),
+                    (mea - meb) / mea * 100.0,
+                );
+            }
+        }
+        let (vram_free_end, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[BATCH-B DONE] total_vram_delta={} B",
+            vram_free_start.abs_diff(vram_free_end)
+        );
+    }
 }

@@ -18,11 +18,13 @@ use std::time::Instant;
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
-    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_kv_delta_offset_bytes_1472_ir,
-    dory2_kv_delta_share_eligible_1472_ir, dory2_kv_delta_tail_bytes_1472_ir,
-    dory2_live_kv_lineage_evict_1465_ir, dory2_live_kv_reuse_eligible_1453_ir,
-    dory2_live_kv_shrink_len_1453_ir, dory2_prefix_cache_lru_evict_1465_ir,
+    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_hist_write_preserves_row7_1479_ir,
+    dory2_kv_delta_offset_bytes_1472_ir, dory2_kv_delta_share_eligible_1472_ir,
+    dory2_kv_delta_tail_bytes_1472_ir, dory2_live_kv_lineage_evict_1465_ir,
+    dory2_live_kv_reuse_eligible_1453_ir, dory2_live_kv_shrink_len_1453_ir,
+    dory2_prefix_cache_lru_evict_1465_ir, dory2_prefix_candidate_eligible_1477_ir,
     dory2_prefix_salt_match_1447_ir, dory2_prefix_tier_select_1447v2_ir,
+    dory2_row7_resend_hit_eligible_1479_ir, dory2_row7_resend_save_eligible_1479_ir,
     dory2_row_needs_forbid_reselect_1473_ir,
 };
 use crate::generated_spec::{
@@ -33,6 +35,7 @@ use crate::generated_spec::{
     DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_HIDDEN_1423_SSOT,
     DORY2_ID_COUNTER_INIT_1465_SSOT, DORY2_INPUT14_ATTN_SLOTS_1447V2_SSOT,
     DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT, DORY2_KV_MAX_SEGMENTS_1472_SSOT,
+    DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT, DORY2_LONG_RESEND_ROW_IDX_1479_SSOT,
     DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT, DORY2_MAX_VERIFY_B_1465_SSOT,
     DORY2_PREFIX_TIER_FULL_1447V2_SSOT, DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT,
     DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
@@ -53,7 +56,8 @@ const DORY2_GDP_SLOT_BYTES: usize = DORY2_GDP_V_HEADS_1423_SSOT
 const DORY2_CONV_SLOT_BYTES: usize = 3 * DORY2_CONV_CHANNELS_1423_SSOT * 4;
 const DORY2_HIN_ROW_BYTES: usize = DORY2_HIDDEN_1423_SSOT * 4;
 
-/// Telemetry counters for `#1453` live GPU KV reuse and `#1472` host KV delta-sharing saves.
+/// Telemetry counters for `#1453` live GPU KV reuse, `#1472` host KV delta-sharing saves,
+/// and `#1479` GPU Row-7 long-prompt resend.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Dory2LiveKvStats {
     pub kv_reuse_hits: u64,
@@ -65,6 +69,23 @@ pub struct Dory2LiveKvStats {
     pub kv_d2h_bytes_saved: u64,
     pub kv_d2h_bytes_copied: u64,
     pub last_save_ms: f64,
+    pub row7_resend_saves: u64,
+    pub row7_resend_hits: u64,
+}
+
+/// Metadata for a single `> 16,384`-token prompt-end snapshot stored in GPU `verify_gdp_hist` /
+/// `verify_conv_hist` Row 7 (`+0 B` extra GPU VRAM, `#1479`).
+#[derive(Clone)]
+pub(super) struct Dory2GpuRow7ResendEntry {
+    pub tokens: Vec<u32>,
+    pub origin_engine_id: u64,
+    pub buffer_gen: u64,
+    pub num_loops: usize,
+    pub kv_mode: Dory2KvMode,
+    pub has_draft: bool,
+    pub attn_mask: u32,
+    pub first_tok: u32,
+    pub snapshot_id: u64,
 }
 
 /// Immutable reference-counted KV row-segment list for `#1472` host KV delta-sharing.
@@ -163,6 +184,8 @@ pub(super) struct Dory2LiveKvTracker {
     min_write_pos_since_restore: usize,
     reuse_enabled: bool,
     delta_kv_save_enabled: bool,
+    row7_resend_enabled: bool,
+    row7_resend: Option<Dory2GpuRow7ResendEntry>,
     inject_save_d2h_error_once: bool,
     stats: Dory2LiveKvStats,
 }
@@ -181,6 +204,8 @@ impl Dory2LiveKvTracker {
             min_write_pos_since_restore: usize::MAX,
             reuse_enabled: true,
             delta_kv_save_enabled: true,
+            row7_resend_enabled: true,
+            row7_resend: None,
             inject_save_d2h_error_once: false,
             stats: Dory2LiveKvStats::default(),
         }
@@ -192,12 +217,38 @@ impl Dory2LiveKvTracker {
         self.covered_attn_mask = 0;
         self.lineage.clear();
         self.min_write_pos_since_restore = 0;
+        self.row7_resend = None;
+    }
+
+    pub(super) fn has_row7_resend(&self) -> bool {
+        self.row7_resend.is_some()
+    }
+
+    pub(super) fn invalidate_row7_resend(&mut self) {
+        self.row7_resend = None;
+    }
+
+    pub(super) fn on_verify_hist_write(&mut self, base_row: usize, rows: usize) {
+        if !dory2_hist_write_preserves_row7_1479_ir(
+            base_row as u64,
+            rows as u64,
+            self.row7_resend.is_some(),
+        ) {
+            self.row7_resend = None;
+        }
     }
 
     pub(super) fn on_kv_write_at(&mut self, write_start: usize) {
         self.min_write_pos_since_restore = self.min_write_pos_since_restore.min(write_start);
         self.valid_kv_len =
             dory2_live_kv_shrink_len_1453_ir(self.valid_kv_len as u64, write_start as u64) as usize;
+        if self
+            .row7_resend
+            .as_ref()
+            .is_some_and(|e| write_start < e.tokens.len())
+        {
+            self.row7_resend = None;
+        }
         if self.valid_kv_len == 0 {
             self.covered_attn_mask = 0;
             self.lineage.clear();
@@ -522,23 +573,40 @@ impl Dory2PrefixCache {
         kv_mode: Dory2KvMode,
         need_draft: bool,
     ) -> Option<usize> {
+        self.find_best_idx_for_grammar(tokens, num_loops, kv_mode, need_draft, false)
+    }
+
+    /// Issue `#1477`: Check `first_logits` availability on exact-length candidates BEFORE updating
+    /// `best` via Lean 4 `dory2_prefix_candidate_eligible_1477_ir`, so an earlier same-length entry
+    /// without `first_logits` never shadows a later exact entry that carries `first_logits`.
+    pub fn find_best_idx_for_grammar(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<usize> {
         let last_req = kv_mode == Dory2KvMode::LastLoop;
         let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             let last_ent = entry.kv_mode == Dory2KvMode::LastLoop;
-            if !dory2_prefix_salt_match_1447_ir(
+            let salt_ok = dory2_prefix_salt_match_1447_ir(
                 entry.num_loops as u64,
                 num_loops as u64,
                 last_ent,
                 last_req,
-            ) {
-                continue;
-            }
-            if need_draft && !entry.has_draft {
-                continue;
-            }
+            );
             let n = entry.tokens.len();
-            if n == 0 || n > tokens.len() {
+            if !dory2_prefix_candidate_eligible_1477_ir(
+                n as u64,
+                tokens.len() as u64,
+                salt_ok,
+                need_draft,
+                entry.has_draft,
+                need_first_logits,
+                entry.first_logits.is_some(),
+            ) {
                 continue;
             }
             if tokens[..n] == entry.tokens[..] && best.is_none_or(|(_, bn)| n > bn) {
@@ -559,6 +627,18 @@ impl Dory2PrefixCache {
             .map(|i| &self.entries[i])
     }
 
+    pub fn find_best_for_grammar(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<&Dory2PrefixSnapshot> {
+        self.find_best_idx_for_grammar(tokens, num_loops, kv_mode, need_draft, need_first_logits)
+            .map(|i| &self.entries[i])
+    }
+
     pub fn find_exact_full(
         &self,
         tokens: &[u32],
@@ -566,7 +646,18 @@ impl Dory2PrefixCache {
         kv_mode: Dory2KvMode,
         need_draft: bool,
     ) -> Option<&Dory2PrefixSnapshot> {
-        self.find_best_idx(tokens, num_loops, kv_mode, need_draft)
+        self.find_exact_full_for_grammar(tokens, num_loops, kv_mode, need_draft, false)
+    }
+
+    pub fn find_exact_full_for_grammar(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<&Dory2PrefixSnapshot> {
+        self.find_best_idx_for_grammar(tokens, num_loops, kv_mode, need_draft, need_first_logits)
             .and_then(|i| {
                 let e = &self.entries[i];
                 if e.tokens.len() == tokens.len() {
@@ -705,6 +796,24 @@ impl Dory2GpuEngine {
         Ok(())
     }
 
+    pub(super) fn save_all_active_slots(
+        &self,
+        num_loops: usize,
+        step: usize,
+    ) -> Result<(), String> {
+        for s in 0..6 {
+            self.save_slot_step(s, step)?;
+        }
+        let target_end = 6 + num_loops * 11 + 6;
+        for s in 6..target_end {
+            self.save_slot_step(s, step)?;
+        }
+        for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
+            self.save_slot_step(s, step)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_all_active_slots(
         &self,
         num_loops: usize,
@@ -753,6 +862,67 @@ impl Dory2GpuEngine {
     /// (for Gate 5 negative / atomic-non-publish testing, `#1472`).
     pub fn inject_next_save_d2h_error_1472(&mut self) {
         self.live_kv.inject_save_d2h_error_once = true;
+    }
+
+    /// Toggle `#1479` GPU Row-7 long-prompt resend (`true` = default ON for `> 16,384` prompts,
+    /// `false` = disabled for ABBA comparison).
+    pub fn set_row7_resend_enabled(&mut self, enabled: bool) {
+        self.live_kv.row7_resend_enabled = enabled;
+        if !enabled {
+            self.live_kv.invalidate_row7_resend();
+        }
+    }
+
+    /// Explicitly invalidate the `#1479` GPU Row-7 long-prompt resend slot (e.g. on cancellation or
+    /// fail-closed negative tests).
+    pub fn invalidate_row7_resend(&mut self) {
+        self.live_kv.invalidate_row7_resend();
+    }
+
+    /// Stable engine instance ID for `#1485` same-engine host-snapshot verification.
+    pub fn engine_id(&self) -> u64 {
+        self.live_kv.engine_id
+    }
+
+    /// Check whether a `#1479` GPU Row-7 prompt-end snapshot can satisfy an exact resend with `0`
+    /// prefill chunks and `+0 B` VRAM.
+    pub fn can_hit_row7_resend(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        sync_draft: bool,
+        need_first_logits: bool,
+    ) -> bool {
+        let Some(ref entry) = self.live_kv.row7_resend else {
+            return false;
+        };
+        let same_engine = entry.origin_engine_id == self.live_kv.engine_id;
+        let same_buf_gen = entry.buffer_gen == self.live_kv.buffer_gen;
+        let same_loops = entry.num_loops == num_loops && self.live_kv.num_loops == num_loops;
+        let same_kv_mode = entry.kv_mode == kv_mode && self.live_kv.kv_mode == kv_mode;
+        let same_draft = entry.has_draft == sync_draft;
+        let same_tokens = entry.tokens.as_slice() == tokens;
+        let kv_unmodified = self.live_kv.valid_kv_len >= entry.tokens.len()
+            && self.live_kv.lineage.iter().any(|&(id, len, mask)| {
+                id == entry.snapshot_id
+                    && len >= entry.tokens.len()
+                    && (mask & entry.attn_mask) == entry.attn_mask
+            });
+        let attn_covered = (self.live_kv.covered_attn_mask & entry.attn_mask) == entry.attn_mask;
+        dory2_row7_resend_hit_eligible_1479_ir(
+            true,
+            self.live_kv.row7_resend_enabled,
+            same_engine,
+            same_buf_gen,
+            same_loops,
+            same_kv_mode,
+            same_draft,
+            same_tokens,
+            kv_unmodified,
+            attn_covered,
+            need_first_logits,
+        )
     }
 
     /// Returns whether GPU `logits_buf` row 0 currently holds valid logits for `self.pos`.
@@ -1275,10 +1445,41 @@ impl Dory2GpuEngine {
             ));
         }
 
-        // 1. Tier 2 (`FullState`) zero-clone exact or partial prefix hit under `(K, kv_mode)` salt
-        if let Some(idx) =
-            cache.find_best_idx(tokens, self.num_loops, self.kv_mode, sync_draft_bank)
+        // 0. Issue `#1479`: `> 16,384`-token exact resend from GPU-resident KV + Row 7 of
+        //    `verify_gdp_hist`/`verify_conv_hist` (`+0 B` extra VRAM, `0` prefill chunks, `~64 MiB` D2D).
+        if tokens.len() > DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT
+            && self.can_hit_row7_resend(
+                tokens,
+                self.num_loops,
+                self.kv_mode,
+                sync_draft_bank,
+                need_first_logits,
+            )
         {
+            let first_tok = self
+                .live_kv
+                .row7_resend
+                .as_ref()
+                .map(|e| e.first_tok)
+                .unwrap_or(DORY2_TOK_IM_END);
+            self.restore_all_active_slots(self.num_loops, DORY2_LONG_RESEND_ROW_IDX_1479_SSOT)?;
+            self.ctx.sync_compute()?;
+            self.pos = tokens.len();
+            self.last_prompt_tokens = tokens.to_vec();
+            self.logits_valid = false;
+            self.live_kv.stats.row7_resend_hits += 1;
+            return Ok((first_tok, tokens.len(), None));
+        }
+
+        // 1. Tier 2 (`FullState`) zero-clone exact or partial prefix hit under `(K, kv_mode)` salt
+        //    Issue `#1477`: check `first_logits` eligibility on exact hits BEFORE choosing candidate!
+        if let Some(idx) = cache.find_best_idx_for_grammar(
+            tokens,
+            self.num_loops,
+            self.kv_mode,
+            sync_draft_bank,
+            need_first_logits,
+        ) {
             let is_exact = cache.entries[idx].tokens.len() == tokens.len();
             let has_first_logits = cache.entries[idx].first_logits.is_some();
             if !is_exact
@@ -1421,7 +1622,9 @@ impl Dory2GpuEngine {
         } else {
             None
         };
-        if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT && tokens.len() <= 16_384 {
+        if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
+            && tokens.len() <= DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT
+        {
             if let Ok(snap) = self.capture_prefix_snapshot_with_logits(
                 tokens,
                 sync_draft_bank,
@@ -1429,6 +1632,49 @@ impl Dory2GpuEngine {
                 fresh_logits.clone(),
             ) {
                 cache.insert(snap);
+            }
+        } else if dory2_row7_resend_save_eligible_1479_ir(
+            tokens.len() as u64,
+            self.num_loops as u64,
+            self.kv_mode == Dory2KvMode::PerLoop,
+            sync_draft_bank,
+            need_first_logits,
+            self.use_fp8_prefill,
+            self.live_kv.row7_resend_enabled,
+        ) {
+            // Issue `#1479`: Save all 73 active GDP/Conv slots into Row 7 of `verify_*_hist`
+            // (`+0 B` VRAM) and publish ONLY after `sync_compute()` succeeds.
+            if self
+                .save_all_active_slots(self.num_loops, DORY2_LONG_RESEND_ROW_IDX_1479_SSOT)
+                .and_then(|()| self.ctx.sync_compute())
+                .is_ok()
+            {
+                let snap_id = NEXT_DORY2_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+                let (_, attn_ids) =
+                    active_slots_for_config(self.num_loops, self.kv_mode, sync_draft_bank);
+                let attn_mask = attn_slots_bitmask(&attn_ids);
+                self.live_kv.record_snapshot_live(
+                    snap_id,
+                    tokens.len(),
+                    attn_mask,
+                    self.num_loops,
+                    self.kv_mode,
+                    self.draft_loops,
+                    true,
+                );
+                let buf_gen = self.live_kv.buffer_gen;
+                self.live_kv.row7_resend = Some(Dory2GpuRow7ResendEntry {
+                    tokens: tokens.to_vec(),
+                    origin_engine_id: self.live_kv.engine_id,
+                    buffer_gen: buf_gen,
+                    num_loops: self.num_loops,
+                    kv_mode: self.kv_mode,
+                    has_draft: sync_draft_bank,
+                    attn_mask,
+                    first_tok,
+                    snapshot_id: snap_id,
+                });
+                self.live_kv.stats.row7_resend_saves += 1;
             }
         }
         Ok((first_tok, 0, fresh_logits))
@@ -1990,5 +2236,154 @@ mod tests {
         for (flat, segs) in &pool {
             assert_eq!(&segs.materialize_concat(), flat);
         }
+    }
+
+    /// Real Red->Green Gate 5 test for Issues `#1477`, `#1479`, `#1485`:
+    /// - `#1477`: auto->JSON->JSON->JSON candidate selection never lets an earlier exact snapshot
+    ///   without `first_logits` shadow a later exact snapshot with `first_logits` (both orders).
+    /// - `#1479`: Row-7 reservation rejects `base+rows > 7`, preserves `0..7` verify writes, and
+    ///   invalidates fail-closed on KV overwrite `< prompt_len` or `invalidate()`.
+    /// - `#1485`: `dory2_max1_host_answer_eligible_1485_ir` fails closed on missing logits,
+    ///   cross-engine, salt change, or `max_new != 1`.
+    #[test]
+    fn red_green_1477_1479_1485_cache_selection_row7_and_max1_host_ssot() {
+        use crate::generated_low_ir::dory2_max1_host_answer_eligible_1485_ir;
+
+        // 1. `#1477`: auto (draft=true, logits=None) followed by JSON (draft=false, logits=Some)
+        let mk_snap = |id: u64,
+                       prompt_ids: &[u32],
+                       has_draft: bool,
+                       first_logits: Option<Vec<f32>>| Dory2PrefixSnapshot {
+            snapshot_id: id,
+            origin_engine_id: 7,
+            attn_mask: 0xFFFF,
+            tokens: prompt_ids.to_vec(),
+            num_loops: 4,
+            kv_mode: Dory2KvMode::PerLoop,
+            has_draft,
+            first_tok: 100,
+            first_logits,
+            gdp_slots: Vec::new(),
+            conv_slots: Vec::new(),
+            k_slots: Vec::new(),
+            v_slots: Vec::new(),
+        };
+        let prompt = vec![10u32, 20, 30, 40];
+        let snap_a = mk_snap(1, &prompt, true, None);
+        let snap_b = mk_snap(2, &prompt, false, Some(vec![0.0f32; DORY2_VOCAB_1423_SSOT]));
+
+        // Order [A, B]: previously `find_best_idx` picked A (idx 0) and fell back to cold!
+        let mut cache_ab = Dory2PrefixCache::new(4);
+        cache_ab.insert(mk_snap(1, &prompt, true, None));
+        cache_ab.insert(mk_snap(
+            2,
+            &prompt,
+            false,
+            Some(vec![0.0f32; DORY2_VOCAB_1423_SSOT]),
+        ));
+        let hit_json_ab = cache_ab
+            .find_best_for_grammar(&prompt, 4, Dory2KvMode::PerLoop, false, true)
+            .expect("#1477: must find B even when A precedes B");
+        assert_eq!(hit_json_ab.snapshot_id, 2);
+        assert!(hit_json_ab.first_logits.is_some());
+
+        // Order [B, A]: identical result!
+        let mut cache_ba = Dory2PrefixCache::new(4);
+        cache_ba.insert(snap_b);
+        cache_ba.insert(snap_a);
+        let hit_json_ba = cache_ba
+            .find_best_for_grammar(&prompt, 4, Dory2KvMode::PerLoop, false, true)
+            .expect("#1477: must find B when B precedes A");
+        assert_eq!(hit_json_ba.snapshot_id, 2);
+
+        // When ONLY A (no first_logits) is present:
+        // - Exact JSON/tool_none (`need_first_logits=true`) returns None (so est_cached == 0!)
+        // - Partial prefix extension (`prompt + [50]`) STILL hits A (tail computes fresh logits!)
+        let mut cache_a_only = Dory2PrefixCache::new(4);
+        cache_a_only.insert(mk_snap(3, &prompt, true, None));
+        assert!(
+            cache_a_only
+                .find_best_for_grammar(&prompt, 4, Dory2KvMode::PerLoop, true, true)
+                .is_none(),
+            "#1477: exact hit without first_logits must be ineligible when need_first_logits=true"
+        );
+        let ext_prompt = vec![10u32, 20, 30, 40, 50];
+        let partial = cache_a_only
+            .find_best_for_grammar(&ext_prompt, 4, Dory2KvMode::PerLoop, true, true)
+            .expect("#1477: partial prefix must still match even when first_logits=None");
+        assert_eq!(partial.tokens.len(), 4);
+
+        // 2. `#1479`: Row-7 reservation & invalidation state machine
+        assert!(dory2_hist_write_preserves_row7_1479_ir(0, 7, true));
+        assert!(!dory2_hist_write_preserves_row7_1479_ir(0, 8, true));
+        assert!(!dory2_hist_write_preserves_row7_1479_ir(1, 7, true));
+        assert!(dory2_hist_write_preserves_row7_1479_ir(0, 8, false));
+
+        assert!(!dory2_row7_resend_save_eligible_1479_ir(
+            16_384, 4, true, true, false, false, true
+        ));
+        assert!(dory2_row7_resend_save_eligible_1479_ir(
+            16_385, 4, true, true, false, false, true
+        ));
+        assert!(!dory2_row7_resend_save_eligible_1479_ir(
+            19_600, 4, true, true, false, true, true
+        )); // FP8 prefill excluded
+
+        let mut tr = Dory2LiveKvTracker::new();
+        let long_len = 19_600usize;
+        tr.record_snapshot_live(99, long_len, 0x7_FFFF, 4, Dory2KvMode::PerLoop, 1, true);
+        tr.row7_resend = Some(Dory2GpuRow7ResendEntry {
+            tokens: vec![7u32; long_len],
+            origin_engine_id: tr.engine_id,
+            buffer_gen: tr.buffer_gen,
+            num_loops: 4,
+            kv_mode: Dory2KvMode::PerLoop,
+            has_draft: true,
+            attn_mask: 0x7_FFFF,
+            first_tok: 42,
+            snapshot_id: 99,
+        });
+        // Normal verify writes rows 0..7 and KV writes at >= 19,600 preserve Row 7!
+        tr.on_verify_hist_write(0, 7);
+        tr.on_kv_write_at(long_len);
+        tr.on_kv_write_at(long_len + 128);
+        assert!(tr.has_row7_resend());
+        // Conflict write touching row 7 invalidates fail-closed!
+        tr.on_verify_hist_write(1, 7);
+        assert!(!tr.has_row7_resend());
+        // KV overwrite inside [0, prompt_len) invalidates fail-closed!
+        tr.row7_resend = Some(Dory2GpuRow7ResendEntry {
+            tokens: vec![7u32; long_len],
+            origin_engine_id: tr.engine_id,
+            buffer_gen: tr.buffer_gen,
+            num_loops: 4,
+            kv_mode: Dory2KvMode::PerLoop,
+            has_draft: true,
+            attn_mask: 0x7_FFFF,
+            first_tok: 42,
+            snapshot_id: 99,
+        });
+        tr.on_kv_write_at(long_len - 1);
+        assert!(!tr.has_row7_resend());
+
+        // 3. `#1485`: max_tokens == 1 host-answer eligibility boundaries
+        assert!(dory2_max1_host_answer_eligible_1485_ir(
+            1, true, true, false, false, false
+        ));
+        assert!(dory2_max1_host_answer_eligible_1485_ir(
+            1, true, true, true, true, false
+        ));
+        assert!(!dory2_max1_host_answer_eligible_1485_ir(
+            1, true, true, true, false, false
+        ));
+        assert!(!dory2_max1_host_answer_eligible_1485_ir(
+            2, true, true, false, false, false
+        ));
+        assert!(!dory2_max1_host_answer_eligible_1485_ir(
+            1, true, false, false, false, false
+        ));
+        assert!(!dory2_max1_host_answer_eligible_1485_ir(
+            1, true, true, false, false, true
+        ));
     }
 }

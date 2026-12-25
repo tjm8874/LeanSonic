@@ -110,6 +110,7 @@ import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.HardeningAudit1482_1483
+import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450

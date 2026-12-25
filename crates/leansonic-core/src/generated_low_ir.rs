@@ -3489,6 +3489,46 @@ pub const fn serving_tool_call_name_allowed_1483_ir(tools_active: bool, is_decla
     (tools_active && is_declared)
 }
 
+/// SSOT #1477: check FullState candidate eligibility (including first_logits on exact hits) BEFORE comparing cand_len > best_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_prefix_candidate_eligible_1477_ir(cand_len: u64, prompt_len: u64, salt_ok: bool, need_draft: bool, has_draft: bool, need_first_logits: bool, has_first_logits: bool) -> bool {
+    (salt_ok && (((0u64) < (cand_len)) && (((cand_len) <= (prompt_len)) && (((!(need_draft)) || has_draft) && (((cand_len) < (prompt_len)) || ((!(need_first_logits)) || has_first_logits))))))
+}
+
+/// SSOT #1485: allow zero-restore host answer on exact FullState hit iff max_new == 1, same engine, no salt change, and first_logits present when needed.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_max1_host_answer_eligible_1485_ir(max_new: u64, has_exact_snap: bool, same_engine: bool, need_first_logits: bool, has_first_logits: bool, salt_changed: bool) -> bool {
+    (((max_new) == (1u64)) && (has_exact_snap && (same_engine && (((!(need_first_logits)) || has_first_logits) && (!(salt_changed))))))
+}
+
+/// SSOT #1479: enforce verify history writes satisfy base_row + rows <= 7 while Row 7 holds a reserved long-prompt snapshot.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_hist_write_preserves_row7_1479_ir(base_row: u64, rows: u64, row7_reserved: bool) -> bool {
+    ((row7_reserved && (((base_row).saturating_add(rows)) <= (7u64))) || ((!(row7_reserved)) && (((base_row).saturating_add(rows)) <= (8u64))))
+}
+
+/// SSOT #1479: save >16,384-token cold prompt-end GDP/Conv into reserved Row 7 (+0 B VRAM) for K=4 PerLoop draft BF16 greedy.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row7_resend_save_eligible_1479_ir(prompt_len: u64, num_loops: u64, is_per_loop: bool, sync_draft: bool, need_first_logits: bool, use_fp8_prefill: bool, enabled: bool) -> bool {
+    (enabled && (((16384u64) < (prompt_len)) && (((num_loops) == (4u64)) && (is_per_loop && (sync_draft && ((!(need_first_logits)) && (!(use_fp8_prefill))))))))
+}
+
+/// SSOT #1479: restore >16,384-token prompt-end from GPU Row 7 + live KV iff engine/gen/config/tokens/KV/attn all match.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row7_resend_hit_eligible_1479_ir(has_entry: bool, enabled: bool, same_engine: bool, same_buf_gen: bool, same_loops: bool, same_kv_mode: bool, same_draft: bool, same_tokens: bool, kv_unmodified: bool, attn_covered: bool, need_first_logits: bool) -> bool {
+    (has_entry && (enabled && (same_engine && (same_buf_gen && (same_loops && (same_kv_mode && (same_draft && (same_tokens && (kv_unmodified && (attn_covered && (!(need_first_logits))))))))))))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

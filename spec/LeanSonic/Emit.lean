@@ -72,6 +72,7 @@ import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.HardeningAudit1482_1483
+import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
@@ -1758,6 +1759,14 @@ def emitRustSpec : String :=
     , "pub const DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473.dory2ToolNoneDraftBreakevenRatio1473 ++ ";"
     , ""
+    , "// Issues `#1477`, `#1479`, `#1485`: Dory2 Exact-Hit Logits Selection, GPU Row-7 Long Resend & max_tokens=1 Host Answer"
+    , "pub const DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2LongResendPromptMin1479 ++ ";"
+    , "pub const DORY2_LONG_RESEND_ROW_IDX_1479_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2LongResendRowIdx1479 ++ ";"
+    , "pub const DORY2_LONG_RESEND_ACTIVE_GDP_SLOTS_1479_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2LongResendActiveGdpSlots1479 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -2734,6 +2743,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
         LeanSonic.Proofs.HardeningAudit1466_1467.hardeningAudit1466_1467Fns ++
         LeanSonic.Proofs.HardeningAudit1482_1483.hardeningAudit1482_1483Fns ++
+        LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2CacheAndLongResend1477_1479_1485Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxContractPurityAndFloat1450Fns ++

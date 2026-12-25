@@ -22,9 +22,10 @@ use crate::generated_low_ir::{
     dory2_attn_slot_idx_1423_ir, dory2_ctx_pos_in_bounds_1465_ir,
     dory2_draft_direct_hist_enabled_1440_ir, dory2_gdp_needs_neg_exp_1423_ir,
     dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
-    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir,
-    dory2_loop_draft_enabled_1423_ir, dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir,
-    dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
+    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_preserves_row7_1479_ir,
+    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
+    dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
+    dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -1826,10 +1827,15 @@ impl Dory2GpuEngine {
                     loop_k as u64,
                     num_loops as u64,
                 ) as usize;
-                // `#1440`: Direct history pointer offset `hist[slot].ptr + base_row * state_bytes`
+                // `#1440` + `#1479`: Direct history pointer offset `hist[slot].ptr + base_row * state_bytes`
                 let (hist_conv_ptr, hist_gdp_ptr, hist_rows) =
                     if let Some((base_row, rows)) = hist_cfg {
                         debug_assert!(dory2_hist_write_valid_1440_ir(base_row as u64, rows as u64));
+                        debug_assert!(dory2_hist_write_preserves_row7_1479_ir(
+                            base_row as u64,
+                            rows as u64,
+                            self.live_kv.has_row7_resend(),
+                        ));
                         let c_off = (base_row * DORY2_CONV_STATE_FLOATS * 4) as u64;
                         let g_off = (base_row * DORY2_GDP_STATE_FLOATS * 4) as u64;
                         (
@@ -3194,6 +3200,7 @@ impl Dory2GpuEngine {
             };
             let pos0 = self.pos;
             self.live_kv.on_kv_write_at(pos0);
+            self.live_kv.on_verify_hist_write(0, g_this);
             self.logits_valid = false;
             let b_ver = g_this + 1;
             let tier0 = Self::gqa_tier_for_pos(pos0);

@@ -1582,3 +1582,8 @@ pub const DORY2_MAX_VERIFY_B_1465_SSOT: usize = 8;
 // Issues `#1472` & `#1473`: Dory2.0-4B Host KV Delta-Sharing & tool_choice=none Spec Decode
 pub const DORY2_KV_MAX_SEGMENTS_1472_SSOT: usize = 8;
 pub const DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT: usize = 48;
+
+// Issues `#1477`, `#1479`, `#1485`: Dory2 Exact-Hit Logits Selection, GPU Row-7 Long Resend & max_tokens=1 Host Answer
+pub const DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT: usize = 16384;
+pub const DORY2_LONG_RESEND_ROW_IDX_1479_SSOT: usize = 7;
+pub const DORY2_LONG_RESEND_ACTIVE_GDP_SLOTS_1479_SSOT: usize = 73;
