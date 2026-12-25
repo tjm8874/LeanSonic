@@ -34,12 +34,12 @@ typedef unsigned long long uint64_t;
 
 namespace leansonic::qwen38 {
 
-constexpr int kD = 2560;
-constexpr int kHcD = 10240;
-constexpr int kExp = 512;
-constexpr int kTopK = 10;
-constexpr int kMoeFf = 640;
-constexpr int kVocab = 248320;
+constexpr int kD = leansonic::verified::kQ38Hidden1481;
+constexpr int kHcD = leansonic::verified::kQ38HcHidden1481;
+constexpr int kExp = leansonic::verified::kQ38NumExperts1481;
+constexpr int kTopK = leansonic::verified::kQ38TopK1481;
+constexpr int kMoeFf = leansonic::verified::kQ38MoeFf1481;
+constexpr int kVocab = leansonic::verified::kQ38Vocab1481;
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -2493,13 +2493,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) q38_q4_gemm_b8_tc_bf16(
 
     const int tid = threadIdx.x;           // 0..255
     if (tid < 16) {
-        static constexpr uint16_t kNibBf16[16] = {
-            0x0000u, 0x3F80u, 0x4000u, 0x4040u,
-            0x4080u, 0x40A0u, 0x40C0u, 0x40E0u,
-            0x4100u, 0x4110u, 0x4120u, 0x4130u,
-            0x4140u, 0x4150u, 0x4160u, 0x4170u
-        };
-        s_nib_bf16[tid] = kNibBf16[tid];
+        const uint64_t pack = (tid < 4) ? leansonic::verified::kQ38NibBf16Lo0_1481
+            : (tid < 8) ? leansonic::verified::kQ38NibBf16Lo1_1481
+            : (tid < 12) ? leansonic::verified::kQ38NibBf16Hi0_1481
+            : leansonic::verified::kQ38NibBf16Hi1_1481;
+        s_nib_bf16[tid] = static_cast<uint16_t>((pack >> ((tid & 3) * 16)) & 0xFFFFu);
     }
 
     const int warp_id = tid >> 5;          // 0..7
@@ -5745,10 +5743,10 @@ __device__ __forceinline__ float q38_q8_reduce_row(float (&acc)[4]) {
 
 // Each warp owns a row. Transpose uint2 loads inside the warp to retain the
 // original sequence of FP32 FMAs in each lane, including the final partial tile.
-template<bool HC, int Width = 0, int Tile = 640>
+template<bool HC, int Width = 0, int Tile = leansonic::verified::kQ38Q8ProjectTile1481>
 __device__ __forceinline__ void q38_q8_project(const uint32_t* weights,
     const uint16_t* scales, const float4* input, float* output, float* inject, int rows, int cols, float4* x) {
-    constexpr int tile = Tile;
+    constexpr int tile = (Tile > 0) ? Tile : leansonic::verified::kQ38Q8ProjectTile1481;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + threadIdx.x / 32;
     const int words = (Width ? Width : cols) / 4;

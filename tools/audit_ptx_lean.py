@@ -1457,6 +1457,18 @@ def audit_source_text(label: str, raw_src: str) -> list[str]:
                     allow_submask=bool(RE_PTX_WARP_SUBMASK_OK.search(raw_src)),
                 )
             )
+            violations.extend(
+                audit_kernel_armor_packed_and_cp_async_ptx_1488(f"{loc}::inline_asm", asm_blob)
+            )
+
+        # 8. Issue #1488 (KernelArmor): CUDA `__shfl*_sync` active-lane mask provenance contract
+        violations.extend(
+            audit_kernel_armor_shfl_cuda_1488(
+                loc,
+                body,
+                allow_submask=bool(RE_PTX_WARP_SUBMASK_OK.search(raw_src)),
+            )
+        )
 
     # Also audit `__device__` helper preamble preceding the first `__global__` kernel (#1315)
     first_global = RE_GLOBAL_KERNEL.search(src)
@@ -2408,6 +2420,8 @@ def run_self_test() -> int:
         return 1
     if run_self_test_1450() != 0:
         return 1
+    if run_self_test_kernel_armor_1488() != 0:
+        return 1
     return 0
 
 
@@ -2662,6 +2676,221 @@ def trustedClosureManifest1450 : List String :=
     print(
         f"[PASS] Lachesis ContractLint / SURFACE / D-UNF self-test (#1450, #1487): "
         f"3 clean + {n_mut} mutants verified (100% kill rate)."
+    )
+    return 0
+
+
+# ============================================================================
+# Issue #1488 (KernelArmor Clean-Room Adaptation, arXiv:2611.18754):
+#   1. Packed vector load/store (`ld/st.(global|shared).v[24].<ty>`) alignment & bounds contract
+#   2. CUDA `__shfl*_sync` active-lane mask provenance contract against warp/sub-warp width
+#   3. `cp.async` commit/wait pre-completion shared-memory access rejection with source-line
+#      + thread/offset counterexample diagnostics
+# ============================================================================
+
+RE_KA_PACKED_MEM_1488 = re.compile(
+    r'\b(ld|st)(?:\.(?:weak|relaxed|release|acquire|volatile|cta|cluster|gpu|sys|ca|cg|cs|cv|wb|wt|L1::[A-Za-z0-9_]+|L2::[A-Za-z0-9_]+))*'
+    r'\.(global|shared)(?:\.(?:weak|relaxed|release|acquire|volatile|cta|cluster|gpu|sys|ca|cg|cs|cv|wb|wt))*'
+    r'\.(v2|v4)\.(b8|u8|s8|b16|u16|s16|f16|bf16|b32|u32|s32|f32|b64|u64|s64|f64)\s+'
+    r'([^\n;]+);'
+)
+
+RE_KA_ADDR_SYM_OFF_1488 = re.compile(
+    r'\[\s*([A-Za-z_.$%][A-Za-z0-9_.$%]*)(?:\s*\+\s*(0[xX][0-9a-fA-F]+|\d+))?\s*\]'
+)
+
+RE_KA_SHFL_CUDA_1488 = re.compile(
+    r'\b(__shfl(?:_(?:up|down|xor))?_sync)\s*\(([^;{}]+?)\)'
+)
+
+RE_KA_SHARED_ACCESS_1488 = re.compile(
+    r'\b(ld|st)(?:\.[a-z0-9_:]+)*\.shared(?:\.[a-z0-9_:]+)*\s+[^;]*?\[\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*\+\s*(\d+))?\s*\]'
+)
+
+_PTX_ELEM_BYTES_1488: dict[str, int] = {
+    "b8": 1, "u8": 1, "s8": 1,
+    "b16": 2, "u16": 2, "s16": 2, "f16": 2, "bf16": 2,
+    "b32": 4, "u32": 4, "s32": 4, "f32": 4,
+    "b64": 8, "u64": 8, "s64": 8, "f64": 8,
+}
+
+
+def audit_kernel_armor_packed_and_cp_async_ptx_1488(label: str, ptx_src: str) -> list[str]:
+    """KernelArmor (#1488): verify packed vector alignment/bounds and `cp.async` commit/wait
+    pre-completion shared-memory non-access, returning source-line + thread/offset counterexamples."""
+    violations: list[str] = []
+    # Collect static `.shared` declarations (bytes) when present in standalone PTX
+    shared_sizes: dict[str, int] = {}
+    for m in RE_PTX_SHARED_DECL.finditer(ptx_src):
+        t1, t2, sym, cnt_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        vec = 4 if t1 == "v4" else (2 if t1 == "v2" else 1)
+        elem_ty = t2 if t1 in ("v2", "v4") and t2 else t1
+        elem_b = _PTX_ELEM_BYTES_1488.get(elem_ty, 1)
+        cnt = int(cnt_s) if cnt_s else 1
+        shared_sizes[sym] = vec * elem_b * cnt
+
+    # 1. Packed vector access alignment & `.shared` symbol bounds
+    for m in RE_KA_PACKED_MEM_1488.finditer(ptx_src):
+        op, space, vec_s, ty_s, rest = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        vec_n = 4 if vec_s == "v4" else 2
+        width = vec_n * _PTX_ELEM_BYTES_1488.get(ty_s, 4)
+        line_no = ptx_src[: m.start()].count("\n") + 1
+        am = RE_KA_ADDR_SYM_OFF_1488.search(rest)
+        if am is None:
+            continue
+        sym = am.group(1)
+        off_s = am.group(2)
+        if off_s is not None:
+            off = int(off_s, 0)
+            if off % width != 0:
+                violations.append(
+                    f"{label}:{line_no}: KernelArmor packed `{op}.{space}.{vec_s}.{ty_s}` "
+                    f"misaligned literal offset {off} B for {width}-byte vector "
+                    f"[counterexample: tid=0, sym=`{sym}`, off={off}, mod={off % width} != 0] (#1488)"
+                )
+            if space == "shared" and sym in shared_sizes and off + width > shared_sizes[sym]:
+                violations.append(
+                    f"{label}:{line_no}: KernelArmor packed `{op}.shared.{vec_s}.{ty_s}` "
+                    f"out-of-bounds access [{off}, {off + width}) > {shared_sizes[sym]} B "
+                    f"[counterexample: tid=0, sym=`{sym}`, end={off + width} > cap={shared_sizes[sym]}] (#1488)"
+                )
+
+    # 2. `cp.async` pre-completion shared-memory access contract (ordered statement scan)
+    pending_uncommitted: dict[str, tuple[int, int]] = {}
+    pending_committed: dict[str, tuple[int, int]] = {}
+    for line_idx, raw_line in enumerate(ptx_src.splitlines(), start=1):
+        line = raw_line.split("//", 1)[0]
+        cm = RE_PTX_CP_ASYNC_SYM.search(line)
+        if cm is not None:
+            sym = cm.group(3)
+            off = int(cm.group(4)) if cm.group(4) else 0
+            pending_uncommitted[sym] = (line_idx, off)
+            continue
+        if RE_CP_COMMIT.search(line):
+            pending_committed.update(pending_uncommitted)
+            pending_uncommitted.clear()
+            continue
+        if RE_CP_WAIT_ALL.search(line) or RE_CP_WAIT_GROUP.search(line) or RE_CP_WAIT_GROUP_TMPL.search(line):
+            pending_committed.clear()
+            continue
+        sm = RE_KA_SHARED_ACCESS_1488.search(line)
+        if sm is not None:
+            acc_op, acc_sym = sm.group(1), sm.group(2)
+            acc_off = int(sm.group(3)) if sm.group(3) else 0
+            if acc_sym in pending_uncommitted:
+                cp_line, cp_off = pending_uncommitted[acc_sym]
+                violations.append(
+                    f"{label}:{line_idx}: KernelArmor `{acc_op}.shared` accesses `{acc_sym}` "
+                    f"before `cp.async.commit_group` + `wait_group` for line {cp_line} "
+                    f"[counterexample: tid=0, sym=`{acc_sym}`, cp_off={cp_off}, access_off={acc_off}] (#1488)"
+                )
+            elif acc_sym in pending_committed:
+                cp_line, cp_off = pending_committed[acc_sym]
+                violations.append(
+                    f"{label}:{line_idx}: KernelArmor `{acc_op}.shared` accesses `{acc_sym}` "
+                    f"after `commit_group` without `cp.async.wait_group`/`wait_all` for line {cp_line} "
+                    f"[counterexample: tid=0, sym=`{acc_sym}`, cp_off={cp_off}, access_off={acc_off}] (#1488)"
+                )
+    return violations
+
+
+def audit_kernel_armor_shfl_cuda_1488(
+    label: str, cuda_body: str, *, allow_submask: bool = False
+) -> list[str]:
+    """KernelArmor (#1488): verify CUDA `__shfl*_sync(mask, ...)` active-lane mask provenance."""
+    violations: list[str] = []
+    for m in RE_KA_SHFL_CUDA_1488.finditer(cuda_body):
+        fn_name = m.group(1)
+        args = _split_ptx_operands(m.group(2))
+        if not args:
+            continue
+        mask_expr = args[0].strip()
+        width = 32
+        if len(args) >= 4:
+            w_val = _ptx_parse_int(args[3].strip().rstrip("uUlL"))
+            if w_val is not None and w_val in (2, 4, 8, 16, 32):
+                width = w_val
+        mask_val = _ptx_parse_int(mask_expr.rstrip("uUlL"))
+        if mask_val is None:
+            continue
+        line_no = cuda_body[: m.start()].count("\n") + 1
+        if mask_val == 0:
+            violations.append(
+                f"{label}:{line_no}: KernelArmor `{fn_name}` uses empty mask 0x0 "
+                f"[counterexample: lane=0 excluded from width={width} shuffle] (#1488)"
+            )
+            continue
+        if not allow_submask:
+            pop = bin(mask_val & 0xFFFFFFFF).count("1")
+            if pop < width:
+                missing_lane = next(
+                    (l for l in range(width) if ((mask_val >> l) & 1) == 0), 0
+                )
+                violations.append(
+                    f"{label}:{line_no}: KernelArmor `{fn_name}` partial literal mask "
+                    f"`{mask_expr}` covers {pop} < {width} lanes without `// @warp_submask_ok` "
+                    f"[counterexample: lane={missing_lane} inactive in width={width} shuffle] (#1488)"
+                )
+    return violations
+
+
+def run_self_test_kernel_armor_1488() -> int:
+    """Issue #1488 (KernelArmor) mutation-killing self-test: 2 clean + 6 mutants (100% kill rate)."""
+    clean_ptx = """
+    .shared .align 16 .b8 smem_tile[64];
+    cp.async.cg.shared.global [smem_tile + 0], [%rd0], 16;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [smem_tile + 16];
+    st.shared.v4.f32 [smem_tile + 48], {%f0, %f1, %f2, %f3};
+    """
+    if v := audit_kernel_armor_packed_and_cp_async_ptx_1488("clean_ka_ptx", clean_ptx):
+        print(f"[FAIL] #1488 KernelArmor self-test rejected clean PTX: {v}", file=sys.stderr)
+        return 1
+
+    clean_cuda = """
+    float v = __shfl_xor_sync(0xFFFFFFFFu, x, 16);
+    int q = __shfl_sync(0x0000FFFFu, qb, lane + 1, 16);
+    float w = __shfl_down_sync(__activemask(), v, 1);
+    """
+    if v := audit_kernel_armor_shfl_cuda_1488("clean_ka_cuda", clean_cuda):
+        print(f"[FAIL] #1488 KernelArmor self-test rejected clean CUDA shuffle: {v}", file=sys.stderr)
+        return 1
+
+    ptx_mutants = [
+        ("misaligned_v4_global", "ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd0 + 4];"),
+        (
+            "oob_v4_shared",
+            ".shared .align 16 .b8 smem_tile[64];\nst.shared.v4.f32 [smem_tile + 64], {%f0,%f1,%f2,%f3};",
+        ),
+        (
+            "cp_async_read_before_commit",
+            ".shared .align 16 .b8 smem_tile[64];\ncp.async.cg.shared.global [smem_tile + 0], [%rd0], 16;\nld.shared.f32 %f0, [smem_tile + 0];",
+        ),
+        (
+            "cp_async_read_before_wait",
+            ".shared .align 16 .b8 smem_tile[64];\ncp.async.cg.shared.global [smem_tile + 0], [%rd0], 16;\ncp.async.commit_group;\nld.shared.f32 %f0, [smem_tile + 0];",
+        ),
+    ]
+    for name, src in ptx_mutants:
+        errs = audit_kernel_armor_packed_and_cp_async_ptx_1488(name, src)
+        if not errs or "counterexample:" not in errs[0]:
+            print(f"[FAIL] #1488 KernelArmor PTX mutant `{name}` not killed with counterexample: {errs}", file=sys.stderr)
+            return 1
+
+    cuda_mutants = [
+        ("shfl_zero_mask", "float v = __shfl_xor_sync(0x0u, x, 1);"),
+        ("shfl_partial_fullwarp_mask", "float v = __shfl_down_sync(0x0000FFFFu, x, 1);"),
+    ]
+    for name, src in cuda_mutants:
+        errs = audit_kernel_armor_shfl_cuda_1488(name, src)
+        if not errs or "counterexample:" not in errs[0]:
+            print(f"[FAIL] #1488 KernelArmor CUDA shuffle mutant `{name}` not killed: {errs}", file=sys.stderr)
+            return 1
+
+    print(
+        f"[PASS] KernelArmor packed/shuffle/cp.async self-test (#1488): "
+        f"2 clean + {len(ptx_mutants) + len(cuda_mutants)} mutants verified (100% kill rate)."
     )
     return 0
 

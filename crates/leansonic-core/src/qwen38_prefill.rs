@@ -22,6 +22,9 @@ pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
 }
 
 pub(crate) fn inline_cuda(source: &str) -> String {
+    let hdr = include_str!("../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once", "")
+        .replace("#include <stdint.h>", "");
     let extra = format!(
         "{}\n{}\n{}\n{}",
         include_str!("../../../kernels/qwen38_prefill_sm120.cu"),
@@ -29,7 +32,15 @@ pub(crate) fn inline_cuda(source: &str) -> String {
         include_str!("../../../kernels/qwen38_gdn_wy_sm120.cu"),
         include_str!("../../../kernels/qwen38_loop_sm120.cu"),
     );
-    source.replace(
+    let with_hdr = if source.contains("namespace leansonic::verified") {
+        source.to_string()
+    } else {
+        source.replace(
+            "namespace leansonic::qwen38 {",
+            &format!("{hdr}\nnamespace leansonic::qwen38 {{"),
+        )
+    };
+    with_hdr.replace(
         "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#include \"qwen38_gdn_wy_sm120.cu\"\n#include \"qwen38_loop_sm120.cu\"\n#endif",
         &extra,
     )
