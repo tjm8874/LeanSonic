@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use leansonic_core::config::{parse_json, JsonVal};
 use leansonic_core::generated_low_ir::{
     mg_atem_close_tag_fits_1442_ir, mg_atem_double_name_split_idx_1310_ir,
-    mg_atem_match_mode_1310_ir, mg_atem_open_prefix_fits_1442_ir,
-    mg_atem_open_tag_complete_1442_ir, mg_atem_should_extract_1310_ir, mg_bare_header_fits_1261_ir,
-    mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir,
-    mg_both_empty_1236_ir, mg_budget_accept_cap_1275_ir, mg_can_dispatch_slot_1236_ir,
-    mg_can_wait_batch_1236_ir, mg_channel_next_state_with_budget_1275_ir,
-    mg_header_or_bare_recipient_is_self_1261_ir, mg_header_span_nonempty_1442_ir,
-    mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
+    mg_atem_eof_should_recover_1467_ir, mg_atem_invoke_body_end_1467_ir,
+    mg_atem_invoke_used_close_1467_ir, mg_atem_match_mode_1310_ir,
+    mg_atem_open_prefix_fits_1442_ir, mg_atem_open_tag_complete_1442_ir,
+    mg_atem_should_extract_1310_ir, mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir,
+    mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir,
+    mg_budget_accept_cap_1275_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
+    mg_channel_next_state_with_budget_1275_ir, mg_header_or_bare_recipient_is_self_1261_ir,
+    mg_header_span_nonempty_1442_ir, mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
     mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
     mg_non_empty_1236_ir, mg_prefix_reuse_plan_1278_ir, mg_prompt_exceeds_ctx_1236_ir,
@@ -548,32 +549,53 @@ fn extract_xml_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
 }
 
 /// Parses `<atem:invoke name="...">...</atem:invoke>` entries inside an ATEM block into
-/// canonical `{"name":"...","arguments":{...}}` JSON strings (`#1310`).
+/// canonical `{"name":"...","arguments":{...}}` JSON strings (`#1310`, hardened in `#1467`
+/// against omitted `</atem:invoke>` / `</atem:parameter>` tags via Lean 4 non-crossing bounds).
 fn parse_atem_block_tool_calls(
     block: &str,
     tools: &[OpenAiToolDef],
     tools_active: bool,
     fallback_tool: Option<&OpenAiToolDef>,
 ) -> Vec<String> {
+    let effective_block = if let Some(fc_close) = find_ascii_ci(block, ATEM_CLOSE_TAG, 0) {
+        &block[..fc_close]
+    } else {
+        block
+    };
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    while let Some(inv_start) = find_ascii_ci(block, "<atem:invoke", cursor) {
-        let Some(gt_rel) = block[inv_start..].find('>') else {
+    while let Some(inv_start) = find_ascii_ci(effective_block, "<atem:invoke", cursor) {
+        let Some(gt_rel) = effective_block[inv_start..].find('>') else {
             break;
         };
         let open_end = inv_start + gt_rel + 1;
-        let attrs = &block[inv_start + "<atem:invoke".len()..inv_start + gt_rel];
+        let attrs = &effective_block[inv_start + "<atem:invoke".len()..inv_start + gt_rel];
         let self_closing = attrs.trim_end().ends_with('/');
         let (body, next_cursor) = if self_closing {
             ("", open_end)
         } else {
-            let Some(close_idx) = find_ascii_ci(block, "</atem:invoke>", open_end) else {
-                break;
+            let close_opt = find_ascii_ci(effective_block, "</atem:invoke>", open_end);
+            let next_open_opt = find_ascii_ci(effective_block, "<atem:invoke", open_end);
+            let body_end = mg_atem_invoke_body_end_1467_ir(
+                close_opt.unwrap_or(0) as u64,
+                close_opt.is_some(),
+                next_open_opt.unwrap_or(0) as u64,
+                next_open_opt.is_some(),
+                effective_block.len() as u64,
+            ) as usize;
+            let used_close = mg_atem_invoke_used_close_1467_ir(
+                close_opt.unwrap_or(0) as u64,
+                close_opt.is_some(),
+                next_open_opt.unwrap_or(0) as u64,
+                next_open_opt.is_some(),
+                effective_block.len() as u64,
+            );
+            let next_c = if used_close {
+                body_end + "</atem:invoke>".len()
+            } else {
+                body_end
             };
-            (
-                &block[open_end..close_idx],
-                close_idx + "</atem:invoke>".len(),
-            )
+            (&effective_block[open_end..body_end], next_c)
         };
         cursor = next_cursor;
 
@@ -592,11 +614,28 @@ fn parse_atem_block_tool_calls(
             };
             let p_open_end = p_start + p_gt_rel + 1;
             let p_attrs = &body[p_start + "<atem:parameter".len()..p_start + p_gt_rel];
-            let Some(p_close) = find_ascii_ci(body, "</atem:parameter>", p_open_end) else {
-                break;
+            let p_close_opt = find_ascii_ci(body, "</atem:parameter>", p_open_end);
+            let p_next_open_opt = find_ascii_ci(body, "<atem:parameter", p_open_end);
+            let p_end = mg_atem_invoke_body_end_1467_ir(
+                p_close_opt.unwrap_or(0) as u64,
+                p_close_opt.is_some(),
+                p_next_open_opt.unwrap_or(0) as u64,
+                p_next_open_opt.is_some(),
+                body.len() as u64,
+            ) as usize;
+            let p_used_close = mg_atem_invoke_used_close_1467_ir(
+                p_close_opt.unwrap_or(0) as u64,
+                p_close_opt.is_some(),
+                p_next_open_opt.unwrap_or(0) as u64,
+                p_next_open_opt.is_some(),
+                body.len() as u64,
+            );
+            let p_val = &body[p_open_end..p_end];
+            p_cur = if p_used_close {
+                p_end + "</atem:parameter>".len()
+            } else {
+                p_end
             };
-            let p_val = &body[p_open_end..p_close];
-            p_cur = p_close + "</atem:parameter>".len();
             if let Some(p_name) = extract_xml_attr(p_attrs, "name") {
                 let stype = lookup_tool_param_schema_type(tool, &p_name);
                 let json_v = coerce_atem_param_to_json(p_val, stype.as_deref());
@@ -985,8 +1024,21 @@ impl MgChannelDecoder {
             self.in_atem_block = false;
             return;
         }
+        let was_in_atem_block = self.in_atem_block;
         let held = std::mem::take(&mut self.atem_hold);
         self.in_atem_block = false;
+        if was_in_atem_block && self.tools_active {
+            let extracted =
+                parse_atem_block_tool_calls(&held, &self.tools, self.tools_active, None);
+            if mg_atem_eof_should_recover_1467_ir(
+                was_in_atem_block,
+                self.tools_active,
+                extracted.len() as u64,
+            ) {
+                self.tool_calls_json.extend(extracted);
+                return;
+            }
+        }
         self.fence.step_str(&held);
         self.visible.push_str(&held);
         on_event(StreamDelta::Visible(&held));
@@ -2862,5 +2914,116 @@ mod tests {
         assert!(serving_tools_inject_prompt_1443_ir(true));
         assert!(!serving_tools_allow_call_1443_ir(true, true));
         assert!(serving_tools_allow_call_1443_ir(true, false));
+    }
+
+    #[test]
+    fn red_green_1467_unclosed_atem_eof_and_cross_paired_invoke() {
+        let edit_tool = OpenAiToolDef {
+            name: "edit".to_string(),
+            description: "Edit a file".to_string(),
+            parameters_json:
+                r#"{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}}}"#
+                    .to_string(),
+        };
+        let tools = vec![edit_tool];
+
+        // Case 1: Model omits `</atem:parameter></atem:invoke></atem:function_calls>` before `<|eot|>`.
+        let seq_unclosed: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"edit\"><atem:parameter name=\"path\">src/main.rs</atem:parameter><atem:parameter name=\"edits\">[{\"old\":\"a\",\"new\":\"b\"}]",
+            ),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis1, _rea1, calls1) = run_stream_with_tools(&seq_unclosed, &tools, None);
+        assert_eq!(
+            calls1.len(),
+            1,
+            "#1467 Case 1: unclosed ATEM at <|eot|> must recover declared tool call (got vis={vis1:?})"
+        );
+        assert_eq!(
+            calls1[0],
+            r#"{"name":"edit","arguments":{"path":"src/main.rs","edits":[{"old":"a","new":"b"}]}}"#
+        );
+        assert!(
+            vis1.is_empty(),
+            "#1467 Case 1: recovered ATEM must not leak raw XML into visible text: {vis1:?}"
+        );
+
+        // Case 2: Two consecutive `<atem:invoke>` where #1 misses `</atem:invoke>` and #2 is closed.
+        let seq_cross: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"edit\"><atem:parameter name=\"path\">a.py</atem:parameter><atem:parameter name=\"edits\">[{\"line\":1}]</atem:parameter><atem:invoke name=\"edit\"><atem:parameter name=\"path\">b.py</atem:parameter><atem:parameter name=\"edits\">[{\"line\":2}]</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis2, _rea2, calls2) = run_stream_with_tools(&seq_cross, &tools, None);
+        assert_eq!(
+            calls2.len(),
+            2,
+            "#1467 Case 2: missing </atem:invoke> on call #1 must not cross-pair into call #2 (got {calls2:?})"
+        );
+        assert_eq!(
+            calls2[0],
+            r#"{"name":"edit","arguments":{"path":"a.py","edits":[{"line":1}]}}"#
+        );
+        assert_eq!(
+            calls2[1],
+            r#"{"name":"edit","arguments":{"path":"b.py","edits":[{"line":2}]}}"#
+        );
+        assert!(vis2.is_empty());
+
+        // Case 3: Byte-by-byte streaming invariance for both Case 1 & Case 2.
+        for (label, seq, exp_vis, exp_calls) in [
+            ("unclosed_eot", &seq_unclosed, &vis1, &calls1),
+            ("cross_paired", &seq_cross, &vis2, &calls2),
+        ] {
+            let mut byte_seq: Vec<(u32, &[u8])> = Vec::new();
+            for &(id, bytes) in seq {
+                if id == NORMAL_TOK {
+                    for i in 0..bytes.len() {
+                        byte_seq.push((NORMAL_TOK, &bytes[i..i + 1]));
+                    }
+                } else {
+                    byte_seq.push((id, b""));
+                }
+            }
+            let (vb, _, cb) = run_stream_with_tools(&byte_seq, &tools, None);
+            assert_eq!(
+                &vb, exp_vis,
+                "#1467 byte streaming visible mismatch on {label}"
+            );
+            assert_eq!(
+                &cb, exp_calls,
+                "#1467 byte streaming calls mismatch on {label}"
+            );
+        }
+
+        // Case 4: Fail-closed invariants preserved: undeclared tool, code fence, tool_choice="none".
+        let seq_undeclared: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"unknown_fn\"><atem:parameter name=\"x\">1",
+            ),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vu, _, cu) = run_stream_with_tools(&seq_undeclared, &tools, None);
+        assert!(cu.is_empty(), "undeclared unclosed ATEM must not extract");
+        assert!(
+            vu.contains("unknown_fn"),
+            "undeclared unclosed ATEM must remain visible"
+        );
+
+        let (v_none, _, c_none) =
+            run_stream_with_tools(&seq_unclosed, &tools, Some(&ToolChoice::None));
+        assert!(c_none.is_empty(), "tool_choice=none must never extract");
+        assert!(v_none.contains("src/main.rs"));
     }
 }
