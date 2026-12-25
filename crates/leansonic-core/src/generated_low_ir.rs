@@ -3529,6 +3529,38 @@ pub const fn dory2_row7_resend_hit_eligible_1479_ir(has_entry: bool, enabled: bo
     (has_entry && (enabled && (same_engine && (same_buf_gen && (same_loops && (same_kv_mode && (same_draft && (same_tokens && (kv_unmodified && (attn_covered && (!(need_first_logits))))))))))))
 }
 
+/// SSOT #1478: fuse full-accept draft catchup with next round step-0 draft (B=2) iff non-Suffix, g=4, same tier, pos contiguous, rem>=2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_fused_catchup_eligible_1478_ir(has_pending: bool, enabled: bool, used_suffix: bool, g_this: u64, tier_prev: u64, tier_next: u64, pos_next: u64, catchup_pos: u64, rem: u64) -> bool {
+    (has_pending && (enabled && ((!(used_suffix)) && (((g_this) == (4u64)) && (((tier_prev) == (tier_next)) && (((pos_next) == ((catchup_pos).saturating_add(1u64))) && ((2u64) <= (rem))))))))
+}
+
+/// SSOT #1478: draft rollback history row is emit_count when fused B=2 catchup ran, else emit_count - 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_fused_draft_rollback_row_1478_ir(emit_count: u64, is_fused: bool) -> u64 {
+    (if is_fused { emit_count } else { (emit_count).saturating_sub(1u64) })
+}
+
+/// SSOT #1484: enable direct 1,024-CTA sparse Q8_0 LM head + argmax when count_allowed <= 4,096 on Q8Split vocab=131,072.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_sparse_lmhead_eligible_1484_ir(count_allowed: u64, vocab_len: u64, mask_words: u64, is_q8_split: bool, enabled: bool) -> bool {
+    (enabled && (is_q8_split && (((vocab_len) == (131072u64)) && (((mask_words) == (4096u64)) && ((count_allowed) <= (4096u64))))))
+}
+
+/// SSOT #1480: enable grammar-proposed batch verify (g=2..6, B<=7) when Q8Split, within rem & max_ctx, and same GQA tier.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_grammar_batch_eligible_1480_ir(num_proposed: u64, rem: u64, pos: u64, max_ctx: u64, tier_start: u64, tier_end: u64, is_q8_split: bool, enabled: bool) -> bool {
+    (enabled && (is_q8_split && (((2u64) <= (num_proposed)) && (((num_proposed) <= (6u64)) && ((((num_proposed).saturating_add(1u64)) <= (rem)) && (((((pos).saturating_add(num_proposed)).saturating_add(1u64)) < (max_ctx)) && ((tier_start) == (tier_end))))))))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

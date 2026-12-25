@@ -68,6 +68,10 @@ pub(super) struct Dory2KernelFns {
     pub(super) argmax_stage2_f32: CUfunction,
     pub(super) argmax_masked_stage1_f32: CUfunction,
     pub(super) argmax_masked_stage2_f32: CUfunction,
+    pub(super) q8_dp4a_masked_lmhead_argmax_stage1_1484: CUfunction,
+    pub(super) argmax_masked_stage2_1024_1484: CUfunction,
+    pub(super) argmax_masked_batch_stage1_1480: CUfunction,
+    pub(super) argmax_masked_batch_stage2_1480: CUfunction,
 }
 
 impl Dory2KernelFns {
@@ -143,6 +147,12 @@ impl Dory2KernelFns {
             argmax_stage2_f32: get("dory2_argmax_stage2_f32")?,
             argmax_masked_stage1_f32: get("dory2_argmax_masked_stage1_f32")?,
             argmax_masked_stage2_f32: get("dory2_argmax_masked_stage2_f32")?,
+            q8_dp4a_masked_lmhead_argmax_stage1_1484: get(
+                "dory2_q8_dp4a_masked_lmhead_argmax_stage1_1484",
+            )?,
+            argmax_masked_stage2_1024_1484: get("dory2_argmax_masked_stage2_1024_1484")?,
+            argmax_masked_batch_stage1_1480: get("dory2_argmax_masked_batch_stage1_1480")?,
+            argmax_masked_batch_stage2_1480: get("dory2_argmax_masked_batch_stage2_1480")?,
         })
     }
 }

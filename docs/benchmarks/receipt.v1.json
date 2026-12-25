@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 10588,
-  "module_count": 167,
+  "theorem_count": 10606,
+  "module_count": 168,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1174,7 +1174,13 @@
     "DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT",
     "DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT",
     "DORY2_LONG_RESEND_ROW_IDX_1479_SSOT",
-    "DORY2_LONG_RESEND_ACTIVE_GDP_SLOTS_1479_SSOT"
+    "DORY2_LONG_RESEND_ACTIVE_GDP_SLOTS_1479_SSOT",
+    "DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT",
+    "DORY2_SPARSE_LMHEAD_MAX_ALLOWED_1484_SSOT",
+    "DORY2_GRAMMAR_BATCH_MIN_DRAFT_1480_SSOT",
+    "DORY2_GRAMMAR_BATCH_MAX_DRAFT_1480_SSOT",
+    "DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT",
+    "DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

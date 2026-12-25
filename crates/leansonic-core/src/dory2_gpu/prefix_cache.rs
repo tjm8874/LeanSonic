@@ -930,9 +930,11 @@ impl Dory2GpuEngine {
         self.logits_valid
     }
 
-    /// Issue `#1473`: Reads a single logit row `row ∈ 0..DORY2_MAX_VERIFY_B` (`512 KiB`) from GPU
-    /// `logits_buf` without touching other rows.
-    pub fn read_logits_row_f32_1473(&self, row: usize) -> Result<Vec<f32>, String> {
+    /// Internal row read used immediately after multi-row target verify (`#1473`).
+    pub(super) fn read_logits_row_f32_unchecked_1473(
+        &self,
+        row: usize,
+    ) -> Result<Vec<f32>, String> {
         if row >= DORY2_MAX_VERIFY_B_1465_SSOT {
             return Err(format!(
                 "read_logits_row_f32_1473: row {row} >= max {}",
@@ -944,6 +946,18 @@ impl Dory2GpuEngine {
         let off_bytes = row * DORY2_VOCAB_1423_SSOT * 4;
         self.logits_buf.copy_to_host_f32_at(off_bytes, &mut out)?;
         Ok(out)
+    }
+
+    /// Issue `#1473` / `#1484`: Reads a single logit row `row ∈ 0..DORY2_MAX_VERIFY_B` (`512 KiB`)
+    /// from GPU `logits_buf` without touching other rows. Fail-closed when `!self.logits_valid`.
+    pub fn read_logits_row_f32_1473(&self, row: usize) -> Result<Vec<f32>, String> {
+        if !self.logits_valid {
+            return Err(
+                "read_logits_row_f32_1473: GPU logits_buf invalidated (sparse LM head / non-materialized step)"
+                    .into(),
+            );
+        }
+        self.read_logits_row_f32_unchecked_1473(row)
     }
 
     /// Issue `#1473`: Pre-acceptance forbidden-ID exclusion on a single target logit row (`0..b_ver`).
@@ -960,7 +974,7 @@ impl Dory2GpuEngine {
             return Ok(());
         };
         if dory2_row_needs_forbid_reselect_1473_ir(*tok as u64, true, forbid as u64) {
-            let row_logits = self.read_logits_row_f32_1473(row)?;
+            let row_logits = self.read_logits_row_f32_unchecked_1473(row)?;
             *tok = argmax_excluding_tok_1473(&row_logits, Some(forbid), DORY2_TOK_IM_END);
             stats.forbid_reselects += 1;
             stats.forbid_d2h_bytes += (DORY2_VOCAB_1423_SSOT * 4) as u64;
@@ -1760,11 +1774,18 @@ impl Dory2GpuEngine {
 
     /// Run `#1454` GPU masked 2-stage argmax directly on current `logits_buf` row 0 (for testing
     /// and direct GPU masked selection without `512 KiB` D2H).
+    /// Fail-closed (`#1484`): refuses when `!self.logits_valid`.
     pub fn masked_argmax_on_device_1454(
         &self,
         allow: &AllowBitset,
         fallback_tok: u32,
     ) -> Result<u32, String> {
+        if !self.logits_valid {
+            return Err(
+                "masked_argmax_on_device_1454: GPU logits_buf invalidated (sparse LM head / non-materialized step)"
+                    .into(),
+            );
+        }
         self.upload_allow_mask_async_1454(allow)?;
         self.launch_masked_argmax_2stage_1454(self.target_toks_dev.ptr, fallback_tok)?;
         self.ctx.sync_compute()?;

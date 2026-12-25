@@ -19,13 +19,14 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUfunction, CUstream, CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
 use crate::generated_low_ir::{
-    dory2_attn_slot_idx_1423_ir, dory2_ctx_pos_in_bounds_1465_ir,
-    dory2_draft_direct_hist_enabled_1440_ir, dory2_gdp_needs_neg_exp_1423_ir,
-    dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
-    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_preserves_row7_1479_ir,
-    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
-    dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
-    dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
+    dory2_attn_slot_idx_1423_ir, dory2_draft_direct_hist_enabled_1440_ir,
+    dory2_fused_catchup_eligible_1478_ir, dory2_fused_draft_rollback_row_1478_ir,
+    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
+    dory2_gqa3_splits_for_tier_1452_ir, dory2_gqa3_tier_for_pos_1452_ir,
+    dory2_hist_write_preserves_row7_1479_ir, dory2_hist_write_valid_1440_ir,
+    dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir, dory2_prefill_use_fp8_1459_ir,
+    dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir,
+    dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -43,6 +44,7 @@ use crate::generated_spec::{
     DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT, DORY2_WY_MIN_BATCH_1452_SSOT,
 };
 
+pub mod batch_c_opt;
 pub mod cublaslt_bf16;
 pub mod gguf;
 mod kernels;
@@ -55,6 +57,7 @@ use cublaslt_bf16::CublasLtBf16;
 pub use kernels::inline_dory2_cuda;
 use kernels::Dory2KernelFns;
 
+pub use batch_c_opt::Dory2BatchCStats;
 pub use gguf::is_dory2_gguf;
 use gguf::{
     dequant_tensor_to_f32, read_dory2_gguf_header, read_tensor_bytes, repack_q8_0_to_soa,
@@ -268,6 +271,7 @@ pub struct Dory2GpuEngine {
     dynamic_gamma: bool,
     last_prompt_tokens: Vec<u32>,
     live_kv: prefix_cache::Dory2LiveKvTracker,
+    batch_c: batch_c_opt::Dory2BatchCState,
     logits_valid: bool,
     use_gpu_masked_argmax: bool,
     solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
@@ -1017,6 +1021,7 @@ impl Dory2GpuEngine {
             dynamic_gamma: false,
             last_prompt_tokens: Vec::new(),
             live_kv: prefix_cache::Dory2LiveKvTracker::new(),
+            batch_c: batch_c_opt::Dory2BatchCState::new(),
             logits_valid: false,
             use_gpu_masked_argmax: true,
             solo_graphs: HashMap::new(),
@@ -2983,24 +2988,6 @@ impl Dory2GpuEngine {
         Ok(())
     }
 
-    fn argmax_logits_rows(&self, rows: usize) -> Result<Vec<u32>, String> {
-        self.launch_argmax_2stage(rows, self.target_toks_dev.ptr)?;
-        self.ctx.sync_compute()?;
-        let mut ids = vec![0i32; rows];
-        let id_bytes = unsafe {
-            core::slice::from_raw_parts_mut(ids.as_mut_ptr().cast::<u8>(), ids.len() * 4)
-        };
-        self.target_toks_dev.copy_to_host_bytes(id_bytes)?;
-        Ok(ids.into_iter().map(|i| i as u32).collect())
-    }
-
-    pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
-        self.ctx.sync_compute()?;
-        let mut out = vec![0.0_f32; DORY2_VOCAB];
-        self.logits_buf.copy_to_host_f32(&mut out)?;
-        Ok(out)
-    }
-
     #[inline]
     pub(super) fn h2d_i32_async(&self, dst: CUdeviceptr, val: i32) -> Result<(), String> {
         unsafe {
@@ -3014,76 +3001,6 @@ impl Dory2GpuEngine {
                 "dory2 h2d i32 async",
             )
         }
-    }
-
-    /// Single-token Solo forward step (`B = 1`) at `self.pos` (CUDA Graph accelerated!).
-    pub fn forward_token(&mut self, tok: u32) -> Result<u32, String> {
-        if !dory2_ctx_pos_in_bounds_1465_ir(self.pos as u64, 2, self.max_ctx as u64) {
-            return Err("Dory2 context limit reached".into());
-        }
-        let p = self.pos;
-        self.live_kv.on_kv_write_at(p);
-        let tier = Self::gqa_tier_for_pos(p);
-        if self.use_cuda_graphs {
-            let key = (self.num_loops, self.kv_mode, tier);
-            if !self.solo_graphs.contains_key(&key) {
-                self.ctx.sync_compute()?;
-                let nl = self.num_loops;
-                let graph = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                    self.run_input_block_dev(
-                        self.tok_ids_dev.ptr,
-                        self.h_in_buf.ptr,
-                        1,
-                        self.d_pos_dev.ptr,
-                        0,
-                        tier,
-                        None,
-                    )?;
-                    self.run_recurrent_and_output_dev(
-                        self.h_in_buf.ptr,
-                        1,
-                        self.d_pos_dev.ptr,
-                        0,
-                        tier,
-                        false,
-                        nl,
-                        None,
-                        false,
-                        true,
-                    )?;
-                    self.launch_argmax_2stage(1, self.target_toks_dev.ptr)
-                })?;
-                self.solo_graphs.insert(key, graph);
-            }
-            self.h2d_i32_async(self.tok_ids_dev.ptr, tok as i32)?;
-            self.h2d_i32_async(self.d_pos_dev.ptr, p as i32)?;
-            self.solo_graphs.get(&key).unwrap().replay()?;
-            self.ctx.sync_compute()?;
-            let mut out_id = [0i32; 1];
-            let bytes =
-                unsafe { core::slice::from_raw_parts_mut(out_id.as_mut_ptr().cast::<u8>(), 4) };
-            self.target_toks_dev.copy_to_host_bytes(bytes)?;
-            self.pos = p + 1;
-            self.logits_valid = true;
-            return Ok(out_id[0] as u32);
-        }
-
-        self.run_input_block(&[tok], self.h_in_buf.ptr, p, tier, None)?;
-        self.run_recurrent_and_output_dev(
-            self.h_in_buf.ptr,
-            1,
-            0,
-            p as i32,
-            tier,
-            false,
-            self.num_loops,
-            None,
-            false,
-            true,
-        )?;
-        self.pos = p + 1;
-        self.logits_valid = true;
-        Ok(self.argmax_logits_rows(1)?[0])
     }
 
     /// Built-in `loop_draft` self-speculative streaming decode (`0 B` extra weights, `0-ULP`
@@ -3178,6 +3095,9 @@ impl Dory2GpuEngine {
             None
         };
         let mut dyn_gamma = Dory2DynamicGamma::new(gamma, self.dynamic_gamma);
+        // Issue `#1478`: deferred full-accept 1-row draft catchup `(catchup_pos, tier, src_row)`
+        // fused with next round's step-0 draft (`B=2`) whenever eligible; flushed before any exit!
+        let mut pending_catchup_1478: Option<(usize, u8, usize)> = None;
 
         while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
             let rem = max_new - out.len();
@@ -3207,8 +3127,11 @@ impl Dory2GpuEngine {
             let tier_end = Self::gqa_tier_for_pos(pos0 + g_this);
 
             // If this round crosses a Split-KV tier boundary (`pos = 512` or `8192`),
-            // step once with Solo so every token matches Solo's exact GQA tier (`0-ULP`!).
+            // flush any deferred `#1478` catchup first, then step once with Solo (`0-ULP`!).
             if tier0 != tier_end {
+                if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
+                    self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                }
                 let t_step = Instant::now();
                 let mut next_tok = self.forward_token(cur)?;
                 self.sanitize_target_row_1473(0, &mut next_tok, forbidden_tok, &mut stats)?;
@@ -3241,7 +3164,50 @@ impl Dory2GpuEngine {
             let mut draft_toks = [0u32; DORY2_MAX_VERIFY_B];
             let mut target_toks: Vec<u32>;
 
-            if used_suffix {
+            // Issue `#1478`: Check if a deferred full-accept catchup can fuse with this round's
+            // step-0 draft (`B=2`); otherwise flush it cleanly before proceeding.
+            let fused_1478_src = if let Some((cpos, ctier, csrc)) = pending_catchup_1478 {
+                if self.use_cuda_graphs
+                    && direct_hist
+                    && dory2_fused_catchup_eligible_1478_ir(
+                        true,
+                        self.batch_c.fused_catchup_enabled,
+                        used_suffix,
+                        g_this as u64,
+                        ctier as u64,
+                        tier0 as u64,
+                        pos0 as u64,
+                        cpos as u64,
+                        rem as u64,
+                    )
+                {
+                    pending_catchup_1478 = None;
+                    Some(csrc)
+                } else {
+                    pending_catchup_1478 = None;
+                    self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                    None
+                }
+            } else {
+                None
+            };
+            let round_was_fused_1478 = fused_1478_src.is_some();
+
+            if let Some(prev_src_row) = fused_1478_src {
+                let t_rnd = Instant::now();
+                let (d_toks, t_toks) = self.replay_fused_catchup_round_1478(
+                    num_loops,
+                    draft_loops,
+                    g_this,
+                    tier0,
+                    prev_src_row,
+                    cur,
+                    pos0,
+                )?;
+                stats.verify_ms += t_rnd.elapsed().as_secs_f64() * 1000.0;
+                draft_toks = d_toks;
+                target_toks = t_toks;
+            } else if used_suffix {
                 // Zero-weight batched Suffix Verify: 1x Input-14(B) + 1x Target(B, K) + 1x DraftSync(B, d=1)
                 draft_toks[0] = cur;
                 for (i, &t) in suffix_cands.iter().enumerate() {
@@ -3542,8 +3508,16 @@ impl Dory2GpuEngine {
             // Phase 3: O(1) State Rollback or 1-Token Draft Catchup (Suffix full-accept needs NEITHER!)
             let t_r0 = Instant::now();
             let last_step = emit_count - 1;
+            let hit_stop_this_round = target_toks[..emit_count]
+                .iter()
+                .any(|t| stop_tokens.contains(t));
+            let rem_after_round = rem.saturating_sub(emit_count);
             if emit_count < b_ver {
-                if self.use_cuda_graphs {
+                if round_was_fused_1478 {
+                    let draft_step =
+                        dory2_fused_draft_rollback_row_1478_ir(emit_count as u64, true) as usize;
+                    self.replay_split_rollback_1478(num_loops, last_step, draft_step)?;
+                } else if self.use_cuda_graphs {
                     let rkey = (num_loops, last_step);
                     if !self.rollback_graphs.contains_key(&rkey) {
                         self.ctx.sync_compute()?;
@@ -3557,40 +3531,22 @@ impl Dory2GpuEngine {
                     self.restore_all_active_slots(num_loops, last_step)?;
                 }
             } else if !used_suffix {
-                if self.use_cuda_graphs && direct_hist {
-                    let ckey = (draft_loops, self.kv_mode, g_this, tier0);
-                    if !self.catchup_graphs.contains_key(&ckey) {
-                        self.ctx.sync_compute()?;
-                        let g = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                            self.run_recurrent_and_output_dev(
-                                self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
-                                1,
-                                self.d_pos_dev.ptr,
-                                g_this as i32,
-                                tier0,
-                                true,
-                                draft_loops,
-                                None,
-                                false,
-                                false,
-                            )
-                        })?;
-                        self.catchup_graphs.insert(ckey, g);
-                    }
-                    self.catchup_graphs.get(&ckey).unwrap().replay()?;
+                let src_row = if round_was_fused_1478 {
+                    g_this + 1
                 } else {
-                    self.run_recurrent_and_output_dev(
-                        self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
-                        1,
-                        0,
-                        (pos0 + g_this) as i32,
-                        tier0,
-                        true,
-                        draft_loops,
-                        None,
-                        false,
-                        false,
-                    )?;
+                    g_this
+                };
+                if self.batch_c.fused_catchup_enabled
+                    && self.use_cuda_graphs
+                    && direct_hist
+                    && g_this == 4
+                    && !hit_stop_this_round
+                    && rem_after_round >= 2
+                {
+                    // Defer 1-row draft catchup to fuse with next round's step-0 draft (`B=2`)!
+                    pending_catchup_1478 = Some((pos0 + g_this, tier0, src_row));
+                } else {
+                    self.flush_pending_catchup_1478(draft_loops, pos0 + g_this, tier0, src_row)?;
                 }
             }
             self.pos = dory2_rollback_pos_1423_ir(pos0 as u64, emit_count as u64) as usize;
@@ -3598,6 +3554,9 @@ impl Dory2GpuEngine {
 
             for &tok in &target_toks[..emit_count] {
                 if stop_tokens.contains(&tok) {
+                    if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
+                        self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                    }
                     return Ok((out, true, stats));
                 }
                 out.push(tok);
@@ -3608,9 +3567,15 @@ impl Dory2GpuEngine {
                 }
                 cur = tok;
                 if out.len() >= max_new {
+                    if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
+                        self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                    }
                     return Ok((out, false, stats));
                 }
             }
+        }
+        if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
+            self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
         }
         Ok((out, false, stats))
     }

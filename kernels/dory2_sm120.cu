@@ -3860,3 +3860,283 @@ extern "C" __global__ void dory2_argmax_masked_stage2_f32(
         }
     }
 }
+
+// ============================================================================
+// 13. Issue `#1484`: Direct Masked Q8_0 DP4A LM Head + 1,024-CTA Argmax (`+0 B` VRAM)
+// ============================================================================
+// Computes the EXACT same DP4A + FP16 scale + XOR warp-sum FP32 dot product as
+// `dory2_q8_dp4a_row_b1_impl`, evaluating ONLY rows whose allow-bitset bit is 1.
+// Partitioning: 1,024 CTAs × 8 warps = 4,096 mask words split into even/odd bits
+// (`m = allow_mask[j] & (0x55555555u << (warp & 1))`), bijectively covering all 131,072
+// vocab IDs with <= 16 rows/warp and writing 1,024 (key, id) pairs directly into the
+// pre-allocated `8 × 128 = 1,024` `argmax_vals` / `argmax_ids` buffers (`+0 B` VRAM).
+
+__device__ __forceinline__ float dory2_q8_dp4a_row_b1_val_1484(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    int row,
+    int K
+) {
+    int lane = threadIdx.x & 31;
+    int n_blks = K >> 5;
+    const int4* w_row = reinterpret_cast<const int4*>(w_i8 + (size_t)row * K);
+    const int4* x_vec = reinterpret_cast<const int4*>(x_i8);
+    const uint16_t* ws_row = w_scale_f16 + (size_t)row * n_blks;
+
+    float sum = 0.0f;
+    for (int blk = lane; blk < n_blks; blk += 32) {
+        int4 w0 = w_row[blk * 2];
+        int4 w1 = w_row[blk * 2 + 1];
+        int4 x0 = x_vec[blk * 2];
+        int4 x1 = x_vec[blk * 2 + 1];
+        int acc = 0;
+        acc = __dp4a(w0.x, x0.x, acc);
+        acc = __dp4a(w0.y, x0.y, acc);
+        acc = __dp4a(w0.z, x0.z, acc);
+        acc = __dp4a(w0.w, x0.w, acc);
+        acc = __dp4a(w1.x, x1.x, acc);
+        acc = __dp4a(w1.y, x1.y, acc);
+        acc = __dp4a(w1.z, x1.z, acc);
+        acc = __dp4a(w1.w, x1.w, acc);
+        float ws = dory2_fp16_to_f32(ws_row[blk]);
+        sum += (float)acc * (ws * x_scale[blk]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    return sum;
+}
+
+extern "C" __global__ void dory2_q8_dp4a_masked_lmhead_argmax_stage1_1484(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const uint32_t* __restrict__ allow_mask,
+    uint32_t* __restrict__ out_keys,
+    int32_t* __restrict__ out_ids,
+    int K
+) {
+    int cta = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int word_idx = cta + ((warp >> 1) << 10); // 0..4095
+    uint32_t m = allow_mask[word_idx] & (0x55555555u << (warp & 1));
+
+    uint32_t best_k = 0u;
+    int32_t best_i = 0x7FFFFFFF;
+    while (m != 0u) {
+        int bit = __ffs(m) - 1;
+        m &= (m - 1u);
+        int row = (word_idx << 5) + bit;
+        float val = dory2_q8_dp4a_row_b1_val_1484(w_i8, w_scale_f16, x_i8, x_scale, row, K);
+        if (lane == 0) {
+            uint32_t k = dory2_f32_to_order_key_1454(val);
+            if (k > best_k || (k == best_k && k != 0u && row < best_i)) {
+                best_k = k;
+                best_i = row;
+            }
+        }
+    }
+
+    __shared__ uint32_t sm_k[8];
+    __shared__ int32_t sm_i[8];
+    if (lane == 0) {
+        sm_k[warp] = best_k;
+        sm_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t bk = (lane < 8) ? sm_k[lane] : 0u;
+        int32_t bi = (lane < 8) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_keys[cta] = bk;
+            out_ids[cta] = bi;
+        }
+    }
+}
+
+extern "C" __global__ void dory2_argmax_masked_stage2_1024_1484(
+    const uint32_t* __restrict__ in_keys,
+    const int32_t* __restrict__ in_ids,
+    int32_t* __restrict__ out_tok_id,
+    int32_t fallback_tok_id
+) {
+    int tid = threadIdx.x; // 0..255
+    uint32_t bk = 0u;
+    int32_t bi = 0x7FFFFFFF;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        int idx = tid + (s << 8);
+        uint32_t k = in_keys[idx];
+        int32_t id = in_ids[idx];
+        if (k > bk || (k == bk && k != 0u && id < bi)) {
+            bk = k;
+            bi = id;
+        }
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+            bk = ok;
+            bi = oi;
+        }
+    }
+    __shared__ uint32_t sm_k[8];
+    __shared__ int32_t sm_i[8];
+    if (lane == 0) {
+        sm_k[warp] = bk;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t rk = (lane < 8) ? sm_k[lane] : 0u;
+        int32_t ri = (lane < 8) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t nk = __shfl_xor_sync(0xFFFFFFFFu, rk, off);
+            int32_t ni = __shfl_xor_sync(0xFFFFFFFFu, ri, off);
+            if (nk > rk || (nk == rk && nk != 0u && ni < ri)) {
+                rk = nk;
+                ri = ni;
+            }
+        }
+        if (lane == 0) {
+            out_tok_id[0] = (rk == 0u) ? fallback_tok_id : ri;
+        }
+    }
+}
+
+// ============================================================================
+// 14. Issue `#1480`: Per-Row Batched Masked 2-Stage Argmax (`B <= 7`, Row 7 Masks)
+// ============================================================================
+
+extern "C" __global__ void dory2_argmax_masked_batch_stage1_1480(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ allow_masks,
+    uint32_t* __restrict__ out_keys,
+    int32_t* __restrict__ out_ids,
+    int vocab,
+    int mask_words
+) {
+    int blk = blockIdx.x; // 0..127
+    int row = blockIdx.y; // 0..B-1
+    const float* row_logits = logits + (size_t)row * vocab;
+    const uint32_t* row_mask = allow_masks + (size_t)row * mask_words;
+    int chunk = (vocab + 127) >> 7;
+    int start = blk * chunk;
+    int end = start + chunk;
+    if (end > vocab) end = vocab;
+
+    uint32_t best_k = 0u;
+    int32_t best_i = 0x7FFFFFFF;
+    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
+        uint32_t w = row_mask[i >> 5];
+        if (((w >> (i & 31)) & 1u) != 0u) {
+            uint32_t k = dory2_f32_to_order_key_1454(row_logits[i]);
+            if (k > best_k || (k == best_k && k != 0u && i < best_i)) {
+                best_k = k;
+                best_i = i;
+            }
+        }
+    }
+
+    __shared__ uint32_t sm_k[8];
+    __shared__ int32_t sm_i[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, best_k, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ok > best_k || (ok == best_k && ok != 0u && oi < best_i)) {
+            best_k = ok;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_k[warp] = best_k;
+        sm_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t bk = (lane < 8) ? sm_k[lane] : 0u;
+        int32_t bi = (lane < 8) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_keys[row * 128 + blk] = bk;
+            out_ids[row * 128 + blk] = bi;
+        }
+    }
+}
+
+extern "C" __global__ void dory2_argmax_masked_batch_stage2_1480(
+    const uint32_t* __restrict__ in_keys,
+    const int32_t* __restrict__ in_ids,
+    int32_t* __restrict__ out_tok_ids,
+    int32_t fallback_tok_id
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x; // 0..127
+    uint32_t bk = (tid < 128) ? in_keys[row * 128 + tid] : 0u;
+    int32_t bi = (tid < 128) ? in_ids[row * 128 + tid] : 0x7FFFFFFF;
+
+    __shared__ uint32_t sm_k[4];
+    __shared__ int32_t sm_i[4];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+            bk = ok;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_k[warp] = bk;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t fk = (lane < 4) ? sm_k[lane] : 0u;
+        int32_t fi = (lane < 4) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, fk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, fi, off);
+            if (ok > fk || (ok == fk && ok != 0u && oi < fi)) {
+                fk = ok;
+                fi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_tok_ids[row] = (fk == 0u) ? fallback_tok_id : fi;
+        }
+    }
+}

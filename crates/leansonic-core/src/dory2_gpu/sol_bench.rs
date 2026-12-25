@@ -3853,4 +3853,464 @@ mod tests {
             vram_free_start.abs_diff(vram_free_end)
         );
     }
+
+    /// Dual-Blackwell verification & `N=12` ABBA benchmark for Batch C (`#1478`, `#1484`, `#1480`):
+    /// - `#1478`: Full-accept `B=2` fused draft catchup (`0-ULP` + `N=12` ABBA on `std_json` & `code`)
+    /// - `#1484`: Direct sparse masked Q8 LM head + 1,024-CTA argmax (`0-ULP` + `N=12` ABBA on `city_weather` & strict enum JSON)
+    /// - `#1480`: Grammar-proposed multi-token batch (`g=2..6`) + per-row masked verify (`0-ULP` + `N=12` ABBA on repeated records & `city_weather`)
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1478/#1480/#1484)"]
+    fn gpu_1478_1480_1484_batch_c_dual_blackwell_verify_and_abba() {
+        use crate::dory2_gpu::{masked_argmax_dory2_cpu_1454, DORY2_TOK_IM_END};
+        use crate::generated_spec::DORY2_VOCAB_1423_SSOT;
+        use crate::grammar::{CompiledGrammar, ResponseFormat, SharedGrammarVocab};
+        use std::sync::Arc;
+
+        let gguf = match std::env::var("DORY2_TEST_GGUF") {
+            Ok(p) if !p.is_empty() => p,
+            _ => "/models/canonical/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf"
+                .to_string(),
+        };
+        let mode = std::env::var("DORY2_C_MODE").unwrap_or_else(|_| "all".to_string());
+        let n_pairs: usize = std::env::var("DORY2_C_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), 8_192)
+            .expect("load Dory2 GGUF");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_draft_loops(1).unwrap();
+        let (vram_start, _) = eng.ctx.mem_info().unwrap();
+
+        let med_fn = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        // ------------------------------------------------------------------
+        // 1. Issue `#1478`: Full-accept `B=2` fused draft catchup
+        // ------------------------------------------------------------------
+        if mode == "all" || mode == "1478" || mode == "sanitizer" {
+            let std_json_prompt = eng.tokenizer().format_chat_turns(
+                &[crate::serving::ChatTurnRef {
+                    role: "user",
+                    content: "Output a compact JSON array of 6 objects with keys id, city, temp_c, status for Tokyo, Osaka, Kyoto, Nagoya, Sapporo, Fukuoka.",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                }],
+                &[],
+                None,
+                false,
+            );
+            let p_json = eng.tokenizer().encode(&std_json_prompt);
+            let code_prompt = eng.tokenizer().format_chat_turns(
+                &[crate::serving::ChatTurnRef {
+                    role: "user",
+                    content: "Write a clean Rust binary search function with doc comments and 3 unit tests.",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                }],
+                &[],
+                None,
+                false,
+            );
+            let p_code = eng.tokenizer().encode(&code_prompt);
+            let cancel = AtomicBool::new(false);
+            let gen_len = if mode == "sanitizer" { 32 } else { 128 };
+
+            for (label, prompt_ids) in [("std_json", &p_json), ("rust_code", &p_code)] {
+                eng.set_fused_catchup_enabled_1478(false);
+                let ft_a = eng.prefill_tokens(prompt_ids, true).unwrap();
+                let (toks_a, stop_a, st_a) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft_a,
+                        gen_len,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+
+                eng.set_fused_catchup_enabled_1478(true);
+                eng.reset_batch_c_stats();
+                let ft_b = eng.prefill_tokens(prompt_ids, true).unwrap();
+                let (toks_b, stop_b, st_b) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft_b,
+                        gen_len,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                let bc = eng.batch_c_stats();
+                assert_eq!(stop_a, stop_b, "#1478 {label} stop mismatch");
+                assert_eq!(
+                    toks_a, toks_b,
+                    "#1478 {label} fused B=2 catchup MUST be 0-ULP bit-exact!"
+                );
+                assert_eq!(
+                    st_a.accept_hist, st_b.accept_hist,
+                    "#1478 {label} accept histogram mismatch"
+                );
+                if mode == "sanitizer" {
+                    eprintln!(
+                        "[#1478 SANITIZER {label}] 0-ULP EXACT (toks={}, fused_rounds={})",
+                        toks_b.len(),
+                        bc.fused_catchup_rounds
+                    );
+                    continue;
+                }
+
+                // Warmup both graphs before N=12 ABBA
+                for fused in [false, true] {
+                    eng.set_fused_catchup_enabled_1478(fused);
+                    let ft = eng.prefill_tokens(prompt_ids, true).unwrap();
+                    let _ = eng
+                        .decode_loop_draft_streaming_with_options_1473(
+                            ft,
+                            gen_len,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            true,
+                            None,
+                            |_| {},
+                        )
+                        .unwrap();
+                }
+
+                let mut tps_a = Vec::with_capacity(n_pairs);
+                let mut tps_b = Vec::with_capacity(n_pairs);
+                let mut wins = 0usize;
+                for r in 0..n_pairs {
+                    let run_arm = |e: &mut Dory2GpuEngine, fused: bool| -> f64 {
+                        e.set_fused_catchup_enabled_1478(fused);
+                        let ft = e.prefill_tokens(prompt_ids, true).unwrap();
+                        let t0 = std::time::Instant::now();
+                        let (toks, _, _) = e
+                            .decode_loop_draft_streaming_with_options_1473(
+                                ft,
+                                gen_len,
+                                4,
+                                &DORY2_STOP_TOKENS,
+                                &cancel,
+                                true,
+                                None,
+                                |_| {},
+                            )
+                            .unwrap();
+                        let sec = t0.elapsed().as_secs_f64();
+                        assert_eq!(toks, toks_a);
+                        toks.len() as f64 / sec
+                    };
+                    let (va, vb) = if r % 2 == 0 {
+                        let a = run_arm(&mut eng, false);
+                        let b = run_arm(&mut eng, true);
+                        (a, b)
+                    } else {
+                        let b = run_arm(&mut eng, true);
+                        let a = run_arm(&mut eng, false);
+                        (a, b)
+                    };
+                    if vb > va {
+                        wins += 1;
+                    }
+                    tps_a.push(va);
+                    tps_b.push(vb);
+                }
+                let ma = med_fn(&mut tps_a);
+                let mb = med_fn(&mut tps_b);
+                eprintln!(
+                    "[#1478 ABBA {label} gen={} N={n_pairs}] {ma:.2} -> {mb:.2} tok/s ({:+.2}%, {wins}/{n_pairs} wins) | fused_rounds={} | full_acc={}/{} | 0-ULP",
+                    toks_a.len(),
+                    (mb / ma - 1.0) * 100.0,
+                    bc.fused_catchup_rounds,
+                    st_b.accept_hist[4],
+                    st_b.verify_rounds,
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 2 & 3. Issues `#1484` (Sparse Q8 LM Head) & `#1480` (Grammar Batch Verify)
+        // ------------------------------------------------------------------
+        if mode == "all" || mode == "1484" || mode == "1480" || mode == "sanitizer" {
+            let vocab_bytes: Vec<Vec<u8>> = (0..DORY2_VOCAB_1423_SSOT as u32)
+                .map(|tid| eng.tokenizer().decode(&[tid]).into_bytes())
+                .collect();
+            let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+
+            let schema_records = r#"{
+                "type": "object",
+                "properties": {
+                    "records": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "weather_station": {"type": "string", "enum": ["tokyo", "osaka", "kyoto", "sapporo", "fukuoka", "nagoya"]},
+                                "temperature_celsius": {"type": "integer"},
+                                "observation_status": {"type": "string", "enum": ["clear", "cloudy", "rain", "snow", "windy"]}
+                            },
+                            "required": ["weather_station", "temperature_celsius", "observation_status"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["records"],
+                "additionalProperties": false
+            }"#;
+            let schema_city = r#"{
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "temp_c": {"type": "integer"},
+                    "condition": {"type": "string", "enum": ["sunny", "cloudy", "rainy"]}
+                },
+                "required": ["city", "temp_c", "condition"],
+                "additionalProperties": false
+            }"#;
+            let p_rec_str = eng.tokenizer().format_chat_turns(
+                &[crate::serving::ChatTurnRef {
+                    role: "user",
+                    content: "Generate 8 weather records in JSON following the schema.",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                }],
+                &[],
+                None,
+                false,
+            );
+            let p_rec = eng.tokenizer().encode(&p_rec_str);
+            let p_city_str = eng.tokenizer().format_chat_turns(
+                &[crate::serving::ChatTurnRef {
+                    role: "user",
+                    content: "Give the current weather for Tokyo in JSON.",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                }],
+                &[],
+                None,
+                false,
+            );
+            let p_city = eng.tokenizer().encode(&p_city_str);
+
+            let run_grammar_decode = |e: &mut Dory2GpuEngine,
+                                      prompt_ids: &[u32],
+                                      schema_json: &str,
+                                      max_new: usize,
+                                      use_1484: bool,
+                                      use_1480: bool|
+             -> (Vec<u32>, f64, f64) {
+                let rf = ResponseFormat::JsonSchema {
+                    name: "bench".to_string(),
+                    schema: crate::grammar::JsonSchema::from_json_str(schema_json)
+                        .expect("parse schema"),
+                };
+                let mut cg = CompiledGrammar::from_response_format_shared(
+                    &rf,
+                    &shared_vocab,
+                    DORY2_STOP_TOKENS.to_vec(),
+                    256,
+                )
+                .expect("compile grammar");
+                e.set_gpu_masked_argmax_enabled(true);
+                e.set_sparse_lmhead_enabled_1484(use_1484);
+                e.set_grammar_batch_enabled_1480(use_1480);
+
+                let t_all = std::time::Instant::now();
+                let _ft = e.prefill_tokens(prompt_ids, false).unwrap();
+                let logits = e.read_last_logits().unwrap();
+                let mut cur =
+                    masked_argmax_dory2_cpu_1454(&logits, cg.allow_bitset(), DORY2_TOK_IM_END);
+                let t_dec = std::time::Instant::now();
+                let mut gen = Vec::with_capacity(max_new);
+                while gen.len() < max_new {
+                    if DORY2_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                    assert!(
+                        cg.advance_token(cur),
+                        "grammar rejected emitted token {cur}"
+                    );
+                    gen.push(cur);
+                    if gen.len() >= max_new {
+                        break;
+                    }
+                    if use_1480 {
+                        let rem = max_new - gen.len();
+                        let (drafts, masks) = Dory2GpuEngine::propose_grammar_draft_window_1480(
+                            &cg,
+                            rem.saturating_sub(1),
+                            false,
+                        );
+                        if drafts.len() >= 2 {
+                            if let Some(emitted) = e
+                                .verify_grammar_batch_1480(cur, &drafts, &masks, rem)
+                                .unwrap()
+                            {
+                                let last = emitted.len() - 1;
+                                let mut stop_hit = false;
+                                for &tok in &emitted[..last] {
+                                    if DORY2_STOP_TOKENS.contains(&tok) {
+                                        stop_hit = true;
+                                        break;
+                                    }
+                                    assert!(cg.advance_token(tok));
+                                    gen.push(tok);
+                                }
+                                if stop_hit || gen.len() >= max_new {
+                                    break;
+                                }
+                                cur = emitted[last];
+                                continue;
+                            }
+                        }
+                    }
+                    cur = if use_1484 {
+                        e.forward_token_sparse_masked_1484(cur, cg.allow_bitset())
+                            .unwrap()
+                    } else {
+                        e.forward_token_masked_1454(cur, cg.allow_bitset()).unwrap()
+                    };
+                }
+                let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                let e2e_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+                (gen, dec_ms, e2e_ms)
+            };
+
+            let rec_gen = if mode == "sanitizer" { 32 } else { 256 };
+            let city_gen = if mode == "sanitizer" { 32 } else { 64 };
+
+            for (label, prompt_ids, schema, max_new) in [
+                ("enum_records", p_rec.as_slice(), schema_records, rec_gen),
+                ("city_weather", p_city.as_slice(), schema_city, city_gen),
+            ] {
+                // 0-ULP Parity: Base (#1454) == #1484 == #1480+#1484
+                let (ref_toks, _, _) =
+                    run_grammar_decode(&mut eng, prompt_ids, schema, max_new, false, false);
+                eng.reset_batch_c_stats();
+                let (t_1484, _, _) =
+                    run_grammar_decode(&mut eng, prompt_ids, schema, max_new, true, false);
+                let st_1484 = eng.batch_c_stats();
+                assert_eq!(
+                    ref_toks, t_1484,
+                    "#1484 {label} sparse Q8 LM head MUST be 0-ULP identical to #1454!"
+                );
+                assert!(
+                    !eng.logits_valid(),
+                    "#1484 must leave logits_valid=false after sparse steps"
+                );
+                assert!(
+                    eng.read_last_logits().is_err(),
+                    "#1484 fail-closed: read_last_logits must fail when logits_valid=false"
+                );
+                assert!(
+                    eng.read_logits_row_f32_1473(0).is_err(),
+                    "#1484 fail-closed: read_logits_row_f32_1473 must fail when logits_valid=false"
+                );
+                assert!(
+                    eng.masked_argmax_on_device_1454(
+                        &crate::grammar::AllowBitset::new_all(DORY2_VOCAB_1423_SSOT),
+                        DORY2_TOK_IM_END
+                    )
+                    .is_err(),
+                    "#1484 fail-closed: masked_argmax_on_device_1454 must fail when logits_valid=false"
+                );
+                eng.reset_batch_c_stats();
+                let (t_1480, _, _) =
+                    run_grammar_decode(&mut eng, prompt_ids, schema, max_new, true, true);
+                let st_1480 = eng.batch_c_stats();
+                assert_eq!(
+                    ref_toks, t_1480,
+                    "#1480+#1484 {label} grammar batch verify MUST be 0-ULP identical to #1454!"
+                );
+
+                if mode == "sanitizer" {
+                    eprintln!(
+                        "[#1484+#1480 SANITIZER {label}] 0-ULP EXACT (toks={}, sparse_steps={}, batch_rounds={}, batch_acc={})",
+                        ref_toks.len(),
+                        st_1484.sparse_lmhead_steps,
+                        st_1480.grammar_batch_rounds,
+                        st_1480.grammar_batch_accepted
+                    );
+                    continue;
+                }
+
+                // N=12 ABBA: Base (#1454) vs #1484 (standalone) vs #1480+#1484 (combined)
+                for (arm_label, u84, u80) in [
+                    ("#1484_sparse_head", true, false),
+                    ("#1480+#1484_batch_and_sparse", true, true),
+                ] {
+                    // Warmup
+                    let _ = run_grammar_decode(&mut eng, prompt_ids, schema, max_new, false, false);
+                    let _ = run_grammar_decode(&mut eng, prompt_ids, schema, max_new, u84, u80);
+                    let mut dec_a = Vec::with_capacity(n_pairs);
+                    let mut dec_b = Vec::with_capacity(n_pairs);
+                    let mut e2e_a = Vec::with_capacity(n_pairs);
+                    let mut e2e_b = Vec::with_capacity(n_pairs);
+                    let mut wins = 0usize;
+                    for r in 0..n_pairs {
+                        let ((_, da, ea), (_, db, eb)) = if r % 2 == 0 {
+                            let a = run_grammar_decode(
+                                &mut eng, prompt_ids, schema, max_new, false, false,
+                            );
+                            let b =
+                                run_grammar_decode(&mut eng, prompt_ids, schema, max_new, u84, u80);
+                            (a, b)
+                        } else {
+                            let b =
+                                run_grammar_decode(&mut eng, prompt_ids, schema, max_new, u84, u80);
+                            let a = run_grammar_decode(
+                                &mut eng, prompt_ids, schema, max_new, false, false,
+                            );
+                            (a, b)
+                        };
+                        let ta = ref_toks.len() as f64 / (da * 1e-3);
+                        let tb = ref_toks.len() as f64 / (db * 1e-3);
+                        if tb > ta {
+                            wins += 1;
+                        }
+                        dec_a.push(ta);
+                        dec_b.push(tb);
+                        e2e_a.push(ea);
+                        e2e_b.push(eb);
+                    }
+                    let mda = med_fn(&mut dec_a);
+                    let mdb = med_fn(&mut dec_b);
+                    let mea = med_fn(&mut e2e_a);
+                    let meb = med_fn(&mut e2e_b);
+                    eprintln!(
+                        "[{arm_label} ABBA {label} toks={} N={n_pairs}] dec: {mda:.2} -> {mdb:.2} tok/s ({:+.2}%, {wins}/{n_pairs} wins) | e2e: {mea:.2} -> {meb:.2} ms ({:+.2}%) | sparse_steps={} batch_r={} batch_acc={} | 0-ULP",
+                        ref_toks.len(),
+                        (mdb / mda - 1.0) * 100.0,
+                        (mea - meb) / mea * 100.0,
+                        st_1484.sparse_lmhead_steps,
+                        st_1480.grammar_batch_rounds,
+                        st_1480.grammar_batch_accepted,
+                    );
+                }
+            }
+        }
+        let (vram_end, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[BATCH-C DONE] vram_delta_after_graphs={} B ({:.2} MiB)",
+            vram_start.abs_diff(vram_end),
+            vram_start.abs_diff(vram_end) as f64 / (1024.0 * 1024.0)
+        );
+    }
 }
