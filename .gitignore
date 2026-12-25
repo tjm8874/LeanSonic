@@ -4,6 +4,7 @@
 
 # Lean 4 / Lake
 /spec/.lake/
+/tools/aeneas_pilot_1499/.lake/
 
 # CUDA / C++ artifacts
 *.cubin

@@ -356,6 +356,13 @@ pub fn grow_kv_step(s: VramState, delta_tokens: usize) -> GrowResult {
     }
 }
 
+/// Pure deterministic rejection reason for `VramBudgetLedger::try_reserve_checked` (`#1499`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramReserveError {
+    Overflow,
+    ExceedsBudget,
+}
+
 /// Runtime checked VRAM byte ledger preventing unbudgeted allocations across subsystems.
 #[derive(Debug, Clone)]
 pub struct VramBudgetLedger {
@@ -386,24 +393,35 @@ impl VramBudgetLedger {
         self.budget_bytes.saturating_sub(self.committed_bytes)
     }
 
-    /// Reserve `bytes` for `tag`; fails closed with a deterministic error before any CUDA OOM.
+    /// Pure checked state transition for `VramBudgetLedger::try_reserve` (`#761`, `#1499`).
     /// Uses `checked_add` so `committed + bytes > usize::MAX` is rejected even when
-    /// `budget_bytes == usize::MAX` (proved exact by `rust_ledger_try_reserve_exact_refines_nat`, #761).
-    pub fn try_reserve(&mut self, tag: &str, bytes: usize) -> Result<(), String> {
+    /// `budget_bytes == usize::MAX`, leaving `self.committed_bytes` untouched on every error.
+    pub fn try_reserve_checked(&mut self, bytes: usize) -> Result<(), VramReserveError> {
         let Some(next) = self.committed_bytes.checked_add(bytes) else {
-            return Err(format!(
-                "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} overflows usize::MAX (budget {} B)",
-                self.committed_bytes, self.budget_bytes
-            ));
+            return Err(VramReserveError::Overflow);
         };
         if next > self.budget_bytes {
-            return Err(format!(
-                "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} > budget {} B",
-                self.committed_bytes, self.budget_bytes
-            ));
+            return Err(VramReserveError::ExceedsBudget);
         }
         self.committed_bytes = next;
         Ok(())
+    }
+
+    /// Reserve `bytes` for `tag`; fails closed with a deterministic error before any CUDA OOM.
+    /// Delegates state mutation exclusively to `try_reserve_checked` (proved exact by
+    /// `rust_ledger_try_reserve_exact_refines_nat`, #761, and independently via Aeneas/Charon, #1499).
+    pub fn try_reserve(&mut self, tag: &str, bytes: usize) -> Result<(), String> {
+        match self.try_reserve_checked(bytes) {
+            Ok(()) => Ok(()),
+            Err(VramReserveError::Overflow) => Err(format!(
+                "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} overflows usize::MAX (budget {} B)",
+                self.committed_bytes, self.budget_bytes
+            )),
+            Err(VramReserveError::ExceedsBudget) => Err(format!(
+                "VramBudgetLedger rejected '{tag}' ({bytes} B): committed {} + {bytes} > budget {} B",
+                self.committed_bytes, self.budget_bytes
+            )),
+        }
     }
 
     /// Release `bytes` back to the ledger (e.g., after elastic `Vram -> HostPinned` demotion).

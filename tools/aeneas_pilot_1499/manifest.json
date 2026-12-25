@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "issue": "#1499",
+  "toolchain_pins": {
+    "aeneas_git_sha": "2e3d4488280bb8a95411db81019a7854a784861f",
+    "aeneas_version_out": "aeneas 2e3d448",
+    "aeneas_binary_sha256": "d995f1d63eb830833d1f90d445ccf2f473cf6564315f9a718f4a5d6b8cefafa5",
+    "charon_git_sha": "9e193f0317dacc822cc864c1798b117c70dcf7df",
+    "charon_version_out": "0.1.322 (9e193f0317dacc822cc864c1798b117c70dcf7df)",
+    "charon_binary_sha256": "db516bde8eafb7a58a9450724a82f6c744d8fb631e9a216c3785c63d421b469b",
+    "charon_rust_nightly": "nightly-2026-09-17",
+    "charon_rustc_release": "1.100.0-nightly",
+    "charon_rustc_commit_hash": "923c95cdf5ba65cea505aa2ea829f578e1506ed8",
+    "charon_rustc_host": "aarch64-apple-darwin",
+    "production_rustc_release": "1.96.1",
+    "production_rustc_commit_hash": "31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd",
+    "production_rustc_host": "aarch64-apple-darwin",
+    "usize_bits": 64,
+    "lean_toolchain": "leanprover/lean4:v4.36.0",
+    "lean_version": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "mathlib_git_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+  },
+  "extraction_flags": {
+    "charon_preset": "aeneas",
+    "start_from": [
+      "leansonic_core::generated_low_ir::dory2_tier_rows_remaining_1490_ir",
+      "leansonic_core::generated_low_ir::dory2_spec_bcap_1490_ir",
+      "leansonic_core::vram_admission::effective_memory_budget",
+      "leansonic_core::vram_admission::memory_plan_fits",
+      "leansonic_core::vram_admission::ModelFootprint::kv_footprint_bytes",
+      "leansonic_core::vram_admission::VramBudgetLedger::release",
+      "leansonic_core::vram_admission::VramBudgetLedger::try_reserve_checked"
+    ],
+    "include_libcore": [
+      "core::num::_::saturating_mul"
+    ],
+    "aeneas_flags": [
+      "-backend",
+      "lean",
+      "-namespace",
+      "LeanSonicAeneasPilot",
+      "-use-lean-modules",
+      "false",
+      "-abort-on-error"
+    ]
+  },
+  "source_digests_sha256": {
+    "crates/leansonic-core/src/generated_low_ir.rs": "4e82cc6520d8048cf3e117f4972c68d879d0023bca7fece707b06108e7bdb749",
+    "crates/leansonic-core/src/generated_sku_portability.rs": "adcac71f9b1cab0732c94fc20d803cd5215fa99c68feb9e057914485295431dd",
+    "crates/leansonic-core/src/vram_admission.rs": "d1c71f498bf7f9b218c5dc66d574d02f0363e68c66eb07ce490bc68c4b864551"
+  },
+  "artifact_digests_sha256": {
+    "llbc_sha256": "25ad06490128ba2cfea45bc93c9672475ac36d0bdd9d34770245a0932563e411",
+    "generated_lean_sha256": "22d9f740eaf232ab6339dc365f501fbaca72fa476b0672742b6c09d62ee40e0d",
+    "generated_lean_bytes": 9514,
+    "llbc_bytes": 981724
+  },
+  "function_manifest": {
+    "verified_part_a_generated_low_ir": [
+      "leansonic_core::generated_low_ir::dory2_tier_rows_remaining_1490_ir",
+      "leansonic_core::generated_low_ir::dory2_spec_bcap_1490_ir"
+    ],
+    "verified_part_b_handwritten_scalar": [
+      "leansonic_core::vram_admission::effective_memory_budget",
+      "leansonic_core::vram_admission::memory_plan_fits",
+      "leansonic_core::vram_admission::ModelFootprint::kv_footprint_bytes"
+    ],
+    "verified_part_b_handwritten_mutable_state": [
+      "leansonic_core::vram_admission::VramBudgetLedger::release",
+      "leansonic_core::vram_admission::VramBudgetLedger::try_reserve_checked"
+    ],
+    "verified_transparent_libcore": [
+      "core::num::{usize}::saturating_mul"
+    ],
+    "wrapper_verified_delegation_not_fmt": [
+      {
+        "item": "leansonic_core::vram_admission::VramBudgetLedger::try_reserve",
+        "status": "WRAPPER_DELEGATION_ONLY",
+        "reason": "String formatting via `format!` (`core::fmt`) is outside Aeneas pure subset; delegates state mutation exclusively to verified `try_reserve_checked` (enforced by #637 extractor + Rust unit/differential tests)."
+      }
+    ],
+    "unsupported_or_out_of_scope": [
+      "CUDA/PTX/SASS kernels, FFI (`cuda_ffi.rs`), raw pointers, atomics, concurrency, and `std::io`/`format!`",
+      "Production stable rustc codegen/LLVM backend correctness (Aeneas verifies MIR->LLBC->Lean semantics, not rustc->machine-code compilation)"
+    ]
+  },
+  "axiom_audit": {
+    "allowed_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "verified_theorem_count": 11,
+    "theorems": {
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_dory2_tier_rows_remaining_1490_exact": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_dory2_tier_rows_remaining_1490_boundaries": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_dory2_spec_bcap_1490_exact": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_dory2_spec_bcap_1490_matches_low_ir_eval": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_effective_memory_budget_exact": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_memory_plan_fits_exact_64bit": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_saturating_mul_exact_64bit": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_kv_footprint_bytes_exact_64bit": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_ledger_release_exact": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_ledger_try_reserve_checked_exact_64bit": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "LeanSonicAeneasPilot.RefinementProofs.aeneas_ledger_try_reserve_rejects_usize_max_overflow": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  },
+  "timings_sec": {
+    "charon_extract_sec": 3.324,
+    "aeneas_translate_sec": 0.416,
+    "lean_build_and_audit_sec": 2.035
+  }
+}
