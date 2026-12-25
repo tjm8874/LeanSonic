@@ -4313,4 +4313,828 @@ mod tests {
             vram_start.abs_diff(vram_end) as f64 / (1024.0 * 1024.0)
         );
     }
+
+    /// Dual-Blackwell GPU verification, `N=12` ABBA & sanitizer harness for `#1490` (speculative
+    /// width clamping & final-token bugfix) and `#1491` (cold uncacheable long-prompt short-output
+    /// 38-layer draft prefill skip).
+    ///
+    /// Set `DORY2_1490_MODE=sanitizer` for fast 4-tool Compute Sanitizer coverage (`ctx=8192`).
+    #[test]
+    #[ignore]
+    fn gpu_1490_1491_dual_blackwell_verify_and_abba() {
+        use super::super::{Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS};
+        use crate::generated_low_ir::dory2_cold_long_short_out_skip_draft_1491_ir;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let path = std::env::var("DORY2_GGUF").unwrap_or_else(|_| {
+            "/models/canonical/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf"
+                .to_string()
+        });
+        let run_mode = std::env::var("DORY2_1490_MODE").unwrap_or_else(|_| "full".to_string());
+        let n_pairs: usize = std::env::var("DORY2_1490_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let cancel = AtomicBool::new(false);
+
+        let med_fn = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.len() % 2 == 1 {
+                v[v.len() / 2]
+            } else {
+                0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+            }
+        };
+        let p95_fn = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+
+        let make_prompt_len = |eng: &Dory2GpuEngine, seed: &str, target_len: usize| -> Vec<u32> {
+            let mut base = eng.tokenizer().encode(seed);
+            if base.is_empty() {
+                base.push(1);
+            }
+            let mut out = Vec::with_capacity(target_len);
+            while out.len() < target_len {
+                let take = (target_len - out.len()).min(base.len());
+                out.extend_from_slice(&base[..take]);
+            }
+            out
+        };
+
+        // ====================================================================
+        // PART 1: Issue `#1490` at `max_ctx = 8,192`
+        //   - Final-token bugfix (`P = 8,190, max_ctx = 8,192, max_new = 2`)
+        //   - Boundary `0-ULP` parity (`P = 128/508/511/2044`, Graph ON/OFF)
+        //   - `N = 12` ABBA: `P=128 max_new=2`, `P=508 max_new=32`, `P=128 max_new=512`
+        // ====================================================================
+        {
+            let mut eng =
+                Dory2GpuEngine::load_from_path(std::path::Path::new(&path), 8_192).unwrap();
+            eng.set_num_loops(4).unwrap();
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_draft_loops(1).unwrap();
+            let dev = eng.device_name().to_string();
+            let (vram_start, _) = eng.ctx.mem_info().unwrap();
+            eprintln!(
+                "[#1490/#1491 START] ({dev}) mode={run_mode} N={n_pairs} free_vram={:.2} GiB",
+                vram_start as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+
+            let p8190 = make_prompt_len(
+                &eng,
+                "Analyze the quarterly telemetry matrix for subsystem alpha and output the status code. ",
+                8_190,
+            );
+            let p128 = make_prompt_len(
+                &eng,
+                "Summarize the deterministic finite state machine transition table in concise technical prose. ",
+                128,
+            );
+            let p508 = make_prompt_len(
+                &eng,
+                "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary. ",
+                508,
+            );
+            let p511 = make_prompt_len(
+                &eng,
+                "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary. ",
+                511,
+            );
+            let p2044 = make_prompt_len(
+                &eng,
+                "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary. ",
+                2_044,
+            );
+
+            if run_mode == "sanitizer" {
+                // Fast surgical 4-tool Compute Sanitizer path covering every `#1490` & `#1491`
+                // GPU kernel/graph boundary: `P=8190 ctx=8192 max_new=2` (Mode C), `P=128 max_new=2`
+                // (`Bcap=1`), `P=508 max_new=12` (tier clamp `g=3`), and `#1491` `sync_draft=false -> true`.
+                eng.set_use_cuda_graphs(true);
+                eng.set_spec_width_clamp_mode_1490(2);
+                let f8190 = eng.prefill_tokens(&p8190, true).unwrap();
+                let (t8190, _, st8190) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f8190,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(t8190.len(), 2);
+                assert_eq!(eng.current_pos(), 8_191);
+                assert_eq!(st8190.rollback_count, 0);
+
+                let f128 = eng.prefill_tokens(&p128, true).unwrap();
+                let (t128, _, st128) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f128,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(t128.len(), 2);
+                assert_eq!(st128.rollback_count, 0);
+
+                let f508 = eng.prefill_tokens(&p508, true).unwrap();
+                let (t508, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f508,
+                        12,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(t508.len(), 12);
+
+                let mut cache = Dory2PrefixCache::new(4);
+                eng.reset_prefill_layer_call_counts_1491();
+                let (ft0, _, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p508, false, false, &mut cache)
+                    .unwrap();
+                let (t_calls, d_calls) = eng.prefill_layer_call_counts_1491();
+                assert_eq!(d_calls, 0);
+                let (toks_skip, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft0,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        false,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(toks_skip.len(), 2);
+                cache = Dory2PrefixCache::new(4);
+                let (ft1, _, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p508, true, false, &mut cache)
+                    .unwrap();
+                let (toks_fu, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft1,
+                        8,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(toks_fu.len(), 8);
+                eprintln!(
+                    "[#1490/#1491 SANITIZER SMOKE PASS] p8190={} p128={} p508={} t_calls={t_calls} d_calls={d_calls} fu_toks={}",
+                    t8190.len(),
+                    t128.len(),
+                    t508.len(),
+                    toks_fu.len()
+                );
+                return;
+            }
+
+            // 1A. Final-token bugfix parity (`P = 8,190, max_ctx = 8,192, max_new = 2`), Graph ON & OFF
+            for &graph_on in &[true, false] {
+                eng.set_use_cuda_graphs(graph_on);
+                let f_solo = eng.prefill_tokens(&p8190, false).unwrap();
+                let (solo_toks, solo_stop, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f_solo,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        false,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                let solo_pos = eng.current_pos();
+                assert_eq!(solo_toks.len(), 2, "Solo must emit 2 tokens at P=8190");
+                assert_eq!(solo_pos, 8_191);
+
+                // Legacy Mode A (0): exhibits the real bug (`len == 1, stop == false`)!
+                eng.set_spec_width_clamp_mode_1490(0);
+                let f_a = eng.prefill_tokens(&p8190, true).unwrap();
+                let (a_toks, a_stop, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f_a,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(
+                    a_toks.len(),
+                    1,
+                    "Legacy Mode A must reproduce dropped 2nd token at P=8190"
+                );
+                assert!(!a_stop);
+
+                // Mode B (1) & Mode C (2): exact 0-ULP parity with Solo!
+                for mode in [1u8, 2u8] {
+                    eng.set_spec_width_clamp_mode_1490(mode);
+                    let f_m = eng.prefill_tokens(&p8190, true).unwrap();
+                    let (m_toks, m_stop, m_st) = eng
+                        .decode_loop_draft_streaming_with_options_1473(
+                            f_m,
+                            2,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            true,
+                            None,
+                            |_| {},
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        m_toks, solo_toks,
+                        "#1490 P=8190 mode={mode} graph={graph_on}: token mismatch"
+                    );
+                    assert_eq!(m_stop, solo_stop);
+                    assert_eq!(eng.current_pos(), solo_pos);
+                    assert_eq!(m_st.rollback_count, 0);
+                }
+                eprintln!(
+                    "[#1490 FINAL-TOKEN BUGFIX PASS graph={graph_on}] P=8190 ctx=8192 max_new=2: LegacyA={} tok -> ModeB/C={} tok == Solo (pos={solo_pos}, 0-ULP)",
+                    a_toks.len(),
+                    solo_toks.len()
+                );
+            }
+
+            // 1B. Boundary, dynamic-gamma & forbidden-ID 0-ULP parity (incl. next-step FP32 logits)
+            type ParityCase<'a> = (&'a str, &'a [u32], usize, bool, Option<u32>);
+            let parity_cases: Vec<ParityCase<'_>> = if run_mode == "sanitizer" {
+                vec![
+                    ("P128_N2", &p128, 2, false, None),
+                    ("P508_N16", &p508, 16, false, None),
+                    ("P511_N8", &p511, 8, true, None),
+                ]
+            } else {
+                vec![
+                    ("P128_N2", &p128, 2, false, None),
+                    ("P508_N32_FIXED", &p508, 32, false, None),
+                    ("P508_N32_DYN", &p508, 32, true, None),
+                    ("P511_N16", &p511, 16, false, None),
+                    ("P2044_N32", &p2044, 32, false, None),
+                ]
+            };
+            for &graph_on in &[true, false] {
+                eng.set_use_cuda_graphs(graph_on);
+                for &(tag, prompt, max_new, dyn_g, forbid) in &parity_cases {
+                    eng.set_hybrid_spec_mode(true, dyn_g);
+                    let f_solo = eng.prefill_tokens(prompt, false).unwrap();
+                    let (solo_toks, solo_stop, _) = eng
+                        .decode_loop_draft_streaming_with_options_1473(
+                            f_solo,
+                            max_new,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            false,
+                            forbid,
+                            |_| {},
+                        )
+                        .unwrap();
+                    let solo_pos = eng.current_pos();
+                    let solo_next = eng.forward_token(*solo_toks.last().unwrap()).unwrap();
+                    let solo_logits = eng.read_last_logits().unwrap();
+
+                    for mode in [1u8, 2u8] {
+                        eng.set_spec_width_clamp_mode_1490(mode);
+                        let f_m = eng.prefill_tokens(prompt, true).unwrap();
+                        let (m_toks, m_stop, m_st) = eng
+                            .decode_loop_draft_streaming_with_options_1473(
+                                f_m,
+                                max_new,
+                                4,
+                                &DORY2_STOP_TOKENS,
+                                &cancel,
+                                true,
+                                forbid,
+                                |_| {},
+                            )
+                            .unwrap();
+                        let m_pos = eng.current_pos();
+                        let m_next = eng.forward_token(*m_toks.last().unwrap()).unwrap();
+                        let m_logits = eng.read_last_logits().unwrap();
+
+                        assert_eq!(
+                            m_toks, solo_toks,
+                            "{tag} mode={mode} graph={graph_on}: toks"
+                        );
+                        assert_eq!(
+                            m_stop, solo_stop,
+                            "{tag} mode={mode} graph={graph_on}: stop"
+                        );
+                        assert_eq!(m_pos, solo_pos, "{tag} mode={mode} graph={graph_on}: pos");
+                        assert_eq!(
+                            m_next, solo_next,
+                            "{tag} mode={mode} graph={graph_on}: next"
+                        );
+                        assert_eq!(
+                            m_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            solo_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{tag} mode={mode} graph={graph_on}: next logits not 0-ULP"
+                        );
+                        if max_new == 2 {
+                            assert_eq!(
+                                m_st.rollback_count, 0,
+                                "{tag} mode={mode}: must have 0 rollbacks"
+                            );
+                        }
+                        if mode == 2 {
+                            eprintln!(
+                                "[#1490 PARITY PASS {tag} graph={graph_on}] toks={} pos={m_pos} b_solo={} rb={} cu={} wh={:?} 0-ULP",
+                                m_toks.len(),
+                                m_st.boundary_solo_steps,
+                                m_st.rollback_count,
+                                m_st.catchup_count,
+                                m_st.width_hist
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 1C. N=12 Interleaved ABBA Benchmarks for `#1490` (Graph ON)
+            eng.set_use_cuda_graphs(true);
+            eng.set_hybrid_spec_mode(true, false);
+
+            // Helper: prefill + measure post-first-token decode ms
+            let run_1490_arm =
+                |eng: &mut Dory2GpuEngine, prompt: &[u32], max_new: usize, mode: u8| {
+                    eng.set_spec_width_clamp_mode_1490(mode);
+                    let f = eng.prefill_tokens(prompt, true).unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    let t0 = Instant::now();
+                    let (toks, _, st) = eng
+                        .decode_loop_draft_streaming_with_options_1473(
+                            f,
+                            max_new,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            true,
+                            None,
+                            |_| {},
+                        )
+                        .unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    let dec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    (toks, dec_ms, st)
+                };
+
+            // ABBA 1: P=128, max_new=2 (A=Mode0 vs B=Mode1 vs C=Mode2) -> post-first-token time!
+            let _ = run_1490_arm(&mut eng, &p128, 2, 0);
+            let _ = run_1490_arm(&mut eng, &p128, 2, 1);
+            let _ = run_1490_arm(&mut eng, &p128, 2, 2);
+            let mut a_ms = Vec::with_capacity(n_pairs);
+            let mut b_ms = Vec::with_capacity(n_pairs);
+            let mut wins_ab = 0usize;
+            let mut rb_a = 0usize;
+            let mut rb_b = 0usize;
+            for r in 0..n_pairs {
+                let ((_, ta, sa), (_, tb, sb)) = if r % 2 == 0 {
+                    let a = run_1490_arm(&mut eng, &p128, 2, 0);
+                    let b = run_1490_arm(&mut eng, &p128, 2, 1);
+                    (a, b)
+                } else {
+                    let b = run_1490_arm(&mut eng, &p128, 2, 1);
+                    let a = run_1490_arm(&mut eng, &p128, 2, 0);
+                    (a, b)
+                };
+                if tb < ta {
+                    wins_ab += 1;
+                }
+                rb_a = sa.rollback_count;
+                rb_b = sb.rollback_count;
+                a_ms.push(ta);
+                b_ms.push(tb);
+            }
+            let ma = med_fn(&mut a_ms);
+            let mb = med_fn(&mut b_ms);
+            eprintln!(
+                "[#1490 ABBA P128_N2 A->B N={n_pairs}] post_first_tok: {ma:.3} -> {mb:.3} ms ({:+.2}%, {wins_ab}/{n_pairs} wins) | rb: {rb_a} -> {rb_b}",
+                (ma - mb) / ma * 100.0
+            );
+
+            // ABBA 2: P=508, max_new=32 (B=Mode1 vs C=Mode2) -> Split-KV tier boundary speedup!
+            let _ = run_1490_arm(&mut eng, &p508, 32, 1);
+            let _ = run_1490_arm(&mut eng, &p508, 32, 2);
+            let mut b508 = Vec::with_capacity(n_pairs);
+            let mut c508 = Vec::with_capacity(n_pairs);
+            let mut wins_bc = 0usize;
+            let mut st_b508 = super::super::Dory2SpecStats::default();
+            let mut st_c508 = super::super::Dory2SpecStats::default();
+            for r in 0..n_pairs {
+                let ((tb_toks, tb, sb), (tc_toks, tc, sc)) = if r % 2 == 0 {
+                    let b = run_1490_arm(&mut eng, &p508, 32, 1);
+                    let c = run_1490_arm(&mut eng, &p508, 32, 2);
+                    (b, c)
+                } else {
+                    let c = run_1490_arm(&mut eng, &p508, 32, 2);
+                    let b = run_1490_arm(&mut eng, &p508, 32, 1);
+                    (b, c)
+                };
+                assert_eq!(tb_toks, tc_toks);
+                if tc < tb {
+                    wins_bc += 1;
+                }
+                st_b508 = sb;
+                st_c508 = sc;
+                b508.push(tb);
+                c508.push(tc);
+            }
+            let mb508 = med_fn(&mut b508);
+            let mc508 = med_fn(&mut c508);
+            eprintln!(
+                "[#1490 ABBA P508_N32 B->C N={n_pairs}] dec: {mb508:.2} -> {mc508:.2} ms ({:+.2}%, {wins_bc}/{n_pairs} wins) | b_solo: {}->{} rb: {}->{} cu: {}->{} wh_B={:?} wh_C={:?}",
+                (mb508 - mc508) / mb508 * 100.0,
+                st_b508.boundary_solo_steps,
+                st_c508.boundary_solo_steps,
+                st_b508.rollback_count,
+                st_c508.rollback_count,
+                st_b508.catchup_count,
+                st_c508.catchup_count,
+                st_b508.width_hist,
+                st_c508.width_hist
+            );
+
+            // ABBA 3: P=128, max_new=512 normal decode non-regression (A=Mode0 vs C=Mode2)
+            let _ = run_1490_arm(&mut eng, &p128, 512, 0);
+            let _ = run_1490_arm(&mut eng, &p128, 512, 2);
+            let mut a512 = Vec::with_capacity(n_pairs);
+            let mut c512 = Vec::with_capacity(n_pairs);
+            let mut wins_512 = 0usize;
+            for r in 0..n_pairs {
+                let ((ta_toks, ta, _), (tc_toks, tc, _)) = if r % 2 == 0 {
+                    let a = run_1490_arm(&mut eng, &p128, 512, 0);
+                    let c = run_1490_arm(&mut eng, &p128, 512, 2);
+                    (a, c)
+                } else {
+                    let c = run_1490_arm(&mut eng, &p128, 512, 2);
+                    let a = run_1490_arm(&mut eng, &p128, 512, 0);
+                    (a, c)
+                };
+                assert_eq!(ta_toks, tc_toks);
+                let tps_a = ta_toks.len() as f64 / (ta * 1e-3);
+                let tps_c = tc_toks.len() as f64 / (tc * 1e-3);
+                if tps_c >= tps_a {
+                    wins_512 += 1;
+                }
+                a512.push(ta);
+                c512.push(tc);
+            }
+            let ma512 = med_fn(&mut a512);
+            let mc512 = med_fn(&mut c512);
+            let p95_a512 = p95_fn(&mut a512);
+            let p95_c512 = p95_fn(&mut c512);
+            let (vram_after_1490, _) = eng.ctx.mem_info().unwrap();
+            eprintln!(
+                "[#1490 ABBA P128_N512 A->C N={n_pairs}] dec: {ma512:.2} -> {mc512:.2} ms ({:+.2}%, {wins_512}/{n_pairs} wins) | p95: {p95_a512:.2} -> {p95_c512:.2} ms | vram_delta={:.2} MiB",
+                (ma512 - mc512) / ma512 * 100.0,
+                vram_start.abs_diff(vram_after_1490) as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        // ====================================================================
+        // PART 2: Issue `#1491` + `#1490` `P=8,188` at `max_ctx = 24,576`
+        //   - `P = 19,600`, `max_new ∈ {1, 2}`, `K = 4, d = 1`, `chunk = 4,096`
+        //   - `0-ULP` logits & output parity across A, B, C, Solo
+        //   - Immediate follow-up `P = 19,600, max_new = 32` (`spec ON`) isolation
+        //   - `N = 12` ABBA: A vs C and B vs C (`draft_layers: 190 -> 0`)
+        // ====================================================================
+        {
+            let mut eng =
+                Dory2GpuEngine::load_from_path(std::path::Path::new(&path), 24_576).unwrap();
+            eng.set_num_loops(4).unwrap();
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_draft_loops(1).unwrap();
+            eng.set_use_cuda_graphs(true);
+            eng.set_spec_width_clamp_mode_1490(2);
+            let (vram_start_24k, _) = eng.ctx.mem_info().unwrap();
+
+            // 2A. `#1490` `P = 8,188` tier 2->3 boundary 0-ULP parity
+            let p8188 = make_prompt_len(
+                &eng,
+                "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary. ",
+                8_188,
+            );
+            let f_s = eng.prefill_tokens(&p8188, false).unwrap();
+            let (s_toks, s_stop, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    f_s,
+                    32,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    false,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let s_pos = eng.current_pos();
+            let s_next = eng.forward_token(*s_toks.last().unwrap()).unwrap();
+            let s_logits = eng.read_last_logits().unwrap();
+            let f_c = eng.prefill_tokens(&p8188, true).unwrap();
+            let (c_toks, c_stop, c_st) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    f_c,
+                    32,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let c_pos = eng.current_pos();
+            let c_next = eng.forward_token(*c_toks.last().unwrap()).unwrap();
+            let c_logits = eng.read_last_logits().unwrap();
+            assert_eq!(c_toks, s_toks, "#1490 P=8188 toks mismatch");
+            assert_eq!(c_stop, s_stop);
+            assert_eq!(c_pos, s_pos);
+            assert_eq!(c_next, s_next);
+            assert_eq!(
+                c_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                s_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            eprintln!(
+                "[#1490 PARITY PASS P8188_N32] toks={} pos={c_pos} b_solo={} wh={:?} 0-ULP",
+                c_toks.len(),
+                c_st.boundary_solo_steps,
+                c_st.width_hist
+            );
+
+            // 2B. `#1491` `P = 19,600`, `max_new ∈ {1, 2}` parity + follow-up isolation + N=12 ABBA
+            let p19600 = make_prompt_len(
+                &eng,
+                "Document section: evaluate compliance controls, throughput telemetry, memory hierarchy bounds, and deterministic verification criteria. ",
+                19_600,
+            );
+            let p19600_other = make_prompt_len(
+                &eng,
+                "Alternative report: inspect financial audit logs, reconciliation deltas, and exception summaries for quarterly close. ",
+                19_600,
+            );
+
+            let run_1491_arm = |eng: &mut Dory2GpuEngine,
+                                prompt: &[u32],
+                                max_new: usize,
+                                sync_draft: bool,
+                                allow_spec: bool| {
+                let mut cache = Dory2PrefixCache::new(4);
+                eng.invalidate_row7_resend();
+                eng.reset_prefill_layer_call_counts_1491();
+                eng.ctx.sync_compute().unwrap();
+                let t0 = Instant::now();
+                let (ft, cached, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(prompt, sync_draft, false, &mut cache)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let first_logits = eng.read_last_logits().unwrap();
+                let (t_layers, d_layers) = eng.prefill_layer_call_counts_1491();
+                let t1 = Instant::now();
+                let (toks, stopped, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft,
+                        max_new,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        allow_spec,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let dec_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let e2e_ms = prefill_ms + dec_ms;
+                let row7_present =
+                    eng.can_hit_row7_resend(prompt, 4, Dory2KvMode::PerLoop, true, false);
+                assert_eq!(cached, 0, "cold prompt must have 0 cached tokens");
+                (
+                    toks,
+                    stopped,
+                    first_logits,
+                    prefill_ms,
+                    e2e_ms,
+                    t_layers,
+                    d_layers,
+                    row7_present,
+                )
+            };
+
+            // Parity check for max_new = 1 and max_new = 2
+            for &max_new in &[1usize, 2usize] {
+                let skip_decision = dory2_cold_long_short_out_skip_draft_1491_ir(
+                    p19600.len() as u64,
+                    max_new as u64,
+                    4,
+                    1,
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    true,
+                );
+                assert!(skip_decision);
+
+                let (ta, sa, la, _, _, t_la, d_la, _) =
+                    run_1491_arm(&mut eng, &p19600, max_new, true, true);
+                let (tb, sb, lb, _, _, t_lb, d_lb, _) =
+                    run_1491_arm(&mut eng, &p19600, max_new, true, false);
+                let (tc, sc, lc, _, _, t_lc, d_lc, r7_c) =
+                    run_1491_arm(&mut eng, &p19600, max_new, false, false);
+
+                assert_eq!(ta, tc, "#1491 max_new={max_new}: A vs C toks mismatch");
+                assert_eq!(tb, tc, "#1491 max_new={max_new}: B vs C toks mismatch");
+                assert_eq!(sa, sc);
+                assert_eq!(sb, sc);
+                assert_eq!(
+                    la.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    lc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "#1491 max_new={max_new}: first FP32 logits not 0-ULP"
+                );
+                assert_eq!(
+                    lb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    lc.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(t_la, 620);
+                assert_eq!(t_lb, 620);
+                assert_eq!(t_lc, 620);
+                assert_eq!(d_la, 190, "A must run 190 draft prefill layers");
+                assert_eq!(d_lb, 190, "B must run 190 draft prefill layers");
+                assert_eq!(d_lc, 0, "C must run 0 draft prefill layers");
+                assert!(!r7_c, "C must NEVER register an unsynced Row-7 entry");
+                eprintln!(
+                    "[#1491 PARITY PASS P=19600 max_new={max_new}] toks={tc:?} target_layers={t_lc} draft_layers={d_la}->{d_lc} row7_saved={r7_c} 0-ULP"
+                );
+            }
+
+            // Immediate Follow-Up Isolation Test:
+            // Right after C (`P=19,600, max_new=2, sync_draft=false`), run:
+            //   (1) Same `P=19,600` prompt with `max_new=32, spec ON`
+            //   (2) Different `P=19,600` prompt with `max_new=32, spec ON`
+            // Verify BOTH match fresh Solo `0-ULP` on tokens AND next-step FP32 logits!
+            for (tag, follow_prompt) in [("SAME_PROMPT", &p19600), ("OTHER_PROMPT", &p19600_other)]
+            {
+                let f_solo = eng.prefill_tokens(follow_prompt, false).unwrap();
+                let (solo_toks, solo_stop, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f_solo,
+                        32,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        false,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                let solo_next = eng.forward_token(*solo_toks.last().unwrap()).unwrap();
+                let solo_logits = eng.read_last_logits().unwrap();
+
+                // First run C (`sync_draft=false, max_new=2`) on `p19600`
+                let mut cache = Dory2PrefixCache::new(4);
+                eng.invalidate_row7_resend();
+                let (ft_c, _, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p19600, false, false, &mut cache)
+                    .unwrap();
+                let _ = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft_c,
+                        2,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        false,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                assert!(
+                    !eng.can_hit_row7_resend(follow_prompt, 4, Dory2KvMode::PerLoop, true, false),
+                    "Follow-up {tag} must NOT reuse unsynced Row-7 draft state"
+                );
+
+                // Immediately follow up with `spec ON, max_new=32` (`sync_draft = true`)!
+                eng.reset_prefill_layer_call_counts_1491();
+                let (ft_fu, cached_fu, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(follow_prompt, true, false, &mut cache)
+                    .unwrap();
+                assert_eq!(cached_fu, 0);
+                assert_eq!(eng.prefill_layer_call_counts_1491().1, 190);
+                let (fu_toks, fu_stop, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft_fu,
+                        32,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                let fu_next = eng.forward_token(*fu_toks.last().unwrap()).unwrap();
+                let fu_logits = eng.read_last_logits().unwrap();
+                assert_eq!(fu_toks, solo_toks, "#1491 follow-up {tag} toks mismatch");
+                assert_eq!(fu_stop, solo_stop);
+                assert_eq!(fu_next, solo_next);
+                assert_eq!(
+                    fu_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    solo_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                eprintln!(
+                    "[#1491 FOLLOW-UP ISOLATION PASS {tag}] toks={} next_logits=0-ULP draft_reinit=190",
+                    fu_toks.len()
+                );
+            }
+
+            // N=12 Interleaved ABBA for `#1491` (`P = 19,600`, `max_new = 1` and `max_new = 2`):
+            // Both A vs C (`sync+spec` vs `skip+solo`) and B vs C (`sync+solo` vs `skip+solo`)!
+            for &max_new in &[1usize, 2usize] {
+                for (arm_tag, base_allow_spec) in [("A_vs_C", true), ("B_vs_C", false)] {
+                    let mut pf_base = Vec::with_capacity(n_pairs);
+                    let mut pf_c = Vec::with_capacity(n_pairs);
+                    let mut e2e_base = Vec::with_capacity(n_pairs);
+                    let mut e2e_c = Vec::with_capacity(n_pairs);
+                    let mut wins_pf = 0usize;
+                    let mut wins_e2e = 0usize;
+                    for r in 0..n_pairs {
+                        let ((tb, _, _, pfb, eb, _, d_b, _), (tc, _, _, pfc, ec, _, d_c, _)) = if r
+                            % 2
+                            == 0
+                        {
+                            let b = run_1491_arm(&mut eng, &p19600, max_new, true, base_allow_spec);
+                            let c = run_1491_arm(&mut eng, &p19600, max_new, false, false);
+                            (b, c)
+                        } else {
+                            let c = run_1491_arm(&mut eng, &p19600, max_new, false, false);
+                            let b = run_1491_arm(&mut eng, &p19600, max_new, true, base_allow_spec);
+                            (b, c)
+                        };
+                        assert_eq!(tb, tc);
+                        assert_eq!(d_b, 190);
+                        assert_eq!(d_c, 0);
+                        if pfc < pfb {
+                            wins_pf += 1;
+                        }
+                        if ec < eb {
+                            wins_e2e += 1;
+                        }
+                        pf_base.push(pfb);
+                        pf_c.push(pfc);
+                        e2e_base.push(eb);
+                        e2e_c.push(ec);
+                    }
+                    let mpfb = med_fn(&mut pf_base);
+                    let mpfc = med_fn(&mut pf_c);
+                    let meb = med_fn(&mut e2e_base);
+                    let mec = med_fn(&mut e2e_c);
+                    eprintln!(
+                        "[#1491 ABBA P=19600 max_new={max_new} {arm_tag} N={n_pairs}] prefill: {mpfb:.2} -> {mpfc:.2} ms ({:+.2}%, {wins_pf}/{n_pairs} wins) | e2e: {meb:.2} -> {mec:.2} ms ({:+.2}%, {wins_e2e}/{n_pairs} wins) | draft_layers: 190->0",
+                        (mpfb - mpfc) / mpfb * 100.0,
+                        (meb - mec) / meb * 100.0
+                    );
+                }
+            }
+
+            let (vram_end_24k, _) = eng.ctx.mem_info().unwrap();
+            eprintln!(
+                "[#1490/#1491 DONE] 24K_vram_delta={} B ({:.2} MiB)",
+                vram_start_24k.abs_diff(vram_end_24k),
+                vram_start_24k.abs_diff(vram_end_24k) as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
 }

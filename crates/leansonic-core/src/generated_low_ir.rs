@@ -3561,6 +3561,70 @@ pub const fn dory2_grammar_batch_eligible_1480_ir(num_proposed: u64, rem: u64, p
     (enabled && (is_q8_split && (((2u64) <= (num_proposed)) && (((num_proposed) <= (6u64)) && ((((num_proposed).saturating_add(1u64)) <= (rem)) && (((((pos).saturating_add(num_proposed)).saturating_add(1u64)) < (max_ctx)) && ((tier_start) == (tier_end))))))))
 }
 
+/// Issue `#1490`: Remaining rows before the next GQA-3 Split-KV tier boundary (`512/2048/8192`; final tier capped at 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_tier_rows_remaining_1490_ir(pos: u64) -> u64 {
+    (if ((pos) < (512u64)) { (512u64).saturating_sub(pos) } else { (if ((pos) < (2048u64)) { (2048u64).saturating_sub(pos) } else { (if ((pos) < (8192u64)) { (8192u64).saturating_sub(pos) } else { 8u64 }) }) })
+}
+
+/// Issue `#1490` Mode B: Speculative verify width cap `min(rem, max_ctx - (pos+1), 8)` without Split-KV tier clamp.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_spec_bcap_no_tier_1490_ir(rem: u64, pos: u64, max_ctx: u64) -> u64 {
+    ({ let _a = ({ let _a = rem; let _b = (max_ctx).saturating_sub((pos).saturating_add(1u64)); if _a <= _b { _a } else { _b } }); let _b = 8u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Issue `#1490` Mode C: Speculative verify width cap `min(rem, max_ctx - (pos+1), tier_rows_remaining(pos), 8)`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_spec_bcap_1490_ir(rem: u64, pos: u64, max_ctx: u64) -> u64 {
+    ({ let _a = ({ let _a = rem; let _b = (max_ctx).saturating_sub((pos).saturating_add(1u64)); if _a <= _b { _a } else { _b } }); let _b = ({ let _a = (if ((pos) < (512u64)) { (512u64).saturating_sub(pos) } else { (if ((pos) < (2048u64)) { (2048u64).saturating_sub(pos) } else { (if ((pos) < (8192u64)) { (8192u64).saturating_sub(pos) } else { 8u64 }) }) }); let _b = 8u64; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// Issue `#1490`: Maximum draft count `bcap.saturating_sub(1)` before Suffix/Loop draft proposal.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_spec_draft_cap_1490_ir(bcap: u64) -> u64 {
+    (bcap).saturating_sub(1u64)
+}
+
+/// Issue `#1490`: Never treat a width-clamped full-accept as evidence to update dynamic gamma.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_dyn_gamma_can_observe_1490_ir(requested_g: u64, clamped_g: u64, accepted: u64) -> bool {
+    (((requested_g) <= (clamped_g)) || ((accepted) < (clamped_g)))
+}
+
+/// Issue `#1490`/`#1491`: Skip dead `O(P)` Suffix indexing when `rem_after_first < 3` (`max_new <= 3`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_index_needed_1490_ir(rem_after_first: u64) -> bool {
+    ((3u64) <= (rem_after_first))
+}
+
+/// Issue `#1491`: Shared SSOT host prefix-cache eligibility (`prompt_len <= 16,384`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_host_prefix_save_eligible_1491_ir(prompt_len: u64) -> bool {
+    ((prompt_len) <= (16384u64))
+}
+
+/// Issue `#1491`: Skip 38-layer draft cold prefill on uncacheable (`P > 16,384`) short-output (`max_new in {1, 2}`) cold prompts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_cold_long_short_out_skip_draft_1491_ir(prompt_len: u64, effective_max_new: u64, num_loops: u64, draft_loops: u64, spec_enabled: bool, has_grammar: bool, has_tools: bool, thinking_on: bool, is_greedy: bool, has_any_reusable: bool, keep_draft_for_resend: bool, enabled: bool) -> bool {
+    (enabled && (spec_enabled && (((1u64) <= (effective_max_new)) && (((effective_max_new) <= (2u64)) && (((num_loops) == (4u64)) && (((draft_loops) == (1u64)) && ((!(has_grammar)) && ((!(has_tools)) && ((!(thinking_on)) && (is_greedy && (((16384u64) < (prompt_len)) && ((!(has_any_reusable)) && (!(keep_draft_for_resend))))))))))))))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

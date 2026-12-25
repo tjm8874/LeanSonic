@@ -74,6 +74,7 @@ import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.HardeningAudit1482_1483
 import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
+import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -1784,6 +1785,20 @@ def emitRustSpec : String :=
     , "pub const DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2GrammarBatchMaskStride1480 ++ ";"
     , ""
+    , "// Issues `#1490` & `#1491`: Dory2 Speculative Width Clamping & Cold Long-Prompt Draft Prefill Skip"
+    , "pub const DORY2_SPLITKV_TIER0_END_1490_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SplitKvTier0End1490 ++ ";"
+    , "pub const DORY2_SPLITKV_TIER1_END_1490_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SplitKvTier1End1490 ++ ";"
+    , "pub const DORY2_SPLITKV_TIER2_END_1490_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SplitKvTier2End1490 ++ ";"
+    , "pub const DORY2_COLD_SHORT_MAX_NEW_1491_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2ColdShortMaxNew1491 ++ ";"
+    , "pub const DORY2_DRAFT_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2DraftPrefillLayersPerChunk1491 ++ ";"
+    , "pub const DORY2_TARGET_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2TargetPrefillLayersPerChunk1491 ++ ";"
+    , ""
     , "// Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)"
     , "pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit22_1481.engramODirectFlagAarch64_1481 ++ ";"
@@ -2873,6 +2888,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1482_1483.hardeningAudit1482_1483Fns ++
         LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2CacheAndLongResend1477_1479_1485Fns ++
         LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
+        LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.SelfSsotAudit22_1481.selfSsotAudit22Fns1481 ++

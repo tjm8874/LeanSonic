@@ -17,12 +17,13 @@ use leansonic_core::dory2_gpu::{
     DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
-    dory2_gamma_clamp_1465_ir, dory2_max1_host_answer_eligible_1485_ir,
-    dory2_serve_max_new_clamp_1465_ir, dory2_serve_need_first_logits_1465_ir,
-    dory2_serve_prefill_chunks_1465_ir, dory2_serve_prompt_fits_ctx_1465_ir,
-    dory2_tok_is_stop_1465_ir, dory2_tool_none_spec_eligible_1473_ir,
-    dory2_tool_none_spec_worth_draft_1473_ir, dory2_valid_num_loops_1423_ir,
-    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+    dory2_cold_long_short_out_skip_draft_1491_ir, dory2_gamma_clamp_1465_ir,
+    dory2_max1_host_answer_eligible_1485_ir, dory2_serve_max_new_clamp_1465_ir,
+    dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
+    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tok_is_stop_1465_ir,
+    dory2_tool_none_spec_eligible_1473_ir, dory2_tool_none_spec_worth_draft_1473_ir,
+    dory2_valid_num_loops_1423_ir, serving_tool_choice_none_mask_active_1443_ir,
+    serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
@@ -248,17 +249,49 @@ impl ServingBackend for Dory2ServingBackend {
         };
         let est_cached = est_cached_host.max(est_cached_row7);
         let uncached_len = prompt_len.saturating_sub(est_cached);
-        let use_spec = dory2_tool_none_spec_eligible_1473_ir(
+        let cold_short_skip_enabled = std::env::var("DORY2_COLD_SHORT_SKIP_DRAFT")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let keep_draft_for_resend = std::env::var("DORY2_KEEP_DRAFT_FOR_RESEND")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let has_any_reusable_1491 = guard.gpu.has_any_reusable_prefix_or_row7_1491(
+            &prompt_ids,
+            req_loops,
+            self.kv_mode,
+            need_first_logits,
+            &guard.prefix_cache,
+        );
+        // Issue `#1491`: Skip the 38-layer draft cold prefill on uncacheable (`P > 16,384`)
+        // cold prompts whose clamped output limit is `1` or `2` tokens (`use_spec = false` for
+        // BOTH prefill and decode -> `0` draft prefill layers & `0` unsynced Row-7 saves).
+        let skip_cold_draft_1491 = dory2_cold_long_short_out_skip_draft_1491_ir(
+            prompt_len as u64,
+            max_new as u64,
             req_loops as u64,
             self.draft_loops as u64,
             self.spec_enabled,
             grammar.is_some(),
-            suppress_tool_call_tok,
-        ) && dory2_tool_none_spec_worth_draft_1473_ir(
-            suppress_tool_call_tok,
-            uncached_len as u64,
-            max_new as u64,
+            !req.tools.is_empty(),
+            enable_thinking,
+            true,
+            has_any_reusable_1491,
+            keep_draft_for_resend,
+            cold_short_skip_enabled,
         );
+        let use_spec = !skip_cold_draft_1491
+            && dory2_tool_none_spec_eligible_1473_ir(
+                req_loops as u64,
+                self.draft_loops as u64,
+                self.spec_enabled,
+                grammar.is_some(),
+                suppress_tool_call_tok,
+            )
+            && dory2_tool_none_spec_worth_draft_1473_ir(
+                suppress_tool_call_tok,
+                uncached_len as u64,
+                max_new as u64,
+            );
 
         let mut reasoning_ids: Vec<u32> = Vec::new();
         let mut visible_ids: Vec<u32> = Vec::new();
@@ -670,5 +703,35 @@ mod tests {
                 assert_ne!(got, DORY2_TOK_TOOL_CALL);
             }
         }
+    }
+
+    #[test]
+    fn red_green_1491_serve_dory2_cold_long_short_out_skip_policy() {
+        // Primary target: P=19,600 (>16,384), max_new in {1, 2}, K=4, d=1, no tools/grammar/think, cold
+        assert!(dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 1, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        assert!(dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        // Clamped max_new=2 at ctx=32,768, P=32,766 -> max_new = 2 -> eligible
+        let clamped = dory2_serve_max_new_clamp_1465_ir(128, 32_766, 32_768);
+        assert_eq!(clamped, 2);
+        assert!(dory2_cold_long_short_out_skip_draft_1491_ir(
+            32_766, clamped, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        // Secondary boundaries: P=16,384 (cacheable), max_new=3, reusable parent, keep_for_resend -> false
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            16_384, 1, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            16_385, 3, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 1, 4, 1, true, false, false, false, true, true, false, true
+        ));
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 1, 4, 1, true, false, false, false, true, false, true, true
+        ));
     }
 }

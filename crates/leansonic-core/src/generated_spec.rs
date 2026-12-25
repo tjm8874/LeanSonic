@@ -1596,6 +1596,14 @@ pub const DORY2_GRAMMAR_BATCH_MAX_DRAFT_1480_SSOT: usize = 6;
 pub const DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT: usize = 3670016;
 pub const DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT: usize = 16384;
 
+// Issues `#1490` & `#1491`: Dory2 Speculative Width Clamping & Cold Long-Prompt Draft Prefill Skip
+pub const DORY2_SPLITKV_TIER0_END_1490_SSOT: usize = 512;
+pub const DORY2_SPLITKV_TIER1_END_1490_SSOT: usize = 2048;
+pub const DORY2_SPLITKV_TIER2_END_1490_SSOT: usize = 8192;
+pub const DORY2_COLD_SHORT_MAX_NEW_1491_SSOT: usize = 2;
+pub const DORY2_DRAFT_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = 38;
+pub const DORY2_TARGET_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = 124;
+
 // Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)
 pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = 65536;
 pub const ENGRAM_O_DIRECT_FLAG_X86_64_1481_SSOT: i32 = 16384;

@@ -20,12 +20,13 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     dory2_attn_slot_idx_1423_ir, dory2_draft_direct_hist_enabled_1440_ir,
-    dory2_fused_catchup_eligible_1478_ir, dory2_fused_draft_rollback_row_1478_ir,
-    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
-    dory2_gqa3_splits_for_tier_1452_ir, dory2_gqa3_tier_for_pos_1452_ir,
-    dory2_hist_write_preserves_row7_1479_ir, dory2_hist_write_valid_1440_ir,
-    dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir, dory2_prefill_use_fp8_1459_ir,
-    dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir,
+    dory2_dyn_gamma_can_observe_1490_ir, dory2_fused_catchup_eligible_1478_ir,
+    dory2_fused_draft_rollback_row_1478_ir, dory2_gdp_needs_neg_exp_1423_ir,
+    dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
+    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_preserves_row7_1479_ir,
+    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
+    dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
+    dory2_spec_draft_cap_1490_ir, dory2_suffix_index_needed_1490_ir, dory2_valid_num_loops_1423_ir,
     dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
@@ -57,7 +58,7 @@ use cublaslt_bf16::CublasLtBf16;
 pub use kernels::inline_dory2_cuda;
 use kernels::Dory2KernelFns;
 
-pub use batch_c_opt::Dory2BatchCStats;
+pub use batch_c_opt::{Dory2BatchCStats, Dory2SpecStats};
 pub use gguf::is_dory2_gguf;
 use gguf::{
     dequant_tensor_to_f32, read_dory2_gguf_header, read_tensor_bytes, repack_q8_0_to_soa,
@@ -90,24 +91,6 @@ const DORY2_MAX_VERIFY_B: usize = DORY2_MAX_VERIFY_B_1465_SSOT;
 pub enum Dory2KvMode {
     PerLoop,
     LastLoop,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Dory2SpecStats {
-    pub verify_rounds: usize,
-    pub total_drafted: usize,
-    pub total_accepted: usize,
-    pub total_emitted: usize,
-    pub draft_ms: f64,
-    pub verify_ms: f64,
-    pub rollback_ms: f64,
-    pub save_hist_ms: f64,
-    pub suffix_rounds: usize,
-    pub suffix_accepted: usize,
-    pub gamma_sum: usize,
-    pub accept_hist: [usize; 8],
-    pub forbid_reselects: usize,
-    pub forbid_d2h_bytes: u64,
 }
 
 pub(super) enum Dory2Linear {
@@ -3087,7 +3070,10 @@ impl Dory2GpuEngine {
         let num_loops = self.num_loops;
         let draft_loops = self.draft_loops;
         let direct_hist = dory2_draft_direct_hist_enabled_1440_ir(draft_loops as u64);
-        let mut suffix_drafter = if self.hybrid_suffix_spec {
+        let mut suffix_drafter = if self.hybrid_suffix_spec
+            && (self.batch_c.spec_width_clamp_mode_1490 == 0
+                || dory2_suffix_index_needed_1490_ir(max_new.saturating_sub(out.len()) as u64))
+        {
             let mut sd = Dory2SuffixDrafter::new(&self.last_prompt_tokens);
             sd.push(cur);
             Some(sd)
@@ -3101,53 +3087,76 @@ impl Dory2GpuEngine {
 
         while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
             let rem = max_new - out.len();
-            let ctx_rem = self.max_ctx.saturating_sub(self.pos + 2);
-            let max_g_avail = rem.min(ctx_rem).min(DORY2_MAX_VERIFY_B - 1);
-            if max_g_avail == 0 {
-                break;
-            }
+            let pos0 = self.pos;
+            let tier0 = Self::gqa_tier_for_pos(pos0);
+            let max_g_avail = match self.spec_bcap_for_mode_1490(rem) {
+                Some(0) => break,
+                Some(1) => {
+                    if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
+                        self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                    }
+                    let next_tok = self.step_boundary_solo_with_draft_sync_1490(
+                        cur,
+                        pos0,
+                        tier0,
+                        draft_loops,
+                        forbidden_tok,
+                        &mut stats,
+                    )?;
+                    if stop_tokens.contains(&next_tok) {
+                        return Ok((out, true, stats));
+                    }
+                    out.push(next_tok);
+                    on_token(next_tok);
+                    stats.total_emitted += 1;
+                    if let Some(sd) = suffix_drafter.as_mut() {
+                        sd.push(next_tok);
+                    }
+                    cur = next_tok;
+                    continue;
+                }
+                Some(bcap) => dory2_spec_draft_cap_1490_ir(bcap as u64) as usize,
+                None => {
+                    let ctx_rem = self.max_ctx.saturating_sub(pos0 + 2);
+                    let m = rem.min(ctx_rem).min(DORY2_MAX_VERIFY_B - 1);
+                    if m == 0 {
+                        break;
+                    }
+                    m
+                }
+            };
 
-            // `#1447` Comment B.3: Zero-weight `SuffixDrafter` proposal (`0.00 ms` draft!)
+            // `#1447` Comment B.3 + `#1490`: clamp Suffix & Loop draft BEFORE proposal (`g <= Bcap - 1`).
             let suffix_cands = suffix_drafter
                 .as_ref()
-                .map(|sd| sd.propose(DORY2_MAX_VERIFY_B - 1, max_g_avail))
+                .map(|sd| sd.propose(max_g_avail, max_g_avail))
                 .unwrap_or_default();
             let used_suffix = suffix_cands.len() >= 2;
+            let requested_g = dyn_gamma.current();
             let g_this = if used_suffix {
                 suffix_cands.len()
             } else {
-                dyn_gamma.current().min(max_g_avail)
+                requested_g.min(max_g_avail)
             };
-            let pos0 = self.pos;
             self.live_kv.on_kv_write_at(pos0);
             self.live_kv.on_verify_hist_write(0, g_this);
             self.logits_valid = false;
             let b_ver = g_this + 1;
-            let tier0 = Self::gqa_tier_for_pos(pos0);
             let tier_end = Self::gqa_tier_for_pos(pos0 + g_this);
 
-            // If this round crosses a Split-KV tier boundary (`pos = 512` or `8192`),
-            // flush any deferred `#1478` catchup first, then step once with Solo (`0-ULP`!).
+            // Legacy Mode 0 / Mode 1 tier-cross fallback (Mode 2 is formally proven `tier0 == tier_end`).
             if tier0 != tier_end {
                 if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
                     self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
                 }
-                let t_step = Instant::now();
-                let mut next_tok = self.forward_token(cur)?;
-                self.sanitize_target_row_1473(0, &mut next_tok, forbidden_tok, &mut stats)?;
-                self.run_recurrent_and_output_dev(
-                    self.h_in_buf.ptr,
-                    1,
-                    0,
-                    pos0 as i32,
+                let next_tok = self.step_boundary_solo_with_draft_sync_1490(
+                    cur,
+                    pos0,
                     tier0,
-                    true,
                     draft_loops,
-                    None,
-                    false,
-                    false,
+                    forbidden_tok,
+                    &mut stats,
                 )?;
-                stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
                 if stop_tokens.contains(&next_tok) {
                     return Ok((out, true, stats));
                 }
@@ -3160,6 +3169,7 @@ impl Dory2GpuEngine {
                 cur = next_tok;
                 continue;
             }
+            stats.width_hist[g_this.min(7)] += 1;
 
             let mut draft_toks = [0u32; DORY2_MAX_VERIFY_B];
             let mut target_toks: Vec<u32>;
@@ -3479,6 +3489,7 @@ impl Dory2GpuEngine {
                     &mut stats,
                 )?;
                 if accepted_drafts < g_this
+                    && !stop_tokens.contains(&target_toks[accepted_drafts])
                     && target_toks[accepted_drafts] == draft_toks[accepted_drafts + 1]
                 {
                     accepted_drafts += 1;
@@ -3501,7 +3512,13 @@ impl Dory2GpuEngine {
             if used_suffix {
                 stats.suffix_rounds += 1;
                 stats.suffix_accepted += accepted_drafts;
-            } else {
+            } else if self.batch_c.spec_width_clamp_mode_1490 == 0
+                || dory2_dyn_gamma_can_observe_1490_ir(
+                    requested_g as u64,
+                    g_this as u64,
+                    accepted_drafts as u64,
+                )
+            {
                 dyn_gamma.observe(accepted_drafts);
             }
 
@@ -3513,6 +3530,7 @@ impl Dory2GpuEngine {
                 .any(|t| stop_tokens.contains(t));
             let rem_after_round = rem.saturating_sub(emit_count);
             if emit_count < b_ver {
+                stats.rollback_count += 1;
                 if round_was_fused_1478 {
                     let draft_step =
                         dory2_fused_draft_rollback_row_1478_ir(emit_count as u64, true) as usize;
@@ -3531,6 +3549,7 @@ impl Dory2GpuEngine {
                     self.restore_all_active_slots(num_loops, last_step)?;
                 }
             } else if !used_suffix {
+                stats.catchup_count += 1;
                 let src_row = if round_was_fused_1478 {
                     g_this + 1
                 } else {
