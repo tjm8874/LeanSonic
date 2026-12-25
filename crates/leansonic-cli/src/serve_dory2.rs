@@ -379,16 +379,50 @@ impl ServingBackend for Dory2ServingBackend {
                     if gen.len() >= max_new {
                         break;
                     }
+                    // Issue `#1480` + `#1484`: When outside `<think>` and grammar can propose 2..=6
+                    // deterministic structural tokens, verify the batch in ONE target pass (`#1480`);
+                    // otherwise run direct sparse masked Q8 LM head + 1,024-CTA argmax (`#1484`)!
+                    if !in_think && self.spec_enabled && req_loops == 4 {
+                        let rem_now = max_new - gen.len();
+                        let (g_drafts, g_masks) = Dory2GpuEngine::propose_grammar_draft_window_1480(
+                            cg,
+                            rem_now.saturating_sub(1),
+                            suppress_tool_call_tok,
+                        );
+                        if g_drafts.len() >= 2 {
+                            if let Some(emitted) = guard
+                                .gpu
+                                .verify_grammar_batch_1480(cur, &g_drafts, &g_masks, rem_now)?
+                            {
+                                let last_idx = emitted.len() - 1;
+                                for &tok in &emitted[..last_idx] {
+                                    if dory2_tok_is_stop_1465_ir(tok as u64) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                    let _ = cg.advance_token(tok);
+                                    visible_ids.push(tok);
+                                    gen.push(tok);
+                                }
+                                if stopped || gen.len() >= max_new {
+                                    break;
+                                }
+                                cur = emitted[last_idx];
+                                continue;
+                            }
+                        }
+                    }
                     cur = if !in_think {
-                        // Issue `#1454`: Zero-`512 KiB`-D2H GPU masked 2-stage argmax inside Solo CUDA Graph!
+                        // Issue `#1484` + `#1454`: Sparse masked Q8 LM head (when <= 4,096 allowed)
+                        // or full masked Solo CUDA Graph (`4 B` D2H, `+0 B` VRAM, `0-ULP`!).
                         if suppress_tool_call_tok {
                             let mut bs = cg.allow_bitset().clone();
                             bs.disallow(DORY2_TOK_TOOL_CALL as usize);
-                            guard.gpu.forward_token_masked_1454(cur, &bs)?
+                            guard.gpu.forward_token_sparse_masked_1484(cur, &bs)?
                         } else {
                             guard
                                 .gpu
-                                .forward_token_masked_1454(cur, cg.allow_bitset())?
+                                .forward_token_sparse_masked_1484(cur, cg.allow_bitset())?
                         }
                     } else {
                         guard.gpu.forward_token(cur)?

@@ -73,6 +73,7 @@ import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.HardeningAudit1482_1483
 import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
+import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
@@ -1767,6 +1768,20 @@ def emitRustSpec : String :=
     , "pub const DORY2_LONG_RESEND_ACTIVE_GDP_SLOTS_1479_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2LongResendActiveGdpSlots1479 ++ ";"
     , ""
+    , "// Issues `#1478`, `#1480`, `#1484`: Dory2 Fused B=2 Catchup, Sparse Q8 LM Head & Grammar Batch Verify"
+    , "pub const DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2SparseLmHeadCtas1484 ++ ";"
+    , "pub const DORY2_SPARSE_LMHEAD_MAX_ALLOWED_1484_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2SparseLmHeadMaxAllowed1484 ++ ";"
+    , "pub const DORY2_GRAMMAR_BATCH_MIN_DRAFT_1480_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2GrammarBatchMinDraft1480 ++ ";"
+    , "pub const DORY2_GRAMMAR_BATCH_MAX_DRAFT_1480_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2GrammarBatchMaxDraft1480 ++ ";"
+    , "pub const DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2GrammarBatchMaskRow7Offset1480 ++ ";"
+    , "pub const DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2GrammarBatchMaskStride1480 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -2744,6 +2759,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1466_1467.hardeningAudit1466_1467Fns ++
         LeanSonic.Proofs.HardeningAudit1482_1483.hardeningAudit1482_1483Fns ++
         LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2CacheAndLongResend1477_1479_1485Fns ++
+        LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxContractPurityAndFloat1450Fns ++
