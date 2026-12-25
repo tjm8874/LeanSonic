@@ -63,6 +63,7 @@ pub use prefix_cache::{
     masked_argmax_dory2_cpu_1454, Dory2Input14Checkpoint, Dory2LiveKvStats, Dory2PrefixCache,
     Dory2PrefixSnapshot,
 };
+pub use suffix_spec::argmax_excluding_tok_1473;
 use suffix_spec::{Dory2DynamicGamma, Dory2SuffixDrafter};
 pub use tokenizer::{
     parse_dory2_xml_tool_calls, Dory2Tokenizer, DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END,
@@ -101,6 +102,8 @@ pub struct Dory2SpecStats {
     pub suffix_accepted: usize,
     pub gamma_sum: usize,
     pub accept_hist: [usize; 8],
+    pub forbid_reselects: usize,
+    pub forbid_d2h_bytes: u64,
 }
 
 pub(super) enum Dory2Linear {
@@ -3077,74 +3080,6 @@ impl Dory2GpuEngine {
         Ok(self.argmax_logits_rows(1)?[0])
     }
 
-    fn save_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
-        let stream = self.ctx.compute_stream;
-        let gdp_bytes = DORY2_GDP_STATE_FLOATS * 4;
-        let conv_bytes = DORY2_CONV_STATE_FLOATS * 4;
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.verify_gdp_hist[slot].ptr + (step * gdp_bytes) as u64,
-                    self.gdp_state[slot].ptr,
-                    gdp_bytes,
-                    stream,
-                ),
-                "save gdp step",
-            )?;
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.verify_conv_hist[slot].ptr + (step * conv_bytes) as u64,
-                    self.conv_state[slot].ptr,
-                    conv_bytes,
-                    stream,
-                ),
-                "save conv step",
-            )?;
-        }
-        Ok(())
-    }
-
-    fn restore_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
-        let stream = self.ctx.compute_stream;
-        let gdp_bytes = DORY2_GDP_STATE_FLOATS * 4;
-        let conv_bytes = DORY2_CONV_STATE_FLOATS * 4;
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.gdp_state[slot].ptr,
-                    self.verify_gdp_hist[slot].ptr + (step * gdp_bytes) as u64,
-                    gdp_bytes,
-                    stream,
-                ),
-                "restore gdp step",
-            )?;
-            check_cu(
-                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
-                    self.conv_state[slot].ptr,
-                    self.verify_conv_hist[slot].ptr + (step * conv_bytes) as u64,
-                    conv_bytes,
-                    stream,
-                ),
-                "restore conv step",
-            )?;
-        }
-        Ok(())
-    }
-
-    fn restore_all_active_slots(&self, num_loops: usize, last_step: usize) -> Result<(), String> {
-        for s in 0..6 {
-            self.restore_slot_step(s, last_step)?;
-        }
-        let target_end = 6 + num_loops * 11 + 6;
-        for s in 6..target_end {
-            self.restore_slot_step(s, last_step)?;
-        }
-        for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
-            self.restore_slot_step(s, last_step)?;
-        }
-        Ok(())
-    }
-
     /// Built-in `loop_draft` self-speculative streaming decode (`0 B` extra weights, `0-ULP`
     /// Input-14 sharing, `#1440` zero-copy direct history write, single-launch CUDA Graph round!).
     pub fn decode_loop_draft_streaming<F>(
@@ -3154,6 +3089,36 @@ impl Dory2GpuEngine {
         gamma: usize,
         stop_tokens: &[u32],
         cancel: &AtomicBool,
+        on_token: F,
+    ) -> Result<(Vec<u32>, bool, Dory2SpecStats), String>
+    where
+        F: FnMut(u32),
+    {
+        self.decode_loop_draft_streaming_with_options_1473(
+            first_tok,
+            max_new,
+            gamma,
+            stop_tokens,
+            cancel,
+            true,
+            None,
+            on_token,
+        )
+    }
+
+    /// Issue `#1473`: Unified `loop_draft` + `Suffix` streaming decode with explicit `allow_spec`
+    /// (`--spec 0` stays Solo) and pre-acceptance `forbidden_tok` exclusion across every verify
+    /// row (including the final bonus row) and Solo boundary step (`0` extra VRAM, `0` new graphs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_loop_draft_streaming_with_options_1473<F>(
+        &mut self,
+        first_tok: u32,
+        max_new: usize,
+        gamma: usize,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        allow_spec: bool,
+        forbidden_tok: Option<u32>,
         mut on_token: F,
     ) -> Result<(Vec<u32>, bool, Dory2SpecStats), String>
     where
@@ -3166,8 +3131,12 @@ impl Dory2GpuEngine {
         }
 
         let gamma = gamma.clamp(1, DORY2_MAX_VERIFY_B - 1);
-        let use_spec =
-            dory2_loop_draft_enabled_1423_ir(self.num_loops as u64, self.draft_loops as u64, true);
+        let use_spec = allow_spec
+            && dory2_loop_draft_enabled_1423_ir(
+                self.num_loops as u64,
+                self.draft_loops as u64,
+                true,
+            );
 
         let mut cur = first_tok;
         if stop_tokens.contains(&cur) {
@@ -3180,6 +3149,7 @@ impl Dory2GpuEngine {
         if !use_spec {
             while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
                 cur = self.forward_token(cur)?;
+                self.sanitize_target_row_1473(0, &mut cur, forbidden_tok, &mut stats)?;
                 if stop_tokens.contains(&cur) {
                     return Ok((out, true, stats));
                 }
@@ -3233,7 +3203,8 @@ impl Dory2GpuEngine {
             // step once with Solo so every token matches Solo's exact GQA tier (`0-ULP`!).
             if tier0 != tier_end {
                 let t_step = Instant::now();
-                let next_tok = self.forward_token(cur)?;
+                let mut next_tok = self.forward_token(cur)?;
+                self.sanitize_target_row_1473(0, &mut next_tok, forbidden_tok, &mut stats)?;
                 self.run_recurrent_and_output_dev(
                     self.h_in_buf.ptr,
                     1,
@@ -3261,7 +3232,7 @@ impl Dory2GpuEngine {
             }
 
             let mut draft_toks = [0u32; DORY2_MAX_VERIFY_B];
-            let target_toks: Vec<u32>;
+            let mut target_toks: Vec<u32>;
 
             if used_suffix {
                 // Zero-weight batched Suffix Verify: 1x Input-14(B) + 1x Target(B, K) + 1x DraftSync(B, d=1)
@@ -3523,13 +3494,32 @@ impl Dory2GpuEngine {
                 stats.verify_ms += t_v0.elapsed().as_secs_f64() * 1000.0;
             }
 
+            // Issue `#1473`: Lazily exclude `forbidden_tok` from each target row (including the
+            // final bonus row when all `g_this` drafts accept!) BEFORE acceptance comparison so
+            // rejected post-mismatch rows never incur D2H and forbidden IDs are never accepted.
             let mut accepted_drafts = 0usize;
-            while accepted_drafts < g_this
-                && target_toks[accepted_drafts] == draft_toks[accepted_drafts + 1]
-            {
-                accepted_drafts += 1;
+            loop {
+                self.sanitize_target_row_1473(
+                    accepted_drafts,
+                    &mut target_toks[accepted_drafts],
+                    forbidden_tok,
+                    &mut stats,
+                )?;
+                if accepted_drafts < g_this
+                    && target_toks[accepted_drafts] == draft_toks[accepted_drafts + 1]
+                {
+                    accepted_drafts += 1;
+                } else {
+                    break;
+                }
             }
-            let emit_count = accepted_drafts + 1;
+            let mut emit_count = (accepted_drafts + 1).min(rem);
+            for (idx, &tok) in target_toks[..emit_count].iter().enumerate() {
+                if stop_tokens.contains(&tok) {
+                    emit_count = idx + 1;
+                    break;
+                }
+            }
             stats.verify_rounds += 1;
             stats.total_drafted += g_this;
             stats.total_accepted += accepted_drafts;

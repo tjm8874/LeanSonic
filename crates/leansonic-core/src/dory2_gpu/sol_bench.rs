@@ -2428,4 +2428,1031 @@ mod tests {
             }
         }
     }
+
+    /// Issue `#1472`: Dual-Blackwell 0-ULP correctness, fail-closed, VRAM/RAM accounting,
+    /// `nsys` D2H probe, and N=12 interleaved ABBA verification for host KV delta-sharing.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1472)"]
+    fn dory2_1472_delta_kv_parity_and_abba() {
+        use super::super::{Dory2PrefixSnapshot, DORY2_TOK_TOOL_CALL};
+        use std::sync::atomic::AtomicBool;
+        let gguf = std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF");
+        let mode = std::env::var("DORY2_1472_MODE").unwrap_or_else(|_| "all".into());
+        let pairs: usize = std::env::var("DORY2_TEST_ABBA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let cancel = AtomicBool::new(false);
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), 18_432).unwrap();
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_use_cuda_graphs(true);
+        eng.set_live_kv_reuse_enabled(true);
+
+        let base_prompt = eng.tokenizer().encode_chat_prompt(
+            "Explain Blackwell SM120 memory hierarchy, Warp-level MMA scheduling, and deterministic prefix-cache KV reuse in structured technical prose with concrete numerical examples.",
+            false,
+        );
+        let make_seq = |len: usize, salt: u32| -> Vec<u32> {
+            (0..len)
+                .map(|i| {
+                    let b = base_prompt[i % base_prompt.len()];
+                    if salt == 0 {
+                        b
+                    } else {
+                        ((b as u64 + (salt as u64) * 37 + i as u64) % 30_000 + 256) as u32
+                    }
+                })
+                .collect()
+        };
+
+        // Focused `nsys` single-extension D2H transfer probe (`4,849 + 32`)
+        if mode == "nsys_full" || mode == "nsys_delta" {
+            let delta_on = mode == "nsys_delta";
+            let p_a = make_seq(4849, 0);
+            let mut p_ab = p_a.clone();
+            p_ab.extend_from_slice(&make_seq(32, 7));
+            let mut cache = Dory2PrefixCache::new(8);
+            eng.set_delta_kv_save_enabled(delta_on);
+            let _ = eng
+                .prefill_with_prefix_cache(&p_a, true, &mut cache)
+                .unwrap();
+            eng.reset_live_kv_stats();
+            let t0 = Instant::now();
+            let (_, cached) = eng
+                .prefill_with_prefix_cache(&p_ab, true, &mut cache)
+                .unwrap();
+            let e2e_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let st = eng.live_kv_stats();
+            eprintln!(
+                "[#1472 NSYS mode={mode}] cached={cached} save_ms={:.3} e2e_ms={e2e_ms:.3} delta_saves={} full_saves={} kv_copied_B={} kv_saved_B={} phys_kv_B={} log_kv_B={}",
+                st.last_save_ms,
+                st.kv_delta_saves,
+                st.kv_full_saves,
+                st.kv_d2h_bytes_copied,
+                st.kv_d2h_bytes_saved,
+                cache.physical_kv_host_bytes(),
+                cache.logical_kv_host_bytes(),
+            );
+            return;
+        }
+
+        // Focused compute-sanitizer probe
+        if mode == "sanitizer" {
+            let p_a = make_seq(512, 0);
+            let mut p_ab = p_a.clone();
+            p_ab.extend_from_slice(&make_seq(32, 11));
+            let mut cache = Dory2PrefixCache::new(2);
+            eng.set_delta_kv_save_enabled(true);
+            let _ = eng
+                .prefill_with_prefix_cache(&p_a, true, &mut cache)
+                .unwrap();
+            let (f1, c1) = eng
+                .prefill_with_prefix_cache(&p_ab, true, &mut cache)
+                .unwrap();
+            assert_eq!(c1, 512);
+            eng.reset().unwrap();
+            let (f2, c2) = eng
+                .prefill_with_prefix_cache(&p_ab, true, &mut cache)
+                .unwrap();
+            assert_eq!((f1, c2), (f2, 544));
+            let (out, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    f2,
+                    16,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    Some(DORY2_TOK_TOOL_CALL),
+                    |_| {},
+                )
+                .unwrap();
+            assert!(!out.is_empty());
+            eprintln!(
+                "[#1472/#1473 SANITIZER PASS] restored_len={c2} decoded={}",
+                out.len()
+            );
+            return;
+        }
+
+        // Helper: assert two FullState snapshots are 100% bit-exact across KV/GDP/Conv/first_tok
+        let assert_snap_bit_exact =
+            |a: &Dory2PrefixSnapshot, b: &Dory2PrefixSnapshot, tag: &str| {
+                assert_eq!(a.tokens, b.tokens, "{tag}: tokens mismatch");
+                assert_eq!(a.first_tok, b.first_tok, "{tag}: first_tok mismatch");
+                assert_eq!(
+                    a.kv_byte_len(),
+                    b.kv_byte_len(),
+                    "{tag}: kv_byte_len mismatch"
+                );
+                let (ga, ca, attna) = a.state_parity_digest();
+                let (gb, cb, attnb) = b.state_parity_digest();
+                assert_eq!(ga, gb, "{tag}: GDP state bytes mismatch (not 0-ULP)");
+                assert_eq!(ca, cb, "{tag}: Conv state bytes mismatch (not 0-ULP)");
+                assert_eq!(attna, attnb, "{tag}: attn slot list mismatch");
+                for s in attna {
+                    assert_eq!(
+                        a.kv_slot_bytes(false, s),
+                        b.kv_slot_bytes(false, s),
+                        "{tag}: K slot {s} bytes mismatch"
+                    );
+                    assert_eq!(
+                        a.kv_slot_bytes(true, s),
+                        b.kv_slot_bytes(true, s),
+                        "{tag}: V slot {s} bytes mismatch"
+                    );
+                }
+            };
+
+        // ---- 1. Exhaustive 0-ULP Correctness, Branching, Eviction, Forced H2D, Fail-Closed ----
+        let p_a = make_seq(512, 0);
+        let mut p_ab = p_a.clone();
+        p_ab.extend_from_slice(&make_seq(32, 3));
+        let mut p_ab2 = p_a.clone();
+        p_ab2.extend_from_slice(&make_seq(48, 5));
+        let mut p_abc = p_ab.clone();
+        p_abc.extend_from_slice(&make_seq(24, 9));
+
+        // 1a. Reference full-save cache vs Delta-save cache across A -> A+B -> A+B2 -> A+B+C
+        let mut ref_cache = Dory2PrefixCache::new(8);
+        eng.set_delta_kv_save_enabled(false);
+        let (fa_r, _) = eng
+            .prefill_with_prefix_cache(&p_a, true, &mut ref_cache)
+            .unwrap();
+        let (fab_r, cab_r) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut ref_cache)
+            .unwrap();
+        let log_ab_r = eng.read_last_logits().unwrap();
+        let (fab2_r, cab2_r) = eng
+            .prefill_with_prefix_cache(&p_ab2, true, &mut ref_cache)
+            .unwrap();
+        let (fabc_r, cabc_r) = eng
+            .prefill_with_prefix_cache(&p_abc, true, &mut ref_cache)
+            .unwrap();
+        let (dec_abc_r, _, st_dec_r) = eng
+            .decode_loop_draft_streaming(fabc_r, 64, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+            .unwrap();
+        let (vram_free_after_full, _) = eng.ctx.mem_info().unwrap();
+
+        let mut del_cache = Dory2PrefixCache::new(8);
+        eng.reset().unwrap();
+        eng.set_delta_kv_save_enabled(true);
+        eng.reset_live_kv_stats();
+        let (fa_d, _) = eng
+            .prefill_with_prefix_cache(&p_a, true, &mut del_cache)
+            .unwrap();
+        let (fab_d, cab_d) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut del_cache)
+            .unwrap();
+        let log_ab_d = eng.read_last_logits().unwrap();
+        let (fab2_d, cab2_d) = eng
+            .prefill_with_prefix_cache(&p_ab2, true, &mut del_cache)
+            .unwrap();
+        let (fabc_d, cabc_d) = eng
+            .prefill_with_prefix_cache(&p_abc, true, &mut del_cache)
+            .unwrap();
+        let (dec_abc_d, _, st_dec_d) = eng
+            .decode_loop_draft_streaming(fabc_d, 64, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+            .unwrap();
+        let (vram_free_after_delta, _) = eng.ctx.mem_info().unwrap();
+        let vram_delta_core = vram_free_after_full.abs_diff(vram_free_after_delta);
+        assert_eq!(
+            vram_delta_core, 0,
+            "#1472 delta-save sequence must add +0 B GPU VRAM vs full-save sequence"
+        );
+
+        assert_eq!((fa_r, fab_r, fab2_r, fabc_r), (fa_d, fab_d, fab2_d, fabc_d));
+        assert_eq!((cab_r, cab2_r, cabc_r), (cab_d, cab2_d, cabc_d));
+        assert_eq!(
+            log_ab_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            log_ab_d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "#1472 A+B prompt-end logits not 0-ULP"
+        );
+        assert_eq!(dec_abc_r, dec_abc_d, "#1472 A+B+C 64-step decode mismatch");
+        assert_eq!(st_dec_r.total_accepted, st_dec_d.total_accepted);
+
+        for (tag, seq, exp_segs) in [
+            ("A+B", &p_ab, 2usize),
+            ("A+B2", &p_ab2, 2usize),
+            ("A+B+C", &p_abc, 3usize),
+        ] {
+            let sr = ref_cache
+                .find_exact_full(seq, 4, Dory2KvMode::PerLoop, true)
+                .unwrap();
+            let sd = del_cache
+                .find_exact_full(seq, 4, Dory2KvMode::PerLoop, true)
+                .unwrap();
+            assert_eq!(
+                sd.max_kv_segments(),
+                exp_segs,
+                "{tag}: unexpected seg count"
+            );
+            assert_snap_bit_exact(sr, sd, tag);
+        }
+        assert!(
+            del_cache.physical_kv_host_bytes() < del_cache.logical_kv_host_bytes(),
+            "#1472 physical KV host bytes must be strictly less than logical"
+        );
+
+        // 1b. Parent eviction (cap=2) + post-reset forced multi-segment H2D restore standalone!
+        let mut evict_cache = Dory2PrefixCache::new(2);
+        eng.reset().unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_a, true, &mut evict_cache)
+            .unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut evict_cache)
+            .unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_ab2, true, &mut evict_cache)
+            .unwrap();
+        assert!(
+            evict_cache
+                .find_exact_full(&p_a, 4, Dory2KvMode::PerLoop, true)
+                .is_none(),
+            "parent A must be evicted at cap=2"
+        );
+        eng.reset().unwrap();
+        let (f_rest, c_rest) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut evict_cache)
+            .unwrap();
+        assert_eq!((f_rest, c_rest), (fab_r, p_ab.len()));
+        let (dec_evict, _, _) = eng
+            .decode_loop_draft_streaming(f_rest, 64, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+            .unwrap();
+        eng.reset().unwrap();
+        let (f_ref_rest, _) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut ref_cache)
+            .unwrap();
+        let (dec_ref_evict, _, _) = eng
+            .decode_loop_draft_streaming(f_ref_rest, 64, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+            .unwrap();
+        assert_eq!(
+            dec_evict, dec_ref_evict,
+            "#1472 post-eviction forced H2D mismatch"
+        );
+
+        // 1c. Injected D2H save failure -> atomic non-publish (zero corrupt child in cache!)
+        let count_before = del_cache.full_entry_count();
+        let mut p_fail = p_a.clone();
+        p_fail.extend_from_slice(&make_seq(17, 77));
+        eng.inject_next_save_d2h_error_1472();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_fail, true, &mut del_cache)
+            .unwrap();
+        assert_eq!(
+            del_cache.full_entry_count(),
+            count_before,
+            "#1472 failed D2H save must not publish corrupt child"
+        );
+        assert!(del_cache
+            .find_exact_full(&p_fail, 4, Dory2KvMode::PerLoop, true)
+            .is_none());
+
+        // 1d. Segment cap (8) coalescing + draft/K/kv_mode salt isolation + 16,384 boundary
+        let mut chain_cache = Dory2PrefixCache::new(16);
+        let mut chain = make_seq(256, 0);
+        eng.reset().unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&chain, true, &mut chain_cache)
+            .unwrap();
+        for step in 1..=9u32 {
+            chain.extend_from_slice(&make_seq(8, step + 20));
+            let _ = eng
+                .prefill_with_prefix_cache(&chain, true, &mut chain_cache)
+                .unwrap();
+            let s = chain_cache
+                .find_exact_full(&chain, 4, Dory2KvMode::PerLoop, true)
+                .unwrap();
+            let exp = if step < 8 {
+                (step + 1) as usize
+            } else {
+                1usize
+            };
+            if step == 8 {
+                assert_eq!(
+                    s.max_kv_segments(),
+                    1,
+                    "#1472 step 8 must coalesce to 1 segment"
+                );
+            } else if step < 8 {
+                assert_eq!(s.max_kv_segments(), exp);
+            }
+            assert!(s.max_kv_segments() <= 8);
+        }
+        // Draft toggle / K / kv_mode salt isolation
+        eng.set_num_loops(2).unwrap();
+        let (_, c_k2) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut del_cache)
+            .unwrap();
+        assert_eq!(c_k2, 0, "K=2 must not hit K=4 snapshot");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::LastLoop);
+        let (_, c_ll) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut del_cache)
+            .unwrap();
+        assert_eq!(c_ll, 0, "LastLoop must not hit PerLoop snapshot");
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        // 16,384 exact boundary vs 16,385 (> cap, no FullState save)
+        let p_16k = make_seq(16_352, 0);
+        let mut p_16k_exact = p_16k.clone();
+        p_16k_exact.extend_from_slice(&make_seq(32, 31));
+        let mut p_16k_over = p_16k_exact.clone();
+        p_16k_over.push(400);
+        let mut b16_cache = Dory2PrefixCache::with_budget(4, 8 * 1024 * 1024 * 1024);
+        eng.reset().unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_16k, true, &mut b16_cache)
+            .unwrap();
+        eng.reset_live_kv_stats();
+        let _ = eng
+            .prefill_with_prefix_cache(&p_16k_exact, true, &mut b16_cache)
+            .unwrap();
+        assert_eq!(
+            eng.live_kv_stats().kv_delta_saves,
+            1,
+            "16,384 boundary must delta-save"
+        );
+        let _ = eng
+            .prefill_with_prefix_cache(&p_16k_over, true, &mut b16_cache)
+            .unwrap();
+        assert!(b16_cache
+            .find_exact_full(&p_16k_over, 4, Dory2KvMode::PerLoop, true)
+            .is_none());
+
+        eprintln!(
+            "[#1472 CORRECTNESS PASS] A/A+B/A+B2/A+B+C 0-ULP exact, eviction+forced-H2D exact, fail-closed D2H non-publish, cap<=8 coalescing, 16384 boundary, VRAM_delta={vram_delta_core} B"
+        );
+
+        // ---- 2. N=12 Interleaved ABBA Benchmarks (Primary 4,849 + 32 + Sweep + Guardrails) ----
+        let med_fn = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let m = v.len();
+            if m.is_multiple_of(2) {
+                0.5 * (v[m / 2 - 1] + v[m / 2])
+            } else {
+                v[m / 2]
+            }
+        };
+
+        let run_ext_pair = |eng: &mut Dory2GpuEngine,
+                            parent: &[u32],
+                            child: &[u32],
+                            delta_on: bool,
+                            gen_after_parent: usize|
+         -> (f64, f64, u64, usize, usize) {
+            let mut cache = Dory2PrefixCache::new(4);
+            eng.set_delta_kv_save_enabled(delta_on);
+            let (fp, _) = eng
+                .prefill_with_prefix_cache(parent, true, &mut cache)
+                .unwrap();
+            if gen_after_parent > 0 {
+                let _ = eng
+                    .decode_loop_draft_streaming(
+                        fp,
+                        gen_after_parent,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        |_| {},
+                    )
+                    .unwrap();
+            }
+            eng.reset_live_kv_stats();
+            let t0 = Instant::now();
+            let (_, cached) = eng
+                .prefill_with_prefix_cache(child, true, &mut cache)
+                .unwrap();
+            let e2e_ms = t0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(cached, parent.len());
+            let st = eng.live_kv_stats();
+            (
+                st.last_save_ms,
+                e2e_ms,
+                st.kv_d2h_bytes_copied,
+                cache.physical_kv_host_bytes(),
+                cache.logical_kv_host_bytes(),
+            )
+        };
+
+        for &(label, p_len, t_len, gen_steps, n_rep) in &[
+            ("PRIMARY_4849+32", 4849usize, 32usize, 0usize, pairs),
+            ("POST16GEN_4849+32", 4849, 32, 16, pairs),
+            ("EXT_512+1", 512, 1, 0, 6),
+            ("EXT_512+64", 512, 64, 0, 6),
+            ("EXT_512+513", 512, 513, 0, 6),
+            ("EXT_8192+1", 8192, 1, 0, 6),
+            ("EXT_8192+64", 8192, 64, 0, 6),
+            ("EXT_8192+513", 8192, 513, 0, 6),
+        ] {
+            let parent = make_seq(p_len, 0);
+            let mut child = parent.clone();
+            child.extend_from_slice(&make_seq(t_len, 13));
+            // Warmup both
+            let _ = run_ext_pair(&mut eng, &parent, &child, false, gen_steps);
+            let _ = run_ext_pair(&mut eng, &parent, &child, true, gen_steps);
+
+            let mut save_a = Vec::with_capacity(n_rep);
+            let mut save_b = Vec::with_capacity(n_rep);
+            let mut e2e_a = Vec::with_capacity(n_rep);
+            let mut e2e_b = Vec::with_capacity(n_rep);
+            let mut bytes_a = 0u64;
+            let mut bytes_b = 0u64;
+            let mut phys_b = 0usize;
+            let mut log_b = 0usize;
+            let mut wins_save = 0usize;
+            let mut wins_e2e = 0usize;
+            for r in 0..n_rep {
+                let (ra, rb) = if r % 2 == 0 {
+                    (
+                        run_ext_pair(&mut eng, &parent, &child, false, gen_steps),
+                        run_ext_pair(&mut eng, &parent, &child, true, gen_steps),
+                    )
+                } else {
+                    let b = run_ext_pair(&mut eng, &parent, &child, true, gen_steps);
+                    (run_ext_pair(&mut eng, &parent, &child, false, gen_steps), b)
+                };
+                if rb.0 < ra.0 {
+                    wins_save += 1;
+                }
+                if rb.1 < ra.1 {
+                    wins_e2e += 1;
+                }
+                save_a.push(ra.0);
+                save_b.push(rb.0);
+                e2e_a.push(ra.1);
+                e2e_b.push(rb.1);
+                bytes_a = ra.2;
+                bytes_b = rb.2;
+                phys_b = rb.3;
+                log_b = rb.4;
+            }
+            let msa = med_fn(&mut save_a);
+            let msb = med_fn(&mut save_b);
+            let mea = med_fn(&mut e2e_a);
+            let meb = med_fn(&mut e2e_b);
+            let save_pct = (msa - msb) / msa * 100.0;
+            let e2e_pct = (mea - meb) / mea * 100.0;
+            eprintln!(
+                "[#1472 ABBA {label} N={n_rep}] save: {msa:.2} -> {msb:.2} ms ({save_pct:+.1}%, {wins_save}/{n_rep}) | e2e: {mea:.2} -> {meb:.2} ms ({e2e_pct:+.1}%, {wins_e2e}/{n_rep}) | kv_d2h: {bytes_a} -> {bytes_b} B | host_kv phys={phys_b} vs log={log_b}"
+            );
+        }
+
+        // Guardrail: Forced multi-segment H2D restore vs full single-segment H2D restore (4,849+32)
+        let p4849 = make_seq(4849, 0);
+        let mut c4881 = p4849.clone();
+        c4881.extend_from_slice(&make_seq(32, 13));
+        let mut cache_full = Dory2PrefixCache::new(4);
+        eng.set_delta_kv_save_enabled(false);
+        let _ = eng
+            .prefill_with_prefix_cache(&p4849, true, &mut cache_full)
+            .unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&c4881, true, &mut cache_full)
+            .unwrap();
+        let mut cache_delta = Dory2PrefixCache::new(4);
+        eng.set_delta_kv_save_enabled(true);
+        let _ = eng
+            .prefill_with_prefix_cache(&p4849, true, &mut cache_delta)
+            .unwrap();
+        let _ = eng
+            .prefill_with_prefix_cache(&c4881, true, &mut cache_delta)
+            .unwrap();
+
+        let mut fh2d_a = Vec::new();
+        let mut fh2d_b = Vec::new();
+        for r in 0..6 {
+            let measure_h2d = |eng: &mut Dory2GpuEngine, c: &mut Dory2PrefixCache| -> f64 {
+                eng.reset().unwrap();
+                let t0 = Instant::now();
+                let (_, hit) = eng.prefill_with_prefix_cache(&c4881, true, c).unwrap();
+                assert_eq!(hit, 4881);
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            if r % 2 == 0 {
+                fh2d_a.push(measure_h2d(&mut eng, &mut cache_full));
+                fh2d_b.push(measure_h2d(&mut eng, &mut cache_delta));
+            } else {
+                fh2d_b.push(measure_h2d(&mut eng, &mut cache_delta));
+                fh2d_a.push(measure_h2d(&mut eng, &mut cache_full));
+            }
+        }
+        let mha = med_fn(&mut fh2d_a);
+        let mhb = med_fn(&mut fh2d_b);
+        eprintln!(
+            "[#1472 GUARDRAIL FORCED-H2D 4881 N=6] full_1seg={mha:.2}ms vs delta_2seg={mhb:.2}ms ({:+.2}%)",
+            (mhb - mha) / mha * 100.0
+        );
+    }
+
+    /// Issue `#1473`: Dual-Blackwell 0-ULP parity (Graph ON/OFF, every verify & Solo boundary path,
+    /// real tool-inducing ID 14 + targeted forbidden-ID injection) and N=12 ABBA suite for
+    /// `tool_choice="none"` speculative `loop_draft` + `Suffix` decoding.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1473)"]
+    fn dory2_1473_tool_none_spec_parity_and_abba() {
+        use super::super::{Dory2SpecStats, DORY2_TOK_IM_END, DORY2_TOK_TOOL_CALL};
+        use crate::serving::{ChatTurnRef, OpenAiToolDef, ToolChoice};
+        use std::sync::atomic::AtomicBool;
+        let gguf = std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF");
+        let pairs: usize = std::env::var("DORY2_TEST_ABBA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let cancel = AtomicBool::new(false);
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), 18_432).unwrap();
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_live_kv_reuse_enabled(true);
+
+        let tools = vec![OpenAiToolDef {
+            name: "get_weather".to_string(),
+            description: "Fetch live weather telemetry for a given city.".to_string(),
+            parameters_json:
+                r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#
+                    .to_string(),
+        }];
+
+        // Helper: run Solo (`allow_spec=false`) vs Spec (`allow_spec=true`) under identical forbidden_tok
+        let run_decode = |eng: &mut Dory2GpuEngine,
+                          prompt: &[u32],
+                          max_new: usize,
+                          allow_spec: bool,
+                          forbid: Option<u32>,
+                          cache: Option<&mut Dory2PrefixCache>|
+         -> (Vec<u32>, bool, Dory2SpecStats, f64, f64) {
+            let t_e2e = Instant::now();
+            let (raw_first, first_logits_opt) = if let Some(c) = cache {
+                let (ft, _, fl) = eng
+                    .prefill_with_prefix_cache_for_grammar(prompt, allow_spec, forbid.is_some(), c)
+                    .unwrap();
+                (ft, fl)
+            } else {
+                let ft = eng.prefill_tokens(prompt, allow_spec).unwrap();
+                let fl = if forbid.is_some() {
+                    Some(eng.read_last_logits().unwrap())
+                } else {
+                    None
+                };
+                (ft, fl)
+            };
+            let first_eff = if let Some(ft) = forbid {
+                if raw_first == ft {
+                    let logits =
+                        first_logits_opt.unwrap_or_else(|| eng.read_last_logits().unwrap());
+                    super::super::argmax_excluding_tok_1473(&logits, forbid, DORY2_TOK_IM_END)
+                } else {
+                    raw_first
+                }
+            } else {
+                raw_first
+            };
+            let t_dec = Instant::now();
+            let (out, stopped, st) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    first_eff,
+                    max_new,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    allow_spec,
+                    forbid,
+                    |_| {},
+                )
+                .unwrap();
+            let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+            let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1e3;
+            (out, stopped, st, dec_ms, e2e_ms)
+        };
+
+        // ---- 1. 0-ULP Parity Matrix (Graph ON & OFF): Real tool-inducing ID 14 + Targeted Injections ----
+        let tool_prompt_str = eng.tokenizer().format_chat_turns(
+            &[ChatTurnRef {
+                role: "user",
+                content: "Call get_weather for Tokyo right now using the tool.",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &tools,
+            Some(&ToolChoice::None),
+            false,
+        );
+        let tool_prompt = eng.tokenizer().encode(&tool_prompt_str);
+
+        // Prompt positioned right before Split-KV tier boundary (`len = 508` -> crosses 512 during decode!)
+        let base_rep = eng.tokenizer().format_chat_turns(
+            &[ChatTurnRef {
+                role: "user",
+                content: "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary.",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &tools,
+            Some(&ToolChoice::None),
+            false,
+        );
+        let mut boundary_prompt = eng.tokenizer().encode(&base_rep);
+        while boundary_prompt.len() < 508 {
+            let chunk = boundary_prompt.clone();
+            boundary_prompt.extend_from_slice(&chunk);
+        }
+        boundary_prompt.truncate(508);
+
+        // Discover actual winning tokens on `boundary_prompt` so we can deterministically forbid:
+        // - token at step 0 (first-tok), step 3 (Split-KV boundary pos=511), and mid-stream (regular/Suffix/bonus)!
+        eng.set_use_cuda_graphs(true);
+        let (baseline_toks, _, _, _, _) =
+            run_decode(&mut eng, &boundary_prompt, 48, false, None, None);
+        let forbid_first = baseline_toks[0];
+        let forbid_boundary = baseline_toks[3.min(baseline_toks.len() - 1)];
+        let forbid_mid = baseline_toks[12.min(baseline_toks.len() - 1)];
+
+        for &graph_on in &[true, false] {
+            eng.set_use_cuda_graphs(graph_on);
+            for (tag, prompt, max_new, forbid) in [
+                (
+                    "TOOL_INDUCING_ID14",
+                    &tool_prompt[..],
+                    64usize,
+                    Some(DORY2_TOK_TOOL_CALL),
+                ),
+                (
+                    "TARGETED_FIRST_TOK",
+                    &boundary_prompt[..],
+                    32,
+                    Some(forbid_first),
+                ),
+                (
+                    "TARGETED_SPLITKV_512",
+                    &boundary_prompt[..],
+                    32,
+                    Some(forbid_boundary),
+                ),
+                (
+                    "TARGETED_MID_VERIFY",
+                    &boundary_prompt[..],
+                    48,
+                    Some(forbid_mid),
+                ),
+            ] {
+                let (solo_toks, solo_stop, solo_st, _, _) =
+                    run_decode(&mut eng, prompt, max_new, false, forbid, None);
+                let solo_pos = eng.pos;
+                let solo_next = eng.forward_token(*solo_toks.last().unwrap()).unwrap();
+                let solo_logits = eng.read_last_logits().unwrap();
+
+                let (spec_toks, spec_stop, spec_st, _, _) =
+                    run_decode(&mut eng, prompt, max_new, true, forbid, None);
+                let spec_pos = eng.pos;
+                let spec_next = eng.forward_token(*spec_toks.last().unwrap()).unwrap();
+                let spec_logits = eng.read_last_logits().unwrap();
+
+                assert_eq!(
+                    solo_toks, spec_toks,
+                    "{tag} graph={graph_on}: token mismatch"
+                );
+                assert_eq!(
+                    solo_stop, spec_stop,
+                    "{tag} graph={graph_on}: stop mismatch"
+                );
+                assert_eq!(solo_pos, spec_pos, "{tag} graph={graph_on}: pos mismatch");
+                assert_eq!(
+                    solo_next, spec_next,
+                    "{tag} graph={graph_on}: post-decode next tok mismatch"
+                );
+                assert_eq!(
+                    solo_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    spec_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{tag} graph={graph_on}: post-decode logits not 0-ULP"
+                );
+                if let Some(ft) = forbid {
+                    assert!(
+                        !spec_toks.contains(&ft),
+                        "{tag} graph={graph_on}: emitted forbidden tok {ft}"
+                    );
+                }
+                let decoded_vis = eng.tokenizer().decode(&spec_toks);
+                let (_, tcs) = super::super::parse_dory2_xml_tool_calls(&decoded_vis);
+                if forbid == Some(DORY2_TOK_TOOL_CALL) {
+                    assert!(
+                        tcs.is_empty(),
+                        "{tag}: emitted tool_call under tool_choice=none"
+                    );
+                }
+                eprintln!(
+                    "[#1473 PARITY PASS {tag} graph={graph_on}] len={} solo_resel={} spec_resel={} spec_d2h_B={} rounds={} acc={}/{} suffix_r={}",
+                    spec_toks.len(),
+                    solo_st.forbid_reselects,
+                    spec_st.forbid_reselects,
+                    spec_st.forbid_d2h_bytes,
+                    spec_st.verify_rounds,
+                    spec_st.total_accepted,
+                    spec_st.total_drafted,
+                    spec_st.suffix_rounds,
+                );
+            }
+        }
+
+        // ---- 2. N=12 Interleaved ABBA Benchmarks (Graph ON, Solo vs Spec under tool_choice="none") ----
+        use crate::generated_low_ir::dory2_tool_none_spec_worth_draft_1473_ir;
+        eng.set_use_cuda_graphs(true);
+        let (vram_free_before, _) = eng.ctx.mem_info().unwrap();
+        // Pad the USER message body BEFORE `format_chat_turns` so the chat template ends cleanly
+        // at `<|im_start|>assistant\n<think>\n</think>\n` and produces genuine long outputs!
+        let make_sized_prompt = |filler: &str, closing: &str, target_len: usize| -> Vec<u32> {
+            let mut body = String::new();
+            let mut ids = Vec::new();
+            for _ in 0..512 {
+                let user_msg = format!("{body}\n{closing}");
+                let formatted = eng.tokenizer().format_chat_turns(
+                    &[ChatTurnRef {
+                        role: "user",
+                        content: &user_msg,
+                        reasoning_content: "",
+                        tool_calls: &[],
+                    }],
+                    &tools,
+                    Some(&ToolChoice::None),
+                    false,
+                );
+                ids = eng.tokenizer().encode(&formatted);
+                if ids.len() >= target_len {
+                    break;
+                }
+                body.push_str(filler);
+            }
+            ids
+        };
+
+        let p512_ja = make_sized_prompt(
+            "背景メモ: BlackwellアーキテクチャではSM120の共有メモリ容量とレジスタ制約、帯域幅、およびプレフィル時のKVキャッシュ再利用が推論スループットを左右します。 ",
+            "上記メモを踏まえ、日本語でNVIDIA Blackwellのメモリ階層、KVキャッシュ最適化、および投機的デコーディングの仕組みを8段落以上の詳細な技術解説として記述してください。ツールは呼ばずに本文だけで回答してください。",
+            512,
+        );
+        let p512_code = make_sized_prompt(
+            "// Context: deterministic state transition table with exhaustive enum arms and zero heap allocations.\n",
+            "Write a complete, verbose, repetitive Rust state machine module with 20 named states, explicit transition methods, and detailed doc comments for every single state and transition. Do not call any tools.",
+            512,
+        );
+        let p4096_ja = make_sized_prompt(
+            "技術資料抜粋: ループ再帰型トランスフォーマー(K=4)は14層の入力ブロックと再帰コアを持ち、PerLoop KVキャッシュと自己投機デコーディング(loop_draft + Suffix)によりゼロ追加重みで生成速度を向上させます。 ",
+            "上記の資料全体を整理し、日本語で10章構成の詳しい設計レポートを番号付き見出しで書いてください。ツールは一切使わずに本文のみで回答してください。",
+            4096,
+        );
+        // Prior tool-call history prompt (`tool_choice="none"` after previous tool call turn!)
+        let prior_tool_calls = vec![crate::serving::ChatToolCall {
+            id: "call_1".to_string(),
+            name: "get_weather".to_string(),
+            arguments: r#"{"city":"Tokyo"}"#.to_string(),
+            parsed_params: vec![("city".to_string(), "Tokyo".to_string())],
+            recovered_malformed: false,
+            written_params: Vec::new(),
+        }];
+        let p_hist_str = eng.tokenizer().format_chat_turns(
+            &[
+                ChatTurnRef {
+                    role: "user",
+                    content: "What is the weather in Tokyo?",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                },
+                ChatTurnRef {
+                    role: "assistant",
+                    content: "",
+                    reasoning_content: "",
+                    tool_calls: &prior_tool_calls,
+                },
+                ChatTurnRef {
+                    role: "tool",
+                    content: r#"{"city":"Tokyo","temp_c":18,"condition":"clear"}"#,
+                    reasoning_content: "",
+                    tool_calls: &[],
+                },
+                ChatTurnRef {
+                    role: "user",
+                    content: "Now write a detailed multi-paragraph travel recommendation for Tokyo based on this weather without calling any tools.",
+                    reasoning_content: "",
+                    tool_calls: &[],
+                },
+            ],
+            &tools,
+            Some(&ToolChoice::None),
+            false,
+        );
+        let p_tool_hist = eng.tokenizer().encode(&p_hist_str);
+
+        let med_fn = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let m = v.len();
+            if m.is_multiple_of(2) {
+                0.5 * (v[m / 2 - 1] + v[m / 2])
+            } else {
+                v[m / 2]
+            }
+        };
+
+        for &(label, prompt_ref, max_new, n_rep, warm_cache) in &[
+            ("512_JA_512", &p512_ja[..], 512usize, pairs, false),
+            ("512_CODE_512", &p512_code[..], 512, pairs, false),
+            ("512_JA_128", &p512_ja[..], 128, 6, false),
+            ("512_JA_32", &p512_ja[..], 32, 6, false),
+            ("4096_JA_512", &p4096_ja[..], 512, 6, false),
+            ("4096_JA_32_COLD", &p4096_ja[..], 32, 6, false),
+            ("4096_JA_32_WARM", &p4096_ja[..], 32, 6, true),
+            ("TOOL_HIST_256", &p_tool_hist[..], 256, 6, false),
+        ] {
+            let uncached_est = if warm_cache { 0 } else { prompt_ref.len() };
+            let cand_allow_spec =
+                dory2_tool_none_spec_worth_draft_1473_ir(true, uncached_est as u64, max_new as u64);
+            let mut cache_a = Dory2PrefixCache::new(4);
+            let mut cache_b = Dory2PrefixCache::new(4);
+            // Warmup & verify bit-exact parity
+            let (ta, _, _, _, _) = run_decode(
+                &mut eng,
+                prompt_ref,
+                max_new,
+                false,
+                Some(DORY2_TOK_TOOL_CALL),
+                if warm_cache { Some(&mut cache_a) } else { None },
+            );
+            let (tb, _, _, _, _) = run_decode(
+                &mut eng,
+                prompt_ref,
+                max_new,
+                cand_allow_spec,
+                Some(DORY2_TOK_TOOL_CALL),
+                if warm_cache { Some(&mut cache_b) } else { None },
+            );
+            assert_eq!(ta, tb, "#1473 ABBA {label}: Solo vs Spec diverged");
+            assert!(!tb.contains(&DORY2_TOK_TOOL_CALL));
+
+            let mut dec_tps_a = Vec::with_capacity(n_rep);
+            let mut dec_tps_b = Vec::with_capacity(n_rep);
+            let mut e2e_a = Vec::with_capacity(n_rep);
+            let mut e2e_b = Vec::with_capacity(n_rep);
+            let mut wins_dec = 0usize;
+            let mut wins_e2e = 0usize;
+            let mut last_st = Dory2SpecStats::default();
+            for r in 0..n_rep {
+                let (ra, rb) = if r % 2 == 0 {
+                    (
+                        run_decode(
+                            &mut eng,
+                            prompt_ref,
+                            max_new,
+                            false,
+                            Some(DORY2_TOK_TOOL_CALL),
+                            if warm_cache { Some(&mut cache_a) } else { None },
+                        ),
+                        run_decode(
+                            &mut eng,
+                            prompt_ref,
+                            max_new,
+                            cand_allow_spec,
+                            Some(DORY2_TOK_TOOL_CALL),
+                            if warm_cache { Some(&mut cache_b) } else { None },
+                        ),
+                    )
+                } else {
+                    let b = run_decode(
+                        &mut eng,
+                        prompt_ref,
+                        max_new,
+                        cand_allow_spec,
+                        Some(DORY2_TOK_TOOL_CALL),
+                        if warm_cache { Some(&mut cache_b) } else { None },
+                    );
+                    (
+                        run_decode(
+                            &mut eng,
+                            prompt_ref,
+                            max_new,
+                            false,
+                            Some(DORY2_TOK_TOOL_CALL),
+                            if warm_cache { Some(&mut cache_a) } else { None },
+                        ),
+                        b,
+                    )
+                };
+                let tpsa = ra.0.len() as f64 / (ra.3 * 1e-3);
+                let tpsb = rb.0.len() as f64 / (rb.3 * 1e-3);
+                if tpsb > tpsa {
+                    wins_dec += 1;
+                }
+                if rb.4 < ra.4 {
+                    wins_e2e += 1;
+                }
+                dec_tps_a.push(tpsa);
+                dec_tps_b.push(tpsb);
+                e2e_a.push(ra.4);
+                e2e_b.push(rb.4);
+                last_st = rb.2;
+            }
+            let mda = med_fn(&mut dec_tps_a);
+            let mdb = med_fn(&mut dec_tps_b);
+            let mea = med_fn(&mut e2e_a);
+            let meb = med_fn(&mut e2e_b);
+            let dec_pct = (mdb / mda - 1.0) * 100.0;
+            let e2e_pct = (mea - meb) / mea * 100.0;
+            eprintln!(
+                "[#1473 ABBA {label} plen={} spec={cand_allow_spec} N={n_rep} toks={}] dec: {mda:.1} -> {mdb:.1} tok/s ({dec_pct:+.1}%, {wins_dec}/{n_rep}) | e2e: {mea:.1} -> {meb:.1} ms ({e2e_pct:+.1}%, {wins_e2e}/{n_rep}) | resel={} suffix_r={}",
+                prompt_ref.len(),
+                tb.len(),
+                last_st.forbid_reselects,
+                last_st.suffix_rounds,
+            );
+        }
+
+        // Guardrail: `auto -> none -> auto` + mid-decode cancel followed by clean next request!
+        let mut shared_cache = Dory2PrefixCache::new(8);
+        let (t_auto1, _, _, _, _) =
+            run_decode(&mut eng, &p512_ja, 64, true, None, Some(&mut shared_cache));
+        let (t_none1, _, _, _, _) = run_decode(
+            &mut eng,
+            &p512_ja,
+            64,
+            true,
+            Some(DORY2_TOK_TOOL_CALL),
+            Some(&mut shared_cache),
+        );
+        let (t_auto2, _, _, _, _) =
+            run_decode(&mut eng, &p512_ja, 64, true, None, Some(&mut shared_cache));
+        assert_eq!(t_auto1, t_auto2, "#1473 auto -> none -> auto diverged");
+        assert!(!t_none1.contains(&DORY2_TOK_TOOL_CALL));
+        // Mid-decode cancel followed by clean next request
+        let cancel_mid = AtomicBool::new(false);
+        let ft_c = eng.prefill_tokens(&p512_ja, true).unwrap();
+        let mut seen_c = 0usize;
+        let _ = eng
+            .decode_loop_draft_streaming_with_options_1473(
+                ft_c,
+                64,
+                4,
+                &DORY2_STOP_TOKENS,
+                &cancel_mid,
+                true,
+                Some(DORY2_TOK_TOOL_CALL),
+                |_| {
+                    seen_c += 1;
+                    if seen_c >= 5 {
+                        cancel_mid.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+        let (t_after_cancel, _, _, _, _) = run_decode(
+            &mut eng,
+            &p512_ja,
+            64,
+            true,
+            Some(DORY2_TOK_TOOL_CALL),
+            Some(&mut shared_cache),
+        );
+        assert_eq!(
+            t_none1, t_after_cancel,
+            "#1473 post-cancel next request diverged!"
+        );
+
+        // Guardrail: `auto` (`forbid=None`) vs `none` (`forbid=Some(14)`) overhead when ID 14 never wins
+        let mut auto_tps = Vec::new();
+        let mut none_tps = Vec::new();
+        for r in 0..6 {
+            if r % 2 == 0 {
+                let ra = run_decode(&mut eng, &p512_ja, 128, true, None, None);
+                let rb = run_decode(
+                    &mut eng,
+                    &p512_ja,
+                    128,
+                    true,
+                    Some(DORY2_TOK_TOOL_CALL),
+                    None,
+                );
+                auto_tps.push(ra.0.len() as f64 / (ra.3 * 1e-3));
+                none_tps.push(rb.0.len() as f64 / (rb.3 * 1e-3));
+            } else {
+                let rb = run_decode(
+                    &mut eng,
+                    &p512_ja,
+                    128,
+                    true,
+                    Some(DORY2_TOK_TOOL_CALL),
+                    None,
+                );
+                let ra = run_decode(&mut eng, &p512_ja, 128, true, None, None);
+                auto_tps.push(ra.0.len() as f64 / (ra.3 * 1e-3));
+                none_tps.push(rb.0.len() as f64 / (rb.3 * 1e-3));
+            }
+        }
+        let maa = med_fn(&mut auto_tps);
+        let mnn = med_fn(&mut none_tps);
+        let (vram_free_after, _) = eng.ctx.mem_info().unwrap();
+        let vram_delta = vram_free_before.abs_diff(vram_free_after);
+        eprintln!(
+            "[#1473 GUARDRAIL AUTO-VS-NONE N=6] auto={maa:.1} vs none={mnn:.1} tok/s ({:+.2}%) | auto->none->auto & post-cancel PASS | VRAM_delta={vram_delta} B",
+            (mnn / maa - 1.0) * 100.0
+        );
+    }
 }

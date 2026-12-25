@@ -3217,6 +3217,54 @@ pub const fn dory2_rec_mlp_fp8_cache_admit_1458_ir(opt_in: bool, use_fp8: bool, 
     ((((opt_in && use_fp8) && is_q8) && (((1u64) < (num_loops)) || ((chunk_cap) < (total_tokens)))) && (((needed_bytes).saturating_add(268435456u64)) <= (free_vram_bytes)))
 }
 
+/// SSOT #1472: authorize parent host KV Arc segment sharing + tail-only D2H iff all provenance, write-boundary, and segment-cap invariants hold.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_kv_delta_share_eligible_1472_ir(delta_enabled: bool, same_request: bool, same_engine: bool, same_gen: bool, same_salt: bool, same_draft: bool, attn_covered: bool, prefix_match: bool, parent_len: u64, child_len: u64, min_write_pos: u64, parent_segs: u64, max_segs: u64) -> bool {
+    (delta_enabled && (same_request && (same_engine && (same_gen && (same_salt && (same_draft && (attn_covered && (prefix_match && (((0u64) < (parent_len)) && (((parent_len) < (child_len)) && (((parent_len) <= (min_write_pos)) && (((0u64) < (parent_segs)) && ((parent_segs) < (max_segs))))))))))))))
+}
+
+/// SSOT #1472: exact D2H byte count for tail rows [parent_len, child_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_kv_delta_tail_bytes_1472_ir(parent_len: u64, child_len: u64, row_bytes: u64) -> u64 {
+    ((child_len).saturating_sub(parent_len)).saturating_mul(row_bytes)
+}
+
+/// SSOT #1472: exact device byte offset parent_len * row_bytes for tail D2H copy.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_kv_delta_offset_bytes_1472_ir(parent_len: u64, row_bytes: u64) -> u64 {
+    (parent_len).saturating_mul(row_bytes)
+}
+
+/// SSOT #1473: authorize Dory2 speculative loop_draft + Suffix verify under tool_choice=none (K=4, d=1, no grammar, spec_enabled).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_tool_none_spec_eligible_1473_ir(num_loops: u64, draft_loops: u64, spec_enabled: bool, has_grammar: bool, suppress_tool_call: bool) -> bool {
+    ((!(has_grammar)) && (spec_enabled && (((1u64) < (num_loops)) && (((draft_loops) < (num_loops)) && ((!(suppress_tool_call)) || (((num_loops) == (4u64)) && ((draft_loops) == (1u64))))))))
+}
+
+/// SSOT #1473: zero-D2H fast path gate — reselect target row iff has_forbid && raw_tok == forbid_tok.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row_needs_forbid_reselect_1473_ir(raw_tok: u64, has_forbid: bool, forbid_tok: u64) -> bool {
+    (has_forbid && ((raw_tok) == (forbid_tok)))
+}
+
+/// SSOT #1473: E2E break-even guard — under tool_choice=none keep Solo when uncached_len > max_new * 48 (e.g. 4K cold short output).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_tool_none_spec_worth_draft_1473_ir(suppress_tool_call: bool, uncached_len: u64, max_new: u64) -> bool {
+    ((!(suppress_tool_call)) || ((uncached_len) <= ((max_new).saturating_mul(48u64))))
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]

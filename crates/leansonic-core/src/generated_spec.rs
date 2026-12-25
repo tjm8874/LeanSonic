@@ -1578,3 +1578,7 @@ pub const DORY2_GGUF_DEFAULT_ALIGN_1465_SSOT: u64 = 32;
 pub const DORY2_ID_COUNTER_INIT_1465_SSOT: u64 = 1;
 pub const DORY2_CONV_STATE_FLOATS_1465_SSOT: usize = 33792;
 pub const DORY2_MAX_VERIFY_B_1465_SSOT: usize = 8;
+
+// Issues `#1472` & `#1473`: Dory2.0-4B Host KV Delta-Sharing & tool_choice=none Spec Decode
+pub const DORY2_KV_MAX_SEGMENTS_1472_SSOT: usize = 8;
+pub const DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT: usize = 48;

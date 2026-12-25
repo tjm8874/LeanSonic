@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 10523,
-  "module_count": 164,
+  "theorem_count": 10559,
+  "module_count": 165,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1169,7 +1169,9 @@
     "DORY2_GGUF_DEFAULT_ALIGN_1465_SSOT",
     "DORY2_ID_COUNTER_INIT_1465_SSOT",
     "DORY2_CONV_STATE_FLOATS_1465_SSOT",
-    "DORY2_MAX_VERIFY_B_1465_SSOT"
+    "DORY2_MAX_VERIFY_B_1465_SSOT",
+    "DORY2_KV_MAX_SEGMENTS_1472_SSOT",
+    "DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

@@ -11,15 +11,19 @@
 //!    the `6` Input-14 GDP slots + `6` Conv slots + `2` Attn KV slots plus exact `h_in`.
 
 use core::ffi::c_void;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
-    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_live_kv_lineage_evict_1465_ir,
-    dory2_live_kv_reuse_eligible_1453_ir, dory2_live_kv_shrink_len_1453_ir,
-    dory2_prefix_cache_lru_evict_1465_ir, dory2_prefix_salt_match_1447_ir,
-    dory2_prefix_tier_select_1447v2_ir,
+    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_kv_delta_offset_bytes_1472_ir,
+    dory2_kv_delta_share_eligible_1472_ir, dory2_kv_delta_tail_bytes_1472_ir,
+    dory2_live_kv_lineage_evict_1465_ir, dory2_live_kv_reuse_eligible_1453_ir,
+    dory2_live_kv_shrink_len_1453_ir, dory2_prefix_cache_lru_evict_1465_ir,
+    dory2_prefix_salt_match_1447_ir, dory2_prefix_tier_select_1447v2_ir,
+    dory2_row_needs_forbid_reselect_1473_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_BYTES_1454_SSOT, DORY2_ALLOW_MASK_WORDS_1454_SSOT,
@@ -28,13 +32,15 @@ use crate::generated_spec::{
     DORY2_FIRST_LOGITS_BYTES_1454_SSOT, DORY2_GDP_K_HEAD_DIM_1423_SSOT,
     DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_HIDDEN_1423_SSOT,
     DORY2_ID_COUNTER_INIT_1465_SSOT, DORY2_INPUT14_ATTN_SLOTS_1447V2_SSOT,
-    DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT, DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT,
+    DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT, DORY2_KV_MAX_SEGMENTS_1472_SSOT,
+    DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT, DORY2_MAX_VERIFY_B_1465_SSOT,
     DORY2_PREFIX_TIER_FULL_1447V2_SSOT, DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT,
-    DORY2_VOCAB_1423_SSOT,
+    DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
 };
 use crate::grammar::AllowBitset;
 
-use super::{Dory2GpuEngine, Dory2KvMode, DORY2_TOK_IM_END};
+use super::suffix_spec::argmax_excluding_tok_1473;
+use super::{Dory2GpuEngine, Dory2KvMode, Dory2SpecStats, DORY2_TOK_IM_END};
 
 static NEXT_DORY2_ENGINE_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);
 static NEXT_DORY2_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);
@@ -47,22 +53,104 @@ const DORY2_GDP_SLOT_BYTES: usize = DORY2_GDP_V_HEADS_1423_SSOT
 const DORY2_CONV_SLOT_BYTES: usize = 3 * DORY2_CONV_CHANNELS_1423_SSOT * 4;
 const DORY2_HIN_ROW_BYTES: usize = DORY2_HIDDEN_1423_SSOT * 4;
 
-/// Telemetry counters for `#1453` live GPU KV reuse vs full H2D restores.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Telemetry counters for `#1453` live GPU KV reuse and `#1472` host KV delta-sharing saves.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Dory2LiveKvStats {
     pub kv_reuse_hits: u64,
     pub kv_full_h2d_restores: u64,
     pub kv_h2d_bytes_saved: u64,
     pub kv_h2d_bytes_copied: u64,
+    pub kv_delta_saves: u64,
+    pub kv_full_saves: u64,
+    pub kv_d2h_bytes_saved: u64,
+    pub kv_d2h_bytes_copied: u64,
+    pub last_save_ms: f64,
 }
 
-/// Live GPU KV provenance tracker (`#1453`).
+/// Immutable reference-counted KV row-segment list for `#1472` host KV delta-sharing.
+///
+/// Each segment stores a contiguous range of BF16 K or V rows (`N_i * 2048 B`). Sharing parent
+/// segments clones only `Arc<[u8]>` handles (never the parent `Dory2PrefixSnapshot`), so evicting
+/// the parent frees its GDP/Conv/first_logits while children remain 100% self-contained.
+#[derive(Clone)]
+pub(super) struct KvSlotSegments {
+    pub(super) segments: Vec<Arc<[u8]>>,
+    pub(super) total_bytes: usize,
+}
+
+impl KvSlotSegments {
+    pub(super) fn empty() -> Self {
+        Self {
+            segments: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    pub(super) fn from_full(buf: Vec<u8>) -> Self {
+        let total_bytes = buf.len();
+        if total_bytes == 0 {
+            return Self::empty();
+        }
+        Self {
+            segments: vec![Arc::from(buf)],
+            total_bytes,
+        }
+    }
+
+    pub(super) fn with_tail(parent: &Self, tail: Vec<u8>) -> Self {
+        let mut segments = Vec::with_capacity(parent.segments.len() + 1);
+        segments.extend(parent.segments.iter().cloned());
+        let tail_len = tail.len();
+        if tail_len > 0 {
+            segments.push(Arc::from(tail));
+        }
+        Self {
+            segments,
+            total_bytes: parent.total_bytes + tail_len,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    #[inline]
+    pub(super) fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    pub(super) fn materialize_concat(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.total_bytes);
+        for seg in &self.segments {
+            out.extend_from_slice(seg);
+        }
+        out
+    }
+}
+
+/// Same-request parent KV lineage handle captured immediately after restoring a partial `FullState`
+/// hit and passed to `capture_prefix_snapshot_with_logits_and_delta_parent` (`#1472`).
+struct DeltaParentHandle {
+    origin_engine_id: u64,
+    buffer_gen_after_restore: u64,
+    parent_len: usize,
+    num_loops: usize,
+    kv_mode: Dory2KvMode,
+    has_draft: bool,
+    attn_mask: u32,
+    parent_tokens: Vec<u32>,
+    k_slots: Vec<(usize, KvSlotSegments)>,
+    v_slots: Vec<(usize, KvSlotSegments)>,
+}
+
+/// Live GPU KV provenance tracker (`#1453` + `#1472`).
 ///
 /// Tracks which `(snapshot_id, prefix_len, attn_slot_mask)` ancestors are provably untouched
 /// in GPU `k_cache`/`v_cache` for the engine's current `(engine_id, buffer_gen, num_loops,
 /// kv_mode, draft_loops)`. Any write at `write_start` shrinks/prunes every entry with
-/// `len > write_start` BEFORE the write occurs; any reset/config-change/error bumps
-/// `buffer_gen` and clears all lineage entries fail-closed.
+/// `len > write_start` BEFORE the write occurs and records `min_write_pos_since_restore`;
+/// any reset/config-change/error bumps `buffer_gen` and clears all lineage entries fail-closed.
 pub(super) struct Dory2LiveKvTracker {
     engine_id: u64,
     buffer_gen: u64,
@@ -72,7 +160,10 @@ pub(super) struct Dory2LiveKvTracker {
     valid_kv_len: usize,
     covered_attn_mask: u32,
     lineage: Vec<(u64, usize, u32)>, // (snapshot_id, len, attn_mask)
+    min_write_pos_since_restore: usize,
     reuse_enabled: bool,
+    delta_kv_save_enabled: bool,
+    inject_save_d2h_error_once: bool,
     stats: Dory2LiveKvStats,
 }
 
@@ -87,7 +178,10 @@ impl Dory2LiveKvTracker {
             valid_kv_len: 0,
             covered_attn_mask: 0,
             lineage: Vec::new(),
+            min_write_pos_since_restore: usize::MAX,
             reuse_enabled: true,
+            delta_kv_save_enabled: true,
+            inject_save_d2h_error_once: false,
             stats: Dory2LiveKvStats::default(),
         }
     }
@@ -97,9 +191,11 @@ impl Dory2LiveKvTracker {
         self.valid_kv_len = 0;
         self.covered_attn_mask = 0;
         self.lineage.clear();
+        self.min_write_pos_since_restore = 0;
     }
 
     pub(super) fn on_kv_write_at(&mut self, write_start: usize) {
+        self.min_write_pos_since_restore = self.min_write_pos_since_restore.min(write_start);
         self.valid_kv_len =
             dory2_live_kv_shrink_len_1453_ir(self.valid_kv_len as u64, write_start as u64) as usize;
         if self.valid_kv_len == 0 {
@@ -279,22 +375,65 @@ pub struct Dory2PrefixSnapshot {
     pub first_logits: Option<Vec<f32>>,
     gdp_slots: Vec<(usize, Vec<u8>)>,
     conv_slots: Vec<(usize, Vec<u8>)>,
-    k_slots: Vec<(usize, Vec<u8>)>,
-    v_slots: Vec<(usize, Vec<u8>)>,
+    k_slots: Vec<(usize, KvSlotSegments)>,
+    v_slots: Vec<(usize, KvSlotSegments)>,
 }
 
 impl Dory2PrefixSnapshot {
     pub fn byte_len(&self) -> usize {
         self.gdp_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
             + self.conv_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
-            + self.k_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
-            + self.v_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
+            + self
+                .k_slots
+                .iter()
+                .map(|(_, v)| v.total_bytes)
+                .sum::<usize>()
+            + self
+                .v_slots
+                .iter()
+                .map(|(_, v)| v.total_bytes)
+                .sum::<usize>()
             + self.first_logits.as_ref().map_or(0, |v| v.len() * 4)
     }
 
     pub fn kv_byte_len(&self) -> usize {
-        self.k_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
-            + self.v_slots.iter().map(|(_, v)| v.len()).sum::<usize>()
+        self.k_slots
+            .iter()
+            .map(|(_, v)| v.total_bytes)
+            .sum::<usize>()
+            + self
+                .v_slots
+                .iter()
+                .map(|(_, v)| v.total_bytes)
+                .sum::<usize>()
+    }
+
+    /// Maximum number of immutable `Arc<[u8]>` segments held by any K/V slot (`#1472`).
+    pub fn max_kv_segments(&self) -> usize {
+        self.k_slots
+            .iter()
+            .chain(self.v_slots.iter())
+            .map(|(_, s)| s.segment_count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Materializes the contiguous bytes of a single K (`is_v == false`) or V (`is_v == true`)
+    /// slot for `0-ULP` differential verification (`#1472`).
+    pub fn kv_slot_bytes(&self, is_v: bool, slot: usize) -> Option<Vec<u8>> {
+        let list = if is_v { &self.v_slots } else { &self.k_slots };
+        list.iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, segs)| segs.materialize_concat())
+    }
+
+    /// Exact slot-indexed GDP/Conv/Attn byte views for `0-ULP` GPU state parity tests (`#1472`/`#1473`).
+    #[allow(clippy::type_complexity)]
+    pub fn state_parity_digest(
+        &self,
+    ) -> (Vec<(usize, Vec<u8>)>, Vec<(usize, Vec<u8>)>, Vec<usize>) {
+        let attn_ids = self.k_slots.iter().map(|(s, _)| *s).collect();
+        (self.gdp_slots.clone(), self.conv_slots.clone(), attn_ids)
     }
 }
 
@@ -345,6 +484,37 @@ impl Dory2PrefixCache {
         self.host_budget_bytes = budget;
     }
 
+    /// Physical host KV bytes across all cached `FullState` snapshots, deduplicating shared
+    /// `Arc<[u8]>` parent segments by allocation pointer (`#1472`).
+    pub fn physical_kv_host_bytes(&self) -> usize {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for e in &self.entries {
+            for (_, segs) in e.k_slots.iter().chain(e.v_slots.iter()) {
+                for seg in &segs.segments {
+                    let addr = seg.as_ptr() as usize;
+                    if seen.insert(addr) {
+                        total += seg.len();
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Logical (un-deduplicated) host KV bytes across all cached `FullState` snapshots (`#1472`).
+    pub fn logical_kv_host_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(Dory2PrefixSnapshot::kv_byte_len)
+            .sum()
+    }
+
+    /// Number of cached `FullState` snapshots.
+    pub fn full_entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn find_best_idx(
         &self,
         tokens: &[u32],
@@ -387,6 +557,24 @@ impl Dory2PrefixCache {
     ) -> Option<&Dory2PrefixSnapshot> {
         self.find_best_idx(tokens, num_loops, kv_mode, need_draft)
             .map(|i| &self.entries[i])
+    }
+
+    pub fn find_exact_full(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_draft: bool,
+    ) -> Option<&Dory2PrefixSnapshot> {
+        self.find_best_idx(tokens, num_loops, kv_mode, need_draft)
+            .and_then(|i| {
+                let e = &self.entries[i];
+                if e.tokens.len() == tokens.len() {
+                    Some(e)
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn find_exact_input14_idx(&self, tokens: &[u32]) -> Option<usize> {
@@ -467,6 +655,74 @@ pub fn masked_argmax_dory2_cpu_1454(logits: &[f32], allow: &AllowBitset, fallbac
 }
 
 impl Dory2GpuEngine {
+    pub(super) fn save_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.verify_gdp_hist[slot].ptr + (step * DORY2_GDP_SLOT_BYTES) as u64,
+                    self.gdp_state[slot].ptr,
+                    DORY2_GDP_SLOT_BYTES,
+                    stream,
+                ),
+                "save gdp step",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.verify_conv_hist[slot].ptr + (step * DORY2_CONV_SLOT_BYTES) as u64,
+                    self.conv_state[slot].ptr,
+                    DORY2_CONV_SLOT_BYTES,
+                    stream,
+                ),
+                "save conv step",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.gdp_state[slot].ptr,
+                    self.verify_gdp_hist[slot].ptr + (step * DORY2_GDP_SLOT_BYTES) as u64,
+                    DORY2_GDP_SLOT_BYTES,
+                    stream,
+                ),
+                "restore gdp step",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.conv_state[slot].ptr,
+                    self.verify_conv_hist[slot].ptr + (step * DORY2_CONV_SLOT_BYTES) as u64,
+                    DORY2_CONV_SLOT_BYTES,
+                    stream,
+                ),
+                "restore conv step",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_all_active_slots(
+        &self,
+        num_loops: usize,
+        last_step: usize,
+    ) -> Result<(), String> {
+        for s in 0..6 {
+            self.restore_slot_step(s, last_step)?;
+        }
+        let target_end = 6 + num_loops * 11 + 6;
+        for s in 6..target_end {
+            self.restore_slot_step(s, last_step)?;
+        }
+        for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
+            self.restore_slot_step(s, last_step)?;
+        }
+        Ok(())
+    }
+
     /// Toggle `#1453` live GPU KV reuse (for ABBA benchmarking & diagnostics).
     pub fn set_live_kv_reuse_enabled(&mut self, enabled: bool) {
         self.live_kv.reuse_enabled = enabled;
@@ -487,9 +743,59 @@ impl Dory2GpuEngine {
         self.use_gpu_masked_argmax = enabled;
     }
 
+    /// Toggle `#1472` host KV delta-sharing on conversation extensions (`true` = default delta D2H,
+    /// `false` = legacy full D2H for ABBA comparison).
+    pub fn set_delta_kv_save_enabled(&mut self, enabled: bool) {
+        self.live_kv.delta_kv_save_enabled = enabled;
+    }
+
+    /// Injects a single fail-closed D2H save error on the next `capture_prefix_snapshot_*` call
+    /// (for Gate 5 negative / atomic-non-publish testing, `#1472`).
+    pub fn inject_next_save_d2h_error_1472(&mut self) {
+        self.live_kv.inject_save_d2h_error_once = true;
+    }
+
     /// Returns whether GPU `logits_buf` row 0 currently holds valid logits for `self.pos`.
     pub fn logits_valid(&self) -> bool {
         self.logits_valid
+    }
+
+    /// Issue `#1473`: Reads a single logit row `row ∈ 0..DORY2_MAX_VERIFY_B` (`512 KiB`) from GPU
+    /// `logits_buf` without touching other rows.
+    pub fn read_logits_row_f32_1473(&self, row: usize) -> Result<Vec<f32>, String> {
+        if row >= DORY2_MAX_VERIFY_B_1465_SSOT {
+            return Err(format!(
+                "read_logits_row_f32_1473: row {row} >= max {}",
+                DORY2_MAX_VERIFY_B_1465_SSOT
+            ));
+        }
+        self.ctx.sync_compute()?;
+        let mut out = vec![0.0f32; DORY2_VOCAB_1423_SSOT];
+        let off_bytes = row * DORY2_VOCAB_1423_SSOT * 4;
+        self.logits_buf.copy_to_host_f32_at(off_bytes, &mut out)?;
+        Ok(out)
+    }
+
+    /// Issue `#1473`: Pre-acceptance forbidden-ID exclusion on a single target logit row (`0..b_ver`).
+    /// Zero-D2H fast path whenever `*tok != forbid`; when `*tok == forbid`, D2H copies ONLY that
+    /// row (`512 KiB`) and re-selects using exact Solo tie/NaN rules (`argmax_excluding_tok_1473`).
+    pub(super) fn sanitize_target_row_1473(
+        &self,
+        row: usize,
+        tok: &mut u32,
+        forbidden_tok: Option<u32>,
+        stats: &mut Dory2SpecStats,
+    ) -> Result<(), String> {
+        let Some(forbid) = forbidden_tok else {
+            return Ok(());
+        };
+        if dory2_row_needs_forbid_reselect_1473_ir(*tok as u64, true, forbid as u64) {
+            let row_logits = self.read_logits_row_f32_1473(row)?;
+            *tok = argmax_excluding_tok_1473(&row_logits, Some(forbid), DORY2_TOK_IM_END);
+            stats.forbid_reselects += 1;
+            stats.forbid_d2h_bytes += (DORY2_VOCAB_1423_SSOT * 4) as u64;
+        }
+        Ok(())
     }
 
     /// Capture an exact CPU-side `FullState` snapshot (`0..self.pos`) for zero-clone prefix reuse.
@@ -510,6 +816,24 @@ impl Dory2GpuEngine {
         first_tok: u32,
         first_logits: Option<Vec<f32>>,
     ) -> Result<Dory2PrefixSnapshot, String> {
+        self.capture_prefix_snapshot_with_logits_and_delta_parent(
+            tokens,
+            has_draft,
+            first_tok,
+            first_logits,
+            None,
+        )
+    }
+
+    fn capture_prefix_snapshot_with_logits_and_delta_parent(
+        &mut self,
+        tokens: &[u32],
+        has_draft: bool,
+        first_tok: u32,
+        first_logits: Option<Vec<f32>>,
+        delta_parent: Option<&DeltaParentHandle>,
+    ) -> Result<Dory2PrefixSnapshot, String> {
+        let t_save0 = Instant::now();
         if tokens.len() != self.pos {
             return Err(format!(
                 "capture_prefix_snapshot: tokens.len() {} != engine.pos {}",
@@ -517,33 +841,163 @@ impl Dory2GpuEngine {
                 self.pos
             ));
         }
+        if self.live_kv.inject_save_d2h_error_once {
+            self.live_kv.inject_save_d2h_error_once = false;
+            return Err("injected D2H save failure (#1472 fail-closed test)".into());
+        }
         self.ctx.sync_compute()?;
         let (gdp_ids, attn_ids) = active_slots_for_config(self.num_loops, self.kv_mode, has_draft);
         let attn_mask = attn_slots_bitmask(&attn_ids);
-        let kv_bytes = self.pos * DORY2_KV_ROW_BYTES;
+        let full_kv_bytes = self.pos * DORY2_KV_ROW_BYTES;
+
+        // Evaluate Lean 4 `#1472` delta-sharing eligibility across all provenance, write-boundary,
+        // slot-coverage, and segment-cap invariants (fail-closed to full D2H otherwise).
+        let use_delta = delta_parent.is_some_and(|p| {
+            let same_engine = self.live_kv.engine_id == p.origin_engine_id;
+            let same_gen = self.live_kv.buffer_gen == p.buffer_gen_after_restore;
+            let same_salt = dory2_prefix_salt_match_1447_ir(
+                self.num_loops as u64,
+                p.num_loops as u64,
+                self.kv_mode == Dory2KvMode::LastLoop,
+                p.kv_mode == Dory2KvMode::LastLoop,
+            );
+            let same_draft = has_draft == p.has_draft;
+            let attn_covered = (p.attn_mask & attn_mask) == attn_mask;
+            let prefix_match = tokens.len() > p.parent_len
+                && p.parent_tokens.len() == p.parent_len
+                && tokens[..p.parent_len] == p.parent_tokens[..];
+            let expected_parent_bytes = p.parent_len * DORY2_KV_ROW_BYTES;
+            let mut parent_max_segs = 0usize;
+            let mut all_parent_slots_exact = true;
+            for &s in &attn_ids {
+                let k_ok = p
+                    .k_slots
+                    .iter()
+                    .find(|(ps, _)| *ps == s)
+                    .is_some_and(|(_, segs)| {
+                        parent_max_segs = parent_max_segs.max(segs.segment_count());
+                        segs.total_bytes == expected_parent_bytes && segs.segment_count() > 0
+                    });
+                let v_ok = p
+                    .v_slots
+                    .iter()
+                    .find(|(ps, _)| *ps == s)
+                    .is_some_and(|(_, segs)| {
+                        parent_max_segs = parent_max_segs.max(segs.segment_count());
+                        segs.total_bytes == expected_parent_bytes && segs.segment_count() > 0
+                    });
+                if !k_ok || !v_ok {
+                    all_parent_slots_exact = false;
+                    break;
+                }
+            }
+            all_parent_slots_exact
+                && dory2_kv_delta_share_eligible_1472_ir(
+                    self.live_kv.delta_kv_save_enabled,
+                    true,
+                    same_engine,
+                    same_gen,
+                    same_salt,
+                    same_draft,
+                    attn_covered,
+                    prefix_match,
+                    p.parent_len as u64,
+                    tokens.len() as u64,
+                    self.live_kv.min_write_pos_since_restore as u64,
+                    parent_max_segs as u64,
+                    DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+                )
+        });
 
         let mut gdp_slots = Vec::with_capacity(gdp_ids.len());
         let mut conv_slots = Vec::with_capacity(gdp_ids.len());
-        for s in gdp_ids {
-            let mut gb = vec![0u8; DORY2_GDP_SLOT_BYTES];
-            self.gdp_state[s].copy_to_host_bytes(&mut gb)?;
-            gdp_slots.push((s, gb));
-            let mut cb = vec![0u8; DORY2_CONV_SLOT_BYTES];
-            self.conv_state[s].copy_to_host_bytes(&mut cb)?;
-            conv_slots.push((s, cb));
-        }
         let mut k_slots = Vec::with_capacity(attn_ids.len());
         let mut v_slots = Vec::with_capacity(attn_ids.len());
-        for s in attn_ids {
-            let mut kb = vec![0u8; kv_bytes];
-            let mut vb = vec![0u8; kv_bytes];
-            if kv_bytes > 0 {
-                self.k_cache[s].copy_to_host_bytes(&mut kb)?;
-                self.v_cache[s].copy_to_host_bytes(&mut vb)?;
+        let mut copied_kv_bytes = 0u64;
+        let mut saved_kv_bytes = 0u64;
+
+        // Allocate all host destination buffers up front and guarantee `sync_compute()` finishes
+        // before any host buffer can drop on error (zero host UAF on partial async D2H failure!).
+        let mut tail_or_full_k_bufs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(attn_ids.len());
+        let mut tail_or_full_v_bufs: Vec<(usize, Vec<u8>)> = Vec::with_capacity(attn_ids.len());
+        let copy_res: Result<(), String> = (|| {
+            for s in gdp_ids {
+                let mut gb = vec![0u8; DORY2_GDP_SLOT_BYTES];
+                self.gdp_state[s].copy_to_host_bytes_at_compute_async(0, &mut gb)?;
+                gdp_slots.push((s, gb));
+                let mut cb = vec![0u8; DORY2_CONV_SLOT_BYTES];
+                self.conv_state[s].copy_to_host_bytes_at_compute_async(0, &mut cb)?;
+                conv_slots.push((s, cb));
             }
-            k_slots.push((s, kb));
-            v_slots.push((s, vb));
+            if use_delta {
+                let p = delta_parent.unwrap();
+                let off_bytes = dory2_kv_delta_offset_bytes_1472_ir(
+                    p.parent_len as u64,
+                    DORY2_KV_ROW_BYTES as u64,
+                ) as usize;
+                let tail_bytes = dory2_kv_delta_tail_bytes_1472_ir(
+                    p.parent_len as u64,
+                    tokens.len() as u64,
+                    DORY2_KV_ROW_BYTES as u64,
+                ) as usize;
+                for &s in &attn_ids {
+                    let mut kb = vec![0u8; tail_bytes];
+                    let mut vb = vec![0u8; tail_bytes];
+                    if tail_bytes > 0 {
+                        self.k_cache[s].copy_to_host_bytes_at_compute_async(off_bytes, &mut kb)?;
+                        self.v_cache[s].copy_to_host_bytes_at_compute_async(off_bytes, &mut vb)?;
+                        copied_kv_bytes += (tail_bytes as u64) * 2;
+                        saved_kv_bytes += (off_bytes as u64) * 2;
+                    }
+                    tail_or_full_k_bufs.push((s, kb));
+                    tail_or_full_v_bufs.push((s, vb));
+                }
+            } else {
+                for &s in &attn_ids {
+                    let mut kb = vec![0u8; full_kv_bytes];
+                    let mut vb = vec![0u8; full_kv_bytes];
+                    if full_kv_bytes > 0 {
+                        self.k_cache[s].copy_to_host_bytes_at_compute_async(0, &mut kb)?;
+                        self.v_cache[s].copy_to_host_bytes_at_compute_async(0, &mut vb)?;
+                        copied_kv_bytes += (full_kv_bytes as u64) * 2;
+                    }
+                    tail_or_full_k_bufs.push((s, kb));
+                    tail_or_full_v_bufs.push((s, vb));
+                }
+            }
+            Ok(())
+        })();
+        // Wait for ALL queued async D2H transfers BEFORE either returning Err (dropping Vecs)
+        // or freezing buffers into immutable `Arc<[u8]>`!
+        let sync_res = self.ctx.sync_compute();
+        copy_res?;
+        sync_res?;
+
+        if use_delta {
+            let p = delta_parent.unwrap();
+            for (s, kb) in tail_or_full_k_bufs {
+                let (_, pk) = p.k_slots.iter().find(|(ps, _)| *ps == s).unwrap();
+                k_slots.push((s, KvSlotSegments::with_tail(pk, kb)));
+            }
+            for (s, vb) in tail_or_full_v_bufs {
+                let (_, pv) = p.v_slots.iter().find(|(ps, _)| *ps == s).unwrap();
+                v_slots.push((s, KvSlotSegments::with_tail(pv, vb)));
+            }
+            self.live_kv.stats.kv_delta_saves += 1;
+        } else {
+            for (s, kb) in tail_or_full_k_bufs {
+                k_slots.push((s, KvSlotSegments::from_full(kb)));
+            }
+            for (s, vb) in tail_or_full_v_bufs {
+                v_slots.push((s, KvSlotSegments::from_full(vb)));
+            }
+            self.live_kv.stats.kv_full_saves += 1;
         }
+
+        self.live_kv.stats.kv_d2h_bytes_copied += copied_kv_bytes;
+        self.live_kv.stats.kv_d2h_bytes_saved += saved_kv_bytes;
+        self.live_kv.stats.last_save_ms = t_save0.elapsed().as_secs_f64() * 1000.0;
+
         let snapshot_id = NEXT_DORY2_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
         self.live_kv.record_snapshot_live(
             snapshot_id,
@@ -592,20 +1046,28 @@ impl Dory2GpuEngine {
 
         let res: Result<(), String> = (|| {
             for (s, gb) in &snap.gdp_slots {
-                self.gdp_state[*s].copy_from_host_bytes_fenced(gb)?;
+                self.gdp_state[*s].copy_from_host_at_compute_async(0, gb)?;
             }
             for (s, cb) in &snap.conv_slots {
-                self.conv_state[*s].copy_from_host_bytes_fenced(cb)?;
+                self.conv_state[*s].copy_from_host_at_compute_async(0, cb)?;
             }
             if !reuse_kv {
-                for (s, kb) in &snap.k_slots {
-                    if !kb.is_empty() {
-                        self.k_cache[*s].copy_from_host_bytes_fenced(kb)?;
+                for (s, k_segs) in &snap.k_slots {
+                    if !k_segs.is_empty() {
+                        let mut off = 0usize;
+                        for seg in &k_segs.segments {
+                            self.k_cache[*s].copy_from_host_at_compute_async(off, seg)?;
+                            off += seg.len();
+                        }
                     }
                 }
-                for (s, vb) in &snap.v_slots {
-                    if !vb.is_empty() {
-                        self.v_cache[*s].copy_from_host_bytes_fenced(vb)?;
+                for (s, v_segs) in &snap.v_slots {
+                    if !v_segs.is_empty() {
+                        let mut off = 0usize;
+                        for seg in &v_segs.segments {
+                            self.v_cache[*s].copy_from_host_at_compute_async(off, seg)?;
+                            off += seg.len();
+                        }
                     }
                 }
             }
@@ -613,6 +1075,7 @@ impl Dory2GpuEngine {
         })();
 
         if let Err(e) = res {
+            let _ = self.ctx.sync_compute();
             self.live_kv.invalidate();
             return Err(e);
         }
@@ -821,9 +1284,25 @@ impl Dory2GpuEngine {
             if !is_exact
                 || dory2_grammar_exact_hit_has_logits_1454_ir(need_first_logits, has_first_logits)
             {
-                let (n, first_tok, saved_logits) = {
+                let (n, first_tok, saved_logits, delta_parent_opt) = {
                     let snap = &cache.entries[idx];
                     self.restore_prefix_snapshot(snap)?;
+                    let parent_handle = if snap.tokens.len() < tokens.len() {
+                        Some(DeltaParentHandle {
+                            origin_engine_id: snap.origin_engine_id,
+                            buffer_gen_after_restore: self.live_kv.buffer_gen,
+                            parent_len: snap.tokens.len(),
+                            num_loops: snap.num_loops,
+                            kv_mode: snap.kv_mode,
+                            has_draft: snap.has_draft,
+                            attn_mask: snap.attn_mask,
+                            parent_tokens: snap.tokens.clone(),
+                            k_slots: snap.k_slots.clone(),
+                            v_slots: snap.v_slots.clone(),
+                        })
+                    } else {
+                        None
+                    };
                     (
                         snap.tokens.len(),
                         snap.first_tok,
@@ -832,12 +1311,15 @@ impl Dory2GpuEngine {
                         } else {
                             None
                         },
+                        parent_handle,
                     )
                 };
                 self.last_prompt_tokens = tokens.to_vec();
                 if n == tokens.len() {
                     return Ok((first_tok, n, saved_logits));
                 }
+                // Reset write-boundary high-water tracker immediately after parent restore (`#1472`)
+                self.live_kv.min_write_pos_since_restore = usize::MAX;
                 let next_first = self.prefill_tail_tokens(&tokens[n..], n, sync_draft_bank)?;
                 let fresh_logits = if need_first_logits {
                     Some(self.read_last_logits()?)
@@ -857,11 +1339,12 @@ impl Dory2GpuEngine {
                     cache.host_budget_bytes as u64,
                 );
                 if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT && tokens.len() <= 16_384 {
-                    if let Ok(new_snap) = self.capture_prefix_snapshot_with_logits(
+                    if let Ok(new_snap) = self.capture_prefix_snapshot_with_logits_and_delta_parent(
                         tokens,
                         sync_draft_bank,
                         next_first,
                         fresh_logits.clone(),
+                        delta_parent_opt.as_ref(),
                     ) {
                         cache.insert(new_snap);
                     }
@@ -1358,5 +1841,154 @@ mod tests {
         assert!(cache
             .find_best(&[10, 20, 30, 40, 50], 4, Dory2KvMode::LastLoop, true)
             .is_none());
+    }
+
+    #[test]
+    fn red_green_1472_delta_kv_segments_eviction_cap_and_fail_closed() {
+        // 1. Lean 4 SSOT eligibility & 4,849 + 32 exact byte savings (362.26 -> 2.38 MiB)
+        let off = dory2_kv_delta_offset_bytes_1472_ir(4849, DORY2_KV_ROW_BYTES as u64);
+        let tail = dory2_kv_delta_tail_bytes_1472_ir(4849, 4881, DORY2_KV_ROW_BYTES as u64);
+        assert_eq!(off * 38, 377_368_576);
+        assert_eq!(tail * 38, 2_490_368);
+        assert_eq!((off + tail) * 38, 379_858_944);
+
+        assert!(dory2_kv_delta_share_eligible_1472_ir(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            4849,
+            4881,
+            4849,
+            1,
+            DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+        ));
+        // Prefix overwrite (< parent_len), segment cap (>= 8), and stale gen MUST fail closed!
+        assert!(!dory2_kv_delta_share_eligible_1472_ir(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            4849,
+            4881,
+            4848,
+            1,
+            DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+        ));
+        assert!(!dory2_kv_delta_share_eligible_1472_ir(
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            4849,
+            4881,
+            4849,
+            DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+            DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+        ));
+        assert!(!dory2_kv_delta_share_eligible_1472_ir(
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            4849,
+            4881,
+            4849,
+            1,
+            DORY2_KV_MAX_SEGMENTS_1472_SSOT as u64,
+        ));
+
+        // 2. Physical host RAM dedup + sibling branches + parent eviction standalone survival
+        let mut cache = Dory2PrefixCache::new(2);
+        let parent_k = KvSlotSegments::from_full(vec![0xAA; 16]);
+        let parent_v = KvSlotSegments::from_full(vec![0x55; 16]);
+        let mut s_parent = dummy_snap(1, 1, 4, 4, Dory2KvMode::PerLoop, 1, None);
+        s_parent.tokens = vec![1, 2, 3, 4];
+        s_parent.k_slots = vec![(0, parent_k.clone())];
+        s_parent.v_slots = vec![(0, parent_v.clone())];
+
+        let mut s_child1 = dummy_snap(2, 1, 6, 4, Dory2KvMode::PerLoop, 1, None);
+        s_child1.tokens = vec![1, 2, 3, 4, 5, 6];
+        s_child1.k_slots = vec![(0, KvSlotSegments::with_tail(&parent_k, vec![0xB1; 8]))];
+        s_child1.v_slots = vec![(0, KvSlotSegments::with_tail(&parent_v, vec![0xC1; 8]))];
+
+        cache.insert(s_parent);
+        cache.insert(s_child1);
+        // Logical = 32 + 48 = 80 B; Physical = 32 (shared parent) + 16 (child tail) = 48 B!
+        assert_eq!(cache.logical_kv_host_bytes(), 80);
+        assert_eq!(cache.physical_kv_host_bytes(), 48);
+
+        // Insert sibling branch -> evicts parent (cap=2), yet BOTH children survive standalone!
+        let mut s_child2 = dummy_snap(3, 1, 5, 4, Dory2KvMode::PerLoop, 1, None);
+        s_child2.tokens = vec![1, 2, 3, 4, 9];
+        s_child2.k_slots = vec![(0, KvSlotSegments::with_tail(&parent_k, vec![0xB2; 4]))];
+        s_child2.v_slots = vec![(0, KvSlotSegments::with_tail(&parent_v, vec![0xC2; 4]))];
+        cache.insert(s_child2);
+
+        assert_eq!(cache.full_entry_count(), 2);
+        assert_eq!(cache.physical_kv_host_bytes(), 32 + 16 + 8);
+        let c1 = cache
+            .find_exact_full(&[1, 2, 3, 4, 5, 6], 4, Dory2KvMode::PerLoop, true)
+            .unwrap();
+        let c2 = cache
+            .find_exact_full(&[1, 2, 3, 4, 9], 4, Dory2KvMode::PerLoop, true)
+            .unwrap();
+        let mut exp_c1 = vec![0xAA; 16];
+        exp_c1.extend_from_slice(&[0xB1; 8]);
+        let mut exp_c2 = vec![0xAA; 16];
+        exp_c2.extend_from_slice(&[0xB2; 4]);
+        assert_eq!(c1.kv_slot_bytes(false, 0).unwrap(), exp_c1);
+        assert_eq!(c2.kv_slot_bytes(false, 0).unwrap(), exp_c2);
+        assert_eq!(c1.max_kv_segments(), 2);
+
+        // 3. Randomized 512-step branching / grandchild / eviction / segment-cap parity check
+        let mut rng: u64 = 0x1472_D021_900D_CAFE;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut pool: Vec<(Vec<u8>, KvSlotSegments)> =
+            vec![(vec![7u8; 32], KvSlotSegments::from_full(vec![7u8; 32]))];
+        for step in 0..512 {
+            let pidx = (next_u64() as usize) % pool.len();
+            let (ref p_flat, ref p_segs) = pool[pidx];
+            let tail_len = ((next_u64() as usize) % 16) + 1;
+            let tail_byte = ((step + 13) & 0xFF) as u8;
+            let mut c_flat = p_flat.clone();
+            c_flat.extend(std::iter::repeat_n(tail_byte, tail_len));
+            let c_segs = if p_segs.segment_count() < DORY2_KV_MAX_SEGMENTS_1472_SSOT {
+                KvSlotSegments::with_tail(p_segs, vec![tail_byte; tail_len])
+            } else {
+                // Segment cap reached -> coalesce to 1 full segment!
+                KvSlotSegments::from_full(c_flat.clone())
+            };
+            assert!(c_segs.segment_count() <= DORY2_KV_MAX_SEGMENTS_1472_SSOT);
+            assert_eq!(c_segs.materialize_concat(), c_flat);
+            pool.push((c_flat, c_segs));
+            if pool.len() > 24 {
+                pool.remove((next_u64() as usize) % 8);
+            }
+        }
+        for (flat, segs) in &pool {
+            assert_eq!(&segs.materialize_concat(), flat);
+        }
     }
 }

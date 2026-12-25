@@ -66,6 +66,7 @@ import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
 import LeanSonic.Proofs.Dory2PrefillSplitKv1452
 import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 import LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459
+import LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
@@ -1750,6 +1751,12 @@ def emitRustSpec : String :=
     , "pub const DORY2_MAX_VERIFY_B_1465_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2MaxVerifyB1465 ++ ";"
     , ""
+    , "// Issues `#1472` & `#1473`: Dory2.0-4B Host KV Delta-Sharing & tool_choice=none Spec Decode"
+    , "pub const DORY2_KV_MAX_SEGMENTS_1472_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473.dory2KvMaxSegments1472 ++ ";"
+    , "pub const DORY2_TOOL_NONE_DRAFT_BREAKEVEN_RATIO_1473_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473.dory2ToolNoneDraftBreakevenRatio1473 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -2720,6 +2727,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillSplitKv1452Fns ++
         LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2LiveKvAndGrammar1453_1454Fns ++
         LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2PrefillHardening1457_1458_1459Fns ++
+        LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473.dory2DeltaKvAndToolNoneSpec1472_1473Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
