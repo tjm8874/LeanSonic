@@ -104,6 +104,7 @@ import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
 import LeanSonic.Proofs.Dory2PrefillSplitKv1452
 import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 import LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459
+import LeanSonic.Proofs.Dory2DeltaKvAndToolNoneSpec1472_1473
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444

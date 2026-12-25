@@ -1966,16 +1966,92 @@ impl DeviceBuf {
     }
 
     pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<(), String> {
-        let src_ptr = self.checked_dma_ptr(0, dst.len(), "DeviceBuf::copy_to_host_bytes")?;
+        self.copy_to_host_bytes_at(0, dst)
+    }
+
+    /// Bounds-checked device-offset D2H byte copy (`#1472`).
+    pub fn copy_to_host_bytes_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), String> {
+        let src_ptr =
+            self.checked_dma_ptr(offset, dst.len(), "DeviceBuf::copy_to_host_bytes_at")?;
         if dst.is_empty() {
             return Ok(());
         }
         let (dst_ptr, byte_len) =
-            crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "DeviceBuf::copy_to_host_bytes")?;
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "DeviceBuf::copy_to_host_bytes_at")?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr, src_ptr, byte_len),
-                "cuMemcpyDtoH_v2",
+                "cuMemcpyDtoH_v2(at)",
+            )
+        }
+    }
+
+    /// Bounds-checked device-offset D2H `f32` row copy (`#1473`).
+    pub fn copy_to_host_f32_at(&self, offset_bytes: usize, dst: &mut [f32]) -> Result<(), String> {
+        let bytes = core::mem::size_of_val(dst);
+        let src_ptr =
+            self.checked_dma_ptr(offset_bytes, bytes, "DeviceBuf::copy_to_host_f32_at")?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let (dst_ptr, byte_len) =
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "DeviceBuf::copy_to_host_f32_at")?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr, src_ptr, byte_len),
+                "cuMemcpyDtoH_v2(f32_at)",
+            )
+        }
+    }
+
+    /// Bounds-checked device-offset async H2D byte copy on `compute_stream` (`#1472`).
+    /// Caller MUST call `ctx.sync_compute()` before dropping/mutating `src`.
+    pub fn copy_from_host_at_compute_async(&self, offset: usize, src: &[u8]) -> Result<(), String> {
+        let dst_ptr = self.checked_dma_ptr(
+            offset,
+            src.len(),
+            "DeviceBuf::copy_from_host_at_compute_async",
+        )?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let (src_ptr, byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(
+            src,
+            "DeviceBuf::copy_from_host_at_compute_async",
+        )?;
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(dst_ptr, src_ptr, byte_len, stream),
+                "cuMemcpyHtoDAsync_v2(at)",
+            )
+        }
+    }
+
+    /// Bounds-checked device-offset async D2H byte copy on `compute_stream` (`#1472`).
+    /// Caller MUST call `ctx.sync_compute()` before reading/dropping `dst`.
+    pub fn copy_to_host_bytes_at_compute_async(
+        &self,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let src_ptr = self.checked_dma_ptr(
+            offset,
+            dst.len(),
+            "DeviceBuf::copy_to_host_bytes_at_compute_async",
+        )?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let (dst_ptr, byte_len) = crate::ffi_borrow::checked_host_rw_ffi_ptr(
+            dst,
+            "DeviceBuf::copy_to_host_bytes_at_compute_async",
+        )?;
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoHAsync_v2)(dst_ptr, src_ptr, byte_len, stream),
+                "cuMemcpyDtoHAsync_v2(at)",
             )
         }
     }
