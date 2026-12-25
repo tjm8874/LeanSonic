@@ -3393,6 +3393,46 @@ pub const fn cgroup_parent_min_step_1444_ir(acc_has: bool, acc_avail: u64, cur_h
     (if (!(cur_has)) { acc_avail } else { (if (!(acc_has)) { cur_avail } else { ({ let _a = acc_avail; let _b = cur_avail; if _a <= _b { _a } else { _b } }) }) })
 }
 
+/// SSOT #1466: prefer NVMe StreamingDiskParkStore over RAM PromptParkPool iff disk_len > ram_len (ties stay in zero-I/O RAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_prefer_disk_park_over_ram_1466_ir(disk_len: u64, ram_len: u64) -> bool {
+    ((ram_len) < (disk_len))
+}
+
+/// SSOT #1466: fall back to intact RAM candidate iff disk was preferred, disk restore failed, and ram_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_fallback_ram_after_disk_fail_1466_ir(prefer_disk: bool, disk_succeeded: bool, ram_len: u64) -> bool {
+    (prefer_disk && ((!(disk_succeeded)) && ((0u64) < (ram_len))))
+}
+
+/// SSOT #1467: true iff </atem:invoke> (or </atem:parameter>) occurred at or before the next sibling opener and within block_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_invoke_used_close_1467_ir(close_idx: u64, has_close: bool, next_open_idx: u64, has_next_open: bool, block_len: u64) -> bool {
+    (has_close && ((close_idx) <= ((if (has_next_open && ((next_open_idx) < (block_len))) { next_open_idx } else { block_len }))))
+}
+
+/// SSOT #1467: non-crossing end offset for an <atem:invoke> or <atem:parameter> body, strictly bounded by min(next_open_idx, block_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_invoke_body_end_1467_ir(close_idx: u64, has_close: bool, next_open_idx: u64, has_next_open: bool, block_len: u64) -> u64 {
+    (if (has_close && ((close_idx) <= ((if (has_next_open && ((next_open_idx) < (block_len))) { next_open_idx } else { block_len })))) { close_idx } else { (if (has_next_open && ((next_open_idx) < (block_len))) { next_open_idx } else { block_len }) })
+}
+
+/// SSOT #1467: recover unclosed ATEM block on <|eot|>/reset/EOF iff inside ATEM block, tools are active, and >= 1 declared call was extracted.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_eof_should_recover_1467_ir(in_atem_block: bool, tools_active: bool, extracted_count: u64) -> bool {
+    (in_atem_block && (tools_active && ((0u64) < (extracted_count))))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

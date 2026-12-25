@@ -587,6 +587,227 @@ impl Q4SlotCacheManager {
             .unwrap_or(0)
     }
 
+    /// Issue `#1466`: Non-destructive read-only peek of the longest `#1032` + `#1113` eligible
+    /// NVMe `StreamingDiskParkStore` snapshot (exact ID or BPE-respelled) with zero I/O and zero
+    /// pool/LRU mutation. Returns `0` immediately when no NVMe disk store is attached.
+    pub fn peek_disk_zero_ulp_reuse_len(
+        &self,
+        prompt: &[u32],
+        max_b: u64,
+        cur_loops: u32,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> usize {
+        let Some(ref disk) = self.disk_park else {
+            return 0;
+        };
+        let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+        #[cfg(test)]
+        let use_pre_filter_1059 = self.enable_disk_pre_read_filter_1059;
+        #[cfg(not(test))]
+        let use_pre_filter_1059 = true;
+        disk.peek_longest_prefix_respelled_eligible_len(
+            &self.model_key,
+            &self.quant_mode,
+            prompt,
+            "",
+            cur_loops,
+            dec,
+            |e| e.pure_prefill_verified,
+            |reuse_len, eff_len| {
+                !use_pre_filter_1059
+                    || leansonic_core::generated_low_ir::should_restore_nvme_entry_1113_ir(
+                        true,
+                        gdn_is_exact_fp32,
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b,
+                            gdn_is_exact_fp32,
+                            false,
+                        ),
+                    )
+            },
+        )
+    }
+
+    /// Issue `#1466`: Non-destructive tier comparison (`ram_len`, `disk_len`, `prefer_disk`) backed
+    /// by Lean 4 `should_prefer_disk_park_over_ram_1466_ir`. Zero overhead on RAM-only configs
+    /// (`disk_park.is_none()` -> `(0, 0, false)` without scanning RAM twice).
+    pub fn plan_park_tier_before_take_1466(
+        &self,
+        prompt: &[u32],
+        max_b: u64,
+        cur_loops: u32,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> (usize, usize, bool) {
+        if self.disk_park.is_none() {
+            return (0, 0, false);
+        }
+        let disk_len = self.peek_disk_zero_ulp_reuse_len(prompt, max_b, cur_loops, dec);
+        if disk_len == 0 {
+            return (0, 0, false);
+        }
+        let ram_len = self.peek_ram_zero_ulp_reuse_len(prompt, max_b, cur_loops, dec);
+        let prefer_disk =
+            leansonic_core::generated_low_ir::should_prefer_disk_park_over_ram_1466_ir(
+                disk_len as u64,
+                ram_len as u64,
+            );
+        (ram_len, disk_len, prefer_disk)
+    }
+
+    fn take_ram_candidate_1098_1132(
+        &mut self,
+        prompt: &[u32],
+        max_b_pf: u64,
+        cur_loops: u32,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(
+        leansonic_core::sticky_slot::ParkedPromptEntry,
+        Option<Vec<u32>>,
+    )> {
+        if self.park_pool.budget_bytes() == 0 {
+            return None;
+        }
+        #[cfg(test)]
+        let use_pre_take_1098 = self.enable_ram_pre_take_filter_1098;
+        #[cfg(not(test))]
+        let use_pre_take_1098 = true;
+        if use_pre_take_1098 {
+            let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+            #[cfg(test)]
+            let use_fallback_1132 = self.enable_ram_exact_fallback_1132;
+            #[cfg(not(test))]
+            let use_fallback_1132 = true;
+            self.park_pool
+                .take_longest_prefix_respelled_matching_with_fallback_1132(
+                    &self.model_key,
+                    &self.quant_mode,
+                    Some(cur_loops),
+                    prompt,
+                    dec,
+                    |entry, eff_len| {
+                        let zero_ulp_1032 =
+                            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                eff_len as u64,
+                                entry.tokens.len() as u64,
+                                max_b_pf,
+                                gdn_is_exact_fp32,
+                                !entry.pure_prefill_verified,
+                            );
+                        leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
+                            entry.pure_prefill_verified,
+                            entry.gdn_exact_fp32,
+                            gdn_is_exact_fp32,
+                            true,
+                            zero_ulp_1032,
+                        )
+                    },
+                    |entry, eff_len| {
+                        if !use_fallback_1132 {
+                            return false;
+                        }
+                        let zero_ulp_1032 =
+                            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                eff_len as u64,
+                                entry.tokens.len() as u64,
+                                max_b_pf,
+                                gdn_is_exact_fp32,
+                                !entry.pure_prefill_verified,
+                            );
+                        leansonic_core::generated_low_ir::should_fallback_shorter_ram_exact_1132_ir(
+                            entry.pure_prefill_verified,
+                            entry.gdn_exact_fp32,
+                            gdn_is_exact_fp32,
+                            true,
+                            zero_ulp_1032,
+                        )
+                    },
+                )
+        } else {
+            self.park_pool.take_longest_prefix_respelled_matching(
+                &self.model_key,
+                &self.quant_mode,
+                Some(cur_loops),
+                prompt,
+                dec,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn acquire_best_park_or_disk_snapshot_no_gpu_1466(
+        &mut self,
+        prompt: &[u32],
+        max_b_pf: u64,
+        cur_loops: u32,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Result<
+        Option<(
+            usize,
+            leansonic_core::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+            bool,
+        )>,
+        String,
+    > {
+        let (ram_peek_len, _disk_peek_len, prefer_disk) =
+            self.plan_park_tier_before_take_1466(prompt, max_b_pf, cur_loops, dec);
+        if !prefer_disk {
+            if let Some((entry, eff_park)) =
+                self.take_ram_candidate_1098_1132(prompt, max_b_pf, cur_loops, dec)
+            {
+                let expected_len = entry.tokens.len();
+                return Ok(Some((expected_len, entry.snapshot, eff_park, false)));
+            }
+        }
+        if let Some(ref mut disk) = self.disk_park {
+            let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+            let use_pre_filter_1059 = self.enable_disk_pre_read_filter_1059;
+            if let Ok(Some((expected_len, snap, eff_disk))) = disk
+                .restore_longest_prefix_respelled_matching_with_post_filter(
+                    &self.model_key,
+                    &self.quant_mode,
+                    prompt,
+                    "",
+                    cur_loops,
+                    dec,
+                    |e| e.pure_prefill_verified,
+                    |reuse_len, eff_len| {
+                        !use_pre_filter_1059
+                            || leansonic_core::generated_low_ir::should_restore_nvme_entry_1113_ir(
+                                true,
+                                gdn_is_exact_fp32,
+                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    eff_len as u64,
+                                    reuse_len as u64,
+                                    max_b_pf,
+                                    gdn_is_exact_fp32,
+                                    false,
+                                ),
+                            )
+                    },
+                )
+            {
+                return Ok(Some((expected_len, snap, eff_disk, true)));
+            }
+        }
+        if leansonic_core::generated_low_ir::should_fallback_ram_after_disk_fail_1466_ir(
+            prefer_disk,
+            false,
+            ram_peek_len as u64,
+        ) {
+            if let Some((entry, eff_park)) =
+                self.take_ram_candidate_1098_1132(prompt, max_b_pf, cur_loops, dec)
+            {
+                let expected_len = entry.tokens.len();
+                return Ok(Some((expected_len, entry.snapshot, eff_park, false)));
+            }
+        }
+        Ok(None)
+    }
+
     fn handle_evicted_slot(
         &mut self,
         gpu: &mut Qwen4GpuEngine,
@@ -1442,77 +1663,18 @@ impl Q4SlotCacheManager {
             return Ok((slot, 0, None));
         }
 
-        // Issue #728 (Pop-Before-Park) + #1098 (Pre-Take `#1032` Guard):
-        // Step 1 — select the single best RAM candidate (exact ID first, else BPE respell) and
-        // validate `#1032` + pure-prefill/ExactFp32 provenance BEFORE `swap_remove` so a
-        // prompt-specific short-suffix rejection leaves the parked entry intact for later
-        // eligible branches without inflating `park_pool.restores`, while eligible hits still
-        // pop BEFORE parking the evicted slot (`#728`).
-        let incoming_parked = if self.park_pool.budget_bytes() > 0 {
-            #[cfg(test)]
-            let use_pre_take_1098 = self.enable_ram_pre_take_filter_1098;
-            #[cfg(not(test))]
-            let use_pre_take_1098 = true;
-            if use_pre_take_1098 {
-                let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
-                #[cfg(test)]
-                let use_fallback_1132 = self.enable_ram_exact_fallback_1132;
-                #[cfg(not(test))]
-                let use_fallback_1132 = true;
-                self.park_pool
-                    .take_longest_prefix_respelled_matching_with_fallback_1132(
-                        &self.model_key,
-                        &self.quant_mode,
-                        Some(cur_loops),
-                        prompt,
-                        dec,
-                        |entry, eff_len| {
-                            let zero_ulp_1032 =
-                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                                    eff_len as u64,
-                                    entry.tokens.len() as u64,
-                                    max_b_pf,
-                                    gdn_is_exact_fp32,
-                                    !entry.pure_prefill_verified,
-                                );
-                            leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
-                                entry.pure_prefill_verified,
-                                entry.gdn_exact_fp32,
-                                gdn_is_exact_fp32,
-                                true,
-                                zero_ulp_1032,
-                            )
-                        },
-                        |entry, eff_len| {
-                            if !use_fallback_1132 {
-                                return false;
-                            }
-                            let zero_ulp_1032 =
-                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                                    eff_len as u64,
-                                    entry.tokens.len() as u64,
-                                    max_b_pf,
-                                    gdn_is_exact_fp32,
-                                    !entry.pure_prefill_verified,
-                                );
-                            leansonic_core::generated_low_ir::should_fallback_shorter_ram_exact_1132_ir(
-                                entry.pure_prefill_verified,
-                                entry.gdn_exact_fp32,
-                                gdn_is_exact_fp32,
-                                true,
-                                zero_ulp_1032,
-                            )
-                        },
-                    )
-            } else {
-                self.park_pool.take_longest_prefix_respelled_matching(
-                    &self.model_key,
-                    &self.quant_mode,
-                    Some(cur_loops),
-                    prompt,
-                    dec,
-                )
-            }
+        // Issue #728 (Pop-Before-Park) + #1098 (Pre-Take `#1032` Guard) + #1466 (Disk-over-RAM
+        // non-destructive peek):
+        // Step 1 — before destructively popping a shorter RAM match, check whether NVMe
+        // `StreamingDiskParkStore` holds a strictly longer `#1032`/`#1113`-eligible snapshot
+        // (`should_prefer_disk_park_over_ram_1466_ir(disk_len, ram_len)`). When Disk is strictly
+        // longer, leave the RAM entry intact (preserving unrelated conversations and letting
+        // `#1097` tight-swap / Step 3b run first, with fail-closed RAM fallback in Step 3c on
+        // NVMe integrity failure). Ties (`disk_len == ram_len`) stay in zero-I/O RAM.
+        let (ram_peek_len_1466, _disk_peek_len_1466, prefer_disk_1466) =
+            self.plan_park_tier_before_take_1466(prompt, max_b_pf, cur_loops, dec);
+        let incoming_parked = if !prefer_disk_1466 {
+            self.take_ram_candidate_1098_1132(prompt, max_b_pf, cur_loops, dec)
         } else {
             None
         };
@@ -1762,6 +1924,51 @@ impl Q4SlotCacheManager {
                             }
                             self.record_slot_anchor_on_acquire(slot, false, None);
                             return Ok((slot, restored_pos, eff_disk));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Step 3c — Issue `#1466` fail-closed RAM fallback: if a longer NVMe snapshot was
+        // preferred over an intact RAM candidate (`prefer_disk_1466 == true`) and NVMe restore
+        // failed (e.g., checksum/IO corruption), pop and restore the preserved RAM entry now.
+        if leansonic_core::generated_low_ir::should_fallback_ram_after_disk_fail_1466_ir(
+            prefer_disk_1466,
+            false,
+            ram_peek_len_1466 as u64,
+        ) {
+            if let Some((entry, eff_park)) =
+                self.take_ram_candidate_1098_1132(prompt, max_b_pf, cur_loops, dec)
+            {
+                let expected_len = entry.tokens.len();
+                let eff_len = eff_park.as_ref().map_or(prompt.len(), Vec::len);
+                let park_zero_ulp_ok =
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        expected_len as u64,
+                        max_b_pf,
+                        self.gdn_mode == GdnRestQuantMode::ExactFp32,
+                        false,
+                    );
+                if park_zero_ulp_ok {
+                    match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
+                        Ok(restored_pos) if restored_pos == expected_len => {
+                            self.park_restores += 1;
+                            if eff_park.is_some() {
+                                self.respell_hits += 1;
+                            }
+                            let leansonic_core::sticky_slot::ParkedPromptEntry { snapshot, .. } =
+                                entry;
+                            #[cfg(test)]
+                            if self.enable_spare_kv_reuse {
+                                self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                            }
+                            #[cfg(not(test))]
+                            self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                            self.record_slot_anchor_on_acquire(slot, false, None);
+                            return Ok((slot, restored_pos, eff_park));
                         }
                         _ => {}
                     }
@@ -15350,6 +15557,210 @@ mod qwen4_668_tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue `#1466` (Strata#11410 self-audit): Real Red→Green verification that a shorter RAM
+    /// prefix (`8,192` tok Conv B) NEVER hides a strictly longer NVMe SSD snapshot (`16,384` tok
+    /// Conv A), ties (`8,192 == 8,192`) stay in zero-I/O RAM, Conv B remains intact in RAM on
+    /// NVMe hit, and NVMe corruption fails closed to intact RAM Conv B.
+    #[test]
+    fn red_green_1466_disk_longer_than_ram_preserves_ram_and_fallbacks() {
+        use leansonic_core::generated_low_ir::{
+            should_fallback_ram_after_disk_fail_1466_ir, should_prefer_disk_park_over_ram_1466_ir,
+        };
+        use leansonic_core::sticky_slot::ParkedPromptSnapshot;
+
+        assert!(should_prefer_disk_park_over_ram_1466_ir(16_384, 8_192));
+        assert!(!should_prefer_disk_park_over_ram_1466_ir(8_192, 8_192));
+        assert!(!should_prefer_disk_park_over_ram_1466_ir(8_192, 16_384));
+        assert!(!should_prefer_disk_park_over_ram_1466_ir(0, 8_192));
+        assert!(should_fallback_ram_after_disk_fail_1466_ir(
+            true, false, 8_192
+        ));
+        assert!(!should_fallback_ram_after_disk_fail_1466_ir(
+            true, true, 8_192
+        ));
+        assert!(!should_fallback_ram_after_disk_fail_1466_ir(
+            false, false, 8_192
+        ));
+        assert!(!should_fallback_ram_after_disk_fail_1466_ir(true, false, 0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_red_green_1466_nvme_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut mgr = Q4SlotCacheManager::new(1, 64 * 1024 * 1024, false, "fp16");
+        mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+        mgr.attach_streaming_disk_park(&dir, 64 * 1024 * 1024, true)
+            .unwrap();
+
+        // Shared 8,192-token prefix (Conv B in RAM) vs 16,384-token Conv A in NVMe SSD!
+        let conv_b_toks: Vec<u32> = (0..8_192u32).map(|i| 100 + (i % 5000)).collect();
+        let mut conv_a_toks = conv_b_toks.clone();
+        conv_a_toks.extend((8_192..16_384u32).map(|i| 6000 + (i % 5000)));
+        let mut conv_a_next = conv_a_toks.clone();
+        conv_a_next.extend((0..300u32).map(|i| 20_000 + i));
+
+        // Park Conv B (8,192 tok) in RAM pool.
+        let key_b = PromptParkKey::from_tokens_with_loop(
+            &mgr.model_key,
+            &mgr.quant_mode,
+            &conv_b_toks,
+            "",
+            1,
+        );
+        assert!(mgr.park_pool.park_with_checkpoints_and_provenance(
+            key_b,
+            conv_b_toks.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xBBu8; 4096],
+                recurrent_bytes: vec![0xB1u8; 2048],
+            },
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(mgr.park_pool.len(), 1);
+
+        // Stream-park Conv A (16,384 tok) in NVMe disk store.
+        let key_a = PromptParkKey::from_tokens_with_loop(
+            &mgr.model_key,
+            &mgr.quant_mode,
+            &conv_a_toks,
+            "",
+            1,
+        );
+        let mut disk_blob_a = vec![0xAAu8; 4096];
+        disk_blob_a.extend_from_slice(&vec![0xA1u8; 2048]);
+        mgr.disk_park
+            .as_mut()
+            .unwrap()
+            .stream_park_byte_stream_with_checkpoints_and_purity(
+                key_a,
+                conv_a_toks.clone(),
+                4096,
+                2048,
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&disk_blob_a[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        // (a) Conv A next turn (16,684 tok): MUST prefer NVMe 16,384 over RAM 8,192 AND keep Conv B intact!
+        let (ram_l, disk_l, prefer_disk) =
+            mgr.plan_park_tier_before_take_1466(&conv_a_next, 18_432, 1, None);
+        assert_eq!((ram_l, disk_l, prefer_disk), (8_192, 16_384, true));
+        let (restored_len, snap, eff, used_disk) = mgr
+            .acquire_best_park_or_disk_snapshot_no_gpu_1466(&conv_a_next, 18_432, 1, None)
+            .unwrap()
+            .expect("must restore Conv A from NVMe");
+        assert!(
+            used_disk,
+            "#1466(a): must restore from NVMe, not shorter RAM"
+        );
+        assert_eq!(restored_len, 16_384);
+        assert!(eff.is_none());
+        assert_eq!(snap.kv_bytes[0], 0xAA);
+        assert_eq!(
+            mgr.park_pool.len(),
+            1,
+            "#1466(b): Conv B must remain intact in RAM when NVMe is restored"
+        );
+
+        // (b) Equal-length tie (`8,192 == 8,192`): park an 8,192-tok entry on disk too and query
+        //     `8,192 + 300` (which does NOT match 16,384 Conv A). MUST stay in zero-I/O RAM!
+        let mut conv_b_next = conv_b_toks.clone();
+        conv_b_next.extend((0..300u32).map(|i| 30_000 + i));
+        let key_b_disk = PromptParkKey::from_tokens_with_loop(
+            &mgr.model_key,
+            &mgr.quant_mode,
+            &conv_b_toks,
+            "",
+            1,
+        );
+        let mut disk_blob_b = vec![0xDDu8; 4096];
+        disk_blob_b.extend_from_slice(&vec![0xD1u8; 2048]);
+        mgr.disk_park
+            .as_mut()
+            .unwrap()
+            .stream_park_byte_stream_with_checkpoints_and_purity(
+                key_b_disk,
+                conv_b_toks.clone(),
+                4096,
+                2048,
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&disk_blob_b[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        let disk_restores_before_tie = mgr.disk_park.as_ref().unwrap().restores;
+        let (ram_tie, disk_tie, prefer_tie) =
+            mgr.plan_park_tier_before_take_1466(&conv_b_next, 18_432, 1, None);
+        assert_eq!((ram_tie, disk_tie, prefer_tie), (8_192, 8_192, false));
+        let (tie_len, tie_snap, _, tie_used_disk) = mgr
+            .acquire_best_park_or_disk_snapshot_no_gpu_1466(&conv_b_next, 18_432, 1, None)
+            .unwrap()
+            .expect("tie must restore from RAM");
+        assert!(!tie_used_disk, "#1466(c): tie must stay in zero-I/O RAM");
+        assert_eq!(tie_len, 8_192);
+        assert_eq!(tie_snap.kv_bytes[0], 0xBB);
+        assert_eq!(
+            mgr.disk_park.as_ref().unwrap().restores,
+            disk_restores_before_tie,
+            "#1466(c): tie must perform zero NVMe reads"
+        );
+
+        // (c) Corrupt NVMe injection on Conv A (16,384 tok): re-insert Conv B in RAM, flip a byte
+        //     in Conv A's NVMe file -> NVMe fails closed (SHA-256 mismatch) and Step 3c falls back
+        //     to intact RAM Conv B (8,192 tok)!
+        let key_b2 = PromptParkKey::from_tokens_with_loop(
+            &mgr.model_key,
+            &mgr.quant_mode,
+            &conv_b_toks,
+            "",
+            1,
+        );
+        assert!(mgr.park_pool.park_with_checkpoints_and_provenance(
+            key_b2,
+            conv_b_toks.clone(),
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0xCCu8; 4096],
+                recurrent_bytes: vec![0xC1u8; 2048],
+            },
+            &[],
+            true,
+            true,
+        ));
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if let Some(last) = bytes.last_mut() {
+                    *last ^= 0xFF;
+                }
+                std::fs::write(&path, &bytes).unwrap();
+            }
+        }
+        let (fb_len, fb_snap, _, fb_used_disk) = mgr
+            .acquire_best_park_or_disk_snapshot_no_gpu_1466(&conv_a_next, 18_432, 1, None)
+            .unwrap()
+            .expect("#1466(d): corrupt NVMe must fail closed to intact RAM fallback");
+        assert!(!fb_used_disk, "#1466(d): fallback must come from RAM");
+        assert_eq!(fb_len, 8_192);
+        assert_eq!(fb_snap.kv_bytes[0], 0xCC);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

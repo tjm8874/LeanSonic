@@ -5008,6 +5008,58 @@ impl StreamingDiskParkStore {
             .unwrap_or(0)
     }
 
+    /// Issue `#1466`: Non-destructive read-only peek that mirrors
+    /// [`Self::restore_longest_prefix_respelled_matching_with_post_filter`] 1-to-1 (exact ID
+    /// prefix OR BPE-respelled prefix, provenance `filter`, and `#1032`/`#1113` `allow_selected`)
+    /// with ZERO file I/O, ZERO LRU/budget mutation, and ZERO RAM eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peek_longest_prefix_respelled_eligible_len(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+        mut allow_selected: impl FnMut(usize, usize) -> bool,
+    ) -> usize {
+        let mut best: Option<(usize, usize)> = None;
+        for e in &self.entries {
+            if e.key.model_sha != model_sha
+                || e.key.quant_mode != quant_mode
+                || e.key.loop_adapter_sha != loop_adapter_sha
+                || e.key.loop_passes != loop_passes
+                || !filter(e)
+            {
+                continue;
+            }
+            if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                let len = e.tokens.len();
+                if best.is_none_or(|b| len > b.0) {
+                    best = Some((len, prompt.len()));
+                }
+            } else if let Some(d) = dec {
+                let m = crate::sticky_slot::reconcile_respelled_prefix(&e.tokens, prompt, d);
+                if m.held_end == e.tokens.len() && m.prompt_end < prompt.len() {
+                    let reuse_len = e.tokens.len();
+                    let eff_len = reuse_len + (prompt.len() - m.prompt_end);
+                    if best.is_none_or(|b| reuse_len > b.0) {
+                        best = Some((reuse_len, eff_len));
+                    }
+                }
+            }
+        }
+        let Some((reuse_len, eff_len)) = best else {
+            return 0;
+        };
+        if allow_selected(reuse_len, eff_len) {
+            reuse_len
+        } else {
+            0
+        }
+    }
+
     /// Restores the longest matching prefix snapshot from NVMe with full chunk-chained SHA-256
     /// verification (`0-ULP`). Returns `Ok(None)` on miss or any integrity/IO failure (fail-closed).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

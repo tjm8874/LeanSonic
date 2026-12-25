@@ -69,6 +69,7 @@ import LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
+import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
@@ -2659,6 +2660,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
+        LeanSonic.Proofs.HardeningAudit1466_1467.hardeningAudit1466_1467Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxContractPurityAndFloat1450Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
