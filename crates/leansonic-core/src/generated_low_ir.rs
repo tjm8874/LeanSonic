@@ -3481,6 +3481,14 @@ pub const fn mg_atem_eof_should_recover_1467_ir(in_atem_block: bool, tools_activ
     (in_atem_block && (tools_active && ((0u64) < (extracted_count))))
 }
 
+/// SSOT #1483: accept a parsed tool call into OpenAI tool_calls iff tools_active && is_declared in req.tools.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tool_call_name_allowed_1483_ir(tools_active: bool, is_declared: bool) -> bool {
+    (tools_active && is_declared)
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

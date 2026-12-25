@@ -66,9 +66,9 @@ pub use prefix_cache::{
 pub use suffix_spec::argmax_excluding_tok_1473;
 use suffix_spec::{Dory2DynamicGamma, Dory2SuffixDrafter};
 pub use tokenizer::{
-    parse_dory2_xml_tool_calls, Dory2Tokenizer, DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END,
-    DORY2_TOK_IM_START, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
-    DORY2_TOK_TOOL_CALL_END,
+    parse_dory2_xml_tool_calls, parse_dory2_xml_tool_calls_for_tools, Dory2Tokenizer,
+    DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END, DORY2_TOK_IM_START, DORY2_TOK_THINK,
+    DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL, DORY2_TOK_TOOL_CALL_END,
 };
 
 const DORY2_D: usize = DORY2_HIDDEN_1423_SSOT;

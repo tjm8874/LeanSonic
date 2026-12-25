@@ -914,10 +914,13 @@ extern "C" __global__ void nc_layernorm_3072(
         sum += v;
     }
     sum = nc_warp_sum(sum);
-    __shared__ float sm[8];
-    if (lane == 0) sm[warp] = sum;
+    // Issue #1482 (TensorFold#11778 self-audit): separate sm_sum / sm_sq banks eliminate
+    // cross-warp WAR data races with 0 extra __syncthreads() and 0-ULP identical arithmetic.
+    __shared__ float sm_sum[8];
+    __shared__ float sm_sq[8];
+    if (lane == 0) sm_sum[warp] = sum;
     __syncthreads();
-    float tot = (lane < 8) ? sm[lane] : 0.0f;
+    float tot = (lane < 8) ? sm_sum[lane] : 0.0f;
     const float mean = nc_warp_sum(tot) * (1.0f / 3072.0f);
 
     float sq = 0.0f;
@@ -928,9 +931,9 @@ extern "C" __global__ void nc_layernorm_3072(
         sq = fmaf(d, d, sq);
     }
     sq = nc_warp_sum(sq);
-    if (lane == 0) sm[warp] = sq;
+    if (lane == 0) sm_sq[warp] = sq;
     __syncthreads();
-    float tot_sq = (lane < 8) ? sm[lane] : 0.0f;
+    float tot_sq = (lane < 8) ? sm_sq[lane] : 0.0f;
     const float inv = rsqrtf(nc_warp_sum(tot_sq) * (1.0f / 3072.0f) + eps);
 
     #pragma unroll
@@ -4109,10 +4112,13 @@ extern "C" __global__ void nc_layernorm_3072_batch(
         sum += v;
     }
     sum = nc_warp_sum(sum);
-    __shared__ float sm[8];
-    if (lane == 0) sm[warp] = sum;
+    // Issue #1482 (TensorFold#11778 self-audit): separate sm_sum / sm_sq banks eliminate
+    // cross-warp WAR data races with 0 extra __syncthreads() and 0-ULP identical arithmetic.
+    __shared__ float sm_sum[8];
+    __shared__ float sm_sq[8];
+    if (lane == 0) sm_sum[warp] = sum;
     __syncthreads();
-    float tot = (lane < 8) ? sm[lane] : 0.0f;
+    float tot = (lane < 8) ? sm_sum[lane] : 0.0f;
     const float mean = nc_warp_sum(tot) * (1.0f / 3072.0f);
 
     float sq = 0.0f;
@@ -4123,9 +4129,9 @@ extern "C" __global__ void nc_layernorm_3072_batch(
         sq = fmaf(d, d, sq);
     }
     sq = nc_warp_sum(sq);
-    if (lane == 0) sm[warp] = sq;
+    if (lane == 0) sm_sq[warp] = sq;
     __syncthreads();
-    float tot_sq = (lane < 8) ? sm[lane] : 0.0f;
+    float tot_sq = (lane < 8) ? sm_sq[lane] : 0.0f;
     const float inv = rsqrtf(nc_warp_sum(tot_sq) * (1.0f / 3072.0f) + eps);
 
     #pragma unroll

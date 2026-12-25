@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leansonic_core::dory2_gpu::{
-    argmax_excluding_tok_1473, masked_argmax_dory2_cpu_1454, parse_dory2_xml_tool_calls,
+    argmax_excluding_tok_1473, masked_argmax_dory2_cpu_1454, parse_dory2_xml_tool_calls_for_tools,
     Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS, DORY2_TOK_IM_END,
     DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
@@ -355,7 +355,7 @@ impl ServingBackend for Dory2ServingBackend {
             .to_string();
         let raw_visible = guard.gpu.tokenizer().decode(&visible_ids);
         let (visible_text, tool_calls_json) = if tools_active {
-            parse_dory2_xml_tool_calls(&raw_visible)
+            parse_dory2_xml_tool_calls_for_tools(&raw_visible, &req.tools)
         } else {
             (raw_visible.trim().to_string(), Vec::new())
         };
