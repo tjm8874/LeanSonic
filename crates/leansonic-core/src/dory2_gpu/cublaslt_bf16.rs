@@ -1372,6 +1372,25 @@ impl super::Dory2GpuEngine {
         start_offset: usize,
         sync_draft_bank: bool,
     ) -> Result<u32, String> {
+        let (tok, _) = self.prefill_tail_tokens_with_row6_save_1496(
+            tail_tokens,
+            start_offset,
+            sync_draft_bank,
+            None,
+        )?;
+        Ok(tok)
+    }
+
+    /// Issue `#1496` + `#1497`: Tail prefill with optional same-stream GPU Row-6 checkpoint save
+    /// at chunk boundary `row6_save_at_abs_pos` (`+0 B` VRAM) and state-only early-stop at Layer 50
+    /// GDP for non-final target chunks & all draft chunks.
+    pub(super) fn prefill_tail_tokens_with_row6_save_1496(
+        &mut self,
+        tail_tokens: &[u32],
+        start_offset: usize,
+        sync_draft_bank: bool,
+        row6_save_at_abs_pos: Option<usize>,
+    ) -> Result<(u32, bool), String> {
         if tail_tokens.is_empty() {
             return Err("Dory2 prefill_tail_tokens: empty tail".into());
         }
@@ -1384,6 +1403,7 @@ impl super::Dory2GpuEngine {
         }
         self.live_kv.on_kv_write_at(start_offset);
         self.prefill_state.set_total_tokens(tail_tokens.len());
+        let mut row6_saved_ok = false;
         let mut offset = 0usize;
         while offset < tail_tokens.len() {
             let chunk = (tail_tokens.len() - offset).min(self.effective_prefill_chunk);
@@ -1401,7 +1421,7 @@ impl super::Dory2GpuEngine {
                 tier,
                 None,
             )?;
-            self.run_recurrent_and_output_dev(
+            self.run_recurrent_and_output_dev_ex(
                 self.h_in_buf.ptr,
                 chunk,
                 0,
@@ -1412,6 +1432,7 @@ impl super::Dory2GpuEngine {
                 None,
                 false,
                 is_last,
+                !is_last,
             )?;
             self.batch_c.prefill_target_layer_calls += (14 + self.num_loops * 24 + 14) as u64;
             if sync_draft_bank
@@ -1421,7 +1442,7 @@ impl super::Dory2GpuEngine {
                     true,
                 )
             {
-                self.run_recurrent_and_output_dev(
+                self.run_recurrent_and_output_dev_ex(
                     self.h_in_buf.ptr,
                     chunk,
                     0,
@@ -1432,20 +1453,43 @@ impl super::Dory2GpuEngine {
                     None,
                     false,
                     false,
+                    true,
                 )?;
                 self.batch_c.prefill_draft_layer_calls += (self.draft_loops * 24 + 14) as u64;
+            }
+            if row6_save_at_abs_pos == Some(abs_pos + chunk) {
+                if self.live_kv.take_inject_row6_save_error_1496() {
+                    row6_saved_ok = false;
+                } else {
+                    self.save_all_active_slots(
+                        self.num_loops,
+                        crate::generated_spec::DORY2_LONG_FORK_ROW_IDX_1496_SSOT,
+                    )?;
+                    row6_saved_ok = true;
+                }
             }
             offset += chunk;
         }
         self.prefill_state.set_total_tokens(0);
         self.pos = start_offset + tail_tokens.len();
         self.logits_valid = true;
-        Ok(self.argmax_logits_rows(1)?[0])
+        Ok((self.argmax_logits_rows(1)?[0], row6_saved_ok))
     }
 
     /// Prefill prompt tokens into Target (and Draft 1-loop bank if `sync_draft_bank` is true)
     /// and return the greedy first generated token.
     pub fn prefill_tokens(&mut self, tokens: &[u32], sync_draft_bank: bool) -> Result<u32, String> {
+        let (tok, _) = self.prefill_tokens_with_row6_save_1496(tokens, sync_draft_bank, None)?;
+        Ok(tok)
+    }
+
+    /// Issue `#1496`: Full cold prefill with optional same-stream Row-6 chunk-boundary save.
+    pub(super) fn prefill_tokens_with_row6_save_1496(
+        &mut self,
+        tokens: &[u32],
+        sync_draft_bank: bool,
+        row6_save_at_abs_pos: Option<usize>,
+    ) -> Result<(u32, bool), String> {
         if tokens.is_empty() {
             return Err("Dory2 prefill_tokens: empty prompt".into());
         }
@@ -1458,6 +1502,11 @@ impl super::Dory2GpuEngine {
         }
         self.reset()?;
         self.last_prompt_tokens = tokens.to_vec();
-        self.prefill_tail_tokens(tokens, 0, sync_draft_bank)
+        self.prefill_tail_tokens_with_row6_save_1496(
+            tokens,
+            0,
+            sync_draft_bank,
+            row6_save_at_abs_pos,
+        )
     }
 }

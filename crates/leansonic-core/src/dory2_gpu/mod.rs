@@ -26,8 +26,9 @@ use crate::generated_low_ir::{
     dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_preserves_row7_1479_ir,
     dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
     dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
-    dory2_spec_draft_cap_1490_ir, dory2_suffix_index_needed_1490_ir, dory2_valid_num_loops_1423_ir,
-    dory2_wy_num_chunks_1452_ir,
+    dory2_spec_draft_cap_1490_ir, dory2_state_only_skip_layer51_1497_ir,
+    dory2_state_only_stop_layer50_gdp_1497_ir, dory2_state_only_tail_mode_1497_ir,
+    dory2_suffix_index_needed_1490_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -1004,7 +1005,17 @@ impl Dory2GpuEngine {
             dynamic_gamma: false,
             last_prompt_tokens: Vec::new(),
             live_kv: prefix_cache::Dory2LiveKvTracker::new(),
-            batch_c: batch_c_opt::Dory2BatchCState::new(),
+            batch_c: batch_c_opt::Dory2BatchCState::new(
+                layers.len() == DORY2_PHYS_LAYERS_1423_SSOT
+                    && matches!(
+                        layers[DORY2_PHYS_LAYERS_1423_SSOT - 2].mixer,
+                        Dory2Mixer::Gdp { .. }
+                    )
+                    && matches!(
+                        layers[DORY2_PHYS_LAYERS_1423_SSOT - 1].mixer,
+                        Dory2Mixer::Mlp { .. }
+                    ),
+            ),
             logits_valid: false,
             use_gpu_masked_argmax: true,
             solo_graphs: HashMap::new(),
@@ -1098,92 +1109,6 @@ impl Dory2GpuEngine {
 
     pub fn free_vram_bytes(&self) -> Result<usize, String> {
         Ok(self.ctx.mem_info()?.0)
-    }
-
-    pub fn set_num_loops(&mut self, k: usize) -> Result<(), String> {
-        if !dory2_valid_num_loops_1423_ir(k as u64) {
-            return Err(format!("invalid Dory2 num_loops={k} (must be 1..=4)"));
-        }
-        if self.num_loops != k {
-            self.live_kv.invalidate();
-            self.logits_valid = false;
-        }
-        self.num_loops = k;
-        Ok(())
-    }
-
-    pub fn set_kv_mode(&mut self, mode: Dory2KvMode) {
-        if self.kv_mode != mode {
-            self.live_kv.invalidate();
-            self.logits_valid = false;
-        }
-        self.kv_mode = mode;
-    }
-
-    pub fn set_draft_loops(&mut self, d: usize) -> Result<(), String> {
-        if d == 0 || d > DORY2_MAX_LOOPS_1423_SSOT {
-            return Err(format!("invalid Dory2 draft_loops={d}"));
-        }
-        if self.draft_loops != d {
-            self.live_kv.invalidate();
-            self.logits_valid = false;
-        }
-        self.draft_loops = d;
-        Ok(())
-    }
-
-    pub fn set_use_cuda_graphs(&mut self, enable: bool) {
-        self.use_cuda_graphs = enable;
-    }
-
-    pub fn set_evict_first_mode(&mut self, one_pass_weights: bool, streaming_kv: bool) {
-        if self.evict_first_1pass != one_pass_weights || self.evict_first_kv != streaming_kv {
-            self.evict_first_1pass = one_pass_weights;
-            self.evict_first_kv = streaming_kv;
-            self.solo_graphs.clear();
-            self.masked_solo_graphs.clear();
-            self.spec_round_graphs.clear();
-            self.suffix_verify_graphs.clear();
-            self.catchup_graphs.clear();
-        }
-    }
-
-    pub fn set_hybrid_spec_mode(&mut self, suffix_drafter: bool, dynamic_gamma: bool) {
-        self.hybrid_suffix_spec = suffix_drafter;
-        self.dynamic_gamma = dynamic_gamma;
-    }
-
-    pub fn set_use_fp8_prefill(&mut self, use_fp8: bool) {
-        self.use_fp8_prefill = use_fp8;
-        if !use_fp8 {
-            self.prefill_state.clear_mlp_cache();
-        }
-    }
-
-    pub fn prefill_chunk_cap(&self) -> usize {
-        self.prefill_chunk_cap
-    }
-
-    /// `#1452`: Control Prefill WY-GDP and chunk size (`<= prefill_chunk_cap`) for ABBA & parity testing.
-    pub fn set_prefill_opt_mode(&mut self, use_wy_gdp: bool, chunk_override: Option<usize>) {
-        self.use_wy_gdp = use_wy_gdp;
-        self.effective_prefill_chunk = match chunk_override {
-            Some(c) => c.clamp(64, self.prefill_chunk_cap),
-            None => self.prefill_chunk_cap,
-        };
-    }
-
-    /// `#1452`: Control GQA-3 `uint4` Dynamic Split-KV and `192`-CTA GDP candidate for ABBA & parity testing.
-    pub fn set_decode_opt_mode(&mut self, use_gqa3_splitkv: bool, use_gdp_192cta: bool) {
-        if self.use_gqa3_splitkv != use_gqa3_splitkv || self.use_gdp_192cta != use_gdp_192cta {
-            self.use_gqa3_splitkv = use_gqa3_splitkv;
-            self.use_gdp_192cta = use_gdp_192cta;
-            self.solo_graphs.clear();
-            self.masked_solo_graphs.clear();
-            self.spec_round_graphs.clear();
-            self.suffix_verify_graphs.clear();
-            self.catchup_graphs.clear();
-        }
     }
 
     #[inline]
@@ -1503,6 +1428,7 @@ impl Dory2GpuEngine {
         num_loops: usize,
         cond_slot: usize,
         hist_cfg: Option<(usize, usize)>,
+        gdp_state_only: bool,
     ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         let last_loop = self.kv_mode == Dory2KvMode::LastLoop;
@@ -2080,6 +2006,12 @@ impl Dory2GpuEngine {
                         }
                     }
                 }
+                // Issue `#1497`: State-only early-stop right after Layer 50 GDP state/history write!
+                if gdp_state_only {
+                    self.prefill_state.invalidate_x_scratch();
+                    self.batch_c.on_skip_gdp50_oproj_1497();
+                    return Ok(());
+                }
                 // Fused Inner-gated Group RMSNorm + optional Q8 quant (`!use_lt`)
                 let o_is_q8 = matches!(o_proj, Dory2Linear::Q8Split { .. }) && !use_lt;
                 {
@@ -2604,6 +2536,7 @@ impl Dory2GpuEngine {
                 1,
                 0,
                 hist_cfg,
+                false,
             )?;
         }
         Ok(())
@@ -2636,7 +2569,8 @@ impl Dory2GpuEngine {
         )
     }
 
-    /// Run Recurrent (`14..37`, `num_loops` times) + Output (`38..51`) starting from `h_in_ptr`.
+    /// Run Recurrent (`14..37`, `num_loops` times) + Output (`38..51`) starting from `h_in_ptr`
+    /// with full compute (default, protecting `#1484` sparse LM head and all projection callers).
     #[allow(clippy::too_many_arguments)]
     fn run_recurrent_and_output_dev(
         &self,
@@ -2650,6 +2584,38 @@ impl Dory2GpuEngine {
         hist_cfg: Option<(usize, usize)>,
         project_all_rows: bool,
         project_last_row: bool,
+    ) -> Result<(), String> {
+        self.run_recurrent_and_output_dev_ex(
+            h_in_ptr,
+            b,
+            d_pos_ptr,
+            pos_offset,
+            gqa_tier,
+            bank_is_draft,
+            num_loops,
+            hist_cfg,
+            project_all_rows,
+            project_last_row,
+            false,
+        )
+    }
+
+    /// Issue `#1497`: Explicit `state_only` opt-in for Recurrent + Output (`state_only = true`
+    /// stops after Layer-50 GDP state write and skips Layer-51 MLP when Lean guard permits).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_recurrent_and_output_dev_ex(
+        &self,
+        h_in_ptr: CUdeviceptr,
+        b: usize,
+        d_pos_ptr: CUdeviceptr,
+        pos_offset: i32,
+        gqa_tier: u8,
+        bank_is_draft: bool,
+        num_loops: usize,
+        hist_cfg: Option<(usize, usize)>,
+        project_all_rows: bool,
+        project_last_row: bool,
+        state_only: bool,
     ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         let rec_start = DORY2_INPUT_LAYERS_1423_SSOT;
@@ -2732,6 +2698,7 @@ impl Dory2GpuEngine {
                     num_loops,
                     cslot,
                     hist_cfg,
+                    false,
                 )?;
             }
 
@@ -2851,9 +2818,22 @@ impl Dory2GpuEngine {
             }
         }
 
-        // Output 14 layers (`cond_slot = num_loops - 1`)
+        // Output 14 layers (`cond_slot = num_loops - 1`) with Lean-governed `#1497` state-only stop
         let out_cslot = num_loops - 1;
+        let eff_1497 = dory2_state_only_tail_mode_1497_ir(
+            state_only,
+            project_all_rows,
+            project_last_row,
+            self.batch_c.tail_is_gdp_mlp_1497,
+            false,
+            self.batch_c.state_only_tail_mode_1497 as u64,
+        );
         for l in rec_end..DORY2_PHYS_LAYERS_1423_SSOT {
+            if dory2_state_only_skip_layer51_1497_ir(eff_1497, l as u64) {
+                self.batch_c.on_skip_mlp51_1497();
+                continue;
+            }
+            let stop_gdp50 = dory2_state_only_stop_layer50_gdp_1497_ir(eff_1497, l as u64);
             self.run_layer(
                 &self.layers[l],
                 self.state_s_buf.ptr,
@@ -2866,6 +2846,7 @@ impl Dory2GpuEngine {
                 num_loops,
                 out_cslot,
                 hist_cfg,
+                stop_gdp50,
             )?;
         }
 
@@ -3204,6 +3185,8 @@ impl Dory2GpuEngine {
             let round_was_fused_1478 = fused_1478_src.is_some();
 
             if let Some(prev_src_row) = fused_1478_src {
+                // Fused `#1478` draft history writes rows `[0, g_this + 1)` (`#1496` exact range!)
+                self.live_kv.on_verify_hist_write(0, g_this + 1);
                 let t_rnd = Instant::now();
                 let (d_toks, t_toks) = self.replay_fused_catchup_round_1478(
                     num_loops,
@@ -3256,7 +3239,7 @@ impl Dory2GpuEngine {
                                 false,
                             )?;
                             self.launch_argmax_2stage(b_ver, self.target_toks_dev.ptr)?;
-                            self.run_recurrent_and_output_dev(
+                            self.run_recurrent_and_output_dev_ex(
                                 self.draft_h_in_buf.ptr,
                                 b_ver,
                                 self.d_pos_dev.ptr,
@@ -3267,6 +3250,7 @@ impl Dory2GpuEngine {
                                 Some((0, g_this)),
                                 false,
                                 false,
+                                true,
                             )
                         })?;
                         self.suffix_verify_graphs.insert(skey, graph);
@@ -3316,7 +3300,7 @@ impl Dory2GpuEngine {
                         false,
                     )?;
                     target_toks = self.argmax_logits_rows(b_ver)?;
-                    self.run_recurrent_and_output_dev(
+                    self.run_recurrent_and_output_dev_ex(
                         self.draft_h_in_buf.ptr,
                         b_ver,
                         0,
@@ -3327,6 +3311,7 @@ impl Dory2GpuEngine {
                         Some((0, g_this)),
                         false,
                         false,
+                        true,
                     )?;
                     stats.verify_ms += t_rnd.elapsed().as_secs_f64() * 1000.0;
                 }

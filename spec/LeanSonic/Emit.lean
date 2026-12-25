@@ -75,6 +75,7 @@ import LeanSonic.Proofs.HardeningAudit1482_1483
 import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
+import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -1799,6 +1800,16 @@ def emitRustSpec : String :=
     , "pub const DORY2_TARGET_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2TargetPrefillLayersPerChunk1491 ++ ";"
     , ""
+    , "// Issues `#1496` & `#1497`: Dory2 GPU Row-6 Long-Prompt Fork & Layer-50 GDP State-Only Early-Stop"
+    , "pub const DORY2_LONG_FORK_ROW_IDX_1496_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2LongForkRowIdx1496 ++ ";"
+    , "pub const DORY2_LAST_GDP_LAYER_IDX_1497_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2LastGdpLayerIdx1497 ++ ";"
+    , "pub const DORY2_LAST_MLP_LAYER_IDX_1497_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2LastMlpLayerIdx1497 ++ ";"
+    , "pub const DORY2_STATE_ONLY_SKIPPED_WEIGHTS_1497_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2StateOnlySkippedWeights1497 ++ ";"
+    , ""
     , "// Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)"
     , "pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit22_1481.engramODirectFlagAarch64_1481 ++ ";"
@@ -2889,6 +2900,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2CacheAndLongResend1477_1479_1485Fns ++
         LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
+        LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.SelfSsotAudit22_1481.selfSsotAudit22Fns1481 ++

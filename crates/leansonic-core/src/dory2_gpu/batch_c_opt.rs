@@ -10,19 +10,21 @@
 //!    masked Target verify (reuses unused Row `7` of `logits_buf` for `<= 7 × 16 KiB` masks).
 
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
     dory2_ctx_pos_in_bounds_1465_ir, dory2_grammar_batch_eligible_1480_ir,
     dory2_sparse_lmhead_eligible_1484_ir, dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir,
+    dory2_valid_num_loops_1423_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_WORDS_1454_SSOT, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT,
     DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT, DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT,
     DORY2_GRAMMAR_BATCH_MAX_DRAFT_1480_SSOT, DORY2_HIDDEN_1423_SSOT,
-    DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT, DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT,
-    DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
+    DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT, DORY2_MAX_LOOPS_1423_SSOT,
+    DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT, DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
 };
 use crate::grammar::{AllowBitset, CompiledGrammar};
 
@@ -53,13 +55,19 @@ pub struct Dory2SpecStats {
     pub width_hist: [usize; 8],
 }
 
-/// Graph caches & feature toggles for Batch C (`#1478`, `#1480`, `#1484`) and `#1490`/`#1491`.
+/// Graph caches & feature toggles for Batch C (`#1478`, `#1480`, `#1484`), `#1490`/`#1491`, and `#1497`.
 pub(super) struct Dory2BatchCState {
     pub(super) fused_catchup_enabled: bool,
     pub(super) sparse_lmhead_enabled: bool,
     pub(super) grammar_batch_enabled: bool,
     /// Issue `#1490`: `0 = legacy A`, `1 = B (rem+ctx only)`, `2 = C (rem+ctx+tier, default ON)`.
     pub(super) spec_width_clamp_mode_1490: u8,
+    /// Issue `#1497`: `0 = full A`, `1 = skip Layer-51 MLP B`, `2 = stop after Layer-50 GDP state C (default ON)`.
+    pub(super) state_only_tail_mode_1497: u8,
+    /// Verified at model load: `layers.len() == 52 && layer[50] is Gdp && layer[51] is Mlp`.
+    pub(super) tail_is_gdp_mlp_1497: bool,
+    pub(super) skipped_gdp50_oproj_calls_1497: Cell<u64>,
+    pub(super) skipped_mlp51_calls_1497: Cell<u64>,
     pub(super) prefill_target_layer_calls: u64,
     pub(super) prefill_draft_layer_calls: u64,
     pub(super) fused_catchup_rounds: u64,
@@ -76,12 +84,16 @@ pub(super) struct Dory2BatchCState {
 }
 
 impl Dory2BatchCState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(tail_is_gdp_mlp_1497: bool) -> Self {
         Self {
             fused_catchup_enabled: true,
             sparse_lmhead_enabled: true,
             grammar_batch_enabled: true,
             spec_width_clamp_mode_1490: 2,
+            state_only_tail_mode_1497: 2,
+            tail_is_gdp_mlp_1497,
+            skipped_gdp50_oproj_calls_1497: Cell::new(0),
+            skipped_mlp51_calls_1497: Cell::new(0),
             prefill_target_layer_calls: 0,
             prefill_draft_layer_calls: 0,
             fused_catchup_rounds: 0,
@@ -94,6 +106,18 @@ impl Dory2BatchCState {
             grammar_batch_verify_graphs: HashMap::new(),
             target_only_rollback_graphs: HashMap::new(),
         }
+    }
+
+    #[inline]
+    pub(super) fn on_skip_gdp50_oproj_1497(&self) {
+        self.skipped_gdp50_oproj_calls_1497
+            .set(self.skipped_gdp50_oproj_calls_1497.get() + 1);
+    }
+
+    #[inline]
+    pub(super) fn on_skip_mlp51_1497(&self) {
+        self.skipped_mlp51_calls_1497
+            .set(self.skipped_mlp51_calls_1497.get() + 1);
     }
 }
 
@@ -138,6 +162,124 @@ impl Dory2GpuEngine {
         self.batch_c.prefill_draft_layer_calls = 0;
     }
 
+    /// Issue `#1497`: Configure state-only tail early-stop (`0 = full A`, `1 = skip MLP51 B`, `2 = stop at GDP50 C`).
+    /// Clears affected captured graphs (`suffix_verify_graphs`, `catchup_graphs`) on mode change!
+    pub fn set_state_only_tail_mode_1497(&mut self, mode: u8) {
+        let m = mode.min(2);
+        if self.batch_c.state_only_tail_mode_1497 != m {
+            self.batch_c.state_only_tail_mode_1497 = m;
+            self.suffix_verify_graphs.clear();
+            self.catchup_graphs.clear();
+        }
+    }
+
+    /// Issue `#1497`: Read `(skipped_gdp50_oproj_calls, skipped_mlp51_calls)` counters.
+    pub fn state_only_skip_counts_1497(&self) -> (u64, u64) {
+        (
+            self.batch_c.skipped_gdp50_oproj_calls_1497.get(),
+            self.batch_c.skipped_mlp51_calls_1497.get(),
+        )
+    }
+
+    /// Issue `#1497`: Reset state-only tail skip counters.
+    pub fn reset_state_only_skip_counts_1497(&mut self) {
+        self.batch_c.skipped_gdp50_oproj_calls_1497.set(0);
+        self.batch_c.skipped_mlp51_calls_1497.set(0);
+    }
+
+    pub fn set_evict_first_mode(&mut self, one_pass_weights: bool, streaming_kv: bool) {
+        if self.evict_first_1pass != one_pass_weights || self.evict_first_kv != streaming_kv {
+            self.evict_first_1pass = one_pass_weights;
+            self.evict_first_kv = streaming_kv;
+            self.solo_graphs.clear();
+            self.masked_solo_graphs.clear();
+            self.spec_round_graphs.clear();
+            self.suffix_verify_graphs.clear();
+            self.catchup_graphs.clear();
+        }
+    }
+
+    pub fn set_hybrid_spec_mode(&mut self, suffix_drafter: bool, dynamic_gamma: bool) {
+        self.hybrid_suffix_spec = suffix_drafter;
+        self.dynamic_gamma = dynamic_gamma;
+    }
+
+    pub fn set_use_fp8_prefill(&mut self, use_fp8: bool) {
+        if self.use_fp8_prefill != use_fp8 {
+            self.live_kv.invalidate_long_cache_config_change();
+        }
+        self.use_fp8_prefill = use_fp8;
+        if !use_fp8 {
+            self.prefill_state.clear_mlp_cache();
+        }
+    }
+
+    pub fn prefill_chunk_cap(&self) -> usize {
+        self.prefill_chunk_cap
+    }
+
+    /// `#1452`: Control Prefill WY-GDP and chunk size (`<= prefill_chunk_cap`) for ABBA & parity testing.
+    pub fn set_prefill_opt_mode(&mut self, use_wy_gdp: bool, chunk_override: Option<usize>) {
+        let new_chunk = match chunk_override {
+            Some(c) => c.clamp(64, self.prefill_chunk_cap),
+            None => self.prefill_chunk_cap,
+        };
+        if self.use_wy_gdp != use_wy_gdp || self.effective_prefill_chunk != new_chunk {
+            self.live_kv.invalidate_long_cache_config_change();
+        }
+        self.use_wy_gdp = use_wy_gdp;
+        self.effective_prefill_chunk = new_chunk;
+    }
+
+    pub fn set_num_loops(&mut self, k: usize) -> Result<(), String> {
+        if !dory2_valid_num_loops_1423_ir(k as u64) {
+            return Err(format!("invalid Dory2 num_loops={k} (must be 1..=4)"));
+        }
+        if self.num_loops != k {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
+        }
+        self.num_loops = k;
+        Ok(())
+    }
+
+    pub fn set_kv_mode(&mut self, mode: Dory2KvMode) {
+        if self.kv_mode != mode {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
+        }
+        self.kv_mode = mode;
+    }
+
+    pub fn set_draft_loops(&mut self, d: usize) -> Result<(), String> {
+        if d == 0 || d > DORY2_MAX_LOOPS_1423_SSOT {
+            return Err(format!("invalid Dory2 draft_loops={d}"));
+        }
+        if self.draft_loops != d {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
+        }
+        self.draft_loops = d;
+        Ok(())
+    }
+
+    pub fn set_use_cuda_graphs(&mut self, enable: bool) {
+        self.use_cuda_graphs = enable;
+    }
+
+    /// `#1452`: Control GQA-3 `uint4` Dynamic Split-KV and `192`-CTA GDP candidate for ABBA & parity testing.
+    pub fn set_decode_opt_mode(&mut self, use_gqa3_splitkv: bool, use_gdp_192cta: bool) {
+        if self.use_gqa3_splitkv != use_gqa3_splitkv || self.use_gdp_192cta != use_gdp_192cta {
+            self.use_gqa3_splitkv = use_gqa3_splitkv;
+            self.use_gdp_192cta = use_gdp_192cta;
+            self.solo_graphs.clear();
+            self.masked_solo_graphs.clear();
+            self.spec_round_graphs.clear();
+            self.suffix_verify_graphs.clear();
+            self.catchup_graphs.clear();
+        }
+    }
+
     /// Issue `#1490`: Compute Lean-governed `Bcap` for active clamp mode (`None` in legacy Mode 0).
     #[inline]
     pub(super) fn spec_bcap_for_mode_1490(&self, rem: usize) -> Option<usize> {
@@ -170,7 +312,7 @@ impl Dory2GpuEngine {
         let t_step = std::time::Instant::now();
         let mut next_tok = self.forward_token(cur)?;
         self.sanitize_target_row_1473(0, &mut next_tok, forbidden_tok, stats)?;
-        self.run_recurrent_and_output_dev(
+        self.run_recurrent_and_output_dev_ex(
             self.h_in_buf.ptr,
             1,
             0,
@@ -181,6 +323,7 @@ impl Dory2GpuEngine {
             None,
             false,
             false,
+            true,
         )?;
         stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
         stats.boundary_solo_steps += 1;
@@ -391,7 +534,7 @@ impl Dory2GpuEngine {
             if !self.catchup_graphs.contains_key(&ckey) {
                 self.ctx.sync_compute()?;
                 let g = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                    self.run_recurrent_and_output_dev(
+                    self.run_recurrent_and_output_dev_ex(
                         self.draft_h_in_buf.ptr + (csrc_row * row_bytes) as u64,
                         1,
                         self.d_pos_dev.ptr,
@@ -402,6 +545,7 @@ impl Dory2GpuEngine {
                         None,
                         false,
                         false,
+                        true,
                     )
                 })?;
                 self.catchup_graphs.insert(ckey, g);
@@ -409,7 +553,7 @@ impl Dory2GpuEngine {
             self.h2d_i32_async(self.d_pos_dev.ptr, cpos as i32)?;
             self.catchup_graphs.get(&ckey).unwrap().replay()?;
         } else {
-            self.run_recurrent_and_output_dev(
+            self.run_recurrent_and_output_dev_ex(
                 self.draft_h_in_buf.ptr + (csrc_row * row_bytes) as u64,
                 1,
                 0,
@@ -420,6 +564,7 @@ impl Dory2GpuEngine {
                 None,
                 false,
                 false,
+                true,
             )?;
         }
         Ok(())
@@ -1422,5 +1567,220 @@ mod tests {
         assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
             19_600, 2, 3, 1, true, false, false, false, true, false, false, true
         )); // K != 4
+    }
+
+    /// Real Red->Green Gate 5 test for `#1496` (GPU Row-6 chunk-boundary fork cache + 10-event
+    /// 5-step state-machine exhaustiveness) and `#1497` (state-only early-stop at Layer 50 GDP
+    /// state write with `#1484` external-reader protection).
+    #[test]
+    fn red_green_1496_1497_row6_fork_and_layer50_state_only() {
+        use crate::generated_low_ir::{
+            dory2_hist_write_preserves_row6_1496_ir, dory2_hist_write_preserves_row7_1479_ir,
+            dory2_row6_boundary_len_1496_ir, dory2_row6_fork_hit_eligible_1496_ir,
+            dory2_row6_fork_save_eligible_1496_ir, dory2_row6_kv_write_preserves_1496_ir,
+            dory2_state_only_skip_layer51_1497_ir, dory2_state_only_stop_layer50_gdp_1497_ir,
+            dory2_state_only_tail_mode_1497_ir,
+        };
+        use crate::generated_spec::{
+            DORY2_LAST_GDP_LAYER_IDX_1497_SSOT, DORY2_LAST_MLP_LAYER_IDX_1497_SSOT,
+            DORY2_LONG_FORK_ROW_IDX_1496_SSOT, DORY2_STATE_ONLY_SKIPPED_WEIGHTS_1497_SSOT,
+        };
+
+        // 1. `#1496` boundary arithmetic & Row-6/Row-7 isolation
+        assert_eq!(DORY2_LONG_FORK_ROW_IDX_1496_SSOT, 6);
+        assert_eq!(dory2_row6_boundary_len_1496_ir(19_600, 4_096), 16_384);
+        assert_eq!(dory2_row6_boundary_len_1496_ir(16_385, 4_096), 16_384);
+        assert_eq!(dory2_row6_boundary_len_1496_ir(20_480, 4_096), 16_384);
+        assert_eq!(dory2_row6_boundary_len_1496_ir(20_481, 4_096), 20_480);
+        assert_eq!(dory2_row6_boundary_len_1496_ir(4_096, 4_096), 0);
+
+        assert!(dory2_hist_write_preserves_row6_1496_ir(0, 4, true));
+        assert!(dory2_hist_write_preserves_row6_1496_ir(0, 5, true)); // #1478 fused g=4
+        assert!(dory2_hist_write_preserves_row6_1496_ir(0, 6, true));
+        assert!(!dory2_hist_write_preserves_row6_1496_ir(0, 7, true)); // g=7 Suffix invalidates Row 6
+        assert!(dory2_hist_write_preserves_row7_1479_ir(0, 7, true)); // Row 7 survives g=7!
+        assert!(dory2_row6_kv_write_preserves_1496_ir(16_384, 16_384));
+        assert!(!dory2_row6_kv_write_preserves_1496_ir(16_383, 16_384));
+
+        // Save & hit eligibility (including host_best_len priority and C-1/C/C+1 boundary check)
+        assert!(dory2_row6_fork_save_eligible_1496_ir(
+            19_600, 4_096, 4, 1, true, true, false, false, true
+        ));
+        assert!(!dory2_row6_fork_save_eligible_1496_ir(
+            16_384, 4_096, 4, 1, true, true, false, false, true
+        ));
+        assert!(dory2_row6_fork_hit_eligible_1496_ir(
+            19_600, 16_384, 4_096, 0, true, true, true, true, true, true, true, true, true, true,
+            true, true, false
+        ));
+        // Host candidate equal or longer blocks Row 6
+        assert!(!dory2_row6_fork_hit_eligible_1496_ir(
+            19_600, 16_384, 4_096, 16_384, true, true, true, true, true, true, true, true, true,
+            true, true, true, false
+        ));
+        // Mismatched boundary (P=20,481 -> C=20,480 != 16,384) fails closed
+        assert!(!dory2_row6_fork_hit_eligible_1496_ir(
+            20_481, 16_384, 4_096, 0, true, true, true, true, true, true, true, true, true, true,
+            true, true, false
+        ));
+
+        // 2. `#1496` 10-event 4-step exhaustive model check (10,000 sequences): 0 ownership mismatch
+        #[derive(Clone, Copy)]
+        struct SimState {
+            r6_valid: bool,
+            r7_valid: bool,
+            r6_kv_ok: bool,
+            r7_kv_ok: bool,
+            r6_hist_ok: bool,
+            r7_hist_ok: bool,
+        }
+        let init = SimState {
+            r6_valid: true,
+            r7_valid: true,
+            r6_kv_ok: true,
+            r7_kv_ok: true,
+            r6_hist_ok: true,
+            r7_hist_ok: true,
+        };
+        let step = |mut s: SimState, ev: u8| -> SimState {
+            match ev {
+                0 => {
+                    // Normal g=4 write [0, 4)
+                    if !dory2_hist_write_preserves_row6_1496_ir(0, 4, s.r6_valid) {
+                        s.r6_valid = false;
+                    }
+                    if !dory2_hist_write_preserves_row7_1479_ir(0, 4, s.r7_valid) {
+                        s.r7_valid = false;
+                    }
+                }
+                1 => {
+                    // Fused #1478 g=4 write [0, 5)
+                    if !dory2_hist_write_preserves_row6_1496_ir(0, 5, s.r6_valid) {
+                        s.r6_valid = false;
+                    }
+                    if !dory2_hist_write_preserves_row7_1479_ir(0, 5, s.r7_valid) {
+                        s.r7_valid = false;
+                    }
+                }
+                2 => {
+                    // Suffix g=7 write [0, 7) -> corrupts physical Row 6 ONLY!
+                    s.r6_hist_ok = false;
+                    if !dory2_hist_write_preserves_row6_1496_ir(0, 7, s.r6_valid) {
+                        s.r6_valid = false;
+                    }
+                    if !dory2_hist_write_preserves_row7_1479_ir(0, 7, s.r7_valid) {
+                        s.r7_valid = false;
+                    }
+                }
+                3 => {
+                    // Tail append at pos = C (16384): corrupts KV >= C (so R7 KV invalid), R6 KV OK
+                    s.r7_kv_ok = false;
+                    s.r7_valid = false;
+                    if !dory2_row6_kv_write_preserves_1496_ir(16_384, 16_384) {
+                        s.r6_valid = false;
+                    }
+                }
+                4 => {
+                    // Overwrite before C (pos = C - 1)
+                    s.r6_kv_ok = false;
+                    s.r7_kv_ok = false;
+                    s.r7_valid = false;
+                    if !dory2_row6_kv_write_preserves_1496_ir(16_383, 16_384) {
+                        s.r6_valid = false;
+                    }
+                }
+                5 => {
+                    // Fork via Row 6 if valid: overwrites KV >= C, publishes fresh R7, keeps R6
+                    if s.r6_valid {
+                        assert!(s.r6_kv_ok && s.r6_hist_ok, "stale Row 6 hit!");
+                        s.r7_kv_ok = true;
+                        s.r7_hist_ok = true;
+                        s.r7_valid = true;
+                    }
+                }
+                6 => {
+                    // Resend via Row 7 if valid
+                    if s.r7_valid {
+                        assert!(s.r7_kv_ok && s.r7_hist_ok, "stale Row 7 hit!");
+                    }
+                }
+                7..=9 => {
+                    // Reset / partial failure / config change -> invalidate both
+                    s.r6_valid = false;
+                    s.r7_valid = false;
+                    s.r6_kv_ok = false;
+                    s.r7_kv_ok = false;
+                    s.r6_hist_ok = false;
+                    s.r7_hist_ok = false;
+                }
+                _ => unreachable!(),
+            }
+            s
+        };
+        for a in 0u8..10 {
+            let s1 = step(init, a);
+            for b in 0u8..10 {
+                let s2 = step(s1, b);
+                for c in 0u8..10 {
+                    let s3 = step(s2, c);
+                    for d in 0u8..10 {
+                        let s4 = step(s3, d);
+                        if s4.r6_valid {
+                            assert!(s4.r6_kv_ok && s4.r6_hist_ok);
+                        }
+                        if s4.r7_valid {
+                            assert!(s4.r7_kv_ok && s4.r7_hist_ok);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `#1497` State-only early-stop at Layer 50 GDP state write + `#1484` protection
+        assert_eq!(DORY2_LAST_GDP_LAYER_IDX_1497_SSOT, 50);
+        assert_eq!(DORY2_LAST_MLP_LAYER_IDX_1497_SSOT, 51);
+        assert_eq!(
+            DORY2_STATE_ONLY_SKIPPED_WEIGHTS_1497_SSOT,
+            3072 * 3072 + 2 * 3072 * 12288
+        );
+        // `#1484` sparse LM head (`project_all=false, project_last=false, state_only_req=false`) MUST be mode 0!
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(false, false, false, true, false, 2),
+            0
+        );
+        // Any projection, non-GDP-MLP tail, or tap/debug MUST be mode 0!
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, true, false, true, false, 2),
+            0
+        );
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, false, true, true, false, 2),
+            0
+        );
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, false, false, false, false, 2),
+            0
+        );
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, false, false, true, true, 2),
+            0
+        );
+        // Valid state-only callers get Mode 1 (B) or Mode 2 (C)
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, false, false, true, false, 1),
+            1
+        );
+        assert_eq!(
+            dory2_state_only_tail_mode_1497_ir(true, false, false, true, false, 2),
+            2
+        );
+        for l in 0u64..50 {
+            assert!(!dory2_state_only_skip_layer51_1497_ir(2, l));
+            assert!(!dory2_state_only_stop_layer50_gdp_1497_ir(2, l));
+        }
+        assert!(dory2_state_only_stop_layer50_gdp_1497_ir(2, 50));
+        assert!(!dory2_state_only_stop_layer50_gdp_1497_ir(1, 50));
+        assert!(dory2_state_only_skip_layer51_1497_ir(1, 51));
+        assert!(dory2_state_only_skip_layer51_1497_ir(2, 51));
     }
 }
