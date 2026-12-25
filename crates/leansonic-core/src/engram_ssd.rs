@@ -1460,7 +1460,9 @@ mod linux_iouring {
                     {
                         continue;
                     }
-                    if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64) {
+                    if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64)
+                        && (raw == EBUSY || raw == EAGAIN)
+                    {
                         let _ = self.reap_ready(
                             cur_gen,
                             rb,
@@ -1523,7 +1525,9 @@ mod linux_iouring {
                         );
                         if ret < 0 {
                             let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64) {
+                            if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64)
+                                && (raw == EINTR || raw == EBUSY || raw == EAGAIN)
+                            {
                                 continue;
                             }
                             self.unreaped_on_poison = accepted_in_flight;
