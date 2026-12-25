@@ -19,7 +19,6 @@
 //   - `STACK: 0`, `LOCAL: 0`, `0` spills, `0` `STL/LDL`, `userSmem <= 31,744 B` (`>= 2 CTAs/SM`).
 
 #if !defined(__CUDACC_RTC__)
-#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -31,6 +30,7 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 __device__ __forceinline__ float dory2_bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
@@ -660,7 +660,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dory2_w8a8_tc_gemm_bm64_bn1
 
     // L2-grouped CTA swizzle (`GROUP_M = 8` M-tiles reuse each N-strip in L2!)
     int linear = blockIdx.y * gridDim.x + blockIdx.x;
-    constexpr int GROUP_M = 8;
+    constexpr int GROUP_M = leansonic::verified::kDory2GroupM1465;
     int group_tiles = GROUP_M * (int)gridDim.x;
     int group_id = linear / group_tiles;
     int first_m = group_id * GROUP_M;
@@ -1665,10 +1665,10 @@ extern "C" __global__ void dory2_conv1d_silu_batch_f32(
     int B,
     int hist_rows
 ) {
-    constexpr int V_CH = 9216;
-    constexpr int K_CH = 1536;
-    constexpr int Q_CH = 512;
-    constexpr int TOTAL_CH = 11264;
+    constexpr int V_CH = leansonic::verified::kDory2GdpVCh1465;
+    constexpr int K_CH = leansonic::verified::kDory2GdpKCh1465;
+    constexpr int Q_CH = leansonic::verified::kDory2GdpQCh1465;
+    constexpr int TOTAL_CH = leansonic::verified::kDory2GdpTotalCh1465;
 
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= TOTAL_CH) return;
@@ -1727,10 +1727,10 @@ extern "C" __global__ void dory2_conv1d_silu_prefill_f32(
     float* __restrict__ conv_out,         // [B + 3, 11264] in idle `mlp_mid_buf`
     int B
 ) {
-    constexpr int V_CH = 9216;
-    constexpr int K_CH = 1536;
-    constexpr int Q_CH = 512;
-    constexpr int TOTAL_CH = 11264;
+    constexpr int V_CH = leansonic::verified::kDory2GdpVCh1465;
+    constexpr int K_CH = leansonic::verified::kDory2GdpKCh1465;
+    constexpr int Q_CH = leansonic::verified::kDory2GdpQCh1465;
+    constexpr int TOTAL_CH = leansonic::verified::kDory2GdpTotalCh1465;
 
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= TOTAL_CH) return;
@@ -1779,7 +1779,7 @@ extern "C" __global__ void dory2_conv1d_commit_state_f32(
     float* __restrict__ conv_state,
     int B
 ) {
-    constexpr int TOTAL_CH = 11264;
+    constexpr int TOTAL_CH = leansonic::verified::kDory2GdpTotalCh1465;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= TOTAL_CH) return;
     size_t tail = (size_t)B * TOTAL_CH;
@@ -1826,8 +1826,8 @@ extern "C" __global__ void dory2_gdp_rect_3h_f32(
 
     float a_neg_exp = ssm_a[hv];
     float dt_b = ssm_dt_bias[hv];
-    constexpr float L2_EPS = 1e-6f;
-    constexpr float Q_SCALE = 0.125f;
+    constexpr float L2_EPS = leansonic::verified::kDory2L2Eps1465;
+    constexpr float Q_SCALE = leansonic::verified::kDory2QScale1465;
 
     for (int t = 0; t < B; ++t) {
         float g = a_neg_exp * dory2_softplus(a_buf[(size_t)t * 96 + hv] + dt_b);
@@ -1938,8 +1938,8 @@ extern "C" __global__ void dory2_gdp_rect_3h_192cta_f32(
 
     float a_neg_exp = ssm_a[hv];
     float dt_b = ssm_dt_bias[hv];
-    constexpr float L2_EPS = 1e-6f;
-    constexpr float Q_SCALE = 0.125f;
+    constexpr float L2_EPS = leansonic::verified::kDory2L2Eps1465;
+    constexpr float Q_SCALE = leansonic::verified::kDory2QScale1465;
 
     for (int t = 0; t < B; ++t) {
         float g = a_neg_exp * dory2_softplus(a_buf[(size_t)t * 96 + hv] + dt_b);
@@ -2043,7 +2043,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dory2_gdp_wy_norm_qk_f16(
     const int lane = tid & 31;
     const int t0 = c * 16;
     const int live_t = (B - t0 < 16) ? (B - t0) : 16;
-    constexpr float L2_EPS = 1e-6f;
+    constexpr float L2_EPS = leansonic::verified::kDory2L2Eps1465;
 
     const size_t ch_hk = (size_t)c * 8 + hk;
     uint16_t* k_dst = kn_f16 + ch_hk * (48 * 64);
@@ -2422,7 +2422,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) dory2_gdp_wy_scan_f16_c16(
     const int v_base = sp * 16;
     const int n_chunks = (B + 15) >> 4;
     const size_t total_ch = (size_t)n_chunks * 96;
-    constexpr float Q_SCALE = 0.125f;
+    constexpr float Q_SCALE = leansonic::verified::kDory2QScale1465;
 
     const uint16_t* W_base = wy_f16_ws;
     const uint16_t* U_base = wy_f16_ws + total_ch * (48 * 64);
@@ -2643,7 +2643,7 @@ extern "C" __global__ void dory2_gated_group_rms_norm_q8_f32(
     int B,
     float eps
 ) {
-    constexpr int GROUP_SZ = 384;
+    constexpr int GROUP_SZ = leansonic::verified::kDory2GroupSz1465;
     int g = blockIdx.x; // 0..7
     int b = blockIdx.y;
     if (b >= B || g >= 8) return;
@@ -2745,7 +2745,7 @@ extern "C" __global__ void dory2_nope_gqa_attn_4w_f32(
     int kvh = h / 3;
     int start_pos = (d_pos != nullptr) ? (d_pos[0] + pos_offset) : pos_offset;
     int seq_len = start_pos + t + 1;
-    constexpr float SCALE = 0.08838834764831845f; // 1.0 / sqrt(128.0)
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465; // 1.0 / sqrt(128.0)
 
     int warp = d >> 5; // 0..3
     int lane = d & 31; // 0..31
@@ -2838,7 +2838,7 @@ extern "C" __global__ void dory2_nope_gqa_splitkv_4w_f32(
         return;
     }
 
-    constexpr float SCALE = 0.08838834764831845f;
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
     int warp = d >> 5;
     int lane = d & 31;
 
@@ -2929,7 +2929,7 @@ extern "C" __global__ void dory2_nope_gqa_splitkv_4w_evict_f32(
         return;
     }
 
-    constexpr float SCALE = 0.08838834764831845f;
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
     int warp = d >> 5;
     int lane = d & 31;
 
@@ -3065,7 +3065,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dory2_nope_gqa3_splitkv_u4_
         return;
     }
 
-    constexpr float SCALE = 0.08838834764831845f;
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
     const int warp = tid >> 5;   // 0..3
     const int lane = tid & 31;   // 0..31
     const int sub = lane >> 4;   // 0..1 (2 keys per warp)
@@ -3195,7 +3195,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dory2_nope_gqa_prefill_tc_b
     const int kvh = h / 3;
 
     const int t_end = start_pos + b0 + b_cnt;
-    constexpr float SCALE = 0.08838834764831845f;
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
 
     __shared__ uint16_t sm_q[64][136]; // 17,408 B
     __shared__ union {
@@ -3448,7 +3448,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dory2_nope_gqa_prefill_tc_f
     int kvh = h / 3;
 
     int t_end = start_pos + b0 + b_cnt;
-    constexpr float SCALE = 0.08838834764831845f;
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
 
     __shared__ uint16_t sm_q[16][136];
     __shared__ uint16_t sm_k[16][136];

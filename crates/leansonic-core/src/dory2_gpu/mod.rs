@@ -19,21 +19,22 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUfunction, CUstream, CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
 use crate::generated_low_ir::{
-    dory2_attn_slot_idx_1423_ir, dory2_draft_direct_hist_enabled_1440_ir,
-    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
-    dory2_gqa3_splits_for_tier_1452_ir, dory2_gqa3_tier_for_pos_1452_ir,
-    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
-    dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
-    dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
+    dory2_attn_slot_idx_1423_ir, dory2_ctx_pos_in_bounds_1465_ir,
+    dory2_draft_direct_hist_enabled_1440_ir, dory2_gdp_needs_neg_exp_1423_ir,
+    dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
+    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir,
+    dory2_loop_draft_enabled_1423_ir, dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir,
+    dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
     DORY2_ATTN_KV_HEADS_1423_SSOT, DORY2_COND_DIM_1423_SSOT, DORY2_CONV_CHANNELS_1423_SSOT,
-    DORY2_DEFAULT_LOOPS_1423_SSOT, DORY2_FFN_1423_SSOT, DORY2_GDP6_CTA_TOTAL_1446_SSOT,
-    DORY2_GDP_HOUSEHOLDER_1423_SSOT, DORY2_GDP_K_HEADS_1423_SSOT, DORY2_GDP_K_HEAD_DIM_1423_SSOT,
-    DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_GQA3_CTA_TOTAL_1446_SSOT,
-    DORY2_GQA3_MAX_SPLITS_1452_SSOT, DORY2_GQA_MAX_SPLITS_1447_SSOT, DORY2_HIDDEN_1423_SSOT,
-    DORY2_INPUT_LAYERS_1423_SSOT, DORY2_MAX_LOOPS_1423_SSOT, DORY2_PHYS_LAYERS_1423_SSOT,
+    DORY2_CONV_STATE_FLOATS_1465_SSOT, DORY2_DEFAULT_LOOPS_1423_SSOT, DORY2_FFN_1423_SSOT,
+    DORY2_GDP6_CTA_TOTAL_1446_SSOT, DORY2_GDP_HOUSEHOLDER_1423_SSOT, DORY2_GDP_K_HEADS_1423_SSOT,
+    DORY2_GDP_K_HEAD_DIM_1423_SSOT, DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT,
+    DORY2_GQA3_CTA_TOTAL_1446_SSOT, DORY2_GQA3_MAX_SPLITS_1452_SSOT,
+    DORY2_GQA_MAX_SPLITS_1447_SSOT, DORY2_HIDDEN_1423_SSOT, DORY2_INPUT_LAYERS_1423_SSOT,
+    DORY2_MAX_LOOPS_1423_SSOT, DORY2_MAX_VERIFY_B_1465_SSOT, DORY2_PHYS_LAYERS_1423_SSOT,
     DORY2_Q8_BLOCK_1423_SSOT, DORY2_RECURRENT_LAYERS_1423_SSOT,
     DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT, DORY2_SPATIAL_CONV_TILE_T_1452_SSOT,
     DORY2_TC_BM_1447_SSOT, DORY2_TC_BN_1447_SSOT, DORY2_TOTAL_ATTN_SLOTS_1423_SSOT,
@@ -50,6 +51,7 @@ pub mod suffix_spec;
 pub mod tokenizer;
 
 use cublaslt_bf16::CublasLtBf16;
+pub use kernels::inline_dory2_cuda;
 use kernels::Dory2KernelFns;
 
 pub use gguf::is_dory2_gguf;
@@ -76,8 +78,8 @@ const DORY2_RANK: usize = DORY2_ADAPTER_RANK_1423_SSOT;
 const DORY2_CONV_CH: usize = DORY2_CONV_CHANNELS_1423_SSOT;
 const DORY2_GDP_STATE_FLOATS: usize =
     DORY2_GDP_V_HEADS_1423_SSOT * DORY2_GDP_K_HEAD_DIM_1423_SSOT * DORY2_GDP_V_HEAD_DIM_1423_SSOT;
-const DORY2_CONV_STATE_FLOATS: usize = 3 * DORY2_CONV_CH;
-const DORY2_MAX_VERIFY_B: usize = 8; // gamma <= 7 -> B <= 8
+const DORY2_CONV_STATE_FLOATS: usize = DORY2_CONV_STATE_FLOATS_1465_SSOT;
+const DORY2_MAX_VERIFY_B: usize = DORY2_MAX_VERIFY_B_1465_SSOT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dory2KvMode {
@@ -3007,7 +3009,7 @@ impl Dory2GpuEngine {
 
     /// Single-token Solo forward step (`B = 1`) at `self.pos` (CUDA Graph accelerated!).
     pub fn forward_token(&mut self, tok: u32) -> Result<u32, String> {
-        if self.pos + 1 >= self.max_ctx {
+        if !dory2_ctx_pos_in_bounds_1465_ir(self.pos as u64, 2, self.max_ctx as u64) {
             return Err("Dory2 context limit reached".into());
         }
         let p = self.pos;

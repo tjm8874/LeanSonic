@@ -69,6 +69,22 @@ static_assert(kQ4PfMoeStages128_1442 * 128u == 512u, "Q4 MoE 128-stage exactness
 static_assert(kQ4FastCand2PassCap1442 * 8u + 4096u + 2048u == 16384u, "Q4 2-pass top-k 16KiB SMEM union");
 static_assert(kQ4FastRadixCandCap1442 * 4u + 4096u == 16384u, "Q4 radix top-k 16KiB SMEM union");
 
+// Self-SSOT % Audit #21 (`#1465`): `kernels/dory2_sm120.cu` GDP, GQA & tile constants
+static constexpr int kDory2GroupM1465        = 8;
+static constexpr int kDory2GdpVCh1465        = 9216;
+static constexpr int kDory2GdpKCh1465        = 1536;
+static constexpr int kDory2GdpQCh1465        = 512;
+static constexpr int kDory2GdpTotalCh1465    = 11264;
+static constexpr int kDory2GroupSz1465       = 384;
+static constexpr uint32_t kDory2SmemMax1465  = 31744u;
+static constexpr float kDory2L2Eps1465       = 1e-6f;
+static constexpr float kDory2QScale1465      = 0.125f;
+static constexpr float kDory2AttnScale1465   = 0.08838834764831845f;
+
+static_assert(kDory2GdpVCh1465 + kDory2GdpKCh1465 + kDory2GdpQCh1465 == kDory2GdpTotalCh1465, "Dory2 GDP channel sum");
+static_assert(kDory2GroupSz1465 * 8 == 3072, "Dory2 group RMSNorm partition");
+static_assert(kDory2SmemMax1465 <= 65536u, "Dory2 SMEM within 64KiB SM120 carveout");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

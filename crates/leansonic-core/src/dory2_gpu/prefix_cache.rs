@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
-    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_live_kv_reuse_eligible_1453_ir,
-    dory2_live_kv_shrink_len_1453_ir, dory2_prefix_salt_match_1447_ir,
+    dory2_grammar_exact_hit_has_logits_1454_ir, dory2_live_kv_lineage_evict_1465_ir,
+    dory2_live_kv_reuse_eligible_1453_ir, dory2_live_kv_shrink_len_1453_ir,
+    dory2_prefix_cache_lru_evict_1465_ir, dory2_prefix_salt_match_1447_ir,
     dory2_prefix_tier_select_1447v2_ir,
 };
 use crate::generated_spec::{
@@ -26,16 +27,17 @@ use crate::generated_spec::{
     DORY2_ATTN_KV_HEADS_1423_SSOT, DORY2_CONV_CHANNELS_1423_SSOT,
     DORY2_FIRST_LOGITS_BYTES_1454_SSOT, DORY2_GDP_K_HEAD_DIM_1423_SSOT,
     DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_HIDDEN_1423_SSOT,
-    DORY2_INPUT14_ATTN_SLOTS_1447V2_SSOT, DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT,
-    DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT, DORY2_PREFIX_TIER_FULL_1447V2_SSOT,
-    DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT, DORY2_VOCAB_1423_SSOT,
+    DORY2_ID_COUNTER_INIT_1465_SSOT, DORY2_INPUT14_ATTN_SLOTS_1447V2_SSOT,
+    DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT, DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT,
+    DORY2_PREFIX_TIER_FULL_1447V2_SSOT, DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT,
+    DORY2_VOCAB_1423_SSOT,
 };
 use crate::grammar::AllowBitset;
 
 use super::{Dory2GpuEngine, Dory2KvMode, DORY2_TOK_IM_END};
 
-static NEXT_DORY2_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_DORY2_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DORY2_ENGINE_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);
+static NEXT_DORY2_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);
 
 const DORY2_KV_ROW_BYTES: usize = DORY2_ATTN_KV_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT * 2;
 const DORY2_GDP_SLOT_BYTES: usize = DORY2_GDP_V_HEADS_1423_SSOT
@@ -135,7 +137,7 @@ impl Dory2LiveKvTracker {
             slot.1 = len;
             slot.2 |= attn_mask;
         } else {
-            if self.lineage.len() >= 32 {
+            if dory2_live_kv_lineage_evict_1465_ir(self.lineage.len() as u64) {
                 self.lineage.remove(0);
             }
             self.lineage.push((snap_id, len, attn_mask));
@@ -402,7 +404,7 @@ impl Dory2PrefixCache {
         }) {
             self.entries.remove(pos);
         }
-        while self.entries.len() >= self.cap {
+        while dory2_prefix_cache_lru_evict_1465_ir(self.entries.len() as u64, self.cap as u64) {
             self.entries.pop_front();
         }
         self.entries.push_back(snap);
@@ -416,7 +418,10 @@ impl Dory2PrefixCache {
         {
             self.input14_entries.remove(pos);
         }
-        while self.input14_entries.len() >= self.cap {
+        while dory2_prefix_cache_lru_evict_1465_ir(
+            self.input14_entries.len() as u64,
+            self.cap as u64,
+        ) {
             self.input14_entries.pop_front();
         }
         self.input14_entries.push_back(ckpt);
@@ -1319,5 +1324,39 @@ mod tests {
             }
             assert_eq!(got, ref_id, "mismatch on case {case}");
         }
+    }
+
+    #[test]
+    fn gate5_1465_prefix_cache_cross_salt_isolation_negative() {
+        let mut cache = Dory2PrefixCache::new(4);
+        let snap = Dory2PrefixSnapshot {
+            snapshot_id: 1,
+            origin_engine_id: 1,
+            attn_mask: 0x3F,
+            tokens: vec![10, 20, 30, 40],
+            num_loops: 4,
+            kv_mode: Dory2KvMode::PerLoop,
+            has_draft: true,
+            first_tok: 50,
+            first_logits: None,
+            gdp_slots: Vec::new(),
+            conv_slots: Vec::new(),
+            k_slots: Vec::new(),
+            v_slots: Vec::new(),
+        };
+        cache.insert(snap);
+
+        // Matching salt `(K=4, PerLoop)` hits!
+        assert!(cache
+            .find_best(&[10, 20, 30, 40, 50], 4, Dory2KvMode::PerLoop, true)
+            .is_some());
+        // Negative 1: cross-loop salt `(K=2 vs K=4)` MUST miss!
+        assert!(cache
+            .find_best(&[10, 20, 30, 40, 50], 2, Dory2KvMode::PerLoop, true)
+            .is_none());
+        // Negative 2: cross-kv_mode salt (`LastLoop vs PerLoop`) MUST miss!
+        assert!(cache
+            .find_best(&[10, 20, 30, 40, 50], 4, Dory2KvMode::LastLoop, true)
+            .is_none());
     }
 }
