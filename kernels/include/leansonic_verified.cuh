@@ -85,6 +85,35 @@ static_assert(kDory2GdpVCh1465 + kDory2GdpKCh1465 + kDory2GdpQCh1465 == kDory2Gd
 static_assert(kDory2GroupSz1465 * 8 == 3072, "Dory2 group RMSNorm partition");
 static_assert(kDory2SmemMax1465 <= 65536u, "Dory2 SMEM within 64KiB SM120 carveout");
 
+// Self-SSOT % Audit #22 (`#1481`): `kernels/qwen38_sm120.cu` & `kernels/qwen38_gdn_wy_sm120.cu` SSOT
+static constexpr int kQ38Hidden1481           = 2560;
+static constexpr int kQ38HcHidden1481         = 10240;
+static constexpr int kQ38NumExperts1481       = 512;
+static constexpr int kQ38TopK1481             = 10;
+static constexpr int kQ38MoeFf1481            = 640;
+static constexpr int kQ38Vocab1481            = 248320;
+static constexpr int kQ38GroupSize32_1481     = 32;
+static constexpr int kQ38GroupSize64_1481     = 64;
+static constexpr int kQ38DGroups32_1481       = 80;
+static constexpr int kQ38DGroups64_1481       = 40;
+static constexpr int kQ38MoeGroups32_1481     = 20;
+static constexpr int kQ38MoeGroups64_1481     = 10;
+static constexpr int kQ38GdnChunk64_1481      = 64;
+static constexpr int kQ38Q8ProjectTile1481    = 640;
+static constexpr int kQ38Mxfp8ScaleBidBase1481 = 0;
+static constexpr int kQ38Mxfp8ScaleTid1481    = 0;
+static constexpr uint32_t kQ38SmemSafe1481    = 65536u;
+static constexpr uint32_t kQ38GridYMax1481    = 65535u;
+static constexpr uint64_t kQ38NibBf16Lo0_1481 = 0x404040003F800000ULL;
+static constexpr uint64_t kQ38NibBf16Lo1_1481 = 0x40E040C040A04080ULL;
+static constexpr uint64_t kQ38NibBf16Hi0_1481 = 0x4130412041104100ULL;
+static constexpr uint64_t kQ38NibBf16Hi1_1481 = 0x4170416041504140ULL;
+
+static_assert(kQ38HcHidden1481 == 4 * kQ38Hidden1481, "Qwen3.8 HC 4-stream width");
+static_assert(kQ38DGroups32_1481 * 32 == kQ38Hidden1481, "Qwen3.8 D group-32 exact");
+static_assert(kQ38MoeGroups32_1481 * 32 == kQ38MoeFf1481, "Qwen3.8 MoE group-32 exact");
+static_assert(kQ38SmemSafe1481 <= 65536u && kQ38GridYMax1481 <= 65535u, "Qwen3.8 SM120 limits");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

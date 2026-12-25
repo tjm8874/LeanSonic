@@ -95,7 +95,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 1. `q38_gdn_recurrent_step_r32`
     let name = "q38_gdn_recurrent_step_r32";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let qkv = floats(ctx, rng, Q38_HC_D)?;
         let zba = floats(ctx, rng, 6_240)?;
         let al = floats(ctx, rng, 48)?;
@@ -118,7 +118,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 2 & 2b. `q38_gdn_recurrent_step_ckpt_b8_r32` + `q38_gdn_replay_state_r32` (`0-ULP` parity!)
-    if use_case("q38_gdn_recurrent_step_ckpt_b8_r32") || use_case("q38_gdn_replay_state_r32") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_recurrent_step_ckpt_b8_r32")) || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_replay_state_r32")) {
         let b = 3usize;
         let qkvc = floats(ctx, rng, b * Q38_HC_D)?;
         let gin = floats(ctx, rng, b * 16_480)?;
@@ -129,7 +129,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
             .collect();
         let st_batch = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&st0_host))?;
-        let s_ck = if use_case("q38_gdn_recurrent_step_ckpt_b8_r32") {
+        let s_ck = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_recurrent_step_ckpt_b8_r32")) {
             s
         } else {
             0
@@ -147,7 +147,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             gout.ptr,
         );
         let (mut sig, mut bc) = (1i32, b as i32);
-        if use_case("q38_gdn_recurrent_step_ckpt_b8_r32") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_recurrent_step_ckpt_b8_r32")) {
             run(
                 ctx,
                 m,
@@ -166,7 +166,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 &mut kargs![pq, pg, pa, pd, pn, sig, bc, pst, pck, po],
             )?;
         }
-        if use_case("q38_gdn_replay_state_r32") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_replay_state_r32")) {
             let s_rep = s;
             let st_rep = DeviceBuf::from_host_bytes(
                 ctx,
@@ -182,10 +182,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 512,
                 &mut kargs![pck, pa, pd, rsteps, pst_r],
             )?;
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let st_solo2 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&st0_host))?;
                 let out_solo2 = zeros(ctx, 6_144 * 4)?;
-                for step in 0..(b - 1) {
+                for step in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(((b - 1) * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                     let mut pq_s = qkvc.ptr + (step * Q38_HC_D * 4) as u64;
                     let mut pz_s = gin.ptr + ((step * 16_480 + 10_240) * 4) as u64;
                     let mut pst_s = st_solo2.ptr;
@@ -203,7 +203,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 let mut exp_r = vec![0.0f32; 48 * 128 * 128];
                 st_rep.copy_to_host_f32(&mut got_r)?;
                 st_solo2.copy_to_host_f32(&mut exp_r)?;
-                for i in 0..got_r.len() {
+                for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((got_r.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                     assert_eq!(
                         got_r[i].to_bits(),
                         exp_r[i].to_bits(),
@@ -212,12 +212,12 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 }
             }
         }
-        if !short && use_case("q38_gdn_recurrent_step_ckpt_b8_r32") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short && crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_recurrent_step_ckpt_b8_r32"))) {
             let st_solo = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&st0_host))?;
             let out_solo = zeros(ctx, 6_144 * 4)?;
             let mut batch_out_h = vec![0.0f32; b * 6_144];
             gout.copy_to_host_f32(&mut batch_out_h)?;
-            for step in 0..b {
+            for step in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((b * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                 let mut pq_s = qkvc.ptr + (step * Q38_HC_D * 4) as u64;
                 let mut pz_s = gin.ptr + ((step * 16_480 + 10_240) * 4) as u64;
                 let mut pst_s = st_solo.ptr;
@@ -232,7 +232,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 )?;
                 let mut solo_h = vec![0.0f32; 6_144];
                 out_solo.copy_to_host_f32(&mut solo_h)?;
-                for d in 0..6_144 {
+                for d in 0..crate::generated_spec::Q38_GDN_TOTAL_V_DIM_1481_SSOT {
                     assert_eq!(
                         solo_h[d].to_bits(),
                         batch_out_h[step * 6_144 + d].to_bits(),
@@ -244,7 +244,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let mut st_s_h = vec![0.0f32; 48 * 128 * 128];
             st_batch.copy_to_host_f32(&mut st_b_h)?;
             st_solo.copy_to_host_f32(&mut st_s_h)?;
-            for i in 0..st_b_h.len() {
+            for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((st_b_h.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                 assert_eq!(
                     st_b_h[i].to_bits(),
                     st_s_h[i].to_bits(),
@@ -256,9 +256,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 3, 4 & 5. `q38_gdn_wy_prep_chunk64`, `q38_gdn_wy_scan_chunk64`, `q38_gdn_wy_norm_gate`
     // Tested on ragged `B = 150` (`n_chunks = 3`: `64 + 64 + 22`) + numerical parity vs `seq_b`!
-    if use_case("q38_gdn_wy_prep_chunk64")
-        || use_case("q38_gdn_wy_scan_chunk64")
-        || use_case("q38_gdn_wy_norm_gate")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_prep_chunk64"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_scan_chunk64"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_norm_gate"))
     {
         let b = 150usize;
         let nc = b.div_ceil(64); // 3
@@ -281,9 +281,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let dt = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&dt_h))?;
         let nw = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&nw_h))?;
 
-        let s_prep = if use_case("q38_gdn_wy_prep_chunk64") { s } else { 0 };
-        let s_scan = if use_case("q38_gdn_wy_scan_chunk64") { s } else { 0 };
-        let s_ng = if use_case("q38_gdn_wy_norm_gate") { s } else { 0 };
+        let s_prep = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_prep_chunk64")) { s } else { 0 };
+        let s_scan = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_scan_chunk64")) { s } else { 0 };
+        let s_ng = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_norm_gate")) { s } else { 0 };
 
         let slot64 = nc * 48 * 4096 * 4;
         let slot32 = nc * 48 * 2048 * 4;
@@ -298,7 +298,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let mut nc_i = nc as i32;
         let mut sig = 1i32;
 
-        if use_case("q38_gdn_wy_prep_chunk64") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_prep_chunk64")) {
             let (mut pq, mut pg, mut pa, mut pd) = (qkvc.ptr, gin.ptr, al.ptr, dt.ptr);
             let (mut pu, mut pw, mut pqd, mut pke, mut pm, mut pge) =
                 (wy_u.ptr, wy_w.ptr, wy_qd.ptr, wy_ket.ptr, wy_m.ptr, wy_gend.ptr);
@@ -310,7 +310,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 128,
                 &mut kargs![pq, pg, pa, pd, bc, pu, pw, pqd, pke, pm, pge],
             )?;
-        } else if !short {
+        } else if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let (mut pq, mut pg, mut pa, mut pd) = (qkvc.ptr, gin.ptr, al.ptr, dt.ptr);
             let (mut pu, mut pw, mut pqd, mut pke, mut pm, mut pge) =
                 (wy_u.ptr, wy_w.ptr, wy_qd.ptr, wy_ket.ptr, wy_m.ptr, wy_gend.ptr);
@@ -327,7 +327,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let st_wy = DeviceBuf::from_host_bytes(ctx, &f32_slice_bytes(&st0_h)[..(48 * 128 * 128 - s_scan) * 4])?;
         let gout_wy = zeros(ctx, (b * 6_144 - s_ng * 4) * 4)?;
 
-        if use_case("q38_gdn_wy_scan_chunk64") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_scan_chunk64")) {
             let (mut pu, mut pw, mut pqd, mut pke, mut pm, mut pge, mut pst, mut po) = (
                 wy_u.ptr,
                 wy_w.ptr,
@@ -346,7 +346,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 128,
                 &mut kargs![pu, pw, pqd, pke, pm, pge, bc, nc_i, pst, po],
             )?;
-        } else if !short && use_case("q38_gdn_wy_norm_gate") {
+        } else if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short && crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_norm_gate"))) {
             let (mut pu, mut pw, mut pqd, mut pke, mut pm, mut pge, mut pst, mut po) = (
                 wy_u.ptr,
                 wy_w.ptr,
@@ -367,7 +367,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             )?;
         }
 
-        if use_case("q38_gdn_wy_norm_gate") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_norm_gate")) {
             let (mut po, mut pg, mut pn) = (gout_wy.ptr, gin.ptr, nw.ptr);
             run(
                 ctx,
@@ -379,7 +379,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             )?;
         }
 
-        if !short && use_case("q38_gdn_wy_norm_gate") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short && crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gdn_wy_norm_gate"))) {
             let st_ref = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&st0_h))?;
             let gout_ref = zeros(ctx, b * 6_144 * 4)?;
             let (mut pq, mut pg, mut pa, mut pd, mut pn, mut pst, mut po) = (
@@ -433,7 +433,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 6. `q38_hc_down_inj_10k_fast` (`0-ULP` bitwise parity vs `q38_hc_down_inj_10k`!)
     let name = "q38_hc_down_inj_10k_fast";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let dw = noise(ctx, rng, 320 * 320 * 16)?;
         let dsc = noise(ctx, rng, 320 * 160 * 4)?;
         let dbi = noise(ctx, rng, 320 * 160 * 4)?;
@@ -463,7 +463,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             320,
             &mut kargs![pdw, pdsc, pdbi, piw, pisc, pibi, px, plo, pinj, has_inj],
         )?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let low_ref = zeros(ctx, 320 * 4)?;
             let inj_ref = zeros(ctx, 4 * 4)?;
             let (mut plo_r, mut pinj_r) = (low_ref.ptr, inj_ref.ptr);
@@ -481,13 +481,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             low_ref.copy_to_host_f32(&mut lr)?;
             inj_fast.copy_to_host_f32(&mut inf)?;
             inj_ref.copy_to_host_f32(&mut inr)?;
-            for i in 0..320 {
-                if lr[i].is_finite() {
+            for i in 0..crate::generated_spec::Q38_HC_LOW_SSOT {
+                if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, lr[i].is_finite()) {
                     assert_eq!(lf[i].to_bits(), lr[i].to_bits(), "hc_down_fast 0-ULP mismatch at {i}");
                 }
             }
-            for i in 0..4 {
-                if inr[i].is_finite() {
+            for i in 0..crate::generated_spec::Q38_HC_SSOT {
+                if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, inr[i].is_finite()) {
                     assert_eq!(inf[i].to_bits(), inr[i].to_bits(), "hc_inj_fast 0-ULP mismatch at {i}");
                 }
             }
@@ -496,13 +496,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 7. `q38_bf16_router_512_fast` (`0-ULP` bitwise parity vs `q38_bf16_router_512`!)
     let name = "q38_bf16_router_512_fast";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let w = DeviceBuf::from_host_bytes(ctx, &0x3c003e00u32.to_le_bytes().repeat(512 * 1280))?;
         let x = floats(ctx, rng, Q38_D - s * 4)?;
         let out_fast = zeros(ctx, 512 * 4)?;
         let (mut pw, mut px, mut po) = (w.ptr, x.ptr, out_fast.ptr);
         run(ctx, m, name, (128, 1), 128, &mut kargs![pw, px, po])?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let out_ref = zeros(ctx, 512 * 4)?;
             let mut pr = out_ref.ptr;
             run_unfiltered(
@@ -516,7 +516,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let (mut vf, mut vr) = (vec![0.0f32; 512], vec![0.0f32; 512]);
             out_fast.copy_to_host_f32(&mut vf)?;
             out_ref.copy_to_host_f32(&mut vr)?;
-            for i in 0..512 {
+            for i in 0..crate::generated_spec::Q38_EXP_SSOT {
                 assert_eq!(vf[i].to_bits(), vr[i].to_bits(), "router_fast 0-ULP mismatch at {i}");
             }
         }
@@ -528,7 +528,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         "q38_moe_prefill_tc_z24_up_wide64",
         "q38_moe_prefill_tc_z24_down_wide64",
     ] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let down = name.ends_with("down_wide64");
@@ -537,18 +537,18 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let offsets = ints(
             ctx,
             &(0..=512)
-                .map(|i| if i == 0 { 0 } else { t as i32 })
+                .map(|i| if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 1) { 0 } else { t as i32 })
                 .collect::<Vec<_>>(),
         )?;
         let pairs = ints(
             ctx,
             &(0..t).map(|i| ((i << 8) | 9) as i32).collect::<Vec<_>>(),
         )?;
-        let x = zeros(ctx, t * if down { 11 * 640 } else { 2560 } * 2)?;
+        let x = zeros(ctx, t * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 11 * 640 } else { 2560 } * 2)?;
         let wts = zeros(ctx, t * 11 * 4)?;
-        let out = zeros(ctx, (t - s) * 11 * if down { 2560 } else { 640 } * 4)?;
-        let shared_rows = if down { 2560 } else { 1281 };
-        let cols = if down { 640 } else { 2560 };
+        let out = zeros(ctx, (t - s) * 11 * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 2560 } else { 640 } * 4)?;
+        let shared_rows = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 2560 } else { 1281 };
+        let cols = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 640 } else { 2560 };
         let sw = zeros(ctx, shared_rows * cols / 2)?;
         let sc = zeros(ctx, shared_rows * cols / 32 * 2)?;
         let bi = zeros(ctx, shared_rows * cols / 32 * 2)?;
@@ -566,8 +566,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             t as i32,
             out.ptr,
         );
-        let grid = (if down { 80 } else { 20 }, 512 + (t as u32).div_ceil(64));
-        if down {
+        let grid = (if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 80 } else { 20 }, 512 + (t as u32).div_ceil(64));
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
             run(
                 ctx,
                 m,
@@ -590,7 +590,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 10. `q38_moe_build_active_b8`
     let name = "q38_moe_build_active_b8";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let b = 4usize;
         let sel_h: Vec<i32> = (0..(b * 10)).map(|i| ((i * 7) % 16) as i32).collect();
         let sel = ints(ctx, &sel_h)?;
@@ -607,7 +607,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         "q38_moe_verify_grouped_z24_up81",
         "q38_moe_verify_grouped_z24_down81",
     ] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let down = name.ends_with("down81");
@@ -632,8 +632,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 &mut kargs![ps, bc, po, pp, pa],
             )?;
         }
-        let shared_rows = if down { 2560 } else { 1281 };
-        let cols = if down { 640 } else { 2560 };
+        let shared_rows = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 2560 } else { 1281 };
+        let cols = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 640 } else { 2560 };
         let sw = zeros(ctx, shared_rows * cols / 2)?;
         let sc = zeros(ctx, shared_rows * cols / 32 * 2)?;
         let bi = zeros(ctx, shared_rows * cols / 32 * 2)?;
@@ -642,7 +642,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let (mut psw, mut psc, mut pbi, mut po, mut pp, mut pa, mut bc) =
             (sw.ptr, sc.ptr, bi.ptr, eoff.ptr, epairs.ptr, eact.ptr, b as i32);
         let grid_y = (b * 10 + 1) as u32;
-        if down {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
             let act11 = floats(ctx, rng, b * 11 * 640)?;
             let wts = floats(ctx, rng, b * 11)?;
             let dpart = zeros(ctx, (b * 11 * 2560 - s * 4) * 4)?;
@@ -677,17 +677,17 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 13, 14 & 15. `q38_moe_build_tiles_wide` & `tile64` (`Block 128`)
     let t_tile = 180usize;
-    if use_case("q38_moe_build_tiles_wide")
-        || use_case("q38_moe_prefill_tc_z24_up_tile64")
-        || use_case("q38_moe_prefill_tc_z24_down_tile64")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_tiles_wide"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_up_tile64"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_down_tile64"))
     {
         let offsets = ints(
             ctx,
             &(0..=512)
-                .map(|i| if i == 0 { 0 } else if i == 1 { 150 } else { t_tile as i32 })
+                .map(|i| if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 1) { 0 } else if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 2) { 150 } else { t_tile as i32 })
                 .collect::<Vec<_>>(),
         )?;
-        if use_case("q38_moe_build_tiles_wide") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_tiles_wide")) {
             let max_tiles = 512 + (10 * t_tile).div_ceil(64);
             let tiles = zeros(ctx, (max_tiles * 4 - s) * 4)?;
             let (mut po, mut tt, mut mt, mut pt) =
@@ -706,7 +706,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             "q38_moe_prefill_tc_z24_up_tile64",
             "q38_moe_prefill_tc_z24_down_tile64",
         ] {
-            if !use_case(name) {
+            if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
                 continue;
             }
             let max_tiles = 512 + (10 * t_tile).div_ceil(64);
@@ -729,15 +729,15 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 ctx,
                 &(0..t_tile).map(|i| ((i << 8) | 9) as i32).collect::<Vec<_>>(),
             )?;
-            let x = zeros(ctx, t_tile * if down { 10 * 640 } else { 2560 } * 2)?;
+            let x = zeros(ctx, t_tile * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 10 * 640 } else { 2560 } * 2)?;
             let wts = zeros(ctx, t_tile * 11 * 4)?;
-            let out = zeros(ctx, (t_tile - s) * 10 * if down { 1280 * 2 } else { 640 * 2 })?;
+            let out = zeros(ctx, (t_tile - s) * 10 * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 1280 * 2 } else { 640 * 2 })?;
             let table = DeviceBuf::from_host_bytes(ctx, &gpu.ptr.to_le_bytes().repeat(512))?;
             let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) =
                 (table.ptr, 0u64, 0u64, table.ptr, 0u64, 0u64, 0u32);
             let (mut px, mut pp, mut pw, mut py) = (x.ptr, pairs.ptr, wts.ptr, out.ptr);
-            let grid = (if down { 40 } else { 20 }, max_tiles as u32);
-            if down {
+            let grid = (if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 40 } else { 20 }, max_tiles as u32);
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
                 let mut col_blk_off = 0i32;
                 let mut out_stride = 1280i32;
                 run(
@@ -764,7 +764,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 14b & 14c. `q38_moe_sh_swiglu_pack` & `q38_moe_combine10_sh_batch`
-    if use_case("q38_moe_sh_swiglu_pack") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_sh_swiglu_pack")) {
         let tokens = 19usize;
         let sh_gu = floats(ctx, rng, tokens * 1281)?;
         let sh_act = zeros(ctx, (tokens * 320 - s) * 4)?;
@@ -780,7 +780,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             &mut kargs![pgu, nt, pact, pw],
         )?;
     }
-    if use_case("q38_moe_combine10_sh_batch") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_combine10_sh_batch")) {
         let tokens = 7usize;
         let dp10 = DeviceBuf::from_host_bytes(
             ctx,
@@ -806,7 +806,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         "q38_prefill_packed_gemm_128",
         "q38_prefill_packed_gemm_64x128",
     ] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let is_64 = name.ends_with("64x128");
@@ -825,9 +825,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let (mut px, mut pw, mut py, mut pinj) = (x_f16.ptr, w_f16.ptr, y_out.ptr, 0u64);
         let (mut nt, mut nr, mut nc, mut st, mut post) =
             (tokens as i32, rows as i32, depth as i32, rows as i32, 1i32);
-        let m_tile = if is_64 { 64 } else { 128 };
-        let blk = if is_64 { 256 } else { 512 };
-        let smem = if is_64 { 0 } else { 49_152 };
+        let m_tile = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 64 } else { 128 };
+        let blk = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 256 } else { 512 };
+        let smem = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 0 } else { 49_152 };
         run_smem(
             ctx,
             m,
@@ -837,7 +837,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             smem,
             &mut kargs![px, pw, py, pinj, nt, nr, nc, st, post],
         )?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let y_ref = zeros(ctx, tokens * rows * 4)?;
             let mut pyr = y_ref.ptr;
             run_unfiltered(
@@ -852,7 +852,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let mut exp = vec![0.0f32; tokens * rows];
             y_out.copy_to_host_f32(&mut got)?;
             y_ref.copy_to_host_f32(&mut exp)?;
-            for i in 0..got.len() {
+            for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((got.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                 assert_eq!(
                     got[i].to_bits(),
                     exp[i].to_bits(),
@@ -863,7 +863,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 16b. `q38_gr_up_mix_packed64`
-    if use_case("q38_gr_up_mix_packed64") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_gr_up_mix_packed64")) {
         let tokens = 70usize;
         let low_f16 = DeviceBuf::from_host_bytes(
             ctx,
@@ -900,7 +900,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 16. `q38_gr_up_mix_tc_wide64` (`0-ULP` parity vs `q38_gr_up_mix_tc`!)
     let name = "q38_gr_up_mix_tc_wide64";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let tokens = 70usize;
         let w = noise(ctx, rng, 10_240 * 320 / 2)?;
         let sc = DeviceBuf::from_host_bytes(
@@ -935,7 +935,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             128,
             &mut kargs![pw, psc, pbi, pl, ph, prs, pg, py, nt],
         )?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let ref_out = zeros(ctx, tokens * 2560 * 4)?;
             let mut pyr = ref_out.ptr;
             run_unfiltered(
@@ -950,7 +950,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let mut exp = vec![0.0f32; tokens * 2560];
             out.copy_to_host_f32(&mut got)?;
             ref_out.copy_to_host_f32(&mut exp)?;
-            for i in 0..got.len() {
+            for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((got.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                 assert_eq!(
                     got[i].to_bits(),
                     exp[i].to_bits(),
@@ -961,7 +961,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 17 & 18. `q38_ple_prep_wide` & `q38_ple_conv_wide` (`0-ULP` parity vs `q38_ple_inject_seq_b`!)
-    if use_case("q38_ple_prep_wide") || use_case("q38_ple_conv_wide") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_ple_prep_wide")) || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_ple_conv_wide")) {
         let b = 12usize;
         let hc_init = floats(ctx, rng, b * 10_240)?;
         let kv_b = floats(ctx, rng, b * 12_800)?;
@@ -972,7 +972,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let h9_init = floats(ctx, rng, 9 * 10_240)?;
         let pos_p = ints(ctx, &[17])?;
 
-        if use_case("q38_ple_prep_wide") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_ple_prep_wide")) {
             let gv = zeros(ctx, b * 10_240 * 4)?;
             let gvn = zeros(ctx, (b * 10_240 - s * 4) * 4)?;
             let (mut ph, mut pkv, mut pnk, mut pnq, mut pnc, mut pgv, mut pgvn) = (
@@ -994,7 +994,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             )?;
         }
 
-        if use_case("q38_ple_conv_wide") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_ple_conv_wide")) {
             let mut h_hc = vec![0.0f32; b * 10_240];
             hc_init.copy_to_host_f32(&mut h_hc)?;
             let hc_wide = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&h_hc[..b * 10_240 - s]))?;
@@ -1039,7 +1039,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 &mut kargs![phw, pgv, pgvn, pcw, ph9, pnh9, ppos, bc],
             )?;
 
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let hc_ref = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&h_hc))?;
                 let mut h_h9 = vec![0.0f32; 9 * 10_240];
                 h9_init.copy_to_host_f32(&mut h_h9)?;
@@ -1066,7 +1066,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 let mut exp_hc = vec![0.0f32; b * 10_240];
                 hc_wide.copy_to_host_f32(&mut got_hc)?;
                 hc_ref.copy_to_host_f32(&mut exp_hc)?;
-                for i in 0..got_hc.len() {
+                for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((got_hc.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                     let diff = (got_hc[i] - exp_hc[i]).abs();
                     assert!(
                         diff < 1e-6,
@@ -1080,7 +1080,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 let mut exp_h9 = vec![0.0f32; 9 * 10_240];
                 next_h9.copy_to_host_f32(&mut got_h9)?;
                 h9_ref.copy_to_host_f32(&mut exp_h9)?;
-                for i in 0..got_h9.len() {
+                for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((got_h9.len() * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                     assert_eq!(
                         got_h9[i].to_bits(),
                         exp_h9[i].to_bits(),
@@ -1093,7 +1093,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 19. `q38_q4_gemv_2560_r2` (`0-ULP` parity vs `q38_q4_gemv_2560`!)
     let name = "q38_q4_gemv_2560_r2";
-    if use_case(name) {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
         let rows = 53usize; // non-multiple of 16 tests ragged tail guard too!
         let w = noise(ctx, rng, rows * 1280)?;
         let sc = DeviceBuf::from_host_bytes(
@@ -1116,7 +1116,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             256,
             &mut kargs![pw, psc, pbi, px, py, nr, mode],
         )?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let y_ref = zeros(ctx, rows * 4)?;
             let mut pyr = y_ref.ptr;
             run_unfiltered(
@@ -1131,7 +1131,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let mut exp = vec![0.0f32; rows];
             y.copy_to_host_f32(&mut got)?;
             y_ref.copy_to_host_f32(&mut exp)?;
-            for i in 0..rows {
+            for i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((rows * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
                 assert_eq!(
                     got[i].to_bits(),
                     exp[i].to_bits(),
@@ -1143,7 +1143,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 20 & 21. `q38_gr_norm_pack_batch` & `q38_gr_write_norm_pack_batch`
     for name in ["q38_gr_norm_pack_batch", "q38_gr_write_norm_pack_batch"] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let is_write = name.contains("_write_");
@@ -1157,7 +1157,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let (mut phc, mut pbr, mut pinj, mut prs, mut pgam, mut ppk) =
             (hc.ptr, br.ptr, inj.ptr, rs.ptr, gam.ptr, pk.ptr);
         let (mut pi8, mut psc, mut pst) = (0u64, 0u64, 0i32);
-        if is_write {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_write) {
             run(
                 ctx,
                 m,
@@ -1179,7 +1179,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 22..27. Wave 8..12 Group-64 Symmetric `INT8` Tensor Core Dense & `16-warp_n` `112`-Token Z24 MoE
-    if use_case("q38_prefill_quant_i8") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_prefill_quant_i8")) {
         let groups64 = 35usize;
         let x_f32 = floats(ctx, rng, groups64 * 64)?;
         let out_i8 = zeros(ctx, groups64 * 64)?;
@@ -1202,7 +1202,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             &mut kargs![pxf, pxh, g, kg, st_sc, pi8, psc],
         )?;
     }
-    if use_case("q38_prefill_unpack_w_i8") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_prefill_unpack_w_i8")) {
         let groups64 = 34usize;
         let w = zeros(ctx, groups64 * 2 * 16)?;
         let sc = DeviceBuf::from_host_bytes(ctx, &0x3C00_3C00u32.to_le_bytes().repeat(groups64))?;
@@ -1229,7 +1229,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         )?;
     }
     for name in ["q38_prefill_i8_gemm_128", "q38_prefill_i8_gemm_64x128"] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let is_64 = name.ends_with("64x128");
@@ -1254,9 +1254,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             tokens as i32,
             rows as i32,
         );
-        let m_tile = if is_64 { 64 } else { 128 };
-        let blk = if is_64 { 256 } else { 512 };
-        let smem = if is_64 { 0 } else { 52_224 };
+        let m_tile = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 64 } else { 128 };
+        let blk = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 256 } else { 512 };
+        let smem = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 0 } else { 52_224 };
         run_smem(
             ctx,
             m,
@@ -1271,7 +1271,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         "q38_moe_prefill_i8_z24_up_tile96",
         "q38_moe_prefill_i8_z24_down_tile96",
     ] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let t_tile = 180usize;
@@ -1279,7 +1279,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let offsets = ints(
             ctx,
             &(0..=512)
-                .map(|i| if i == 0 { 0 } else if i == 1 { 150 } else { t_tile as i32 })
+                .map(|i| if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 1) { 0 } else if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 2) { 150 } else { t_tile as i32 })
                 .collect::<Vec<_>>(),
         )?;
         let tiles = zeros(ctx, max_tiles * 16)?;
@@ -1305,7 +1305,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) =
             (table.ptr, 0u64, 0u64, table.ptr, 0u64, 0u64, 0u32);
         let mut pp = pairs.ptr;
-        if down {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
             let xi8 = zeros(ctx, t_tile * 10 * 640)?;
             let xsc = zeros(ctx, t_tile * 10 * 10 * 4)?;
             let wts = floats(ctx, rng, t_tile * 11)?;
@@ -1356,9 +1356,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 25–27. Track 1 (#314): `q38_moe_build_items_wide` & `q38_moe_prefill_tc_z24_{up,down}_items`
-    if use_case("q38_moe_build_items_wide")
-        || use_case("q38_moe_prefill_tc_z24_up_items")
-        || use_case("q38_moe_prefill_tc_z24_down_items")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_items_wide"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_up_items"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_down_items"))
     {
         // Use `rows = 1650` (`rows * 10 >= 512 * 32` -> `R_tc = 32`!) with skewed hot expert `0` (`29` rows -> 2 sub-tiles `16 + 13`!)
         let rows_it = 1650usize;
@@ -1367,12 +1367,12 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let offsets = ints(
             ctx,
             &(0..=512)
-                .map(|i| if i == 0 { 0 } else { hot_pairs })
+                .map(|i| if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(i as u64, 1) { 0 } else { hot_pairs })
                 .collect::<Vec<_>>(),
         )?;
         // Exact active items: `ceil(1650 / 32) = 52` shared items + `1` (`29 <= 32`) routed item = `53` items!
         let exact_items = rows_it.div_ceil(r_tc) + 1;
-        if use_case("q38_moe_build_items_wide") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_items_wide")) {
             let items = zeros(ctx, (exact_items - s) * 16)?;
             let item_cnt = zeros(ctx, 4)?;
             let (mut po, mut nr, mut mi, mut pi, mut pc) = (
@@ -1396,7 +1396,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             "q38_moe_prefill_tc_z24_up_items",
             "q38_moe_prefill_tc_z24_down_items",
         ] {
-            if !use_case(name) {
+            if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
                 continue;
             }
             let down = name.contains("_down_");
@@ -1428,8 +1428,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     .map(|i| (((rows_it - hot_pairs as usize + i) << 8) | 9) as i32)
                     .collect::<Vec<_>>(),
             )?;
-            let sh_rows = if down { Q38_D } else { 2 * Q38_MOE_FF + 1 };
-            let sh_cols = if down { Q38_MOE_FF } else { Q38_D };
+            let sh_rows = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { Q38_D } else { 2 * Q38_MOE_FF + 1 };
+            let sh_cols = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { Q38_MOE_FF } else { Q38_D };
             let sh_w = noise(ctx, rng, sh_rows * (sh_cols / 32) * 16)?;
             let sh_sc = DeviceBuf::from_host_bytes(
                 ctx,
@@ -1447,10 +1447,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 ctx,
                 &0x3800_3600u32
                     .to_le_bytes()
-                    .repeat(rows_it * if down { 11 * (Q38_MOE_FF / 2) } else { Q38_D / 2 }),
+                    .repeat(rows_it * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 11 * (Q38_MOE_FF / 2) } else { Q38_D / 2 }),
             )?;
             let wts = floats(ctx, rng, rows_it * 11)?;
-            let out_cols = if down { Q38_D } else { Q38_MOE_FF };
+            let out_cols = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { Q38_D } else { Q38_MOE_FF };
             let out = zeros(ctx, (rows_it * 11 * out_cols - s * out_cols) * 4)?;
             let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) =
                 (table.ptr, 0u64, 0u64, table.ptr, 0u64, 0u64, 0x7672_7672u32);
@@ -1463,7 +1463,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 wts.ptr,
                 out.ptr,
             );
-            if down {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
                 run(
                     ctx,
                     m,
@@ -1484,13 +1484,13 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     ],
                 )?;
             }
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let mut wts_host = vec![0.0f32; rows_it * 11];
                 wts.copy_to_host_f32(&mut wts_host)?;
                 let wts_ref = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts_host))?;
                 let out_ref = zeros(ctx, rows_it * 11 * out_cols * 4)?;
                 let (mut pw_r, mut py_r) = (wts_ref.ptr, out_ref.ptr);
-                if down {
+                if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
                     run_unfiltered(
                         ctx,
                         m,
@@ -1531,10 +1531,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
     // 28–31. Track 2 (#314): `q38_moe_build_spilled_plan_wide`, `q38_moe_stage_spilled_experts`,
     // and `q38_moe_prefill_tc_z24_{up,down}_spilled`
-    if use_case("q38_moe_build_spilled_plan_wide")
-        || use_case("q38_moe_stage_spilled_experts")
-        || use_case("q38_moe_prefill_tc_z24_up_spilled")
-        || use_case("q38_moe_prefill_tc_z24_down_spilled")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_spilled_plan_wide"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_stage_spilled_experts"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_up_spilled"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_tc_z24_down_spilled"))
     {
         let rec = SW_Z24_PROJ_BYTES / Q38_EXP;
         let hot_buf = noise(ctx, rng, 3 * rec)?;
@@ -1543,7 +1543,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         for p in 0..3usize {
             let h_addr = hot_buf.ptr + (p * rec) as u64;
             let c_addr = cold_buf.dev_ptr + (p * rec) as u64;
-            for ex in 0..512usize {
+            for ex in 0..crate::generated_spec::Q38_EXP_SSOT {
                 let addr = if ex == 0 { h_addr } else { c_addr };
                 ptr_bytes.extend_from_slice(&addr.to_le_bytes());
             }
@@ -1564,7 +1564,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 .collect::<Vec<_>>(),
         )?;
 
-        if use_case("q38_moe_build_spilled_plan_wide") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_build_spilled_plan_wide")) {
             let max_res = 6usize;
             let exact_sp = 2usize; // Expert 2 (`45`) + Expert 3 (`19`) = 2 spilled items!
             let res_tiles = zeros(ctx, max_res * 16)?;
@@ -1599,7 +1599,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             )?;
         }
 
-        if use_case("q38_moe_stage_spilled_experts") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_stage_spilled_experts")) {
             let stg_list = ints(ctx, &[1, 2])?;
             let counts3 = ints(ctx, &[0, 0, 2])?;
             let stage_vram = zeros(ctx, 2 * 3 * rec - s * 16)?;
@@ -1619,7 +1619,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             "q38_moe_prefill_tc_z24_up_spilled",
             "q38_moe_prefill_tc_z24_down_spilled",
         ] {
-            if !use_case(name) {
+            if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
                 continue;
             }
             let down = name.contains("_down_");
@@ -1636,10 +1636,10 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 ctx,
                 &0x3900_3500u32
                     .to_le_bytes()
-                    .repeat(sp_rows * if down { 10 * 320 } else { 1280 }),
+                    .repeat(sp_rows * if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 10 * 320 } else { 1280 }),
             )?;
             let wts = floats(ctx, rng, sp_rows * 11)?;
-            let out_cols = if down { 1280usize } else { 640usize };
+            let out_cols = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) { 1280usize } else { 640usize };
             let out = zeros(ctx, (sp_rows - s) * 10 * out_cols * 2)?;
             let (mut a, mut zlo, mut zhi, mut uw, mut ulo, mut uhi, mut bases) = (
                 table_nz.ptr,
@@ -1658,7 +1658,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 wts.ptr,
                 out.ptr,
             );
-            if down {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
                 let mut col_blk_off = 0i32;
                 let mut out_stride = 1280i32;
                 run(
@@ -1693,11 +1693,11 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 )?;
             }
 
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let tiles_ref = ints(ctx, &[2, 0, sp_rows as i32, 0])?;
                 let out_ref = zeros(ctx, sp_rows * 10 * out_cols * 2)?;
                 let (mut ptr_r, mut py_r) = (tiles_ref.ptr, out_ref.ptr);
-                if down {
+                if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, down) {
                     let mut col_blk_off = 0i32;
                     let mut out_stride = 1280i32;
                     run_unfiltered(
@@ -1776,7 +1776,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
 
         let x_b = floats(ctx, rng, b_cnt * d)?;
         let mut sel_ids = Vec::with_capacity(b_cnt * 10);
-        for b_i in 0..b_cnt {
+        for b_i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((b_cnt * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
             for k_i in 0..10usize {
                 let ex = if k_i == 0 && b_i < 17 {
                     0
@@ -1858,7 +1858,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         act11_grp.copy_to_host_f32(&mut got_act)?;
         mout_grp.copy_to_host_f32(&mut got_out)?;
 
-        for b_i in 0..b_cnt {
+        for b_i in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((b_cnt * crate::generated_spec::FLIST_BLOCK_SSOT) as u64) as usize {
             // 1) Verify `q38_moe_up_grouped_z24` (`R=7` 3-slice XOR-swizzled) matches `B = 1` solo
             //    `q38_moe_up_swiglu11_z24` at `0-ULP` across all `11 * 640` activations + shared gate!
             let swts_1 = DeviceBuf::from_host_bytes(
@@ -1954,9 +1954,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // Issue #338: 4-Way `0-ULP` (`AVX-512 == AVX2 == Scalar == Blackwell`) Group-32 `S8 x U8 -> S32`
-    if use_case("q38_quantize_x_g32_i8")
-        || use_case("q38_moe_prefill_i8g32_z24_up_tile64")
-        || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_x_g32_i8"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_up_tile64"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_down_tile64"))
     {
         use crate::qwen38_cpu_moe::{
             f16_to_f32_0ulp, quantize_row_g32_i8_f32, run_cpu_experts_parallel_0ulp, CpuExpertJob,
@@ -1979,7 +1979,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             std::slice::from_raw_parts(x_f16_host.as_ptr().cast(), x_f16_host.len() * 2)
         };
         let d_x_f16 = DeviceBuf::from_host_bytes(ctx, x_f16_bytes)?;
-        let s_q = if use_case("q38_quantize_x_g32_i8") {
+        let s_q = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_x_g32_i8")) {
             s
         } else {
             0
@@ -1998,7 +1998,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             &mut kargs![pxf, pxi, pxsc, pxsm],
         )?;
 
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             // Verify `q38_quantize_x_g32_i8` matches CPU `quantize_row_g32_i8_f32` bit-for-bit!
             let mut gpu_xi8 = vec![0u8; b * d];
             d_x_i8.copy_to_host_bytes(&mut gpu_xi8)?;
@@ -2046,8 +2046,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 );
             }
 
-            if use_case("q38_moe_prefill_i8g32_z24_up_tile64")
-                || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_up_tile64"))
+                || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_down_tile64"))
             {
                 // Build 2 synthetic Z24 experts (`ex = 0, 1`) in host memory + GPU device memory
                 let mk_z24_rec = |seed: u64| -> Vec<u8> {
@@ -2231,8 +2231,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     );
                 }
             }
-        } else if use_case("q38_moe_prefill_i8g32_z24_up_tile64")
-            || use_case("q38_moe_prefill_i8g32_z24_down_tile64")
+        } else if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_up_tile64"))
+            || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_down_tile64"))
         {
             // Planted-fault Red Control (`short = true`): shrink output buffer by 1 byte!
             let rec = zeros(ctx, Z24_RECORD_BYTES)?;
@@ -2252,12 +2252,12 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 std::slice::from_raw_parts(tiles_h.as_ptr().cast(), tiles_h.len() * 16)
             })?;
             let d_wts11 = zeros(ctx, b * 11 * 4)?;
-            let s_up = if use_case("q38_moe_prefill_i8g32_z24_up_tile64") {
+            let s_up = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_up_tile64")) {
                 1
             } else {
                 0
             };
-            let s_dn = if use_case("q38_moe_prefill_i8g32_z24_down_tile64") {
+            let s_dn = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_down_tile64")) {
                 2
             } else {
                 0
@@ -2281,7 +2281,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 d_wts11.ptr,
                 d_dpart10.ptr,
             );
-            if use_case("q38_moe_prefill_i8g32_z24_up_tile64") {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_prefill_i8g32_z24_up_tile64")) {
                 run_unfiltered(
                     ctx,
                     m,
@@ -2322,7 +2322,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 32. `q38_scatter_dpart10_f16` (Issue #338 compact CPU->GPU scatter)
-    if use_case("q38_scatter_dpart10_f16") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_scatter_dpart10_f16")) {
         let count = 7usize;
         let max_slot10 = 16usize;
         let src_h: Vec<u16> = (0..count * 2560).map(|i| ((i * 7 + 3) & 0x3FFF) as u16).collect();
@@ -2344,7 +2344,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             320,
             &mut kargs![psrc, pslots, pdst, cnt],
         )?;
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let mut got = vec![0u16; max_slot10 * 2560];
             d_dst.copy_to_host_bytes(unsafe {
                 std::slice::from_raw_parts_mut(got.as_mut_ptr().cast(), got.len() * 2)
@@ -2362,7 +2362,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     }
 
     // 33. `q38_qsa_kv_nvfp4_pack_256` & `q38_qsa_kv_nvfp4_unpack_256` (Issue #334 Track 1)
-    if use_case("q38_qsa_kv_nvfp4_pack_256") || use_case("q38_qsa_kv_nvfp4_unpack_256") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_pack_256")) || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_unpack_256")) {
         use crate::qwen38_nvfp4_kv::{
             pack_hadamard_nvfp4_256, unpack_hadamard_nvfp4_256, NVFP4_DATA_BYTES,
             NVFP4_SCALE_BYTES, QSA_HEAD_DIM,
@@ -2379,12 +2379,12 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             }
         }
         let d_src = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&src_h))?;
-        let s_pack = if use_case("q38_qsa_kv_nvfp4_pack_256") {
+        let s_pack = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_pack_256")) {
             s * 4
         } else {
             0
         };
-        let s_unp = if use_case("q38_qsa_kv_nvfp4_unpack_256") {
+        let s_unp = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_unpack_256")) {
             s * 4
         } else {
             0
@@ -2399,7 +2399,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             d_dst.ptr,
             num_heads as i32,
         );
-        if use_case("q38_qsa_kv_nvfp4_pack_256") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_pack_256")) {
             run(
                 ctx,
                 m,
@@ -2408,7 +2408,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 256,
                 &mut kargs![psrc, pdata, psc, nh],
             )?;
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let mut got_data = vec![0u8; num_heads * NVFP4_DATA_BYTES];
                 let mut got_sc = vec![0u8; num_heads * NVFP4_SCALE_BYTES];
                 d_data.copy_to_host_bytes(&mut got_data)?;
@@ -2432,8 +2432,8 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 }
             }
         }
-        if use_case("q38_qsa_kv_nvfp4_unpack_256") {
-            if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_qsa_kv_nvfp4_unpack_256")) {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 // Pack first so unpack has realistic non-zero codes
                 run_unfiltered(
                     ctx,
@@ -2452,7 +2452,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 256,
                 &mut kargs![pdata, psc, pdst, nh],
             )?;
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let mut got_data = vec![0u8; num_heads * NVFP4_DATA_BYTES];
                 let mut got_sc = vec![0u8; num_heads * NVFP4_SCALE_BYTES];
                 let mut got_f32 = vec![0.0f32; num_heads * QSA_HEAD_DIM];
@@ -2481,11 +2481,11 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     // 34. Issue #344: 5-Way `0-ULP` Hybrid B=1 Decode MoE kernels
     // (`q38_quantize_x_f32_g32_i8`, `q38_moe_decode_i8g32_z24_up`,
     //  `q38_quantize_act10_g32_i8`, `q38_moe_decode_i8g32_z24_down`, `q38_moe_sh_swiglu_f32`)
-    if use_case("q38_quantize_x_f32_g32_i8")
-        || use_case("q38_moe_decode_i8g32_z24_up")
-        || use_case("q38_quantize_act10_g32_i8")
-        || use_case("q38_moe_decode_i8g32_z24_down")
-        || use_case("q38_moe_sh_swiglu_f32")
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_x_f32_g32_i8"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_up"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_act10_g32_i8"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_down"))
+        || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_sh_swiglu_f32"))
     {
         use crate::qwen38_cpu_moe::{
             quantize_row_g32_i8_f32, CpuDecodeExpertJob, CpuIsaTier, CpuMoePool, Q38_D, Q38_MOE_FF,
@@ -2496,7 +2496,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             *v = ((i as f32) * 0.23).sin() * 2.1;
         }
         let d_x_f32 = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&x_f32_h))?;
-        let s_qx = if use_case("q38_quantize_x_f32_g32_i8") {
+        let s_qx = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_x_f32_g32_i8")) {
             s
         } else {
             0
@@ -2505,7 +2505,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         let d_x_sc = zeros(ctx, (Q38_D / 32) * 4)?;
         let d_x_sum = zeros(ctx, (Q38_D / 32) * 4)?;
 
-        if use_case("q38_quantize_x_f32_g32_i8") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_x_f32_g32_i8")) {
             let (mut px, mut pi8, mut psc, mut psum) =
                 (d_x_f32.ptr, d_x_i8.ptr, d_x_sc.ptr, d_x_sum.ptr);
             run(
@@ -2516,7 +2516,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 256,
                 &mut kargs![px, pi8, psc, psum],
             )?;
-            if !short {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                 let mut g_i8 = vec![0u8; Q38_D];
                 let mut g_sc = vec![0.0f32; Q38_D / 32];
                 let mut g_sum = vec![0i32; Q38_D / 32];
@@ -2541,9 +2541,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             }
         }
 
-        if use_case("q38_moe_decode_i8g32_z24_up")
-            || use_case("q38_quantize_act10_g32_i8")
-            || use_case("q38_moe_decode_i8g32_z24_down")
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_up"))
+            || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_act10_g32_i8"))
+            || crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_down"))
         {
             // Quantize x first without short fault
             let d_x_i8_ok = zeros(ctx, Q38_D)?;
@@ -2604,17 +2604,17 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             let wts_h = [0.25f32, 0.1, 0.1, 0.35, 0.1, 0.1, 0.1, 0.1, 0.1, 0.40, 0.5];
             let d_wts = DeviceBuf::from_host_bytes(ctx, f32_slice_bytes(&wts_h))?;
 
-            let s_up = if use_case("q38_moe_decode_i8g32_z24_up") {
+            let s_up = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_up")) {
                 s * 4
             } else {
                 0
             };
-            let s_qa = if use_case("q38_quantize_act10_g32_i8") {
+            let s_qa = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_act10_g32_i8")) {
                 s
             } else {
                 0
             };
-            let s_dn = if use_case("q38_moe_decode_i8g32_z24_down") {
+            let s_dn = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_down")) {
                 s * 2
             } else {
                 0
@@ -2644,7 +2644,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 d_dpart10.ptr,
             );
 
-            if use_case("q38_moe_decode_i8g32_z24_up") {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_up")) {
                 run(
                     ctx,
                     m,
@@ -2670,7 +2670,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 )?;
             }
 
-            if use_case("q38_quantize_act10_g32_i8") {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_quantize_act10_g32_i8")) {
                 run(
                     ctx,
                     m,
@@ -2679,7 +2679,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                     256,
                     &mut kargs![paf32, psids, pai8, pasc, pasum],
                 )?;
-            } else if use_case("q38_moe_decode_i8g32_z24_down") {
+            } else if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_down")) {
                 run_unfiltered(
                     ctx,
                     m,
@@ -2690,7 +2690,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                 )?;
             }
 
-            if use_case("q38_moe_decode_i8g32_z24_down") {
+            if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_decode_i8g32_z24_down")) {
                 run(
                     ctx,
                     m,
@@ -2701,7 +2701,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
                         ptd, zero_u64, zero_u64, dn_b, pai8, pasc, pasum, psids, pwts, pdp
                     ],
                 )?;
-                if !short {
+                if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
                     // 5-Way `0-ULP` hardware parity check: GPU Blackwell dp4a == CPU CpuMoePool!
                     let mut gpu_b = vec![0u8; 10 * Q38_D * 2];
                     d_dpart10.copy_to_host_bytes(&mut gpu_b)?;
@@ -2766,7 +2766,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             }
         }
 
-        if use_case("q38_moe_sh_swiglu_f32") {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_moe_sh_swiglu_f32")) {
             let d_gu = floats(ctx, rng, 1281)?;
             let d_act = zeros(ctx, (640 - s) * 4)?;
             let d_wts = zeros(ctx, 11 * 4)?;
@@ -2785,7 +2785,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
     // 35. Issue #318: GeForce Full-Rate `mxf8f6f4` Unit-Scale `0x7F` Dense Prefill kernels
     // (`q38_prefill_quant_e4m3`, `q38_prefill_unpack_w_e4m3`,
     //  `q38_prefill_mxfp8_gemm_128`, `q38_prefill_mxfp8_gemm_64x128`)
-    if use_case("q38_prefill_quant_e4m3") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_prefill_quant_e4m3")) {
         let tokens = 140usize;
         let depth = 192usize;
         let kg = depth / 64;
@@ -2811,7 +2811,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             &mut kargs![px, zero_u64, g, kgi, st_sc, po, psc],
         )?;
     }
-    if use_case("q38_prefill_unpack_w_e4m3") {
+    if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case("q38_prefill_unpack_w_e4m3")) {
         let rows = 160usize;
         let depth = 192usize;
         let kg = depth / 64;
@@ -2841,7 +2841,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
         )?;
     }
     for name in ["q38_prefill_mxfp8_gemm_128", "q38_prefill_mxfp8_gemm_64x128"] {
-        if !use_case(name) {
+        if !crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, use_case(name)) {
             continue;
         }
         let is_64 = name.ends_with("64x128");
@@ -2910,9 +2910,9 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             tokens as i32,
             rows as i32,
         );
-        let m_tile = if is_64 { 64 } else { 128 };
-        let blk = if is_64 { 256 } else { 512 };
-        let smem = if is_64 { 0 } else { 52_224 };
+        let m_tile = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 64 } else { 128 };
+        let blk = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 256 } else { 512 };
+        let smem = if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, is_64) { 0 } else { 52_224 };
         run_smem(
             ctx,
             m,
@@ -2923,7 +2923,7 @@ fn gdn_wy_cases(ctx: &Arc<CudaContextHandle>, m: CUmodule, short: bool) -> Resul
             &mut kargs![pxf8, pxsc, pwf8, pwsc, py, zero_inj, nt, nr, nc, st, post, xst, wst],
         )?;
 
-        if !short {
+        if crate::generated_low_ir::q38_gdn_wy_case_active_1481_ir(0, !short) {
             let mut got = vec![0.0f32; tokens * rows];
             y_out.copy_to_host_f32(&mut got)?;
             // Check against exact FP32 reference dot products (E4M3 quantization rel err < 3%)

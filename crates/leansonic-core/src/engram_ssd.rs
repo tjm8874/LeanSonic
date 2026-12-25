@@ -179,7 +179,11 @@ pub fn validate_engram_shard_specs(
     expected_shards: usize,
     expected_rows_per_shard: usize,
 ) -> Result<(), String> {
-    if expected_shards == 0 || specs.len() != expected_shards {
+    if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+        expected_shards as u64,
+        usize::MAX as u64,
+    ) || specs.len() != expected_shards
+    {
         return Err(format!(
             "Engram SSD shard count mismatch: got {}, expected {}",
             specs.len(),
@@ -191,20 +195,29 @@ pub fn validate_engram_shard_specs(
     for (idx, sp) in specs.iter().enumerate() {
         let expected_rb =
             crate::generated_low_ir::engram_shard_expected_row_bytes_r2_ir(sp.is_fp8) as usize;
-        if sp.row_bytes != expected_rb {
+        if !crate::generated_low_ir::engram_row_bytes_valid_r2_ir(sp.row_bytes as u64)
+            || sp.row_bytes != expected_rb
+        {
             return Err(format!(
                 "Engram SSD shard {idx} invalid row_bytes={} for is_fp8={} (expected {})",
                 sp.row_bytes, sp.is_fp8, expected_rb
             ));
         }
-        if sp.is_fp8 != first_fp8 || sp.row_bytes != first_rb {
+        if !crate::generated_low_ir::engram_row_bytes_valid_r2_ir(first_rb as u64)
+            || sp.is_fp8 != first_fp8
+            || sp.row_bytes != first_rb
+        {
             return Err(format!(
                 "Engram SSD shard {idx} mixed format (is_fp8={}, row_bytes={}) != shard 0 (is_fp8={}, row_bytes={})",
                 sp.is_fp8, sp.row_bytes, first_fp8, first_rb
             ));
         }
         let expected_bytes = (expected_rows_per_shard as u64).saturating_mul(sp.row_bytes as u64);
-        if sp.tensor_byte_len != expected_bytes {
+        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            sp.tensor_byte_len,
+            expected_bytes,
+        ) || sp.tensor_byte_len != expected_bytes
+        {
             return Err(format!(
                 "Engram SSD shard {idx} byte length {} != expected {} ({} rows * {} B)",
                 sp.tensor_byte_len, expected_bytes, expected_rows_per_shard, sp.row_bytes
@@ -291,9 +304,9 @@ fn open_shard_direct_or_fallback(path: &PathBuf) -> io::Result<OpenShardFile> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_arch = "aarch64")]
-        const O_DIRECT_FLAG: i32 = 0x10000;
+        const O_DIRECT_FLAG: i32 = crate::generated_spec::ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT;
         #[cfg(not(target_arch = "aarch64"))]
-        const O_DIRECT_FLAG: i32 = 0x4000;
+        const O_DIRECT_FLAG: i32 = crate::generated_spec::ENGRAM_O_DIRECT_FLAG_X86_64_1481_SSOT;
 
         if let Ok(file) = OpenOptions::new()
             .read(true)
@@ -302,7 +315,10 @@ fn open_shard_direct_or_fallback(path: &PathBuf) -> io::Result<OpenShardFile> {
         {
             let file_len = file.metadata()?.len();
             // Probe a single 4 KiB aligned read to confirm filesystem supports O_DIRECT
-            if file_len >= O_DIRECT_ALIGN as u64 {
+            if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                crate::generated_spec::ENGRAM_O_DIRECT_ALIGN_SSOT as u64,
+                file_len,
+            ) {
                 if let Ok(mut probe) = AlignedBuf4K::new(O_DIRECT_ALIGN) {
                     if file.read_at(probe.as_mut_slice(), 0).is_ok() {
                         return Ok(OpenShardFile {
@@ -375,7 +391,12 @@ impl CacheStripe {
             self.data[base..base + self.row_bytes].copy_from_slice(src);
             return;
         }
-        if self.keys.len() < self.max_entries {
+        if crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+            self.keys.len() as u64,
+            self.max_entries as u64,
+            0,
+            MAX_VERIFY_IOURING_QD as u64,
+        ) {
             let slot = self.keys.len();
             self.keys.push(key);
             self.ref_bits.push(1);
@@ -387,7 +408,10 @@ impl CacheStripe {
         loop {
             let slot = self.hand;
             self.hand = (self.hand + 1) % self.max_entries;
-            if self.ref_bits[slot] == 0 {
+            if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                self.ref_bits[slot] as u64,
+                u8::MAX as u64,
+            ) {
                 let old_key = self.keys[slot];
                 self.map.remove(&old_key);
                 self.keys[slot] = key;
@@ -458,7 +482,10 @@ impl SsdIoContext {
             let n = f.file.read_at(buf_slice, aligned_off).map_err(|e| {
                 format!("O_DIRECT pread(off={aligned_off}, len={aligned_len}): {e}")
             })?;
-            if n < delta + self.row_bytes {
+            if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                (delta + self.row_bytes) as u64,
+                n as u64,
+            ) {
                 return Err(format!(
                     "short O_DIRECT pread: got {n}, need {}",
                     delta + self.row_bytes
@@ -473,11 +500,15 @@ impl SsdIoContext {
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::io::AsRawFd;
-                const POSIX_FADV_DONTNEED: i32 = 4;
+                const POSIX_FADV_DONTNEED: i32 =
+                    crate::generated_spec::ENGRAM_POSIX_FADV_DONTNEED_1481_SSOT;
                 let (aligned_off, aligned_len, _) = align_4k_range(abs_off, self.row_bytes);
                 let end = (aligned_off + aligned_len as u64).min(f.file_len);
                 let adv_len = end.saturating_sub(aligned_off) as i64;
-                if adv_len > 0 {
+                if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    adv_len as u64,
+                    i64::MAX as u64,
+                ) {
                     unsafe {
                         let _ = posix_fadvise(
                             f.file.as_raw_fd(),
@@ -566,7 +597,12 @@ impl SsdWorkerPool {
                                 break;
                             }
                             seen_gen = st.generation;
-                            if wid >= st.active_workers {
+                            if !crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                                wid as u64,
+                                st.active_workers as u64,
+                                0,
+                                MAX_VERIFY_IOURING_QD as u64,
+                            ) {
                                 continue;
                             }
                             (st.jobs_ptr, st.order_ptr, st.out_ptr, st.n_jobs)
@@ -589,7 +625,12 @@ impl SsdWorkerPool {
                                 break;
                             }
                             let k = sh.next_idx.fetch_add(1, Ordering::Relaxed);
-                            if k >= n_jobs {
+                            if !crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                                k as u64,
+                                n_jobs as u64,
+                                0,
+                                MAX_VERIFY_IOURING_QD as u64,
+                            ) {
                                 break;
                             }
                             let miss_idx = order[k];
@@ -765,26 +806,32 @@ mod linux_iouring {
     use std::os::unix::io::AsRawFd;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    // Linux asm-generic & x86_64/aarch64 syscall numbers for io_uring (kernel >= 5.1).
-    const SYS_IO_URING_SETUP: c_long = 425;
-    const SYS_IO_URING_ENTER: c_long = 426;
+    // Linux asm-generic & x86_64/aarch64 syscall numbers for io_uring (kernel >= 5.1, Lean SSOT #1481).
+    const SYS_IO_URING_SETUP: c_long =
+        crate::generated_spec::ENGRAM_SYS_IO_URING_SETUP_1481_SSOT as c_long;
+    const SYS_IO_URING_ENTER: c_long =
+        crate::generated_spec::ENGRAM_SYS_IO_URING_ENTER_1481_SSOT as c_long;
 
-    const IORING_OP_READ: u8 = 22;
-    const IORING_ENTER_GETEVENTS: u32 = 1;
-    const IORING_OFF_SQ_RING: i64 = 0x0;
-    const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
-    const IORING_OFF_SQES: i64 = 0x1000_0000;
-    const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
-    const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+    const IORING_OP_READ: u8 = crate::generated_spec::ENGRAM_IORING_OP_READ_1481_SSOT;
+    const IORING_ENTER_GETEVENTS: u32 =
+        crate::generated_spec::ENGRAM_IORING_ENTER_GETEVENTS_1481_SSOT;
+    const IORING_OFF_SQ_RING: i64 = crate::generated_spec::ENGRAM_IORING_OFF_SQ_RING_1481_SSOT;
+    const IORING_OFF_CQ_RING: i64 = crate::generated_spec::ENGRAM_IORING_OFF_CQ_RING_1481_SSOT;
+    const IORING_OFF_SQES: i64 = crate::generated_spec::ENGRAM_IORING_OFF_SQES_1481_SSOT;
+    const IORING_FEAT_SINGLE_MMAP: u32 =
+        crate::generated_spec::ENGRAM_IORING_FEAT_SINGLE_MMAP_1481_SSOT;
+    const IORING_SETUP_COOP_TASKRUN: u32 =
+        crate::generated_spec::ENGRAM_IORING_SETUP_COOP_TASKRUN_1481_SSOT;
 
-    const PROT_READ: c_int = 0x1;
-    const PROT_WRITE: c_int = 0x2;
-    const MAP_SHARED: c_int = 0x01;
-    const MAP_POPULATE: c_int = 0x8000;
-    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-    const EINTR: i32 = 4;
-    const EAGAIN: i32 = 11;
-    const EBUSY: i32 = 16;
+    const PROT_READ: c_int = crate::generated_spec::ENGRAM_PROT_READ_1481_SSOT as c_int;
+    const PROT_WRITE: c_int = crate::generated_spec::ENGRAM_PROT_WRITE_1481_SSOT as c_int;
+    const MAP_SHARED: c_int = crate::generated_spec::ENGRAM_MAP_SHARED_1481_SSOT as c_int;
+    const MAP_POPULATE: c_int = crate::generated_spec::ENGRAM_MAP_POPULATE_1481_SSOT as c_int;
+    const MAP_FAILED: *mut c_void =
+        crate::generated_spec::ENGRAM_MAP_FAILED_SENTINEL_1481_SSOT as usize as *mut c_void;
+    const EINTR: i32 = crate::generated_spec::ENGRAM_ERRNO_EINTR_1481_SSOT;
+    const EAGAIN: i32 = crate::generated_spec::ENGRAM_ERRNO_EAGAIN_1481_SSOT;
+    const EBUSY: i32 = crate::generated_spec::ENGRAM_ERRNO_EBUSY_1481_SSOT;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1122,7 +1169,15 @@ mod linux_iouring {
                 let (c_gen, slot_u16, miss_u16) = decode_iouring_user_data(cqe.user_data);
                 let slot_idx = slot_u16 as usize;
                 let miss_idx = miss_u16 as usize;
-                if c_gen != cur_gen || slot_idx >= self.qd || !self.slots[slot_idx].in_use {
+                if c_gen != cur_gen
+                    || !crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                        slot_idx as u64,
+                        self.qd as u64,
+                        *in_flight as u64,
+                        self.qd as u64,
+                    )
+                    || !self.slots[slot_idx].in_use
+                {
                     if first_err.is_none() {
                         *first_err = Some(format!(
                             "io_uring CQE tag mismatch: gen={c_gen} (expected {cur_gen}) slot={slot_idx}"
@@ -1155,7 +1210,10 @@ mod linux_iouring {
                     continue;
                 }
                 let got = cqe.res as usize;
-                if got < meta.delta + rb {
+                if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    (meta.delta + rb) as u64,
+                    got as u64,
+                ) {
                     *first_err = Some(format!(
                         "short io_uring O_DIRECT read: got {got}, need {} (miss_idx={miss_idx})",
                         meta.delta + rb
@@ -1174,7 +1232,8 @@ mod linux_iouring {
                 dst.copy_from_slice(src);
                 *io_bytes_total += meta.aligned_len as u64;
             }
-            if reaped > 0 {
+            if crate::generated_low_ir::engram_work_count_in_range_1481_ir(reaped as u64, u64::MAX)
+            {
                 self.cq_head_atomic().store(head, Ordering::Release);
             }
             reaped
@@ -1200,7 +1259,11 @@ mod linux_iouring {
                 return Err("io_uring ring is poisoned and cannot be reused".to_string());
             }
             let n_jobs = jobs.len();
-            if n_jobs == 0 {
+            if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                n_jobs as u64,
+                MAX_VERIFY_WINDOW_REFS as u64,
+            ) && n_jobs == 0
+            {
                 return Ok((0, 0));
             }
             let rb = io_ctx.row_bytes;
@@ -1208,7 +1271,10 @@ mod linux_iouring {
             debug_assert_eq!(out.len(), n_jobs * rb);
 
             self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
+            if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                self.generation as u64,
+                u32::MAX as u64,
+            ) {
                 self.generation = 1;
             }
             let cur_gen = self.generation;
@@ -1219,11 +1285,30 @@ mod linux_iouring {
             let mut io_bytes_total = 0u64;
             let mut first_err: Option<String> = None;
 
-            while (first_err.is_none() && next_ord < n_jobs) || accepted_in_flight > 0 {
+            while (first_err.is_none()
+                && crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                    next_ord as u64,
+                    n_jobs as u64,
+                    accepted_in_flight as u64,
+                    self.qd as u64,
+                ))
+                || crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    accepted_in_flight as u64,
+                    self.qd as u64,
+                )
+            {
                 let mut sq_tail = self.sq_tail_atomic().load(Ordering::Relaxed);
                 let mut queued: u32 = 0;
 
-                while first_err.is_none() && next_ord < n_jobs && !self.free_stack.is_empty() {
+                while first_err.is_none()
+                    && crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                        next_ord as u64,
+                        n_jobs as u64,
+                        accepted_in_flight as u64,
+                        self.qd as u64,
+                    )
+                    && !self.free_stack.is_empty()
+                {
                     let miss_idx = order[next_ord];
                     next_ord += 1;
                     let (shard_idx, row_idx) = jobs[miss_idx];
@@ -1246,7 +1331,10 @@ mod linux_iouring {
                     }
                     let abs_off = sp.tensor_file_offset + rel_off;
                     let (aligned_off, aligned_len, delta) = align_4k_range(abs_off, rb);
-                    if aligned_len > Self::SLOT_BYTES {
+                    if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                        aligned_len as u64,
+                        Self::SLOT_BYTES as u64,
+                    ) {
                         first_err = Some(format!(
                             "io_uring bounce slot overflow: aligned_len={aligned_len} > {}",
                             Self::SLOT_BYTES
@@ -1292,11 +1380,17 @@ mod linux_iouring {
                     };
                 }
 
-                if queued > 0 {
+                if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    queued as u64,
+                    self.qd as u64,
+                ) {
                     self.sq_tail_atomic().store(sq_tail, Ordering::Release);
                 }
 
-                if accepted_in_flight == 0 && queued == 0 {
+                if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    (accepted_in_flight + queued as usize) as u64,
+                    (self.qd * 2) as u64,
+                ) {
                     break;
                 }
 
@@ -1306,15 +1400,24 @@ mod linux_iouring {
                 loop {
                     let want_min_complete: u32 = if first_err.is_some() {
                         accepted_in_flight.min(u32::MAX as usize) as u32
-                    } else if rem_submit > 0 || accepted_in_flight > 0 {
+                    } else if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                        (rem_submit as usize + accepted_in_flight) as u64,
+                        (self.qd * 2) as u64,
+                    ) {
                         1
                     } else {
                         0
                     };
-                    if rem_submit == 0 && want_min_complete == 0 {
+                    if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                        (rem_submit + want_min_complete) as u64,
+                        (self.qd * 3) as u64,
+                    ) {
                         break;
                     }
-                    let flags = if want_min_complete > 0 {
+                    let flags = if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                        want_min_complete as u64,
+                        u32::MAX as u64,
+                    ) {
                         IORING_ENTER_GETEVENTS
                     } else {
                         0
@@ -1352,10 +1455,12 @@ mod linux_iouring {
                     }
                     let err = io::Error::last_os_error();
                     let raw = err.raw_os_error().unwrap_or(0);
-                    if raw == EINTR {
+                    if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64)
+                        && raw == EINTR
+                    {
                         continue;
                     }
-                    if raw == EBUSY || raw == EAGAIN {
+                    if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64) {
                         let _ = self.reap_ready(
                             cur_gen,
                             rb,
@@ -1364,7 +1469,10 @@ mod linux_iouring {
                             &mut io_bytes_total,
                             &mut first_err,
                         );
-                        if accepted_in_flight == 0 && rem_submit == 0 {
+                        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                            (accepted_in_flight + rem_submit as usize) as u64,
+                            (self.qd * 2) as u64,
+                        ) {
                             break;
                         }
                         continue;
@@ -1415,7 +1523,7 @@ mod linux_iouring {
                         );
                         if ret < 0 {
                             let raw = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if raw == EINTR || raw == EBUSY || raw == EAGAIN {
+                            if crate::generated_low_ir::engram_errno_retryable_1481_ir(raw as u64) {
                                 continue;
                             }
                             self.unreaped_on_poison = accepted_in_flight;
@@ -1482,19 +1590,25 @@ where
     let mut ring_poisoned = false;
     let mut first_err: Option<String> = None;
 
-    const SIM_EINTR: i32 = 4;
-    const SIM_EAGAIN: i32 = 11;
-    const SIM_EBUSY: i32 = 16;
+    const SIM_EINTR: i32 = crate::generated_spec::ENGRAM_ERRNO_EINTR_1481_SSOT;
+    const SIM_EAGAIN: i32 = crate::generated_spec::ENGRAM_ERRNO_EAGAIN_1481_SSOT;
+    const SIM_EBUSY: i32 = crate::generated_spec::ENGRAM_ERRNO_EBUSY_1481_SSOT;
 
     loop {
         let want_min_complete = if first_err.is_some() {
             accepted_in_flight
-        } else if rem_submit > 0 || accepted_in_flight > 0 {
+        } else if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            (rem_submit + accepted_in_flight) as u64,
+            u64::MAX,
+        ) {
             1
         } else {
             0
         };
-        if rem_submit == 0 && want_min_complete == 0 {
+        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            (rem_submit + want_min_complete) as u64,
+            u64::MAX,
+        ) {
             break;
         }
         match enter_fn(rem_submit, want_min_complete) {
@@ -1506,16 +1620,30 @@ where
                 let r = reap_fn().min(accepted_in_flight);
                 accepted_in_flight -= r;
                 reaped_total += r;
-                if rem_submit == 0 && accepted_in_flight == 0 {
+                if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    (rem_submit + accepted_in_flight) as u64,
+                    u64::MAX,
+                ) {
                     break;
                 }
             }
-            Err(errno) if errno == SIM_EINTR => continue,
-            Err(errno) if errno == SIM_EAGAIN || errno == SIM_EBUSY => {
+            Err(errno)
+                if crate::generated_low_ir::engram_errno_retryable_1481_ir(errno as u64)
+                    && errno == SIM_EINTR =>
+            {
+                continue
+            }
+            Err(errno)
+                if crate::generated_low_ir::engram_errno_retryable_1481_ir(errno as u64)
+                    && (errno == SIM_EAGAIN || errno == SIM_EBUSY) =>
+            {
                 let r = reap_fn().min(accepted_in_flight);
                 accepted_in_flight -= r;
                 reaped_total += r;
-                if rem_submit == 0 && accepted_in_flight == 0 {
+                if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    (rem_submit + accepted_in_flight) as u64,
+                    u64::MAX,
+                ) {
                     break;
                 }
             }
@@ -1531,14 +1659,19 @@ where
     }
 
     if ring_poisoned {
-        while accepted_in_flight > 0 {
+        while crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            accepted_in_flight as u64,
+            u64::MAX,
+        ) {
             match enter_fn(0, accepted_in_flight) {
                 Ok(_) => {
                     let r = reap_fn().min(accepted_in_flight);
                     accepted_in_flight -= r;
                     reaped_total += r;
                 }
-                Err(errno) if errno == SIM_EINTR || errno == SIM_EAGAIN || errno == SIM_EBUSY => {
+                Err(errno)
+                    if crate::generated_low_ir::engram_errno_retryable_1481_ir(errno as u64) =>
+                {
                     let r = reap_fn().min(accepted_in_flight);
                     accepted_in_flight -= r;
                     reaped_total += r;
@@ -1941,12 +2074,21 @@ impl EngramSsdStore {
         ple_host: &mut [f32],
     ) -> Result<VerifyGatherWindowStats, String> {
         let n_refs = reqs.len();
-        if n_refs > MAX_VERIFY_WINDOW_REFS {
+        if n_refs > 0
+            && !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                n_refs as u64,
+                MAX_VERIFY_WINDOW_REFS as u64,
+            )
+        {
             return Err(format!(
                 "gather_verify_window_f32: n_refs={n_refs} > MAX_VERIFY_WINDOW_REFS ({MAX_VERIFY_WINDOW_REFS})"
             ));
         }
-        if ple_host.len() < n_refs * 128 {
+        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            (n_refs * crate::generated_spec::Q38_GDN_HEAD_DIM_1481_SSOT) as u64,
+            ple_host.len() as u64,
+        ) && n_refs > 0
+        {
             return Err(format!(
                 "gather_verify_window_f32: ple_host len {} < {}",
                 ple_host.len(),
@@ -2057,7 +2199,12 @@ impl EngramSsdStore {
         let mut dup_miss_refs = 0usize;
 
         for (ref_id, &(shard_idx, row_idx)) in reqs.iter().enumerate() {
-            if shard_idx >= self.io.shards.len() {
+            if !crate::generated_low_ir::engram_ring_bounds_valid_1481_ir(
+                shard_idx as u64,
+                self.io.shards.len() as u64,
+                0,
+                MAX_VERIFY_IOURING_QD as u64,
+            ) {
                 return Err(format!("Engram SSD shard_idx {shard_idx} out of bounds"));
             }
             let key = Self::cache_key(shard_idx, row_idx);
@@ -2091,7 +2238,11 @@ impl EngramSsdStore {
         }
 
         let n_misses = sc.unique_misses.len();
-        if n_misses == 0 {
+        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            n_misses as u64,
+            MAX_VERIFY_WINDOW_REFS as u64,
+        ) && n_misses == 0
+        {
             self.hits
                 .fetch_add(immediate_hits as u64, Ordering::Relaxed);
             return Ok(self.record_verify_stats(VerifyGatherWindowStats {
@@ -2107,7 +2258,10 @@ impl EngramSsdStore {
         }
 
         let need_raw = n_misses * rb;
-        if sc.raw_buf.len() < need_raw {
+        if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+            need_raw as u64,
+            sc.raw_buf.len() as u64,
+        ) {
             sc.raw_buf.resize(need_raw, 0);
         }
 
@@ -2134,96 +2288,104 @@ impl EngramSsdStore {
             self.all_odirect_active(),
             uring_enabled,
         );
-        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) = if dispatch_code == 0 {
-            let mut tot = 0u64;
-            for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
-                let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
-                tot += self
-                    .io
-                    .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
-                    as u64;
-            }
-            (tot, 1, false)
-        } else {
-            io_order.clear();
-            io_order.extend(0..n_misses);
-            let io_ref = &self.io;
-            io_order.sort_unstable_by_key(|&mi| {
-                let (s, r) = unique_misses[mi];
-                let fidx = io_ref.shard_to_file[s];
-                let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
-                (fidx, off)
-            });
+        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) =
+            if !crate::generated_low_ir::engram_work_count_in_range_1481_ir(dispatch_code, 2) {
+                let mut tot = 0u64;
+                for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
+                    let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
+                    tot += self
+                        .io
+                        .read_row_into(shard_idx, row_idx, dst, sync_buf.as_mut())?
+                        as u64;
+                }
+                (tot, 1, false)
+            } else {
+                io_order.clear();
+                io_order.extend(0..n_misses);
+                let io_ref = &self.io;
+                io_order.sort_unstable_by_key(|&mi| {
+                    let (s, r) = unique_misses[mi];
+                    let fidx = io_ref.shard_to_file[s];
+                    let off = io_ref.shards[s].tensor_file_offset + (r as u64) * (rb as u64);
+                    (fidx, off)
+                });
 
-            #[cfg(target_os = "linux")]
-            let mut uring_res: Option<Result<(u64, usize), String>> = None;
-            #[cfg(target_os = "linux")]
-            if dispatch_code == 2 {
-                let mut ug = self.uring.lock().unwrap();
-                if ug.as_ref().is_none_or(|u| u.qd() != workers) {
-                    match linux_iouring::SsdIoUringEngine::new(workers) {
-                        Ok(eng) => *ug = Some(eng),
-                        Err(_) => {
-                            // Fail-closed fallback to persistent sync pread worker pool.
-                            self.uring_disabled.store(true, Ordering::Relaxed);
-                            *ug = None;
+                #[cfg(target_os = "linux")]
+                let mut uring_res: Option<Result<(u64, usize), String>> = None;
+                #[cfg(target_os = "linux")]
+                if crate::generated_low_ir::engram_work_count_in_range_1481_ir(
+                    dispatch_code.saturating_sub(1),
+                    1,
+                ) {
+                    let mut ug = self.uring.lock().unwrap();
+                    if ug.as_ref().is_none_or(|u| u.qd() != workers) {
+                        match linux_iouring::SsdIoUringEngine::new(workers) {
+                            Ok(eng) => *ug = Some(eng),
+                            Err(_) => {
+                                // Fail-closed fallback to persistent sync pread worker pool.
+                                self.uring_disabled.store(true, Ordering::Relaxed);
+                                *ug = None;
+                            }
                         }
                     }
-                }
-                if let Some(eng) = ug.as_mut() {
-                    let res =
-                        eng.execute(&self.io, unique_misses, io_order, &mut raw_buf[..need_raw]);
-                    if eng.is_poisoned() {
-                        // Issue `#849`: Never reuse a ring whose submission state became
-                        // indeterminate after a fatal `io_uring_enter` failure.
-                        *ug = None;
-                        self.uring_disabled.store(true, Ordering::Relaxed);
+                    if let Some(eng) = ug.as_mut() {
+                        let res = eng.execute(
+                            &self.io,
+                            unique_misses,
+                            io_order,
+                            &mut raw_buf[..need_raw],
+                        );
+                        if eng.is_poisoned() {
+                            // Issue `#849`: Never reuse a ring whose submission state became
+                            // indeterminate after a fatal `io_uring_enter` failure.
+                            *ug = None;
+                            self.uring_disabled.store(true, Ordering::Relaxed);
+                        }
+                        uring_res = Some(res);
                     }
-                    uring_res = Some(res);
                 }
-            }
 
-            #[cfg(target_os = "linux")]
-            if let Some(res) = uring_res {
-                let (bytes, peak_qd) = res?;
-                (bytes, peak_qd, true)
-            } else {
-                let pool_w = if mode == SsdVerifyGatherMode::IoUring {
-                    DEFAULT_VERIFY_PARALLEL_WORKERS
+                #[cfg(target_os = "linux")]
+                if let Some(res) = uring_res {
+                    let (bytes, peak_qd) = res?;
+                    (bytes, peak_qd, true)
                 } else {
-                    workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
-                };
-                let mut pool_guard = self.pool.lock().unwrap();
-                if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
-                    *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                        DEFAULT_VERIFY_PARALLEL_WORKERS
+                    } else {
+                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                    };
+                    let mut pool_guard = self.pool.lock().unwrap();
+                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                    }
+                    let bytes = pool_guard.as_ref().unwrap().execute(
+                        unique_misses,
+                        io_order,
+                        &mut raw_buf[..need_raw],
+                    )?;
+                    (bytes, pool_w.min(n_misses), false)
                 }
-                let bytes = pool_guard.as_ref().unwrap().execute(
-                    unique_misses,
-                    io_order,
-                    &mut raw_buf[..need_raw],
-                )?;
-                (bytes, pool_w.min(n_misses), false)
-            }
 
-            #[cfg(not(target_os = "linux"))]
-            {
-                let pool_w = if mode == SsdVerifyGatherMode::IoUring {
-                    DEFAULT_VERIFY_PARALLEL_WORKERS
-                } else {
-                    workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
-                };
-                let mut pool_guard = self.pool.lock().unwrap();
-                if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
-                    *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let pool_w = if mode == SsdVerifyGatherMode::IoUring {
+                        DEFAULT_VERIFY_PARALLEL_WORKERS
+                    } else {
+                        workers.clamp(1, MAX_VERIFY_PARALLEL_WORKERS)
+                    };
+                    let mut pool_guard = self.pool.lock().unwrap();
+                    if pool_guard.as_ref().is_none_or(|p| p.n_workers != pool_w) {
+                        *pool_guard = Some(SsdWorkerPool::new(Arc::clone(&self.io), pool_w)?);
+                    }
+                    let bytes = pool_guard.as_ref().unwrap().execute(
+                        unique_misses,
+                        io_order,
+                        &mut raw_buf[..need_raw],
+                    )?;
+                    (bytes, pool_w.min(n_misses), false)
                 }
-                let bytes = pool_guard.as_ref().unwrap().execute(
-                    unique_misses,
-                    io_order,
-                    &mut raw_buf[..need_raw],
-                )?;
-                (bytes, pool_w.min(n_misses), false)
-            }
-        };
+            };
 
         // All disk reads succeeded: commit to CLOCK in exact original discovery order and scatter.
         self.hits

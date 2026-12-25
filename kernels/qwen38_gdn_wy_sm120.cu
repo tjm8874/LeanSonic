@@ -1598,8 +1598,8 @@ __device__ __forceinline__ void grouped_wide(
     const int weight_row = row0 + ar;
     const int ex = blockIdx.y;
     const bool sh = ex >= kExp;
-    constexpr int groups = Down ? (kMoeFf / 32) : (kD / 32);
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down ? leansonic::verified::kQ38MoeGroups32_1481 : leansonic::verified::kQ38DGroups32_1481;
+    constexpr int outputs = Down ? leansonic::verified::kQ38Hidden1481 : leansonic::verified::kQ38MoeFf1481;
 
     pdl_wait();
     const int start = sh ? (ex - kExp) * TileTokens : offsets[ex];
@@ -3248,8 +3248,8 @@ __device__ __forceinline__ void grouped_tile128(
     const int local_row0 = blockIdx.x * 32 + n_warp * 8;
     const int row0 = (col_block_off + static_cast<int>(blockIdx.x)) * 32 + n_warp * 8;
     const int weight_row = row0 + ar;
-    constexpr int groups = Down ? (kMoeFf / 32) : (kD / 32);
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down ? leansonic::verified::kQ38MoeGroups32_1481 : leansonic::verified::kQ38DGroups32_1481;
+    constexpr int outputs = Down ? leansonic::verified::kQ38Hidden1481 : leansonic::verified::kQ38MoeFf1481;
 
     auto gate = q38_prefill::routed(w, lo, hi, ex, outputs, weight_row, bases);
     q38_prefill::Expert up = gate;
@@ -3462,8 +3462,8 @@ __device__ __forceinline__ void grouped_tile64(
     const int local_row0 = blockIdx.x * 32 + (tid >> 5) * 8;
     const int row0 = (col_block_off + static_cast<int>(blockIdx.x)) * 32 + (tid >> 5) * 8;
     const int weight_row = row0 + ar;
-    constexpr int groups = Down ? (kMoeFf / 32) : (kD / 32);
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down ? leansonic::verified::kQ38MoeGroups32_1481 : leansonic::verified::kQ38DGroups32_1481;
+    constexpr int outputs = Down ? leansonic::verified::kQ38Hidden1481 : leansonic::verified::kQ38MoeFf1481;
 
     auto gate = q38_prefill::routed(w, lo, hi, ex, outputs, weight_row, bases);
     q38_prefill::Expert up = gate;
@@ -3924,8 +3924,8 @@ __device__ __forceinline__ void grouped_spilled64(
     const int local_row0 = blockIdx.x * 32 + (tid >> 5) * 8;
     const int row0 = (col_block_off + static_cast<int>(blockIdx.x)) * 32 + (tid >> 5) * 8;
     const int weight_row = row0 + ar;
-    constexpr int groups = Down ? (kMoeFf / 32) : (kD / 32); // `20` or `80`
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down ? leansonic::verified::kQ38MoeGroups32_1481 : leansonic::verified::kQ38DGroups32_1481; // `20` or `80`
+    constexpr int outputs = Down ? leansonic::verified::kQ38Hidden1481 : leansonic::verified::kQ38MoeFf1481;
 
     auto gate = q38_prefill::routed(w, lo, hi, ex, outputs, weight_row, bases);
     q38_prefill::Expert up = gate;
@@ -5187,8 +5187,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_up_t
     const int ar = lane >> 2;
     const int kp = lane & 3;
     const int row0 = blockIdx.x * 128;
-    constexpr int groups32 = q38_gdn_wy::kD / 32; // `80`
-    constexpr int groups64 = q38_gdn_wy::kD / 64; // `40`
+    constexpr int groups32 = leansonic::verified::kQ38DGroups32_1481; // `80`
+    constexpr int groups64 = leansonic::verified::kQ38DGroups64_1481; // `40`
 
     const Z24ExpertProj gate_p0 = resolve_z24_expert_proj(gate_w, glo, ghi, ex, q38_gdn_wy::kMoeFf, row0);
     const Z24ExpertProj up_p0 = resolve_z24_expert_proj(up_w, ulo, uhi, ex, q38_gdn_wy::kMoeFf, row0);
@@ -5433,8 +5433,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_down
     const int kp = lane & 3;
     const int local_col0 = blockIdx.x * 128;
     const int global_row0 = (col_block128_off + static_cast<int>(blockIdx.x)) * 128;
-    constexpr int groups32 = q38_gdn_wy::kMoeFf / 32; // `20`
-    constexpr int groups64 = q38_gdn_wy::kMoeFf / 64; // `10`
+    constexpr int groups32 = leansonic::verified::kQ38MoeGroups32_1481; // `20`
+    constexpr int groups64 = leansonic::verified::kQ38MoeGroups64_1481; // `10`
 
     const Z24ExpertProj p0 = resolve_z24_expert_proj(w, lo, hi, ex, q38_gdn_wy::kD, global_row0);
     const uint32_t sc_b = bases & 0xFFu, bi_b = (bases >> 8) & 0xFFu;
@@ -5729,7 +5729,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void q38_moe_prefill_i8g32_z24_u
     const int ar = lane >> 2;    // 0..7
     const int kp = lane & 3;     // 0..3
     const int col0 = blockIdx.x * 32;
-    constexpr int groups32 = q38_gdn_wy::kD / 32; // `80`
+    constexpr int groups32 = leansonic::verified::kQ38DGroups32_1481; // `80`
 
     int n_valid = end - start;
     if (n_valid > 64) n_valid = 64;
@@ -5924,7 +5924,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void q38_moe_prefill_i8g32_z24_d
     const int kp = lane & 3;
     const int local_col0 = blockIdx.x * 32;
     const int global_col0 = (col_block_off + static_cast<int>(blockIdx.x)) * 32;
-    constexpr int groups32 = q38_gdn_wy::kMoeFf / 32; // `20`
+    constexpr int groups32 = leansonic::verified::kQ38MoeGroups32_1481; // `20`
 
     int n_valid = end - start;
     if (n_valid > 64) n_valid = 64;
@@ -6130,7 +6130,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void q38_moe_decode_i8g32_z24_up
     const int warp = threadIdx.x >> 5;   // 0..7 (`8` rows/CTA)
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp; // 0..639
-    constexpr int groups32 = 80;
+    constexpr int groups32 = leansonic::verified::kQ38DGroups32_1481;
 
     const Z24ExpertProj gp0 = resolve_z24_expert_proj(gate_w, glo, ghi, ex, q38_gdn_wy::kMoeFf, row);
     const Z24ExpertProj up0 = resolve_z24_expert_proj(up_w, ulo, uhi, ex, q38_gdn_wy::kMoeFf, row);
@@ -6250,7 +6250,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void q38_moe_decode_i8g32_z24_do
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp; // 0..2559
-    constexpr int groups32 = 20;
+    constexpr int groups32 = leansonic::verified::kQ38MoeGroups32_1481;
 
     const Z24ExpertProj dp0 = resolve_z24_expert_proj(down_w, dlo, dhi, ex, q38_gdn_wy::kD, row);
     const uint32_t sc_b = bases & 0xFFu, bi_b = (bases >> 8) & 0xFFu;
@@ -6349,8 +6349,8 @@ template <int KBID>
 __device__ __forceinline__ void mma_mxfp8_ue8m0_m16n8k32_acc(
     float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa, unsigned sfb) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    constexpr unsigned short kBid = static_cast<unsigned short>(KBID);
-    constexpr unsigned short kTid = 0;
+    constexpr unsigned short kBid = static_cast<unsigned short>(KBID + leansonic::verified::kQ38Mxfp8ScaleBidBase1481);
+    constexpr unsigned short kTid = static_cast<unsigned short>(leansonic::verified::kQ38Mxfp8ScaleTid1481);
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"

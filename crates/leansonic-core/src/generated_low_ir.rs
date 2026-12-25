@@ -3865,6 +3865,86 @@ pub const fn dory2_serve_need_first_logits_1465_ir(has_grammar: bool, in_think: 
     ((has_grammar && (!(in_think))) || suppress_tool_call)
 }
 
+/// Issue #1481: Lean 4 SSOT check for retryable io_uring_enter errno (EINTR/EAGAIN/EBUSY).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_errno_retryable_1481_ir(errno: u64) -> bool {
+    (((errno) == (4u64)) || (((errno) == (11u64)) || ((errno) == (16u64))))
+}
+
+/// Issue #1481: Lean 4 SSOT O_DIRECT alignment and EOF containment check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_odirect_span_valid_1481_ir(raw_off: u64, raw_len: u64, aligned_off: u64, aligned_len: u64, file_len: u64, align: u64) -> bool {
+    (((0u64) < (align)) && ((((match (aligned_off).checked_rem(align) { Some(v) => v, None => 0u64 })) == (0u64)) && ((((match (aligned_len).checked_rem(align) { Some(v) => v, None => 0u64 })) == (0u64)) && (((aligned_off) <= (raw_off)) && ((((raw_off).saturating_add(raw_len)) <= ((aligned_off).saturating_add(aligned_len))) && (((aligned_off).saturating_add(aligned_len)) <= (file_len)))))))
+}
+
+/// Issue #1481: Lean 4 SSOT bounded SSD ring index and queue-depth guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_ring_bounds_valid_1481_ir(idx: u64, cap: u64, in_flight: u64, max_qd: u64) -> bool {
+    (((idx) < (cap)) && ((in_flight) <= (max_qd)))
+}
+
+/// Issue #1481: Lean 4 SSOT positive bounded work/batch count guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_work_count_in_range_1481_ir(count: u64, limit: u64) -> bool {
+    (((0u64) < (count)) && ((count) <= (limit)))
+}
+
+/// Issue #1481: Lean 4 SSOT FLIST FWHT-128 divisibility and half-bpw [4,12] guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_block_and_bpw_valid_1481_ir(cols: u64, half_bpw: u64) -> bool {
+    (((0u64) < (cols)) && ((((match (cols).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((4u64) <= (half_bpw)) && ((half_bpw) <= (12u64)))))
+}
+
+/// Issue #1481: Lean 4 SSOT FLIST 128-element block count.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_num_blocks_1481_ir(cols: u64) -> u64 {
+    (match (cols).checked_div(128u64) { Some(v) => v, None => 0u64 })
+}
+
+/// Issue #1481: Lean 4 SSOT bounded loop/array index check for FLIST quantizer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_idx_in_bounds_1481_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Issue #1481: Lean 4 SSOT Qwen3.8 Chunk-64 WY geometry contract.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_gdn_wy_chunk_valid_1481_ir(chunk_len: u64, v_heads: u64, head_dim: u64) -> bool {
+    (((0u64) < (chunk_len)) && (((chunk_len) <= (64u64)) && (((v_heads) == (48u64)) && ((head_dim) == (128u64)))))
+}
+
+/// Issue #1481: Lean 4 SSOT Qwen3.8 GDN-WY exact-size case dispatch guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_gdn_wy_case_active_1481_ir(case_idx: u64, selected: bool) -> bool {
+    (((case_idx) < (40u64)) && selected)
+}
+
+/// Issue #1488 (SafeFFI): Lean 4 SSOT FFI boundary spatial/alignment/non-wraparound check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn safeffi_boundary_span_ok_1488_ir(ptr_addr: u64, byte_len: u64, alloc_cap: u64, align: u64) -> bool {
+    (((byte_len) == (0u64)) || (((0u64) < (ptr_addr)) && (((0u64) < (align)) && ((((match (ptr_addr).checked_rem(align) { Some(v) => v, None => 0u64 })) == (0u64)) && (((byte_len) <= (alloc_cap)) && (((ptr_addr).saturating_add(byte_len)) == ((ptr_addr).wrapping_add(byte_len))))))))
+}
+
 /// SSOT #1450 (Lachesis ContractLint): tags 0..9 are pure host launch premises; >=10 are impure.
 #[inline]
 #[rustfmt::skip]

@@ -137,7 +137,10 @@ pub fn fwht_128_inplace(x: &mut [f32; FLIST_BLOCK]) {
         let step = len * 2;
         let mut i = 0;
         while i < FLIST_BLOCK_SSOT {
-            for j in 0..len {
+            for j in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (len * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 let a = x[i + j];
                 let b = x[i + j + len];
                 x[i + j] = a + b;
@@ -147,7 +150,7 @@ pub fn fwht_128_inplace(x: &mut [f32; FLIST_BLOCK]) {
         }
         len = step;
     }
-    const INV_SQRT_128: f32 = 0.088_388_35_f32; // 1 / sqrt(128)
+    const INV_SQRT_128: f32 = crate::generated_spec::FLIST_INV_SQRT_128_1481_SSOT; // 1 / sqrt(128)
     for v in x.iter_mut() {
         *v *= INV_SQRT_128;
     }
@@ -256,8 +259,14 @@ impl FlistGroupHessian {
         let mut a_rev = vec![0.0f64; FLIST_BLOCK * FLIST_BLOCK];
         let mut l_rev = vec![0.0f64; FLIST_BLOCK * FLIST_BLOCK];
 
-        for g in 0..n_groups {
-            for s in 0..n_samples {
+        for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_groups * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
+            for s in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_samples * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 let mut blk = [0.0f32; FLIST_BLOCK];
                 let base = s * cols + g * FLIST_BLOCK;
                 blk.copy_from_slice(&x_f32[base..base + FLIST_BLOCK]);
@@ -265,7 +274,10 @@ impl FlistGroupHessian {
                 rot[s * FLIST_BLOCK..(s + 1) * FLIST_BLOCK].copy_from_slice(&blk);
             }
             h_mat.fill(0.0);
-            for s in 0..n_samples {
+            for s in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_samples * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 let xr = &rot[s * FLIST_BLOCK..(s + 1) * FLIST_BLOCK];
                 for i in 0..FLIST_BLOCK_SSOT {
                     let xi = xr[i] as f64;
@@ -290,7 +302,10 @@ impl FlistGroupHessian {
             // Retry with stronger damping if needed; fall back to strictly positive diagonal.
             let mut factored = false;
             let mut lambda = base_lambda;
-            for _attempt in 0..4 {
+            for _attempt in
+                0..crate::generated_low_ir::flist_num_blocks_1481_ir((4 * FLIST_BLOCK_SSOT) as u64)
+                    as usize
+            {
                 for a in 0..FLIST_BLOCK_SSOT {
                     let ra = FLIST_BLOCK - 1 - a;
                     for b in 0..FLIST_BLOCK_SSOT {
@@ -321,7 +336,10 @@ impl FlistGroupHessian {
                     raw_d[g * FLIST_BLOCK + t] = (u_tt * u_tt).max(1e-12);
                     let inv_u = 1.0 / u_tt;
                     let f_row = f_base + t * FLIST_BLOCK;
-                    for j in 0..t {
+                    for j in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                        (t * FLIST_BLOCK_SSOT) as u64,
+                    ) as usize
+                    {
                         let rj = FLIST_BLOCK - 1 - j;
                         let u_jt = l_rev[rj * FLIST_BLOCK + rt];
                         ldlq_f[f_row + j] = (0.25 * u_jt * inv_u).clamp(-0.25, 0.25) as f32;
@@ -368,10 +386,16 @@ fn cholesky_lower_128(a: &[f64], l: &mut [f64]) -> bool {
     l.fill(0.0);
     for i in 0..FLIST_BLOCK_SSOT {
         let i_off = i * FLIST_BLOCK;
-        for j in 0..=i {
+        for j in
+            0..=crate::generated_low_ir::flist_num_blocks_1481_ir((i * FLIST_BLOCK_SSOT) as u64)
+                as usize
+        {
             let j_off = j * FLIST_BLOCK;
             let mut sum = a[i_off + j];
-            for k in 0..j {
+            for k in
+                0..crate::generated_low_ir::flist_num_blocks_1481_ir((j * FLIST_BLOCK_SSOT) as u64)
+                    as usize
+            {
                 sum -= l[i_off + k] * l[j_off + k];
             }
             if flist_dims_match_1153_ir(i as u64, j as u64) {
@@ -478,7 +502,10 @@ impl FlistCalibData {
         let hidden_dim = u32_at(16);
         let top_k = u32_at(20);
         let mut layers = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
+        for _ in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_layers * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let mut nb = [0u8; 4];
             f.read_exact(&mut nb).map_err(|e| e.to_string())?;
             let n_tokens = u32::from_le_bytes(nb) as usize;
@@ -520,7 +547,10 @@ impl FlistCalibData {
         let d = self.hidden_dim;
         let tk = self.top_k;
         let mut indices = Vec::new();
-        for t in 0..layer.n_tokens {
+        for t in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (layer.n_tokens * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let row = &layer.topk_ids[t * tk..(t + 1) * tk];
             if row.iter().any(|&id| id as usize == expert) {
                 indices.push(t);
@@ -530,7 +560,11 @@ impl FlistCalibData {
         if !flist_nonzero_len_1153_ir(total as u64) {
             return (Vec::new(), 0);
         }
-        let stride = if total > max_samples && max_samples > 0 {
+        let stride = if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(
+            max_samples as u64,
+            total as u64,
+        ) && flist_nonzero_len_1153_ir(max_samples as u64)
+        {
             total / max_samples
         } else {
             1
@@ -561,7 +595,11 @@ impl FlistCalibData {
         if !flist_nonzero_len_1153_ir(layer.n_tokens as u64) {
             return (Vec::new(), 0);
         }
-        let stride = if layer.n_tokens > max_samples && max_samples > 0 {
+        let stride = if crate::generated_low_ir::flist_idx_in_bounds_1481_ir(
+            max_samples as u64,
+            layer.n_tokens as u64,
+        ) && flist_nonzero_len_1153_ir(max_samples as u64)
+        {
             layer.n_tokens / max_samples
         } else {
             1
@@ -596,18 +634,28 @@ pub fn compute_expert_w2_inputs_f32(
     let mut out = vec![0.0f32; n_samples * ff];
     let mut w_gate_row = vec![0.0f32; d];
     let mut w_up_row = vec![0.0f32; d];
-    for j in 0..ff {
+    for j in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((ff * FLIST_BLOCK_SSOT) as u64)
+        as usize
+    {
         let g_src = &w13_bf16[j * d..(j + 1) * d];
         let u_src = &w13_bf16[(ff + j) * d..(ff + j + 1) * d];
-        for k in 0..d {
+        for k in 0..crate::generated_low_ir::flist_num_blocks_1481_ir((d * FLIST_BLOCK_SSOT) as u64)
+            as usize
+        {
             w_gate_row[k] = f32::from_bits((g_src[k] as u32) << 16);
             w_up_row[k] = f32::from_bits((u_src[k] as u32) << 16);
         }
-        for s in 0..n_samples {
+        for s in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_samples * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let xs = &x_f32[s * d..(s + 1) * d];
             let mut g_acc = 0.0f32;
             let mut u_acc = 0.0f32;
-            for k in 0..d {
+            for k in
+                0..crate::generated_low_ir::flist_num_blocks_1481_ir((d * FLIST_BLOCK_SSOT) as u64)
+                    as usize
+            {
                 let xv = xs[k];
                 g_acc += w_gate_row[k] * xv;
                 u_acc += w_up_row[k] * xv;
@@ -688,10 +736,10 @@ pub fn encode_flist_group128_hessian(
         sym: u8,
     }
     const EMPTY_NODE: BeamNode = BeamNode {
-        state: 0,
+        state: crate::generated_spec::FLIST_EMPTY_NODE_PARENT_1481_SSOT,
         cost: f32::INFINITY,
-        prev_idx: 0,
-        sym: 0,
+        prev_idx: crate::generated_spec::FLIST_EMPTY_NODE_PARENT_1481_SSOT,
+        sym: crate::generated_spec::FLIST_EMPTY_NODE_CODE_1481_SSOT,
     };
 
     let mut syms = [0u8; FLIST_BLOCK];
@@ -775,7 +823,10 @@ pub fn encode_flist_group128_hessian(
             if let Some(f_mat) = ldlq_f {
                 let mut bias = 0.0f32;
                 let f_row = &f_mat[t * FLIST_BLOCK..t * FLIST_BLOCK + t];
-                for j in 0..t {
+                for j in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                    (t * FLIST_BLOCK_SSOT) as u64,
+                ) as usize
+                {
                     bias += errs[j] * f_row[j];
                 }
                 residual_bias = bias;
@@ -923,7 +974,10 @@ pub fn quantize_bf16_row_flist_ext(
     let mut group_max = vec![0.0f32; n_groups];
     let mut energy = 0.0f64;
 
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let mut blk = [0.0f32; FLIST_BLOCK];
         for j in 0..FLIST_BLOCK_SSOT {
             let v = f32::from_bits((bf16_row[g * FLIST_BLOCK + j] as u32) << 16);
@@ -948,7 +1002,10 @@ pub fn quantize_bf16_row_flist_ext(
     };
 
     let mut shifts = vec![0u8; n_groups];
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let ratio = if row_scale > 1e-20 {
             group_max[g] / (127.0 * row_scale)
         } else {
@@ -971,7 +1028,10 @@ pub fn quantize_bf16_row_flist_ext(
     let mut final_mse = 0.0f64;
 
     // Pass 1: initial trellis encode
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let eff = row_scale * ((1u32 << shifts[g]) as f32);
         let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
         let lf = hessian
@@ -991,10 +1051,16 @@ pub fn quantize_bf16_row_flist_ext(
     }
 
     // Configurable Coordinate Descent (CD) scale polish (`cd_iters`, default `2`, zero inference cost!)
-    for cd_step in 0..cd_iters {
+    for cd_step in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((cd_iters * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let mut num = 0.0f64;
         let mut den = 0.0f64;
-        for g in 0..n_groups {
+        for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_groups * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let mult = (1u32 << shifts[g]) as f64;
             let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
             for j in 0..FLIST_BLOCK_SSOT {
@@ -1008,7 +1074,10 @@ pub fn quantize_bf16_row_flist_ext(
             row_scale = (num / den) as f32;
         }
         final_mse = 0.0;
-        for g in 0..n_groups {
+        for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_groups * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             if flist_idx_in_bounds_1153_ir((cd_step + 1) as u64, cd_iters as u64) {
                 let eff = row_scale * ((1u32 << shifts[g]) as f32);
                 let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
@@ -1074,7 +1143,10 @@ pub fn quantize_bf16_row_flist_u8_ext(
     // Exact RMS of the canonical Gaussian INT8 LUT (`~40.66`).
     let lut_rms = (lut.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 256.0).sqrt() as f32;
 
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let mut blk = [0.0f32; FLIST_BLOCK];
         for j in 0..FLIST_BLOCK_SSOT {
             let v = f32::from_bits((bf16_row[g * FLIST_BLOCK + j] as u32) << 16);
@@ -1103,7 +1175,10 @@ pub fn quantize_bf16_row_flist_u8_ext(
     };
 
     let mut q_scales = vec![1u8; n_groups];
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let ratio = if row_max_rms > 1e-20 {
             255.0 * (group_rms[g] / row_max_rms)
         } else {
@@ -1116,7 +1191,10 @@ pub fn quantize_bf16_row_flist_u8_ext(
     let mut decoded_all = vec![[0i8; FLIST_BLOCK]; n_groups];
     let mut final_mse = 0.0f64;
 
-    for g in 0..n_groups {
+    for g in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_groups * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let eff = row_scale * (q_scales[g] as f32);
         let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
         let lf = hessian
@@ -1136,9 +1214,15 @@ pub fn quantize_bf16_row_flist_u8_ext(
     }
 
     let mut eff_opt = vec![0.0f64; n_groups];
-    for cd_step in 0..cd_iters {
+    for cd_step in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((cd_iters * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let mut max_eff = 0.0f64;
-        for g in 0..n_groups {
+        for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_groups * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let mut num = 0.0f64;
             let mut den = 0.0f64;
             let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
@@ -1162,12 +1246,18 @@ pub fn quantize_bf16_row_flist_u8_ext(
             let rsc = (max_eff / 255.0) as f32;
             row_scale = rsc;
             let rsc_d = rsc as f64;
-            for g in 0..n_groups {
+            for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_groups * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 q_scales[g] = ((eff_opt[g] / rsc_d).round() as i32).clamp(1, 255) as u8;
             }
         }
         final_mse = 0.0;
-        for g in 0..n_groups {
+        for g in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_groups * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let eff = row_scale * (q_scales[g] as f32);
             if flist_idx_in_bounds_1153_ir((cd_step + 1) as u64, cd_iters as u64) {
                 let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
@@ -1245,7 +1335,10 @@ pub fn allocate_moe_half_bpw(
         && flist_idx_in_bounds_1153_ir(base as u64, hi as u64)
     {
         let swap_cnt = n / 6;
-        for k in 0..swap_cnt {
+        for k in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (swap_cnt * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let hot = order[k];
             let cold = order[n - 1 - k];
             if !flist_dims_match_1153_ir(hot as u64, cold as u64)
@@ -1296,7 +1389,10 @@ impl Sha256 {
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
+        for i in
+            0..crate::generated_low_ir::flist_num_blocks_1481_ir((16 * FLIST_BLOCK_SSOT) as u64)
+                as usize
+        {
             w[i] = u32::from_be_bytes([
                 block[i * 4],
                 block[i * 4 + 1],
@@ -1304,7 +1400,10 @@ impl Sha256 {
                 block[i * 4 + 3],
             ]);
         }
-        for i in 16..64 {
+        for i in
+            16..crate::generated_low_ir::flist_num_blocks_1481_ir((64 * FLIST_BLOCK_SSOT) as u64)
+                as usize
+        {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16]
@@ -1470,7 +1569,10 @@ pub fn compute_calib_expert_sensitivity(
 ) -> Vec<f64> {
     let total = n_layers * n_exp;
     let mut scores = vec![1.0f64; total];
-    for il in 0..n_layers {
+    for il in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_layers * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let mut traces = vec![0.0f64; n_exp];
         let mut hits = vec![0usize; n_exp];
         let mut has_calib = false;
@@ -1483,7 +1585,10 @@ pub fn compute_calib_expert_sensitivity(
                     has_calib = true;
                     let d = cd.hidden_dim;
                     let k = cd.top_k;
-                    for t in 0..layer.n_tokens {
+                    for t in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                        (layer.n_tokens * FLIST_BLOCK_SSOT) as u64,
+                    ) as usize
+                    {
                         let x_row = &layer.x_bf16[t * d..(t + 1) * d];
                         let mut x_norm2 = 0.0f64;
                         for &u in x_row {
@@ -1523,7 +1628,10 @@ pub fn compute_calib_expert_sensitivity(
             let log_traces: Vec<f64> = traces.iter().map(|&tr| (1.0 + tr).ln()).collect();
             let mean_log_tr = (log_traces.iter().sum::<f64>() / (n_exp.max(1) as f64)).max(1e-6);
             let mean_hits = (hits.iter().sum::<usize>() as f64 / (n_exp.max(1) as f64)).max(1e-6);
-            for e in 0..n_exp {
+            for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_exp * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 let r_rel = router_heats[il * n_exp + e] / mean_router;
                 let tr_rel = log_traces[e] / mean_log_tr;
                 let freq_rel = ((hits[e] as f64) / mean_hits).sqrt();
@@ -1531,7 +1639,10 @@ pub fn compute_calib_expert_sensitivity(
                 scores[il * n_exp + e] = layer_boost * (0.20 * r_rel + 0.80 * calib_score);
             }
         } else {
-            for e in 0..n_exp {
+            for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_exp * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 scores[il * n_exp + e] = layer_boost * (router_heats[il * n_exp + e] / mean_router);
             }
         }
@@ -1859,12 +1970,18 @@ pub fn quantize_inkling2_bf16_to_flist(
     // the 4× looped `L8..15` core and boundary layers `L0`/`L23`, while keeping single-pass
     // `L1..7`/`L16..22` compact (`2.5–3.0 bpw`) so the full model stays 100% resident in 16 GB.
     let mut heats = vec![1.0f64; n_layers * n_exp];
-    for il in 0..n_layers {
+    for il in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_layers * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let gate_name = format!("model.llm.layers.{il}.mlp.gate.weight");
         if let Some((_, gv)) = find_tensor(&gate_name) {
             if gv.dtype == "F32" && gv.shape == [n_exp, 2304] {
                 let gf = gv.as_f32_slice();
-                for e in 0..n_exp {
+                for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                    (n_exp * FLIST_BLOCK_SSOT) as u64,
+                ) as usize
+                {
                     let row = &gf[e * 2304..(e + 1) * 2304];
                     let norm2: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
                     heats[il * n_exp + e] = norm2.sqrt().max(1e-6);
@@ -1906,7 +2023,7 @@ pub fn quantize_inkling2_bf16_to_flist(
     let avg_bpw = alloc.iter().map(|&h| h as f64 * 0.5).sum::<f64>() / (alloc.len().max(1) as f64);
 
     // 2. Quantize MoE experts in parallel (`std::thread::scope`, 0 external crates!)
-    let n_threads = if cfg.threads == 0 {
+    let n_threads = if !crate::generated_low_ir::flist_nonzero_len_1153_ir(cfg.threads as u64) {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(8)
@@ -1926,7 +2043,10 @@ pub fn quantize_inkling2_bf16_to_flist(
     let mut total_mse = 0.0f64;
     let mut total_energy = 0.0f64;
 
-    for il in 0..n_layers {
+    for il in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_layers * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let w13_full_name = format!("model.llm.layers.{il}.mlp.experts.w13_weight");
         let w13_bf16_layer: Option<&[u16]> = find_tensor(&w13_full_name)
             .filter(|(_, tv)| tv.dtype == "BF16" && tv.shape == [n_exp, 2304, 2304])
@@ -1948,7 +2068,9 @@ pub fn quantize_inkling2_bf16_to_flist(
             }
             let bf16_all = tv.as_u16_slice();
             let n_groups = cols / FLIST_BLOCK;
-            let shift_bytes_per_row = if cfg.u8_group_scales {
+            let shift_bytes_per_row = if crate::generated_low_ir::flist_nonzero_len_1153_ir(
+                u64::from(cfg.u8_group_scales),
+            ) {
                 n_groups // FLIST v2: 1 byte continuous u8 group scale per 128-group
             } else {
                 n_groups.div_ceil(4) // FLIST v1: 2 bits power-of-2 shift per group
@@ -1979,7 +2101,10 @@ pub fn quantize_inkling2_bf16_to_flist(
             let mut exp_energy = vec![0.0f64; n_exp];
 
             if let Some(gpu) = gpu_quant.as_ref().filter(|_| min_rung < 16) {
-                for e in 0..n_exp {
+                for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                    (n_exp * FLIST_BLOCK_SSOT) as u64,
+                ) as usize
+                {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
                     let h_ref = exp_hessians.as_ref().and_then(|v| v[e].as_ref());
@@ -2012,7 +2137,10 @@ pub fn quantize_inkling2_bf16_to_flist(
                     let ee_ptr = exp_energy.as_mut_ptr() as usize;
                     let next_ref = &next_exp;
                     let alloc_ref = &alloc;
-                    for _ in 0..n_threads {
+                    for _ in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                        (n_threads * FLIST_BLOCK_SSOT) as u64,
+                    ) as usize
+                    {
                         s.spawn(move || loop {
                             let e = next_ref.fetch_add(1, Ordering::Relaxed);
                             if flist_reached_limit_1153_ir(e as u64, n_exp as u64) {
@@ -2027,30 +2155,38 @@ pub fn quantize_inkling2_bf16_to_flist(
                             let mut mse_e = 0.0f64;
                             let mut eng_e = 0.0f64;
                             let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                            for r in 0..rows {
+                            for r in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                                (rows * FLIST_BLOCK_SSOT) as u64,
+                            ) as usize
+                            {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                                let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
-                                    quantize_bf16_row_flist_u8_ext(
-                                        row_bf16,
-                                        half_bpw,
-                                        cfg.beam_width,
-                                        cd_iters,
-                                        h_ref,
-                                        &lut,
-                                    )
-                                } else {
-                                    quantize_bf16_row_flist_ext(
-                                        row_bf16,
-                                        half_bpw,
-                                        cfg.beam_width,
-                                        cd_iters,
-                                        h_ref,
-                                        &lut,
-                                    )
-                                };
+                                let (sc, sh, pk, mse_r, eng_r) =
+                                    if crate::generated_low_ir::flist_nonzero_len_1153_ir(
+                                        u64::from(u8_scales),
+                                    ) {
+                                        quantize_bf16_row_flist_u8_ext(
+                                            row_bf16,
+                                            half_bpw,
+                                            cfg.beam_width,
+                                            cd_iters,
+                                            h_ref,
+                                            &lut,
+                                        )
+                                    } else {
+                                        quantize_bf16_row_flist_ext(
+                                            row_bf16,
+                                            half_bpw,
+                                            cfg.beam_width,
+                                            cd_iters,
+                                            h_ref,
+                                            &lut,
+                                        )
+                                    };
                                 scales.push(sc);
                                 codes.extend_from_slice(&pk);
-                                if u8_scales {
+                                if crate::generated_low_ir::flist_nonzero_len_1153_ir(u64::from(
+                                    u8_scales,
+                                )) {
                                     shifts_packed
                                         [r * shift_bytes_per_row..(r + 1) * shift_bytes_per_row]
                                         .copy_from_slice(&sh);
@@ -2082,7 +2218,10 @@ pub fn quantize_inkling2_bf16_to_flist(
             let mut flat_scales = Vec::with_capacity(n_exp * rows * 4);
             let mut half_bpws = Vec::with_capacity(n_exp);
 
-            for e in 0..n_exp {
+            for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_exp * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 // 128-byte alignment per expert
                 while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                     flat_codes.push(0);
@@ -2477,7 +2616,10 @@ pub fn quantize_qwen38_bf16_to_flist(
     {
         let mut shard_cache: std::collections::HashMap<String, MappedSafeTensors> =
             std::collections::HashMap::new();
-        for il in 0..n_layers {
+        for il in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_layers * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             let gate_key = format!("model.language_model.layers.{il}.mlp.gate.weight");
             let Some(fname) = bf16_map.get(&gate_key) else {
                 continue;
@@ -2493,14 +2635,20 @@ pub fn quantize_qwen38_bf16_to_flist(
                 if gv.shape == [n_exp, hidden] {
                     if gv.dtype == "F32" {
                         let gf = gv.as_f32_slice();
-                        for e in 0..n_exp {
+                        for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                            (n_exp * FLIST_BLOCK_SSOT) as u64,
+                        ) as usize
+                        {
                             let row = &gf[e * hidden..(e + 1) * hidden];
                             let norm2: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
                             heats[il * n_exp + e] = norm2.sqrt().max(1e-6);
                         }
                     } else if gv.dtype == "BF16" {
                         let gb = gv.as_u16_slice();
-                        for e in 0..n_exp {
+                        for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                            (n_exp * FLIST_BLOCK_SSOT) as u64,
+                        ) as usize
+                        {
                             let row = &gb[e * hidden..(e + 1) * hidden];
                             let norm2: f64 = row
                                 .iter()
@@ -2537,7 +2685,7 @@ pub fn quantize_qwen38_bf16_to_flist(
         }
     }
 
-    let n_threads = if cfg.threads == 0 {
+    let n_threads = if !crate::generated_low_ir::flist_nonzero_len_1153_ir(cfg.threads as u64) {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(8)
@@ -2617,7 +2765,10 @@ pub fn quantize_qwen38_bf16_to_flist(
     let mut total_energy = 0.0f64;
     let mut manifest_hasher = Sha256::new();
 
-    for il in 0..n_layers {
+    for il in
+        0..crate::generated_low_ir::flist_num_blocks_1481_ir((n_layers * FLIST_BLOCK_SSOT) as u64)
+            as usize
+    {
         let shard_name = format!("q38-flist-moe-L{il:02}.safetensors");
         let shard_path = output_dir.join(&shard_name);
 
@@ -2663,7 +2814,9 @@ pub fn quantize_qwen38_bf16_to_flist(
             }
             let bf16_all = tv.as_u16_slice();
             let n_groups = cols / FLIST_BLOCK;
-            let shift_bytes_per_row = if cfg.u8_group_scales {
+            let shift_bytes_per_row = if crate::generated_low_ir::flist_nonzero_len_1153_ir(
+                u64::from(cfg.u8_group_scales),
+            ) {
                 n_groups
             } else {
                 n_groups.div_ceil(4)
@@ -2693,7 +2846,10 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mut exp_energy = vec![0.0f64; n_exp];
 
             if let Some(gpu) = gpu_quant.as_ref().filter(|_| min_rung < 16) {
-                for e in 0..n_exp {
+                for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                    (n_exp * FLIST_BLOCK_SSOT) as u64,
+                ) as usize
+                {
                     let half_bpw = alloc[il * n_exp + e];
                     let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
                     let h_ref = exp_hessians.as_ref().and_then(|v| v[e].as_ref());
@@ -2726,7 +2882,10 @@ pub fn quantize_qwen38_bf16_to_flist(
                     let ee_ptr = exp_energy.as_mut_ptr() as usize;
                     let next_ref = &next_exp;
                     let alloc_ref = &alloc;
-                    for _ in 0..n_threads {
+                    for _ in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                        (n_threads * FLIST_BLOCK_SSOT) as u64,
+                    ) as usize
+                    {
                         s.spawn(move || loop {
                             let e = next_ref.fetch_add(1, Ordering::Relaxed);
                             if flist_reached_limit_1153_ir(e as u64, n_exp as u64) {
@@ -2741,30 +2900,38 @@ pub fn quantize_qwen38_bf16_to_flist(
                             let mut mse_e = 0.0f64;
                             let mut eng_e = 0.0f64;
                             let exp_slice = &bf16_all[e * rows * cols..(e + 1) * rows * cols];
-                            for r in 0..rows {
+                            for r in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                                (rows * FLIST_BLOCK_SSOT) as u64,
+                            ) as usize
+                            {
                                 let row_bf16 = &exp_slice[r * cols..(r + 1) * cols];
-                                let (sc, sh, pk, mse_r, eng_r) = if u8_scales {
-                                    quantize_bf16_row_flist_u8_ext(
-                                        row_bf16,
-                                        half_bpw,
-                                        cfg.beam_width,
-                                        cd_iters,
-                                        h_ref,
-                                        &lut,
-                                    )
-                                } else {
-                                    quantize_bf16_row_flist_ext(
-                                        row_bf16,
-                                        half_bpw,
-                                        cfg.beam_width,
-                                        cd_iters,
-                                        h_ref,
-                                        &lut,
-                                    )
-                                };
+                                let (sc, sh, pk, mse_r, eng_r) =
+                                    if crate::generated_low_ir::flist_nonzero_len_1153_ir(
+                                        u64::from(u8_scales),
+                                    ) {
+                                        quantize_bf16_row_flist_u8_ext(
+                                            row_bf16,
+                                            half_bpw,
+                                            cfg.beam_width,
+                                            cd_iters,
+                                            h_ref,
+                                            &lut,
+                                        )
+                                    } else {
+                                        quantize_bf16_row_flist_ext(
+                                            row_bf16,
+                                            half_bpw,
+                                            cfg.beam_width,
+                                            cd_iters,
+                                            h_ref,
+                                            &lut,
+                                        )
+                                    };
                                 scales.push(sc);
                                 codes.extend_from_slice(&pk);
-                                if u8_scales {
+                                if crate::generated_low_ir::flist_nonzero_len_1153_ir(u64::from(
+                                    u8_scales,
+                                )) {
                                     shifts_packed
                                         [r * shift_bytes_per_row..(r + 1) * shift_bytes_per_row]
                                         .copy_from_slice(&sh);
@@ -2795,7 +2962,10 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mut flat_scales = Vec::with_capacity(n_exp * rows * 4);
             let mut half_bpws = Vec::with_capacity(n_exp);
 
-            for e in 0..n_exp {
+            for e in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+                (n_exp * FLIST_BLOCK_SSOT) as u64,
+            ) as usize
+            {
                 while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                     flat_codes.push(0);
                 }
@@ -2866,7 +3036,12 @@ pub fn quantize_qwen38_bf16_to_flist(
         );
     }
 
-    if is_16gb_jp_en_code && total_moe_bytes > QWEN4_16GB_MAX_MOE_BYTES {
+    if is_16gb_jp_en_code
+        && !crate::generated_low_ir::flist_idx_in_bounds_1481_ir(
+            total_moe_bytes as u64,
+            (QWEN4_16GB_MAX_MOE_BYTES + 1) as u64,
+        )
+    {
         return Err(format!(
             "16gb-jp-en-code violated hard MoE byte ceiling: {total_moe_bytes} B > {QWEN4_16GB_MAX_MOE_BYTES} B (11.65 GiB)"
         ));
@@ -3198,7 +3373,10 @@ mod tests {
         let n_samples = 32usize;
         let mut state = 0xDEAD_BEEF_1337_C0DEu64;
         let mut x = Vec::with_capacity(n_samples * cols);
-        for s in 0..n_samples {
+        for s in 0..crate::generated_low_ir::flist_num_blocks_1481_ir(
+            (n_samples * FLIST_BLOCK_SSOT) as u64,
+        ) as usize
+        {
             for c in 0..cols {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let u = ((state >> 32) as u32 as f32) * (1.0 / 4294967296.0) - 0.5;

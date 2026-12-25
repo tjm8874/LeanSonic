@@ -337,6 +337,41 @@ def audit_ci_parity(
     return violations
 
 
+SAFEFFI_PURE_HOTPATH_MODULES_1488 = (
+    "crates/leansonic-core/src/exppack.rs",
+    "crates/leansonic-core/src/tile_partition.rs",
+    "crates/leansonic-core/src/sha256.rs",
+    "crates/leansonic-core/src/generated_low_ir.rs",
+)
+
+RE_EXTERN_C_BLOCK_1488 = re.compile(r'\bextern\s+"[^"]*"\s*\{')
+
+
+def audit_safeffi_boundary_concentration_1488(
+    label: str, raw_src: str, *, is_safe_hotpath: bool
+) -> list[str]:
+    """Issue #1488 (SafeFFI, arXiv:2510.20688): verify `safe` hot-path compute modules stay
+    100% free of raw `extern \"C\"` / `cuMemcpy*` FFI boundaries (0 sanitizer overhead on safe
+    hot paths), concentrating FFI spatial/provenance checks strictly at FFI adapter modules."""
+    violations: list[str] = []
+    if not is_safe_hotpath:
+        return violations
+    src = _mask_rust_strings(strip_rust_comments(raw_src))
+    for m in RE_EXTERN_C_BLOCK_1488.finditer(src):
+        line_no = src[: m.start()].count("\n") + 1
+        violations.append(
+            f"{label}:{line_no}: SafeFFI boundary violation — raw `extern \"C\"` block inside "
+            f"safe hot-path module (move to FFI boundary adapter layer, #1488)"
+        )
+    for m in RE_CUMEMCPY_CALL.finditer(src):
+        line_no = src[: m.start()].count("\n") + 1
+        violations.append(
+            f"{label}:{line_no}: SafeFFI boundary violation — raw `{m.group(1)}` call inside "
+            f"safe hot-path module (route through guarded `cuda_ffi.rs` boundary, #1488)"
+        )
+    return violations
+
+
 def run_self_test() -> int:
     clean_cuda_ffi = """
     pub fn copy_ok(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
@@ -457,9 +492,21 @@ def run_self_test() -> int:
         print("[FAIL] #1370 CI parity mutant (missing CI FFI audit) was NOT caught!", file=sys.stderr)
         return 1
 
+    clean_safe_hotpath = "pub fn compute(xs: &[u16]) -> usize { xs.len() * 2 }\n"
+    if v := audit_safeffi_boundary_concentration_1488("clean_hot.rs", clean_safe_hotpath, is_safe_hotpath=True):
+        print(f"[FAIL] #1488 SafeFFI self-test rejected clean safe hotpath: {v}", file=sys.stderr)
+        return 1
+    for name, snippet in [
+        ("safeffi_extern_c_in_hotpath", 'extern "C" { fn raw_c_op(p: *mut u8, n: usize); }'),
+        ("safeffi_cumemcpy_in_hotpath", "unsafe { cuMemcpyHtoD_v2(dst, ptr, len); }"),
+    ]:
+        if not audit_safeffi_boundary_concentration_1488(name, snippet, is_safe_hotpath=True):
+            print(f"[FAIL] #1488 SafeFFI mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+
     print(
-        "[PASS] FFI pointer-provenance & non-aliasing static audit self-test (#1318/#1370): "
-        "3 clean + 11 mutants verified (100% kill rate)."
+        "[PASS] FFI pointer-provenance & SafeFFI boundary static audit self-test (#1318/#1370/#1488): "
+        "4 clean + 13 mutants verified (100% kill rate)."
     )
     return 0
 
@@ -491,6 +538,16 @@ def run_repo_audit(root: Path) -> int:
                 ci_gate_path.read_text(encoding="utf-8"),
             )
         )
+    for hot_rel in SAFEFFI_PURE_HOTPATH_MODULES_1488:
+        hot_path = root / hot_rel
+        if hot_path.is_file():
+            violations.extend(
+                audit_safeffi_boundary_concentration_1488(
+                    hot_rel,
+                    hot_path.read_text(encoding="utf-8"),
+                    is_safe_hotpath=True,
+                )
+            )
     if violations:
         for v in violations:
             print(f"[FAIL] {v}", file=sys.stderr)

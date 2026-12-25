@@ -114,5 +114,7 @@ import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
+import LeanSonic.Proofs.SelfSsotAudit22_1481
+import LeanSonic.Proofs.LowRustIrCodeGenSound1488
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Export.PlanFfi
