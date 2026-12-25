@@ -17,12 +17,12 @@ use leansonic_core::dory2_gpu::{
     DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
-    dory2_gamma_clamp_1465_ir, dory2_serve_max_new_clamp_1465_ir,
-    dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
-    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tok_is_stop_1465_ir,
-    dory2_tool_none_spec_eligible_1473_ir, dory2_tool_none_spec_worth_draft_1473_ir,
-    dory2_valid_num_loops_1423_ir, serving_tool_choice_none_mask_active_1443_ir,
-    serving_tools_allow_call_1443_ir,
+    dory2_gamma_clamp_1465_ir, dory2_max1_host_answer_eligible_1485_ir,
+    dory2_serve_max_new_clamp_1465_ir, dory2_serve_need_first_logits_1465_ir,
+    dory2_serve_prefill_chunks_1465_ir, dory2_serve_prompt_fits_ctx_1465_ir,
+    dory2_tok_is_stop_1465_ir, dory2_tool_none_spec_eligible_1473_ir,
+    dory2_tool_none_spec_worth_draft_1473_ir, dory2_valid_num_loops_1423_ir,
+    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
@@ -164,7 +164,8 @@ impl ServingBackend for Dory2ServingBackend {
 
         // Salt check: switch loop count dynamically with zero reload and isolated KV/GDP state
         let cur_salt = (req_loops, self.kv_mode);
-        if guard.last_salt != cur_salt {
+        let salt_changed = guard.last_salt != cur_salt;
+        if salt_changed {
             guard.gpu.set_num_loops(req_loops)?;
             guard.gpu.set_kv_mode(self.kv_mode);
             guard.last_salt = cur_salt;
@@ -216,10 +217,36 @@ impl ServingBackend for Dory2ServingBackend {
             )
         });
 
-        let est_cached = guard
+        let mut in_think = enable_thinking;
+        let need_first_logits = dory2_serve_need_first_logits_1465_ir(
+            grammar.is_some(),
+            in_think,
+            suppress_tool_call_tok,
+        );
+        // Issues `#1477` & `#1479`: estimate cached prefix using the exact same `need_first_logits`
+        // and Row-7 long-resend eligibility predicates used during execution.
+        let est_cached_host = guard
             .prefix_cache
-            .find_best(&prompt_ids, req_loops, self.kv_mode, true)
+            .find_best_for_grammar(
+                &prompt_ids,
+                req_loops,
+                self.kv_mode,
+                true,
+                need_first_logits,
+            )
             .map_or(0, |s| s.tokens.len());
+        let est_cached_row7 = if guard.gpu.can_hit_row7_resend(
+            &prompt_ids,
+            req_loops,
+            self.kv_mode,
+            true,
+            need_first_logits,
+        ) {
+            prompt_len
+        } else {
+            0
+        };
+        let est_cached = est_cached_host.max(est_cached_row7);
         let uncached_len = prompt_len.saturating_sub(est_cached);
         let use_spec = dory2_tool_none_spec_eligible_1473_ir(
             req_loops as u64,
@@ -233,118 +260,183 @@ impl ServingBackend for Dory2ServingBackend {
             max_new as u64,
         );
 
-        let mut in_think = enable_thinking;
-        let need_first_logits = dory2_serve_need_first_logits_1465_ir(
-            grammar.is_some(),
-            in_think,
-            suppress_tool_call_tok,
-        );
-        let (first_tok, cached_tokens, first_logits_opt) = {
-            let st = &mut *guard;
-            st.gpu.prefill_with_prefix_cache_for_grammar(
-                &prompt_ids,
-                use_spec,
-                need_first_logits,
-                &mut st.prefix_cache,
-            )?
-        };
-
         let mut reasoning_ids: Vec<u32> = Vec::new();
         let mut visible_ids: Vec<u32> = Vec::new();
 
-        let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
-            let mut gen = Vec::with_capacity(max_new.min(4096));
-            let mut cur = if !in_think {
-                let mut logits = match first_logits_opt {
-                    Some(fl) => fl,
-                    None => guard.gpu.read_last_logits()?,
-                };
-                if suppress_tool_call_tok {
-                    leansonic_core::serving::mask_logits_for_tool_choice_none(
-                        &mut logits,
-                        Some(&ToolChoice::None),
-                        &[DORY2_TOK_TOOL_CALL as usize],
-                    );
-                }
-                masked_argmax_dory2(&logits, cg.allow_bitset())
-            } else {
-                first_tok
-            };
-            let mut stopped = false;
-            while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
-                if dory2_tok_is_stop_1465_ir(cur as u64) {
-                    stopped = true;
-                    break;
-                }
-                if cur == DORY2_TOK_THINK {
-                    in_think = true;
-                } else if cur == DORY2_TOK_THINK_END {
-                    in_think = false;
-                } else if in_think {
-                    reasoning_ids.push(cur);
-                } else {
-                    let _ = cg.advance_token(cur);
-                    visible_ids.push(cur);
-                }
-                gen.push(cur);
-                if gen.len() >= max_new {
-                    break;
-                }
-                cur = if !in_think {
-                    // Issue `#1454`: Zero-`512 KiB`-D2H GPU masked 2-stage argmax inside Solo CUDA Graph!
-                    if suppress_tool_call_tok {
-                        let mut bs = cg.allow_bitset().clone();
-                        bs.disallow(DORY2_TOK_TOOL_CALL as usize);
-                        guard.gpu.forward_token_masked_1454(cur, &bs)?
-                    } else {
-                        guard
-                            .gpu
-                            .forward_token_masked_1454(cur, cg.allow_bitset())?
-                    }
-                } else {
-                    guard.gpu.forward_token(cur)?
-                };
-            }
-            (gen, stopped)
-        } else {
-            // Issue `#1473`: Both normal and `tool_choice="none"` (static forbidden ID 14) share
-            // the unified `loop_draft` + `Suffix` verify loop with pre-acceptance forbidden-ID
-            // exclusion and explicit `use_spec` enforcement (`--spec 0` stays Solo!).
-            let forbidden_tok = if suppress_tool_call_tok {
-                Some(DORY2_TOK_TOOL_CALL)
+        // Issue `#1485`: When `max_tokens == 1` hits an exact same-engine `FullState` snapshot
+        // (with `first_logits` present whenever `need_first_logits` is true and no salt switch),
+        // answer directly from the host snapshot with `0` GPU transfers, `0` syncs, and `0`
+        // mutations to GPU `pos` / `last_prompt_tokens` / `live_kv` / cache LRU order.
+        let max1_host_enabled = std::env::var("DORY2_MAX1_HOST_ANSWER")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let max1_host_sel = if max1_host_enabled {
+            let eng_id = guard.gpu.engine_id();
+            let snap_opt = guard.prefix_cache.find_exact_full_for_grammar(
+                &prompt_ids,
+                req_loops,
+                self.kv_mode,
+                use_spec,
+                need_first_logits,
+            );
+            let same_engine = snap_opt.is_some_and(|s| s.origin_engine_id == eng_id);
+            let has_first_logits = snap_opt.is_some_and(|s| {
+                s.first_logits
+                    .as_ref()
+                    .is_some_and(|l| l.len() == DORY2_VOCAB_1423_SSOT)
+            });
+            if dory2_max1_host_answer_eligible_1485_ir(
+                max_new as u64,
+                snap_opt.is_some(),
+                same_engine,
+                need_first_logits,
+                has_first_logits,
+                salt_changed,
+            ) {
+                let snap = snap_opt.expect("checked by dory2_max1_host_answer_eligible_1485_ir");
+                let tok = select_first_token_from_host_1485(
+                    snap.first_tok,
+                    snap.first_logits.as_deref(),
+                    grammar.as_mut(),
+                    in_think,
+                    suppress_tool_call_tok,
+                );
+                Some(tok)
             } else {
                 None
+            }
+        } else {
+            None
+        };
+
+        let (all_generated, hit_stop, cached_tokens) = if let Some(first_tok_host) = max1_host_sel {
+            let mut gen = Vec::with_capacity(1);
+            let mut stopped = false;
+            if !cancel.load(Ordering::Relaxed) {
+                if dory2_tok_is_stop_1465_ir(first_tok_host as u64) {
+                    stopped = true;
+                } else {
+                    if first_tok_host != DORY2_TOK_THINK && first_tok_host != DORY2_TOK_THINK_END {
+                        if in_think {
+                            reasoning_ids.push(first_tok_host);
+                        } else {
+                            if let Some(ref mut cg) = grammar {
+                                let _ = cg.advance_token(first_tok_host);
+                            }
+                            visible_ids.push(first_tok_host);
+                        }
+                    }
+                    gen.push(first_tok_host);
+                }
+            }
+            (gen, stopped, prompt_len)
+        } else {
+            let (first_tok, cached_tokens, first_logits_opt) = {
+                let st = &mut *guard;
+                st.gpu.prefill_with_prefix_cache_for_grammar(
+                    &prompt_ids,
+                    use_spec,
+                    need_first_logits,
+                    &mut st.prefix_cache,
+                )?
             };
-            let first_tok_eff = if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
-                let logits = match first_logits_opt {
-                    Some(fl) => fl,
-                    None => guard.gpu.read_last_logits()?,
+
+            let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
+                let mut gen = Vec::with_capacity(max_new.min(4096));
+                let mut cur = if !in_think {
+                    let mut logits = match first_logits_opt {
+                        Some(fl) => fl,
+                        None => guard.gpu.read_last_logits()?,
+                    };
+                    if suppress_tool_call_tok {
+                        leansonic_core::serving::mask_logits_for_tool_choice_none(
+                            &mut logits,
+                            Some(&ToolChoice::None),
+                            &[DORY2_TOK_TOOL_CALL as usize],
+                        );
+                    }
+                    masked_argmax_dory2(&logits, cg.allow_bitset())
+                } else {
+                    first_tok
                 };
-                argmax_excluding_tok_1473(&logits, forbidden_tok, DORY2_TOK_IM_END)
-            } else {
-                first_tok
-            };
-            let (gen, stopped, _stats) = guard.gpu.decode_loop_draft_streaming_with_options_1473(
-                first_tok_eff,
-                max_new,
-                self.gamma,
-                &DORY2_STOP_TOKENS,
-                &cancel,
-                use_spec,
-                forbidden_tok,
-                |tok| {
-                    if tok == DORY2_TOK_THINK {
+                let mut stopped = false;
+                while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
+                    if dory2_tok_is_stop_1465_ir(cur as u64) {
+                        stopped = true;
+                        break;
+                    }
+                    if cur == DORY2_TOK_THINK {
                         in_think = true;
-                    } else if tok == DORY2_TOK_THINK_END {
+                    } else if cur == DORY2_TOK_THINK_END {
                         in_think = false;
                     } else if in_think {
-                        reasoning_ids.push(tok);
+                        reasoning_ids.push(cur);
                     } else {
-                        visible_ids.push(tok);
+                        let _ = cg.advance_token(cur);
+                        visible_ids.push(cur);
                     }
-                },
-            )?;
-            (gen, stopped)
+                    gen.push(cur);
+                    if gen.len() >= max_new {
+                        break;
+                    }
+                    cur = if !in_think {
+                        // Issue `#1454`: Zero-`512 KiB`-D2H GPU masked 2-stage argmax inside Solo CUDA Graph!
+                        if suppress_tool_call_tok {
+                            let mut bs = cg.allow_bitset().clone();
+                            bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                            guard.gpu.forward_token_masked_1454(cur, &bs)?
+                        } else {
+                            guard
+                                .gpu
+                                .forward_token_masked_1454(cur, cg.allow_bitset())?
+                        }
+                    } else {
+                        guard.gpu.forward_token(cur)?
+                    };
+                }
+                (gen, stopped)
+            } else {
+                // Issue `#1473`: Both normal and `tool_choice="none"` (static forbidden ID 14) share
+                // the unified `loop_draft` + `Suffix` verify loop with pre-acceptance forbidden-ID
+                // exclusion and explicit `use_spec` enforcement (`--spec 0` stays Solo!).
+                let forbidden_tok = if suppress_tool_call_tok {
+                    Some(DORY2_TOK_TOOL_CALL)
+                } else {
+                    None
+                };
+                let first_tok_eff = if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
+                    let logits = match first_logits_opt {
+                        Some(fl) => fl,
+                        None => guard.gpu.read_last_logits()?,
+                    };
+                    argmax_excluding_tok_1473(&logits, forbidden_tok, DORY2_TOK_IM_END)
+                } else {
+                    first_tok
+                };
+                let (gen, stopped, _stats) =
+                    guard.gpu.decode_loop_draft_streaming_with_options_1473(
+                        first_tok_eff,
+                        max_new,
+                        self.gamma,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        use_spec,
+                        forbidden_tok,
+                        |tok| {
+                            if tok == DORY2_TOK_THINK {
+                                in_think = true;
+                            } else if tok == DORY2_TOK_THINK_END {
+                                in_think = false;
+                            } else if in_think {
+                                reasoning_ids.push(tok);
+                            } else {
+                                visible_ids.push(tok);
+                            }
+                        },
+                    )?;
+                (gen, stopped)
+            };
+            (all_generated, hit_stop, cached_tokens)
         };
 
         let reasoning_content = guard
@@ -392,6 +484,39 @@ impl ServingBackend for Dory2ServingBackend {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+/// Issue `#1485`: Pure host-side first-token selection from an immutable `FullState` snapshot
+/// (`0` GPU calls, `0` mutation of `first_logits`, cloning only if `suppress_tool_call_tok` must
+/// mask ID `14` alongside a grammar bitset).
+fn select_first_token_from_host_1485(
+    first_tok: u32,
+    first_logits: Option<&[f32]>,
+    grammar: Option<&mut CompiledGrammar>,
+    in_think: bool,
+    suppress_tool_call_tok: bool,
+) -> u32 {
+    if let Some(cg) = grammar {
+        if !in_think {
+            let fl = first_logits.expect("checked by dory2_max1_host_answer_eligible_1485_ir");
+            if suppress_tool_call_tok {
+                let mut local_logits = fl.to_vec();
+                leansonic_core::serving::mask_logits_for_tool_choice_none(
+                    &mut local_logits,
+                    Some(&ToolChoice::None),
+                    &[DORY2_TOK_TOOL_CALL as usize],
+                );
+                return masked_argmax_dory2(&local_logits, cg.allow_bitset());
+            }
+            return masked_argmax_dory2(fl, cg.allow_bitset());
+        }
+        return first_tok;
+    }
+    if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
+        let fl = first_logits.expect("checked by dory2_max1_host_answer_eligible_1485_ir");
+        return argmax_excluding_tok_1473(fl, Some(DORY2_TOK_TOOL_CALL), DORY2_TOK_IM_END);
+    }
+    first_tok
 }
 
 /// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
