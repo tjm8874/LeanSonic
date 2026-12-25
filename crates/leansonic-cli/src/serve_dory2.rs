@@ -247,7 +247,15 @@ impl ServingBackend for Dory2ServingBackend {
         } else {
             0
         };
-        let est_cached = est_cached_host.max(est_cached_row7);
+        let est_cached_row6 = guard.gpu.row6_fork_hit_len(
+            &prompt_ids,
+            req_loops,
+            self.kv_mode,
+            true,
+            need_first_logits,
+            est_cached_host,
+        );
+        let est_cached = est_cached_host.max(est_cached_row7).max(est_cached_row6);
         let uncached_len = prompt_len.saturating_sub(est_cached);
         let cold_short_skip_enabled = std::env::var("DORY2_COLD_SHORT_SKIP_DRAFT")
             .map(|v| v != "0")

@@ -3625,6 +3625,70 @@ pub const fn dory2_cold_long_short_out_skip_draft_1491_ir(prompt_len: u64, effec
     (enabled && (spec_enabled && (((1u64) <= (effective_max_new)) && (((effective_max_new) <= (2u64)) && (((num_loops) == (4u64)) && (((draft_loops) == (1u64)) && ((!(has_grammar)) && ((!(has_tools)) && ((!(thinking_on)) && (is_greedy && (((16384u64) < (prompt_len)) && ((!(has_any_reusable)) && (!(keep_draft_for_resend))))))))))))))
 }
 
+/// Issue `#1496`: Chunk-boundary fork position `W * floor((P - 1) / W)` for `P > W`, else `0`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row6_boundary_len_1496_ir(prompt_len: u64, chunk_w: u64) -> u64 {
+    (if (((chunk_w) == (0u64)) || ((prompt_len) <= (chunk_w))) { 0u64 } else { ((match ((prompt_len).saturating_sub(1u64)).checked_div(chunk_w) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_w) })
+}
+
+/// Issue `#1496`: Verify history write `[base_row, base_row + rows)` preserves Row 6 iff `base_row + rows <= 6`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_hist_write_preserves_row6_1496_ir(base_row: u64, rows: u64, row6_reserved: bool) -> bool {
+    ((row6_reserved && (((base_row).saturating_add(rows)) <= (6u64))) || ((!(row6_reserved)) && (((base_row).saturating_add(rows)) <= (8u64))))
+}
+
+/// Issue `#1496`: KV write at `write_start` preserves Row 6 iff `write_start >= entry_len`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row6_kv_write_preserves_1496_ir(write_start: u64, entry_len: u64) -> bool {
+    ((entry_len) <= (write_start))
+}
+
+/// Issue `#1496`: Eligibility for saving `> 16,384`-token chunk boundary `C` into GPU Row 6 (+0 B VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row6_fork_save_eligible_1496_ir(prompt_len: u64, chunk_w: u64, num_loops: u64, draft_loops: u64, is_per_loop: bool, sync_draft: bool, need_first_logits: bool, use_fp8_prefill: bool, enabled: bool) -> bool {
+    (enabled && (((16384u64) < (prompt_len)) && (((0u64) < ((if (((chunk_w) == (0u64)) || ((prompt_len) <= (chunk_w))) { 0u64 } else { ((match ((prompt_len).saturating_sub(1u64)).checked_div(chunk_w) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_w) }))) && (((num_loops) == (4u64)) && (((draft_loops) == (1u64)) && (is_per_loop && (sync_draft && ((!(need_first_logits)) && (!(use_fp8_prefill))))))))))
+}
+
+/// Issue `#1496`: Eligibility for restoring chunk boundary `C` from GPU Row 6 on long-prompt fork.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row6_fork_hit_eligible_1496_ir(prompt_len: u64, entry_len: u64, chunk_w: u64, host_best_len: u64, has_entry: bool, enabled: bool, same_engine: bool, same_buf_gen: bool, same_loops: bool, same_draft_loops: bool, same_kv_mode: bool, same_draft: bool, same_prefill_cfg: bool, prefix_match: bool, kv_unmodified: bool, attn_covered: bool, need_first_logits: bool) -> bool {
+    (has_entry && (enabled && (same_engine && (same_buf_gen && (same_loops && (same_draft_loops && (same_kv_mode && (same_draft && (same_prefill_cfg && (prefix_match && (kv_unmodified && (attn_covered && ((!(need_first_logits)) && (((entry_len) < (prompt_len)) && (((host_best_len) < (entry_len)) && (((0u64) < (entry_len)) && (((if (((chunk_w) == (0u64)) || ((prompt_len) <= (chunk_w))) { 0u64 } else { ((match ((prompt_len).saturating_sub(1u64)).checked_div(chunk_w) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_w) })) == (entry_len))))))))))))))))))
+}
+
+/// Issue `#1497`: Effective state-only tail mode (`0 = full`, `1 = skip MLP51`, `2 = stop at GDP50 state`). Fail-closed for `#1484` and all projection/tap callers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_state_only_tail_mode_1497_ir(state_only_req: bool, project_all: bool, project_last: bool, tail_is_gdp_mlp: bool, has_tap_or_debug: bool, config_mode: u64) -> u64 {
+    (if (state_only_req && ((!(project_all)) && ((!(project_last)) && (tail_is_gdp_mlp && (!(has_tap_or_debug)))))) { ({ let _a = config_mode; let _b = 2u64; if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
+/// Issue `#1497`: Skip Layer 51 MLP iff `eff_mode >= 1 && layer_idx == 51`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_state_only_skip_layer51_1497_ir(eff_mode: u64, layer_idx: u64) -> bool {
+    (((1u64) <= (eff_mode)) && ((layer_idx) == (51u64)))
+}
+
+/// Issue `#1497`: Stop Layer 50 immediately after GDP state/history write iff `eff_mode == 2 && layer_idx == 50`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_state_only_stop_layer50_gdp_1497_ir(eff_mode: u64, layer_idx: u64) -> bool {
+    (((eff_mode) == (2u64)) && ((layer_idx) == (50u64)))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

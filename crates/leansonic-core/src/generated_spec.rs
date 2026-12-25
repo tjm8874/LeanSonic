@@ -1604,6 +1604,12 @@ pub const DORY2_COLD_SHORT_MAX_NEW_1491_SSOT: usize = 2;
 pub const DORY2_DRAFT_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = 38;
 pub const DORY2_TARGET_PREFILL_LAYERS_PER_CHUNK_1491_SSOT: usize = 124;
 
+// Issues `#1496` & `#1497`: Dory2 GPU Row-6 Long-Prompt Fork & Layer-50 GDP State-Only Early-Stop
+pub const DORY2_LONG_FORK_ROW_IDX_1496_SSOT: usize = 6;
+pub const DORY2_LAST_GDP_LAYER_IDX_1497_SSOT: usize = 50;
+pub const DORY2_LAST_MLP_LAYER_IDX_1497_SSOT: usize = 51;
+pub const DORY2_STATE_ONLY_SKIPPED_WEIGHTS_1497_SSOT: usize = 84934656;
+
 // Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)
 pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = 65536;
 pub const ENGRAM_O_DIRECT_FLAG_X86_64_1481_SSOT: i32 = 16384;

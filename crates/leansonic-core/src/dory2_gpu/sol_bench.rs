@@ -5137,4 +5137,949 @@ mod tests {
             );
         }
     }
+
+    /// Dual-Blackwell GPU verification, `N=12` ABBA & sanitizer harness for:
+    /// - **Issue `#1496`**: GPU Row-6 chunk-boundary fork cache (`P=19,600`, `C=16,384`, `5->1` chunks,
+    ///   `A->B->B->A` 0-ULP parity, `P=16,385/20,480`, `C-1`, `g=7` collision, forced failure, `N=12` ABBA)
+    /// - **Issue `#1497`**: State-only early-stop at Layer 50 GDP state write (`A` full vs `B` skip MLP51
+    ///   vs `C` stop at GDP50, `9×3` skipped projections at `P=19,600`, `#1484` sparse LM head regression,
+    ///   `WY OFF`/`Graph OFF`/Suffix/Solo `0-ULP` parity, `N=12` ABBA).
+    ///
+    /// Set `DORY2_1496_MODE=sanitizer` for fast 4-tool Compute Sanitizer coverage.
+    #[test]
+    #[ignore]
+    fn gpu_1496_1497_dual_blackwell_verify_and_abba() {
+        use super::super::{Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS, DORY2_TOK_IM_END};
+        use crate::generated_spec::DORY2_VOCAB_1423_SSOT;
+        use crate::grammar::{CompiledGrammar, JsonSchema, ResponseFormat, SharedGrammarVocab};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let path = std::env::var("DORY2_GGUF").unwrap_or_else(|_| {
+            "/models/canonical/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf"
+                .to_string()
+        });
+        let run_mode = std::env::var("DORY2_1496_MODE").unwrap_or_else(|_| "full".to_string());
+        let n_pairs: usize = std::env::var("DORY2_1496_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let cancel = AtomicBool::new(false);
+
+        let med_fn = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.len() % 2 == 1 {
+                v[v.len() / 2]
+            } else {
+                0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+            }
+        };
+
+        let make_len = |eng: &Dory2GpuEngine, seed: &str, target: usize| -> Vec<u32> {
+            let mut base = eng.tokenizer().encode(seed);
+            if base.is_empty() {
+                base.push(1);
+            }
+            let mut out = Vec::with_capacity(target);
+            while out.len() < target {
+                let take = (target - out.len()).min(base.len());
+                out.extend_from_slice(&base[..take]);
+            }
+            out
+        };
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&path), 24_576).unwrap();
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_draft_loops(1).unwrap();
+        eng.set_use_cuda_graphs(true);
+        let dev = eng.device_name().to_string();
+        let (vram_init, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[#1496/#1497 START] ({dev}) mode={run_mode} N={n_pairs} free_vram={:.2} GiB chunk={}",
+            vram_init as f64 / (1024.0 * 1024.0 * 1024.0),
+            eng.prefill_chunk_cap()
+        );
+
+        // Realistic non-repetitive 16,384-token document (unique numbered entries + varied vocabulary)
+        // followed by distinct chat-formatted questions A and B so Dory2 generates natural prose
+        // without artificial copy-loop `g=7` Suffix collisions (repetitive collision tested separately!).
+        let topics = [
+            "thermal throttling",
+            "PCIe lane negotiation",
+            "ecc scrub latency",
+            "NVLink credit flow",
+            "page migration",
+            "warp divergence",
+            "shared bank stride",
+            "L2 persistence window",
+            "kernel launch queue",
+            "stream priority",
+            "tensor core pipeline",
+            "register pressure",
+            "host pinned staging",
+            "NUMA affinity",
+            "storage throughput",
+            "checkpoint checksum",
+        ];
+        let mut doc_text = String::with_capacity(96_000);
+        doc_text.push_str("<|im_start|>user\nReview the following engineering log entries and answer the question at the end.\n");
+        let mut entry_idx = 0usize;
+        let mut shared_doc = Vec::new();
+        while shared_doc.len() < 16_384 {
+            for _ in 0..32 {
+                let t1 = topics[entry_idx % topics.len()];
+                let t2 = topics[(entry_idx * 7 + 3) % topics.len()];
+                let val = (entry_idx * 37 + 19) % 997;
+                doc_text.push_str(&format!(
+                    "Log#{entry_idx:04} [2026-{:02}-{:02}]: node-{:02} observed {t1} delta={val}ms affecting {t2} budget={:.1}%.\n",
+                    (entry_idx % 12) + 1,
+                    (entry_idx % 28) + 1,
+                    entry_idx % 64,
+                    ((entry_idx * 13 + 7) % 1000) as f64 / 10.0,
+                ));
+                entry_idx += 1;
+            }
+            shared_doc = eng.tokenizer().encode(&doc_text);
+        }
+        shared_doc.truncate(16_384);
+
+        let build_tail = |eng: &Dory2GpuEngine,
+                          start_idx: usize,
+                          question: &str,
+                          target_len: usize|
+         -> Vec<u32> {
+            let suffix = format!(
+                "\nQuestion: {question}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+            );
+            let suf_toks = eng.tokenizer().encode(&suffix);
+            let pad_need = target_len.saturating_sub(suf_toks.len());
+            let mut pad_str = String::new();
+            let mut idx = start_idx;
+            let mut pad_toks = Vec::new();
+            while pad_toks.len() < pad_need {
+                for _ in 0..16 {
+                    let t1 = topics[(idx * 5 + 1) % topics.len()];
+                    pad_str.push_str(&format!(
+                        "Appendix-{idx:04}: subsystem {t1} recorded variance={}us.\n",
+                        (idx * 53 + 11) % 881
+                    ));
+                    idx += 1;
+                }
+                pad_toks = eng.tokenizer().encode(&pad_str);
+            }
+            pad_toks.truncate(pad_need);
+            pad_toks.extend_from_slice(&suf_toks);
+            pad_toks.truncate(target_len);
+            pad_toks
+        };
+
+        let tail_a = build_tail(
+            &eng,
+            10_000,
+            "Write a short imaginative fable about a lone lighthouse keeper discovering a glowing compass during a winter storm.",
+            3_216,
+        );
+        let tail_b = build_tail(
+            &eng,
+            20_000,
+            "Write a brief historical vignette about an ancient cartographer charting uncharted archipelago currents.",
+            3_216,
+        );
+        let mut p19600_a = shared_doc.clone();
+        p19600_a.extend_from_slice(&tail_a);
+        let mut p19600_b = shared_doc.clone();
+        p19600_b.extend_from_slice(&tail_b);
+        assert_eq!(p19600_a.len(), 19_600);
+        assert_eq!(p19600_b.len(), 19_600);
+
+        // Repetitive synthetic prompt for real-workload `g=7` Suffix collision reporting
+        let rep_shared = make_len(
+            &eng,
+            "Quarterly compliance dossier: section telemetry, memory hierarchy bounds, formal invariants, and kernel throughput ledger. ",
+            16_384,
+        );
+        let mut p19600_rep_a = rep_shared.clone();
+        p19600_rep_a.extend_from_slice(&make_len(
+            &eng,
+            "Question A: list the three primary Blackwell memory bandwidth invariants in concise numbered points. ",
+            3_216,
+        ));
+        let mut p19600_rep_b = rep_shared;
+        p19600_rep_b.extend_from_slice(&make_len(
+            &eng,
+            "Question B: summarize the deterministic speculative verification rollback guarantees and prefix cache boundaries. ",
+            3_216,
+        ));
+
+        let mut p16385_b = shared_doc.clone();
+        p16385_b.push(tail_b[0]);
+        let mut p20480_b = shared_doc.clone();
+        p20480_b.extend_from_slice(&make_len(
+            &eng,
+            "Extended question C: explain Split-KV tier boundaries. ",
+            4_096,
+        ));
+        let mut p19600_cm1 = p19600_b.clone();
+        p19600_cm1[16_383] = if p19600_cm1[16_383] == 100 { 101 } else { 100 };
+        let p19600_other = make_len(
+            &eng,
+            "Completely unrelated legal memorandum discussing maritime shipping contracts and port schedules. ",
+            19_600,
+        );
+        let p4096 = make_len(
+            &eng,
+            "Short 4K document explaining Rust memory safety and formal verification. ",
+            4_096,
+        );
+        let p508 = make_len(
+            &eng,
+            "Repeat the exact JSON keys alpha, beta, gamma, delta in a clean numbered Rust module summary with detailed commentary. ",
+            508,
+        );
+
+        // Build SharedGrammarVocab for `#1484` sparse LM head regression check
+        let vocab_size = eng.tokenizer().vocab_size().min(DORY2_VOCAB_1423_SSOT);
+        let mut vocab_bytes = Vec::with_capacity(vocab_size);
+        for id in 0..vocab_size {
+            vocab_bytes.push(eng.tokenizer().decode_token_bytes(id as u32).to_vec());
+        }
+        let gvocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let schema_str = r#"{"type":"object","properties":{"city":{"type":"string","enum":["Tokyo","Osaka","Kyoto"]},"temp_c":{"type":"integer"},"ok":{"type":"boolean"}},"required":["city","temp_c","ok"],"additionalProperties":false}"#;
+        let json_prompt = make_len(
+            &eng,
+            "Output a JSON object with keys city, temp_c, ok for Tokyo weather.",
+            64,
+        );
+
+        let run_grammar_1484 =
+            |eng: &mut Dory2GpuEngine, use_1484: bool, mode_1497: u8| -> Vec<u32> {
+                eng.set_state_only_tail_mode_1497(mode_1497);
+                eng.set_sparse_lmhead_enabled_1484(use_1484);
+                eng.set_grammar_batch_enabled_1480(false);
+                let rf = ResponseFormat::JsonSchema {
+                    name: "weather".to_string(),
+                    schema: JsonSchema::from_json_str(schema_str).unwrap(),
+                };
+                let mut cg = CompiledGrammar::from_response_format_shared(
+                    &rf,
+                    &gvocab,
+                    DORY2_STOP_TOKENS.to_vec(),
+                    256,
+                )
+                .unwrap();
+                let _ = eng.prefill_tokens(&json_prompt, false).unwrap();
+                let fl = eng.read_last_logits().unwrap();
+                let mut cur = super::super::masked_argmax_dory2_cpu_1454(
+                    &fl,
+                    cg.allow_bitset(),
+                    DORY2_TOK_IM_END,
+                );
+                let mut out = Vec::new();
+                while out.len() < 32 {
+                    if DORY2_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                    let _ = cg.advance_token(cur);
+                    out.push(cur);
+                    if out.len() >= 32 {
+                        break;
+                    }
+                    cur = eng
+                        .forward_token_sparse_masked_1484(cur, cg.allow_bitset())
+                        .unwrap();
+                }
+                out
+            };
+
+        if run_mode == "sanitizer" {
+            // Fast surgical sanitizer path covering `#1496` (Row-6 save + fork hit + Row-7 resend)
+            // and `#1497` (Mode C state-only Layer-50 GDP stop + `#1484` sparse LM head)!
+            eng.set_state_only_tail_mode_1497(2);
+            eng.set_row6_fork_enabled(true);
+            let mut cache = Dory2PrefixCache::new(4);
+            eng.reset_state_only_skip_counts_1497();
+            let (fa, ca, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(ca, 0);
+            let (s50, s51) = eng.state_only_skip_counts_1497();
+            assert_eq!((s50, s51), (9, 9));
+            let (ta, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fa,
+                    8,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(ta.len(), 8);
+            // Fork B via Row 6
+            let (fb, cb, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(cb, 16_384);
+            let (tb, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fb,
+                    8,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(tb.len(), 8);
+            // Exact resend B via Row 7
+            let (fb2, cb2, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(cb2, 19_600);
+            assert_eq!(fb2, fb);
+            // `#1484` sparse masked LM head untouched by `#1497`
+            let g_ref = run_grammar_1484(&mut eng, false, 0);
+            let g_cur = run_grammar_1484(&mut eng, true, 2);
+            assert_eq!(g_ref, g_cur);
+            eprintln!(
+                "[#1496/#1497 SANITIZER SMOKE PASS] skip50/51={s50}/{s51} fork_c={cb} resend_p={cb2} g1484_len={}",
+                g_cur.len()
+            );
+            return;
+        }
+
+        // ====================================================================
+        // PART 1: Issue `#1497` 0-ULP Parity & `#1484` Regression & N=12 ABBA
+        // ====================================================================
+        if run_mode == "full" || run_mode == "1497" {
+            // 1A. `#1484` sparse masked LM head regression check (Mode 0 vs Mode 2)
+            let g1484_ref = run_grammar_1484(&mut eng, false, 0);
+            let g1484_m0 = run_grammar_1484(&mut eng, true, 0);
+            let g1484_m2 = run_grammar_1484(&mut eng, true, 2);
+            assert_eq!(g1484_ref, g1484_m0, "#1484 baseline mismatch");
+            assert_eq!(
+                g1484_ref, g1484_m2,
+                "#1497 MUST NOT break #1484 sparse LM head!"
+            );
+            eprintln!(
+                "[#1497 REGRESSION PASS #1484] len={} 0-ULP EXACT",
+                g1484_m2.len()
+            );
+
+            // 1B. `0-ULP` parity across A(0), B(1), C(2) on P=19,600->128, P=4,096->32, P=508->32 (Graph ON/OFF, WY ON/OFF)
+            eng.set_row6_fork_enabled(false);
+            for &(tag, prompt, max_new, graph_on, wy_on, exp_skips) in &[
+                (
+                    "P19600_N128_G1_WY1",
+                    &p19600_a[..],
+                    128usize,
+                    true,
+                    true,
+                    9u64,
+                ),
+                ("P19600_N32_G0_WY1", &p19600_a[..], 32, false, true, 9),
+                ("P4096_N32_G1_WY0", &p4096[..], 32, true, false, 1),
+                ("P508_N32_SUFFIX_G1", &p508[..], 32, true, true, 1),
+            ] {
+                eng.set_use_cuda_graphs(graph_on);
+                eng.set_prefill_opt_mode(wy_on, None);
+                eng.set_state_only_tail_mode_1497(0);
+                let f0 = eng.prefill_tokens(prompt, true).unwrap();
+                let l0 = eng.read_last_logits().unwrap();
+                let (t0, s0, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        f0,
+                        max_new,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                let pos0 = eng.current_pos();
+                let next0 = eng.forward_token(*t0.last().unwrap()).unwrap();
+                let nl0 = eng.read_last_logits().unwrap();
+
+                for mode_1497 in [1u8, 2u8] {
+                    eng.set_state_only_tail_mode_1497(mode_1497);
+                    eng.reset_state_only_skip_counts_1497();
+                    let fm = eng.prefill_tokens(prompt, true).unwrap();
+                    let (pf_s50, pf_s51) = eng.state_only_skip_counts_1497();
+                    let lm = eng.read_last_logits().unwrap();
+                    let (tm, sm, _) = eng
+                        .decode_loop_draft_streaming_with_options_1473(
+                            fm,
+                            max_new,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            true,
+                            None,
+                            |_| {},
+                        )
+                        .unwrap();
+                    let posm = eng.current_pos();
+                    let nextm = eng.forward_token(*tm.last().unwrap()).unwrap();
+                    let nlm = eng.read_last_logits().unwrap();
+
+                    assert_eq!(fm, f0, "#1497 {tag} mode={mode_1497}: first_tok mismatch");
+                    assert_eq!(
+                        lm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        l0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "#1497 {tag} mode={mode_1497}: first logits not 0-ULP"
+                    );
+                    assert_eq!(tm, t0, "#1497 {tag} mode={mode_1497}: toks mismatch");
+                    assert_eq!(sm, s0);
+                    assert_eq!(posm, pos0);
+                    assert_eq!(nextm, next0);
+                    assert_eq!(
+                        nlm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        nl0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "#1497 {tag} mode={mode_1497}: next logits not 0-ULP"
+                    );
+                    assert_eq!(
+                        pf_s51, exp_skips,
+                        "#1497 {tag} mode={mode_1497}: mlp51 skip count"
+                    );
+                    if mode_1497 == 2 {
+                        assert_eq!(pf_s50, exp_skips, "#1497 {tag}: gdp50 o_proj skip count");
+                    } else {
+                        assert_eq!(pf_s50, 0);
+                    }
+                }
+                eprintln!(
+                    "[#1497 PARITY PASS {tag}] toks={} skips={exp_skips}x3 0-ULP",
+                    t0.len()
+                );
+            }
+            eng.set_use_cuda_graphs(true);
+            eng.set_prefill_opt_mode(true, None);
+
+            // 1C. `#1497` N=12 Interleaved ABBA: A(0) vs C(2) and B(1) vs C(2) on P=19,600 -> 128!
+            let run_1497_arm = |eng: &mut Dory2GpuEngine, mode_1497: u8| -> (f64, f64, Vec<u32>) {
+                eng.set_state_only_tail_mode_1497(mode_1497);
+                eng.ctx.sync_compute().unwrap();
+                let t0 = Instant::now();
+                let ft = eng.prefill_tokens(&p19600_a, true).unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let (toks, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        ft,
+                        128,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                (pf_ms, e2e_ms, toks)
+            };
+            // Warmup all 3 modes
+            let _ = run_1497_arm(&mut eng, 0);
+            let _ = run_1497_arm(&mut eng, 1);
+            let _ = run_1497_arm(&mut eng, 2);
+
+            for (arm_tag, base_mode) in [("A_vs_C", 0u8), ("B_vs_C", 1u8)] {
+                let mut pf_base = Vec::with_capacity(n_pairs);
+                let mut pf_c = Vec::with_capacity(n_pairs);
+                let mut e2e_base = Vec::with_capacity(n_pairs);
+                let mut e2e_c = Vec::with_capacity(n_pairs);
+                let mut wins_pf = 0usize;
+                for r in 0..n_pairs {
+                    let ((pfb, eb, tb), (pfc, ec, tc)) = if r % 2 == 0 {
+                        let b = run_1497_arm(&mut eng, base_mode);
+                        let c = run_1497_arm(&mut eng, 2);
+                        (b, c)
+                    } else {
+                        let c = run_1497_arm(&mut eng, 2);
+                        let b = run_1497_arm(&mut eng, base_mode);
+                        (b, c)
+                    };
+                    assert_eq!(tb, tc);
+                    if pfc < pfb {
+                        wins_pf += 1;
+                    }
+                    pf_base.push(pfb);
+                    pf_c.push(pfc);
+                    e2e_base.push(eb);
+                    e2e_c.push(ec);
+                }
+                let mpfb = med_fn(&mut pf_base);
+                let mpfc = med_fn(&mut pf_c);
+                let meb = med_fn(&mut e2e_base);
+                let mec = med_fn(&mut e2e_c);
+                eprintln!(
+                "[#1497 ABBA P=19600->128 {arm_tag} N={n_pairs}] prefill: {mpfb:.2} -> {mpfc:.2} ms ({:+.2}%, {wins_pf}/{n_pairs} wins) | e2e: {meb:.2} -> {mec:.2} ms ({:+.2}%)",
+                (mpfb - mpfc) / mpfb * 100.0,
+                (meb - mec) / meb * 100.0
+            );
+            }
+        } // end PART 1 (`#1497`)
+
+        if run_mode == "1497" {
+            return;
+        }
+
+        // ====================================================================
+        // PART 2: Issue `#1496` GPU Row-6 Chunk-Boundary Fork Parity & N=12 ABBA
+        // ====================================================================
+        eng.set_state_only_tail_mode_1497(2);
+        eng.set_use_cuda_graphs(true);
+
+        // Cold references for A, B, P=16,385, P=20,480
+        let run_cold_ref = |eng: &mut Dory2GpuEngine, prompt: &[u32], gen_n: usize| {
+            eng.set_row6_fork_enabled(false);
+            eng.set_row7_resend_enabled(false);
+            let mut c = Dory2PrefixCache::new(4);
+            let (ft, cached, _) = eng
+                .prefill_with_prefix_cache_for_grammar(prompt, true, false, &mut c)
+                .unwrap();
+            assert_eq!(cached, 0);
+            let (toks, stop, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    ft,
+                    gen_n,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let pos = eng.current_pos();
+            let next = eng.forward_token(*toks.last().unwrap()).unwrap();
+            let logits = eng.read_last_logits().unwrap();
+            (ft, toks, stop, pos, next, logits)
+        };
+        let ref_a = run_cold_ref(&mut eng, &p19600_a, 128);
+        let ref_b = run_cold_ref(&mut eng, &p19600_b, 128);
+        let ref_16385 = run_cold_ref(&mut eng, &p16385_b, 16);
+        let ref_20480 = run_cold_ref(&mut eng, &p20480_b, 16);
+
+        // 2A. `A -> B -> B -> A` 0-ULP parity (Graph ON & OFF)
+        for &graph_on in &[true, false] {
+            eng.set_use_cuda_graphs(graph_on);
+            eng.set_row7_resend_enabled(true);
+            eng.set_row6_fork_enabled(true);
+            eng.invalidate_row7_resend();
+            eng.invalidate_row6_fork();
+            eng.reset_live_kv_stats();
+            let mut cache = Dory2PrefixCache::new(4);
+
+            // Step 1: A cold (saves Row 6 + Row 7)
+            let (fa1, ca1, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(ca1, 0);
+            assert_eq!(eng.live_kv_stats().row6_fork_saves, 1);
+            let (ta1, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fa1,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(ta1, ref_a.1);
+
+            // Step 2: B forks from Row 6 (`cached == 16,384`, 1 chunk = 3,216 tok!)
+            let (fb1, cb1, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(cb1, 16_384, "B1 MUST hit Row 6 (C=16,384)!");
+            assert_eq!(fb1, ref_b.0);
+            let (tb1, sb1, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fb1,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let pb1 = eng.current_pos();
+            let nb1 = eng.forward_token(*tb1.last().unwrap()).unwrap();
+            let lb1 = eng.read_last_logits().unwrap();
+            assert_eq!(tb1, ref_b.1, "#1496 B1 toks mismatch graph={graph_on}");
+            assert_eq!(sb1, ref_b.2);
+            assert_eq!(pb1, ref_b.3);
+            assert_eq!(nb1, ref_b.4);
+            assert_eq!(
+                lb1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_b.5.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Step 3: B exact resend via Row 7 (`cached == 19,600`)
+            let (fb2, cb2, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(cb2, 19_600, "B2 MUST hit Row 7 (P=19,600)!");
+            assert_eq!(fb2, ref_b.0);
+            let (tb2, _, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fb2,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(tb2, ref_b.1);
+
+            // Step 4: A returns and forks from Row 6 (`cached == 16,384`)!
+            let (fa2, ca2, _) = eng
+                .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut cache)
+                .unwrap();
+            assert_eq!(ca2, 16_384, "A2 MUST hit Row 6 (C=16,384)!");
+            assert_eq!(fa2, ref_a.0);
+            let (ta2, sa2, _) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fa2,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let pa2 = eng.current_pos();
+            let na2 = eng.forward_token(*ta2.last().unwrap()).unwrap();
+            let la2 = eng.read_last_logits().unwrap();
+            assert_eq!(ta2, ref_a.1);
+            assert_eq!(sa2, ref_a.2);
+            assert_eq!(pa2, ref_a.3);
+            assert_eq!(na2, ref_a.4);
+            assert_eq!(
+                la2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_a.5.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            let st = eng.live_kv_stats();
+            eprintln!(
+                "[#1496 A->B->B->A PARITY PASS graph={graph_on}] r6_saves={} r6_hits={} r7_hits={} inv_hist={} inv_kv={} 0-ULP",
+                st.row6_fork_saves, st.row6_fork_hits, st.row7_resend_hits, st.row6_invalid_hist, st.row6_invalid_kv
+            );
+        }
+
+        // 2B. Edge cases: P=16,385 (1-tok tail), P=20,480 (4K tail), C-1 miss, g=7 collision (Row6 invalidated, Row7 survives!), other doc, forced save fail
+        eng.set_use_cuda_graphs(true);
+        let mut cache = Dory2PrefixCache::new(4);
+        // After A2 above, Row 6 (C=16,384) is still valid!
+        let (f16385, c16385, _) = eng
+            .prefill_with_prefix_cache_for_grammar(&p16385_b, true, false, &mut cache)
+            .unwrap();
+        assert_eq!(c16385, 16_384);
+        let (t16385, _, _) = eng
+            .decode_loop_draft_streaming_with_options_1473(
+                f16385,
+                16,
+                4,
+                &DORY2_STOP_TOKENS,
+                &cancel,
+                true,
+                None,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(t16385, ref_16385.1);
+
+        let (f20480, c20480, _) = eng
+            .prefill_with_prefix_cache_for_grammar(&p20480_b, true, false, &mut cache)
+            .unwrap();
+        assert_eq!(c20480, 16_384);
+        let (t20480, _, _) = eng
+            .decode_loop_draft_streaming_with_options_1473(
+                f20480,
+                16,
+                4,
+                &DORY2_STOP_TOKENS,
+                &cancel,
+                true,
+                None,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(t20480, ref_20480.1);
+
+        // C-1 mismatch -> MUST MISS Row 6 (cached == 0)!
+        assert_eq!(
+            eng.row6_fork_hit_len(&p19600_cm1, 4, Dory2KvMode::PerLoop, true, false, 0),
+            0,
+            "#1496 C-1 prefix mismatch MUST NOT hit Row 6"
+        );
+        // Different document -> MUST MISS Row 6!
+        assert_eq!(
+            eng.row6_fork_hit_len(&p19600_other, 4, Dory2KvMode::PerLoop, true, false, 0),
+            0
+        );
+        // g=7 Suffix history write collision: invalidates Row 6 ONLY while Row 7 survives!
+        let _ = eng
+            .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut cache)
+            .unwrap();
+        assert_eq!(
+            eng.row6_fork_hit_len(&p19600_b, 4, Dory2KvMode::PerLoop, true, false, 0),
+            16_384
+        );
+        eng.live_kv.on_verify_hist_write(0, 7);
+        assert_eq!(
+            eng.row6_fork_hit_len(&p19600_b, 4, Dory2KvMode::PerLoop, true, false, 0),
+            0,
+            "#1496 g=7 history write MUST invalidate Row 6"
+        );
+        assert!(
+            eng.can_hit_row7_resend(&p19600_a, 4, Dory2KvMode::PerLoop, true, false),
+            "#1496 g=7 history write MUST preserve Row 7!"
+        );
+        // Forced Row-6 save failure -> fail-closed (Row 6 NOT published, B falls back to cold 0-ULP!)
+        eng.invalidate_row7_resend();
+        eng.invalidate_row6_fork();
+        eng.inject_next_row6_save_error_1496();
+        let _ = eng
+            .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut cache)
+            .unwrap();
+        assert_eq!(
+            eng.row6_fork_hit_len(&p19600_b, 4, Dory2KvMode::PerLoop, true, false, 0),
+            0,
+            "#1496 forced save failure MUST NOT publish Row 6"
+        );
+        let (fb_fb, cb_fb, _) = eng
+            .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut cache)
+            .unwrap();
+        assert_eq!(cb_fb, 0);
+        assert_eq!(fb_fb, ref_b.0);
+
+        // Real-workload `g=7` Suffix collision audit across 4 diverse 19,600-token prompts
+        // (Suffix ON, 128-tok decode): reports exact survival vs collision rate while verifying
+        // Row 7 always survives and Row 6 is fail-closed on every `g=7` hit.
+        let tail_qa = build_tail(
+            &eng,
+            30_000,
+            "Explain three distinct causes of GPU latency variance in concise prose.",
+            3_216,
+        );
+        let tail_bio = build_tail(
+            &eng,
+            40_000,
+            "Explain the chemistry of photosynthesis and chlorophyll light absorption in clear prose.",
+            3_216,
+        );
+        let mut p19600_qa = shared_doc.clone();
+        p19600_qa.extend_from_slice(&tail_qa);
+        let mut p19600_bio = shared_doc.clone();
+        p19600_bio.extend_from_slice(&tail_bio);
+        let mut survived_cnt = 0usize;
+        for (wtag, wp_a, wp_b) in [
+            ("creative_fable", &p19600_a, &p19600_b),
+            ("eng_log_qa", &p19600_qa, &p19600_b),
+            ("science_prose", &p19600_bio, &p19600_b),
+            ("repetitive_doc", &p19600_rep_a, &p19600_rep_b),
+        ] {
+            eng.invalidate_row7_resend();
+            eng.invalidate_row6_fork();
+            eng.reset_live_kv_stats();
+            let (fw, _, _) = eng
+                .prefill_with_prefix_cache_for_grammar(wp_a, true, false, &mut cache)
+                .unwrap();
+            let (_, _, stw) = eng
+                .decode_loop_draft_streaming_with_options_1473(
+                    fw,
+                    128,
+                    4,
+                    &DORY2_STOP_TOKENS,
+                    &cancel,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+            let inv_h = eng.live_kv_stats().row6_invalid_hist;
+            let r7_ok = eng.can_hit_row7_resend(wp_a, 4, Dory2KvMode::PerLoop, true, false);
+            let r6_c = eng.row6_fork_hit_len(wp_b, 4, Dory2KvMode::PerLoop, true, false, 0);
+            assert!(r7_ok, "Row 7 must survive on {wtag}");
+            if stw.width_hist[7] > 0 {
+                assert_eq!(
+                    r6_c, 0,
+                    "Row 6 must be invalidated whenever g=7 fires on {wtag}"
+                );
+                assert!(inv_h >= 1);
+            } else {
+                assert_eq!(
+                    r6_c, 16_384,
+                    "Row 6 must survive when g=7 never fires on {wtag}"
+                );
+                survived_cnt += 1;
+            }
+            eprintln!(
+                "[#1496 COLLISION AUDIT {wtag}] g7_rounds={} suffix_r={} r6_inv_hist={inv_h} r6_survived={} r7_ok={r7_ok}",
+                stw.width_hist[7],
+                stw.suffix_rounds,
+                r6_c == 16_384
+            );
+        }
+        eprintln!(
+            "[#1496 EDGE & NEGATIVE PASS] P16385=0-ULP P20480=0-ULP C-1=miss g7_coll=(r6_inv,r7_ok) fail_inj=closed | collision_audit_survived={survived_cnt}/4"
+        );
+
+        // 2C. `#1496` N=12 Interleaved ABBA: A (Row-7 only) vs B (Row-6 + Row-7) on A -> B (19,600 -> 128)!
+        let run_1496_ab_pair =
+            |eng: &mut Dory2GpuEngine, enable_r6: bool| -> (f64, f64, f64, f64, f64) {
+                eng.set_row7_resend_enabled(true);
+                eng.set_row6_fork_enabled(enable_r6);
+                eng.invalidate_row7_resend();
+                eng.invalidate_row6_fork();
+                let mut c = Dory2PrefixCache::new(4);
+                eng.ctx.sync_compute().unwrap();
+                // Request 1: Cold A
+                let t_a0 = Instant::now();
+                let (fa, ca, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p19600_a, true, false, &mut c)
+                    .unwrap();
+                assert_eq!(ca, 0);
+                let (ta, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        fa,
+                        128,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let a_cold_e2e = t_a0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(ta, ref_a.1);
+
+                // Request 2: Fork B (different question, same 16,384-tok doc!)
+                let t_b0 = Instant::now();
+                let (fb, cb, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut c)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let b_ttft = t_b0.elapsed().as_secs_f64() * 1000.0;
+                let (tb, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        fb,
+                        128,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let b_e2e = t_b0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(tb, ref_b.1);
+                assert_eq!(cb, if enable_r6 { 16_384 } else { 0 });
+
+                // Request 3: Exact resend B via Row 7 (non-regression check)
+                let t_r0 = Instant::now();
+                let (fb2, cb2, _) = eng
+                    .prefill_with_prefix_cache_for_grammar(&p19600_b, true, false, &mut c)
+                    .unwrap();
+                let (tb2, _, _) = eng
+                    .decode_loop_draft_streaming_with_options_1473(
+                        fb2,
+                        128,
+                        4,
+                        &DORY2_STOP_TOKENS,
+                        &cancel,
+                        true,
+                        None,
+                        |_| {},
+                    )
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let r7_e2e = t_r0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(cb2, 19_600);
+                assert_eq!(tb2, ref_b.1);
+
+                (a_cold_e2e, b_ttft, b_e2e, r7_e2e, cb as f64)
+            };
+
+        let _ = run_1496_ab_pair(&mut eng, false);
+        let _ = run_1496_ab_pair(&mut eng, true);
+        let (vram_after_warm, _) = eng.ctx.mem_info().unwrap();
+
+        let mut cold_a = Vec::with_capacity(n_pairs);
+        let mut cold_b = Vec::with_capacity(n_pairs);
+        let mut ttft_a = Vec::with_capacity(n_pairs);
+        let mut ttft_b = Vec::with_capacity(n_pairs);
+        let mut e2e_a = Vec::with_capacity(n_pairs);
+        let mut e2e_b = Vec::with_capacity(n_pairs);
+        let mut r7_a = Vec::with_capacity(n_pairs);
+        let mut r7_b = Vec::with_capacity(n_pairs);
+        let mut wins_ttft = 0usize;
+        let mut wins_e2e = 0usize;
+        for r in 0..n_pairs {
+            let (ra, rb) = if r % 2 == 0 {
+                let a = run_1496_ab_pair(&mut eng, false);
+                let b = run_1496_ab_pair(&mut eng, true);
+                (a, b)
+            } else {
+                let b = run_1496_ab_pair(&mut eng, true);
+                let a = run_1496_ab_pair(&mut eng, false);
+                (a, b)
+            };
+            if rb.1 < ra.1 {
+                wins_ttft += 1;
+            }
+            if rb.2 < ra.2 {
+                wins_e2e += 1;
+            }
+            cold_a.push(ra.0);
+            cold_b.push(rb.0);
+            ttft_a.push(ra.1);
+            ttft_b.push(rb.1);
+            e2e_a.push(ra.2);
+            e2e_b.push(rb.2);
+            r7_a.push(ra.3);
+            r7_b.push(rb.3);
+        }
+        let m_ttft_a = med_fn(&mut ttft_a);
+        let m_ttft_b = med_fn(&mut ttft_b);
+        let m_e2e_a = med_fn(&mut e2e_a);
+        let m_e2e_b = med_fn(&mut e2e_b);
+        let m_cold_a = med_fn(&mut cold_a);
+        let m_cold_b = med_fn(&mut cold_b);
+        let m_r7_a = med_fn(&mut r7_a);
+        let m_r7_b = med_fn(&mut r7_b);
+        let (vram_end, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[#1496 ABBA P=19600 FORK C=16384 N={n_pairs}] fork_ttft: {m_ttft_a:.2} -> {m_ttft_b:.2} ms ({:+.2}%, {wins_ttft}/{n_pairs} wins) | fork_e2e_128: {m_e2e_a:.2} -> {m_e2e_b:.2} ms ({:+.2}%, {wins_e2e}/{n_pairs} wins) | cold_e2e: {m_cold_a:.2} -> {m_cold_b:.2} ms ({:+.2}%) | r7_e2e: {m_r7_a:.2} -> {m_r7_b:.2} ms ({:+.2}%) | post_warm_vram_delta={} B",
+            (m_ttft_a - m_ttft_b) / m_ttft_a * 100.0,
+            (m_e2e_a - m_e2e_b) / m_e2e_a * 100.0,
+            (m_cold_a - m_cold_b) / m_cold_a * 100.0,
+            (m_r7_a - m_r7_b) / m_r7_a * 100.0,
+            vram_after_warm.abs_diff(vram_end)
+        );
+    }
 }
