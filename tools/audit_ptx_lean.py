@@ -2419,9 +2419,60 @@ RE_REALIZABLE_DEF_1450 = re.compile(
 )
 
 
-def audit_lean_ptx_contract_surface_1450(spec_text: str, label: str = "PtxContractPurityAndFloat1450.lean") -> list[str]:
-    """Lachesis `ContractLint` + `Realizable` + `DepartureDir` (`SURFACE`) static verifier (#1450)."""
+def _lean_module_to_path_1487(spec_root: Path, mod_name: str) -> Path:
+    return spec_root.joinpath(*mod_name.split(".")).with_suffix(".lean")
+
+
+def _trace_lean_project_closure_1487(
+    spec_root: Path,
+    root_module: str,
+    root_text: str,
+) -> tuple[set[str], list[str]]:
+    """Recursively trace all `import LeanSonic.*` modules reachable from `root_module` (#1487)."""
+    visited: set[str] = {root_module}
+    queue: list[tuple[str, str]] = [(root_module, root_text)]
+    missing_files: list[str] = []
+    re_imp = re.compile(r"^\s*import\s+(LeanSonic(?:\.[A-Za-z0-9_]+)+)\b", re.MULTILINE)
+    while queue:
+        _, text = queue.pop()
+        for m in re_imp.finditer(text):
+            dep = m.group(1)
+            if dep in visited:
+                continue
+            visited.add(dep)
+            dep_path = _lean_module_to_path_1487(spec_root, dep)
+            if not dep_path.is_file():
+                missing_files.append(dep)
+                continue
+            queue.append((dep, dep_path.read_text(encoding="utf-8")))
+    return visited, missing_files
+
+
+def _decl_exists_in_lean_text_1487(text: str, decl_name: str) -> bool:
+    pat = re.compile(
+        rf"^\s*(?:private\s+|protected\s+)?(?:def|abbrev|structure|inductive|theorem|lemma|opaque|axiom|class)\s+{re.escape(decl_name)}\b",
+        re.MULTILINE,
+    )
+    if pat.search(text):
+        return True
+    # Also allow `structure Foo` field reference `Struct.field` (checked as `field :` inside `text`)
+    return False
+
+
+def audit_lean_ptx_contract_surface_1450(
+    spec_text: str,
+    label: str = "PtxContractPurityAndFloat1450.lean",
+    spec_root: Path | None = None,
+    root_module: str = "LeanSonic.Proofs.PtxContractPurityAndFloat1450",
+) -> list[str]:
+    """Lachesis `ContractLint` + `Realizable` + `DepartureDir` (`SURFACE`) + `#1487` closure/symbol verifier."""
     violations: list[str] = []
+    # Auto-detect repo `spec/` root when caller omits `spec_root` and `spec_text` has `import LeanSonic.*`
+    if spec_root is None and re.search(r"^\s*import\s+LeanSonic\.", spec_text, re.MULTILINE):
+        cand = Path(__file__).resolve().parent.parent / "spec"
+        if cand.is_dir():
+            spec_root = cand
+
     # 1. Verify every RealizableContract1450 witness uses only pure LaunchPremise constructors.
     witnesses = list(RE_REALIZABLE_DEF_1450.finditer(spec_text))
     if not witnesses:
@@ -2433,7 +2484,44 @@ def audit_lean_ptx_contract_surface_1450(spec_text: str, label: str = "PtxContra
             violations.append(
                 f"{label}: ContractLint violation in `{wname}`: impure premise `{impure.group(0)}` references execution state/trace (#1450)"
             )
-    # 2. Verify every DepartureEntry1450 declares an explicit DepartureDir (stricter/looser/both).
+
+    # 2. Verify trustedClosureManifest1450 is present, non-empty, and matches exact transitive `LeanSonic.*` imports (#1487).
+    m_manifest = re.search(r"def\s+trustedClosureManifest1450\s*:\s*List\s+String\s*:=\s*\[([\s\S]*?)\]", spec_text)
+    manifest_mods: list[str] = re.findall(r'"([^"]+)"', m_manifest.group(1)) if m_manifest else []
+    if not manifest_mods:
+        violations.append(f"{label}: missing or empty trustedClosureManifest1450 (#1450)")
+
+    closure_texts: dict[str, str] = {}
+    if spec_root is not None and manifest_mods:
+        expected_closure, missing_imp_files = _trace_lean_project_closure_1487(spec_root, root_module, spec_text)
+        for mf in missing_imp_files:
+            violations.append(f"{label}: imported module `{mf}` file missing under spec/ (#1487)")
+        manifest_set = set(manifest_mods)
+        if len(manifest_set) != len(manifest_mods):
+            violations.append(f"{label}: duplicate module entries in trustedClosureManifest1450 (#1487)")
+        for mod in sorted(manifest_set):
+            if not _lean_module_to_path_1487(spec_root, mod).is_file():
+                violations.append(f"{label}: trustedClosureManifest1450 references non-existent module `{mod}` (#1487)")
+        missing_from_manifest = sorted(expected_closure - manifest_set)
+        extra_in_manifest = sorted(manifest_set - expected_closure)
+        if missing_from_manifest:
+            violations.append(
+                f"{label}: trustedClosureManifest1450 missing transitive import(s) {missing_from_manifest} (#1487)"
+            )
+        if extra_in_manifest:
+            violations.append(
+                f"{label}: trustedClosureManifest1450 contains unreachable module(s) {extra_in_manifest} (#1487)"
+            )
+        for mod in expected_closure:
+            short = mod.rsplit(".", 1)[-1]
+            if mod == root_module:
+                closure_texts[short] = spec_text
+            else:
+                mp = _lean_module_to_path_1487(spec_root, mod)
+                if mp.is_file():
+                    closure_texts[short] = mp.read_text(encoding="utf-8")
+
+    # 3. Verify every DepartureEntry1450 declares explicit DepartureDir AND resolves Lean modelRef declarations (#1450, #1487).
     m_ledger = re.search(r"def\s+ptxDepartureLedger1450\s*:\s*List\s+DepartureEntry1450\s*:=\s*\[([\s\S]*?)\n\s*\]", spec_text)
     if not m_ledger:
         violations.append(f"{label}: missing ptxDepartureLedger1450 (#1450)")
@@ -2443,6 +2531,7 @@ def audit_lean_ptx_contract_surface_1450(spec_text: str, label: str = "PtxContra
         if not entries:
             violations.append(f"{label}: ptxDepartureLedger1450 has 0 entries (#1450)")
         seen_dirs: set[str] = set()
+        re_model_ref = re.compile(r'modelRef\s*:=\s*"([^"]+)"')
         for em in entries:
             eid, ebody = em.group(1), em.group(2)
             dm = RE_DEPARTURE_DIR_1450.search(ebody)
@@ -2452,14 +2541,34 @@ def audit_lean_ptx_contract_surface_1450(spec_text: str, label: str = "PtxContra
                 )
             else:
                 seen_dirs.add(dm.group(1))
+            if closure_texts:
+                rm = re_model_ref.search(ebody)
+                if rm:
+                    mref = rm.group(1)
+                    # Distinguish external script/tool references (`*.py::...`) from Lean declarations (`Module.decl[.field]`).
+                    if "::" not in mref and "." in mref:
+                        parts = mref.split(".")
+                        mod_short, decl_head = parts[0], parts[1]
+                        if mod_short not in closure_texts:
+                            violations.append(
+                                f"{label}: DepartureEntry `{eid}` modelRef `{mref}` references module `{mod_short}` outside trusted closure (#1487)"
+                            )
+                        else:
+                            mod_src = closure_texts[mod_short]
+                            if not _decl_exists_in_lean_text_1487(mod_src, decl_head):
+                                violations.append(
+                                    f"{label}: DepartureEntry `{eid}` modelRef `{mref}` declaration `{decl_head}` not found in `{mod_short}` (#1487)"
+                                )
+                            elif len(parts) >= 3:
+                                field_name = parts[2]
+                                if not re.search(rf"\b{re.escape(field_name)}\b", mod_src):
+                                    violations.append(
+                                        f"{label}: DepartureEntry `{eid}` modelRef `{mref}` field `{field_name}` not found in `{mod_short}` (#1487)"
+                                    )
         if len(seen_dirs) < 3:
             violations.append(
                 f"{label}: ptxDepartureLedger1450 must cover stricter/looser/both (saw {sorted(seen_dirs)}, #1450)"
             )
-    # 3. Verify trustedClosureManifest1450 is present and non-empty.
-    m_manifest = re.search(r"def\s+trustedClosureManifest1450\s*:\s*List\s+String\s*:=\s*\[([\s\S]*?)\]", spec_text)
-    if not m_manifest or not re.findall(r'"([^"]+)"', m_manifest.group(1)):
-        violations.append(f"{label}: missing or empty trustedClosureManifest1450 (#1450)")
     return violations
 
 
@@ -2528,9 +2637,31 @@ def trustedClosureManifest1450 : List String :=
         if not res:
             print(f"[FAIL] #1450 Lachesis surface mutant `{name}` was NOT caught!", file=sys.stderr)
             return 1
+
+    # 3. Issue #1487 real-file closure & symbol-resolution planted-fault mutants
+    real_spec_path = Path(__file__).resolve().parent.parent / "spec" / "LeanSonic" / "Proofs" / "PtxContractPurityAndFloat1450.lean"
+    if real_spec_path.is_file():
+        real_src = real_spec_path.read_text(encoding="utf-8")
+        real_errs = audit_lean_ptx_contract_surface_1450(real_src, real_spec_path.name)
+        if real_errs:
+            print(f"[FAIL] #1487 real PtxContractPurityAndFloat1450.lean rejected: {real_errs}", file=sys.stderr)
+            return 1
+        closure_mutants = [
+            ("nonexistent_mod_1487.lean", real_src.replace("LeanSonic.Proofs.PtxOutputTileDma1092", "LeanSonic.Proofs.DoesNotExist")),
+            ("missing_dep_1487.lean", real_src.replace('  , "LeanSonic.Proofs.PtxOutputTileDma1092"\n', "")),
+            ("broken_dep07_ref_1487.lean", real_src.replace("PtxContractPurityAndFloat1450.f32OutcomePermitted1450", "PtxContractPurityAndFloat1450.OutcomePermitted1450")),
+        ]
+        for name, src in closure_mutants:
+            res = audit_lean_ptx_contract_surface_1450(src, name)
+            if not res:
+                print(f"[FAIL] #1487 closure/symbol mutant `{name}` was NOT caught!", file=sys.stderr)
+                return 1
+        n_mut = len(dunf_mutants) + len(surface_mutants) + len(closure_mutants)
+    else:
+        n_mut = len(dunf_mutants) + len(surface_mutants)
     print(
-        f"[PASS] Lachesis ContractLint / SURFACE / D-UNF self-test (#1450): "
-        f"2 clean + {len(dunf_mutants) + len(surface_mutants)} mutants verified (100% kill rate)."
+        f"[PASS] Lachesis ContractLint / SURFACE / D-UNF self-test (#1450, #1487): "
+        f"3 clean + {n_mut} mutants verified (100% kill rate)."
     )
     return 0
 

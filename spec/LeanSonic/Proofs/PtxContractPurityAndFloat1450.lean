@@ -17,12 +17,14 @@
 import LeanSonic.Core.HardwareAxioms
 import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.PtxKernelSafety
+import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 
 namespace LeanSonic.Proofs.PtxContractPurityAndFloat1450
 
 open LeanSonic.Core.HardwareAxioms
 open LeanSonic.Core.LowRustIR
 open LeanSonic.Proofs.PtxKernelSafety
+open LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 
 -- ============================================================================
 -- 1. Lachesis `LaunchPremise` AST & `ContractLint` Purity Checker (`#1450`)
@@ -173,11 +175,15 @@ def sm120StandardLaunchPremise1450 (smemLimit : Nat) : LaunchPremise1450 :=
                   (.and (.stagesGe 2) .waitGroupLtStages))))))))
 
 /-- Paired non-vacuity witness certifying a launch contract is both `ContractLint`-pure
-    and inhabited by a concrete valid Blackwell launch configuration. -/
+    and inhabited by a concrete valid Blackwell launch configuration (`#1450`, `#1486`). -/
 structure RealizableContract1450 where
   kernelName : String
   premise : LaunchPremise1450
   witness : LaunchConfig1450
+  rawRegs : Nat
+  ctasPerSm : Nat
+  clusterCtas : Nat
+  minL1KiB : Nat
   hPure : contractLintPure1450 premise = true
   hRealizable : evalLaunchPremise1450 witness zeroRuntimeState1450 premise = true
 
@@ -188,6 +194,7 @@ def witnessQ4PfFp8Streamk1450 : RealizableContract1450 :=
       { gridX := 110, gridY := 1, gridZ := 1
         threadsPerCta := 256, smemBytes := 98304, barId := 0
         numStages := 3, stageStrideBytes := 32768, waitGroupN := 1 }
+    rawRegs := 128, ctasPerSm := 1, clusterCtas := 1, minL1KiB := 28
     hPure := by decide
     hRealizable := by decide }
 
@@ -198,6 +205,7 @@ def witnessQ4PfQsaFlashAttn1450 : RealizableContract1450 :=
       { gridX := 16, gridY := 64, gridZ := 1
         threadsPerCta := 256, smemBytes := 49152, barId := 1
         numStages := 2, stageStrideBytes := 24576, waitGroupN := 0 }
+    rawRegs := 64, ctasPerSm := 1, clusterCtas := 1, minL1KiB := 64
     hPure := by decide
     hRealizable := by decide }
 
@@ -208,6 +216,7 @@ def witnessInk2MoeDecode1450 : RealizableContract1450 :=
       { gridX := 64, gridY := 8, gridZ := 1
         threadsPerCta := 128, smemBytes := 24576, barId := 1
         numStages := 2, stageStrideBytes := 8192, waitGroupN := 0 }
+    rawRegs := 64, ctasPerSm := 2, clusterCtas := 1, minL1KiB := 64
     hPure := by decide
     hRealizable := by decide }
 
@@ -215,11 +224,20 @@ def witnessDory2ArgmaxMasked1450 : RealizableContract1450 :=
   { kernelName := "dory2_argmax_masked_stage1_f32"
     premise := sm120StandardLaunchPremise1450 sm120CarveoutSafeSmemBytes
     witness :=
-      { gridX := 256, gridY := 1, gridZ := 1
+      { gridX := dory2ArgmaxStage1Blocks1454, gridY := 1, gridZ := 1
         threadsPerCta := 256, smemBytes := 64, barId := 0
         numStages := 2, stageStrideBytes := 32, waitGroupN := 0 }
+    rawRegs := 32, ctasPerSm := 2, clusterCtas := 1, minL1KiB := 64
     hPure := by decide
     hRealizable := by decide }
+
+/-- Issue `#1486`: Stage-1 `gridX` MUST equal `dory2ArgmaxStage1Blocks1454` (`128`), matching
+    Stage-2 input width (`128` threads) and buffer capacity (`128 * 4 B`). Reverting `gridX`
+    to `256` fails Gate 1 immediately. -/
+theorem dory2_argmax_stage1_stage2_match_1486 :
+    witnessDory2ArgmaxMasked1450.witness.gridX = dory2ArgmaxStage1Blocks1454 ∧
+    dory2ArgmaxStage1Blocks1454 = 128 := by
+  decide
 
 def realizableKernelRegistry1450 : List RealizableContract1450 :=
   [ witnessQ4PfFp8Streamk1450
@@ -238,12 +256,20 @@ def witnessQ4PfFp8PipeSpec1450 : AsyncPipelineSpec :=
     waitGroupN := witnessQ4PfFp8Streamk1450.witness.waitGroupN }
 
 /-- Every registered kernel witness satisfies `PtxKernelSafety` bar.sync & pipeline safety
-    as well as physical Blackwell `rtxPro5000Cc120Drv13020` / `rtxPro4500Cc120Drv13020` profiles. -/
+    AND passes `checkKernelOnProfile` using its OWN `(threadsPerCta, rawRegs, smemBytes,
+    ctasPerSm, clusterCtas, minL1KiB)` on both `rtxPro5000Cc120Drv13020` and
+    `rtxPro4500Cc120Drv13020` (`#1450`, `#1486`). -/
 theorem realizable_witnesses_satisfy_ptx_and_sm120_1450 :
     validBarSync witnessQ4PfQsaBarSpec1450 ∧
     validAsyncPipeline witnessQ4PfFp8PipeSpec1450 ∧
-    checkKernelOnProfile rtxPro5000Cc120Drv13020 256 18 64 0 2 1 32 = true ∧
-    checkKernelOnProfile rtxPro4500Cc120Drv13020 256 18 64 0 2 1 32 = true := by
+    realizableKernelRegistry1450.all (fun e =>
+      checkKernelOnProfile rtxPro5000Cc120Drv13020
+        e.witness.threadsPerCta e.rawRegs e.witness.smemBytes 0
+        e.ctasPerSm e.clusterCtas e.minL1KiB) = true ∧
+    realizableKernelRegistry1450.all (fun e =>
+      checkKernelOnProfile rtxPro4500Cc120Drv13020
+        e.witness.threadsPerCta e.rawRegs e.witness.smemBytes 0
+        e.ctasPerSm e.clusterCtas e.minL1KiB) = true := by
   refine ⟨?_, ?_, by decide, by decide⟩
   · unfold validBarSync; decide
   · unfold validAsyncPipeline; decide
@@ -309,17 +335,21 @@ def ptxDepartureLedger1450 : List DepartureEntry1450 :=
       dir := .looser
       rationale := "Models phase as unbounded Nat monotone counter; parity is phase % 2." }
   , { entryId := "DEP-07-NAN-PAYLOAD-PERMITTED"
-      modelRef := "PtxContractPurityAndFloat1450.OutcomePermitted1450"
+      modelRef := "PtxContractPurityAndFloat1450.f32OutcomePermitted1450"
       ptxIsaClause := "IEEE 754 / PTX quiet-NaN canonicalization vs payload propagation"
       dir := .both
       rationale := "CPU x86/ARM preserves NaN payload while PTX canonicalizes to 0x7FC00000; modeled as finite permitted set." }
   ]
 
+/-- Exact transitive `LeanSonic.*` import closure rooted at
+    `LeanSonic.Proofs.PtxContractPurityAndFloat1450` (`#1450`, `#1487`).
+    Verified set-exact by `tools/audit_ptx_lean.py::audit_lean_ptx_contract_surface_1450`. -/
 def trustedClosureManifest1450 : List String :=
   [ "LeanSonic.Core.HardwareAxioms"
-  , "LeanSonic.Core.MathAndIsa"
   , "LeanSonic.Core.LowRustIR"
+  , "LeanSonic.Proofs.PtxOutputTileDma1092"
   , "LeanSonic.Proofs.PtxKernelSafety"
+  , "LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454"
   , "LeanSonic.Proofs.PtxContractPurityAndFloat1450" ]
 
 theorem departure_ledger_well_formed_1450 :

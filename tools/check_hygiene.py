@@ -394,6 +394,23 @@ def check_release_docs_sync(
             if not resolved.exists():
                 errors.append(f"{rel_src}: broken relative link `{target}`")
 
+    # Issue #1476: Every benchmark receipt from v3.5.0+ (`YYYYMMDD >= 20261217`) under
+    # `docs/benchmarks/*.md` must be indexed in `docs/benchmarks/README.md` so new receipts never drift.
+    bench_dir = root / "docs" / "benchmarks"
+    bench_idx = bench_dir / "README.md"
+    if bench_dir.is_dir() and bench_idx.is_file():
+        idx_text = bench_idx.read_text(encoding="utf-8")
+        re_date_receipt = re.compile(r"_(\d{8})(?:[_a-zA-Z0-9-]*)?\.md$")
+        for md_file in sorted(bench_dir.glob("*.md")):
+            if md_file.name == "README.md":
+                continue
+            dm = re_date_receipt.search(md_file.name)
+            if dm and int(dm.group(1)) >= 20261217 and md_file.name not in idx_text:
+                errors.append(
+                    f"docs/benchmarks/README.md: missing index entry for benchmark receipt "
+                    f"`{md_file.name}` (#1476)"
+                )
+
     # Audit JSON receipt 1-to-1 parity (#570, #621): ensure surprise_audit_566 & statetier_570 JSONs
     # retain all required arms, and README.md / README.ja.md headline numbers & Lean 4 theorem
     # counts stay synchronized with the latest rival benchmark JSON receipt & Gate 1 audit.
@@ -959,9 +976,34 @@ def run_self_test() -> int:
             == []
         ), "clean #1448 modularity/mutation sync must pass"
 
+        # Plant 8 (#1476): unindexed benchmark receipt (`>= 20261217`) must fail closed
+        (troot / "docs" / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (troot / "docs" / "benchmarks" / "README.md").write_text("# Index\n", encoding="utf-8")
+        (troot / "docs" / "benchmarks" / "sample_1476_20261224.md").write_text(
+            "# Sample\n", encoding="utf-8"
+        )
+        errs_1476 = check_release_docs_sync(
+            troot, expected_modularity_warnings=11, expected_faithfulness_mutants=135
+        )
+        assert any(
+            "missing index entry for benchmark receipt `sample_1476_20261224.md`" in e
+            for e in errs_1476
+        ), errs_1476
+        # Indexing it restores clean pass
+        (troot / "docs" / "benchmarks" / "README.md").write_text(
+            "# Index\n[`sample_1476_20261224.md`](./sample_1476_20261224.md)\n",
+            encoding="utf-8",
+        )
+        assert (
+            check_release_docs_sync(
+                troot, expected_modularity_warnings=11, expected_faithfulness_mutants=135
+            )
+            == []
+        ), "indexed #1476 receipt must pass"
+
     print(
         f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
-        "8 release/headline/faithfulness-sync cases verified."
+        "9 release/headline/faithfulness/receipt-index sync cases verified."
     )
     return 0
 

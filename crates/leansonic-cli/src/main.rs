@@ -270,6 +270,7 @@ impl InklingChannelDecoder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_calls_json(&self) -> Vec<String> {
         if !self.tools_active {
             return Vec::new();
@@ -288,6 +289,37 @@ impl InklingChannelDecoder {
                 ))
                 .is_empty()
                 {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            })
+            .collect()
+    }
+
+    /// Filter extracted JSON tool call blocks against `req.tools` (`#1483`), rejecting unoffered
+    /// function names via Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir`.
+    pub(crate) fn tool_calls_json_for_tools(
+        &self,
+        tools: &[leansonic_core::serving::OpenAiToolDef],
+    ) -> Vec<String> {
+        if !self.tools_active || tools.is_empty() {
+            return Vec::new();
+        }
+        self.tool_calls_raw
+            .iter()
+            .filter_map(|raw| {
+                let s = String::from_utf8_lossy(raw);
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let candidate = trimmed.to_string();
+                let filtered = leansonic_core::serving::parse_inkling_json_tool_calls_filtered(
+                    std::slice::from_ref(&candidate),
+                    tools,
+                );
+                if filtered.is_empty() {
                     None
                 } else {
                     Some(candidate)
@@ -3201,7 +3233,7 @@ impl ServingBackend for InklingGpuServingBackend {
             model: "inkling-2-mini".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
-            tool_calls_json: dec.tool_calls_json(),
+            tool_calls_json: dec.tool_calls_json_for_tools(&req.tools),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: delta_prompt.len().div_ceil(PREFILL_CHUNK_TOKENS),

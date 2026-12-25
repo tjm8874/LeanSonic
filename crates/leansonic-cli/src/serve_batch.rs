@@ -927,7 +927,7 @@ impl ServingBackend for InklingBatchServingBackend {
             model: "inkling-2-mini".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
-            tool_calls_json: dec.tool_calls_json(),
+            tool_calls_json: dec.tool_calls_json_for_tools(&req.tools),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: prompt_len.div_ceil(PREFILL_CHUNK_TOKENS),

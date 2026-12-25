@@ -1213,6 +1213,17 @@ fn parse_inkling_tool_call_obj(
     })
 }
 
+/// Check whether a parsed tool call function name matches a tool declared in `req.tools` (`#1483`).
+/// Exact match after trimming whitespace; empty names and empty `tools` always fail closed (`false`).
+#[inline]
+pub fn is_declared_openai_tool_name(name: &str, tools: &[OpenAiToolDef]) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    tools.iter().any(|t| t.name == trimmed)
+}
+
 /// Fail-closed parser converting raw `<|content_invoke_tool_json|>` (`200_005`) JSON payloads
 /// from `InklingChannelDecoder` into OpenAI-compatible `tool_calls` entries (`#1172`).
 pub fn parse_inkling_json_tool_calls(blocks: &[String]) -> Vec<ParsedInklingToolCall> {
@@ -1245,6 +1256,24 @@ pub fn parse_inkling_json_tool_calls(blocks: &[String]) -> Vec<ParsedInklingTool
         }
     }
     out
+}
+
+/// Variant of `parse_inkling_json_tool_calls` that rejects any unoffered tool name not declared in
+/// `tools`, governed by Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir` (`#1483`).
+pub fn parse_inkling_json_tool_calls_filtered(
+    blocks: &[String],
+    tools: &[OpenAiToolDef],
+) -> Vec<ParsedInklingToolCall> {
+    let tools_active = !tools.is_empty();
+    parse_inkling_json_tool_calls(blocks)
+        .into_iter()
+        .filter(|call| {
+            crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                tools_active,
+                is_declared_openai_tool_name(&call.name, tools),
+            )
+        })
+        .collect()
 }
 
 /// Exact lookup key `(call_id, fn_name, canonical_args)` for `WrittenToolCallCache` (`#943`).

@@ -570,11 +570,24 @@ fn parse_reserve_mib(body: &str) -> Result<usize, &'static str> {
 /// `out.reasoning_content` when `</think>` was omitted, `#1172`) or Inkling-2-Mini JSON tool call
 /// blocks from `out.tool_calls_json`, records any non-canonical parameter spellings into
 /// `WrittenToolCallCache` under `{req_id}-tc{idx}`, and formats OpenAI JSON `"tool_calls"` (`#946`).
+#[cfg(test)]
 fn record_and_format_openai_tool_calls(
     written_calls: &std::sync::Mutex<WrittenToolCallCache>,
     req_id: &str,
     out: &GenerationOutput,
     include_index: bool,
+) -> String {
+    record_and_format_openai_tool_calls_for_tools(written_calls, req_id, out, include_index, None)
+}
+
+/// Format OpenAI JSON `"tool_calls"` while rejecting any tool call whose function name is not
+/// declared in `allowed_tools` (`#1483`, governed by `serving_tool_call_name_allowed_1483_ir`).
+fn record_and_format_openai_tool_calls_for_tools(
+    written_calls: &std::sync::Mutex<WrittenToolCallCache>,
+    req_id: &str,
+    out: &GenerationOutput,
+    include_index: bool,
+    allowed_tools: Option<&[OpenAiToolDef]>,
 ) -> String {
     let parsed_qwen = if out.text.contains("<tool_call>") {
         parse_qwen4_xml_tool_calls(&out.text)
@@ -585,6 +598,21 @@ fn record_and_format_openai_tool_calls(
         parsed_qwen
     } else {
         super::recover_qwen4_reasoning_tool_calls_1172(&out.text, &out.reasoning_content)
+    };
+    let parsed_qwen: Vec<_> = match allowed_tools {
+        Some(tools) => {
+            let tools_active = !tools.is_empty();
+            parsed_qwen
+                .into_iter()
+                .filter(|call| {
+                    crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                        tools_active,
+                        super::is_declared_openai_tool_name(&call.name, tools),
+                    )
+                })
+                .collect()
+        }
+        None => parsed_qwen,
     };
     if !parsed_qwen.is_empty() {
         let mut items = Vec::with_capacity(parsed_qwen.len());
@@ -618,7 +646,10 @@ fn record_and_format_openai_tool_calls(
     if out.tool_calls_json.is_empty() {
         return String::new();
     }
-    let parsed_inkling = super::parse_inkling_json_tool_calls(&out.tool_calls_json);
+    let parsed_inkling = match allowed_tools {
+        Some(tools) => super::parse_inkling_json_tool_calls_filtered(&out.tool_calls_json, tools),
+        None => super::parse_inkling_json_tool_calls(&out.tool_calls_json),
+    };
     if parsed_inkling.is_empty() {
         return String::new();
     }
@@ -1123,11 +1154,12 @@ fn handle_http_connection_with_limits(
                                     rc.record_from_generation_output(prev_sig, &out, true);
                                 }
                             }
-                            let tc_json = record_and_format_openai_tool_calls(
+                            let tc_json = record_and_format_openai_tool_calls_for_tools(
                                 written_calls,
                                 &req_id,
                                 &out,
                                 true,
+                                Some(&req.tools),
                             );
                             if !tc_json.is_empty() {
                                 valid_tc_count = 1;
@@ -1232,8 +1264,13 @@ fn handle_http_connection_with_limits(
                     }
                 }
                 let (tool_calls_kv, valid_tc_count) = if is_chat {
-                    let tc_json =
-                        record_and_format_openai_tool_calls(written_calls, &req_id, &out, false);
+                    let tc_json = record_and_format_openai_tool_calls_for_tools(
+                        written_calls,
+                        &req_id,
+                        &out,
+                        false,
+                        Some(&req.tools),
+                    );
                     if tc_json.is_empty() {
                         (String::new(), 0usize)
                     } else {
@@ -2499,7 +2536,7 @@ mod salt_http_tests {
         for stream_flag in [false, true] {
             // Turn 1: server emits Qwen4 `<tool_call>` XML with non-canonical spellings (`True`, `+420`, `1.50`)
             let t1_body = format!(
-                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"search\"}}],\"max_tokens\":64,\"stream\":{stream_flag}}}"
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"search\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"search_docs\",\"parameters\":{{\"type\":\"object\"}}}}}}],\"max_tokens\":64,\"stream\":{stream_flag}}}"
             );
             let t1_resp = post_chat(&t1_body);
             assert!(t1_resp.starts_with("HTTP/1.1 200 OK"), "{t1_resp}");
@@ -3246,6 +3283,141 @@ mod salt_http_tests {
                 && tc_inkling.contains("Tokyo")
                 && tc_inkling.contains("\"id\":\"chatcmpl-ink1-tc0\""),
             "Inkling JSON tool_calls must format into OpenAI tool_calls: {tc_inkling}"
+        );
+    }
+
+    /// Real Red->Green Gate 5 test for Issue `#1483` (`basalt#4522/PR#4616`, `Strata#11587/#11596`):
+    /// Unoffered tool names must be rejected across Qwen4 XML, Inkling-2/NemoChonk JSON, and Dory2 XML,
+    /// and when all parsed calls are unoffered, HTTP returns `tool_calls` absent + `finish_reason: "stop"`.
+    #[test]
+    fn red_green_1483_unoffered_tool_name_rejected_across_models() {
+        let wc = std::sync::Mutex::new(WrittenToolCallCache::default());
+        let declared_ps = vec![OpenAiToolDef {
+            name: "powershell".to_string(),
+            description: "Run PowerShell".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        }];
+        let declared_time = vec![OpenAiToolDef {
+            name: "time".to_string(),
+            description: "Get current time".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        }];
+
+        // 1. Qwen4 XML typo/hallucinated tool name (`powersshell` when only `powershell` offered)
+        let out_qwen_bad = GenerationOutput {
+            model: "qwen4-35b-a3b".to_string(),
+            text: "<tool_call><function=powersshell><parameter=cmd>ls</parameter></function></tool_call>".to_string(),
+            reasoning_content: String::new(),
+            tool_calls_json: Vec::new(),
+            token_ids: vec![1, 2],
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: 1,
+            finish_reason: FinishReason::ToolCalls,
+            usage: OpenAiUsage::new(10, 2),
+            elapsed_ms: 1.0,
+        };
+        assert!(
+            record_and_format_openai_tool_calls_for_tools(
+                &wc,
+                "chatcmpl-1483-qbad",
+                &out_qwen_bad,
+                false,
+                Some(&declared_ps),
+            )
+            .is_empty(),
+            "#1483: Qwen4 unoffered tool name `powersshell` must be rejected"
+        );
+        let out_qwen_mixed = GenerationOutput {
+            text: "<tool_call><function=powersshell><parameter=cmd>ls</parameter></function></tool_call>\n<tool_call><function=powershell><parameter=cmd>pwd</parameter></function></tool_call>".to_string(),
+            ..out_qwen_bad.clone()
+        };
+        let tc_qwen_mixed = record_and_format_openai_tool_calls_for_tools(
+            &wc,
+            "chatcmpl-1483-qmix",
+            &out_qwen_mixed,
+            false,
+            Some(&declared_ps),
+        );
+        assert!(
+            tc_qwen_mixed.contains("\"name\":\"powershell\"")
+                && !tc_qwen_mixed.contains("powersshell"),
+            "#1483: Qwen4 must keep offered `powershell` and drop unoffered `powersshell`: {tc_qwen_mixed}"
+        );
+
+        // 2. Inkling-2 / NemoChonk JSON path (`ghost` rejected when only `time` offered; empty tools rejects all)
+        let out_json_bad = GenerationOutput {
+            model: "inkling-2-mini".to_string(),
+            text: String::new(),
+            reasoning_content: String::new(),
+            tool_calls_json: vec![r#"{"name":"ghost","arguments":{}}"#.to_string()],
+            ..out_qwen_bad.clone()
+        };
+        assert!(
+            record_and_format_openai_tool_calls_for_tools(
+                &wc,
+                "chatcmpl-1483-jbad",
+                &out_json_bad,
+                false,
+                Some(&declared_time),
+            )
+            .is_empty(),
+            "#1483: unoffered JSON tool `ghost` must be rejected"
+        );
+        assert!(
+            record_and_format_openai_tool_calls_for_tools(
+                &wc,
+                "chatcmpl-1483-jnone",
+                &out_json_bad,
+                false,
+                Some(&[]),
+            )
+            .is_empty(),
+            "#1483: empty req.tools must reject all tool calls"
+        );
+        let out_json_mix = GenerationOutput {
+            tool_calls_json: vec![
+                r#"{"name":"ghost","arguments":{}}"#.to_string(),
+                r#"{"name":"time","arguments":{"tz":"UTC"}}"#.to_string(),
+            ],
+            ..out_json_bad
+        };
+        let tc_json_mix = record_and_format_openai_tool_calls_for_tools(
+            &wc,
+            "chatcmpl-1483-jmix",
+            &out_json_mix,
+            true,
+            Some(&declared_time),
+        );
+        assert!(
+            tc_json_mix.contains("\"name\":\"time\"") && !tc_json_mix.contains("ghost"),
+            "#1483: JSON path must keep offered `time` and drop `ghost`: {tc_json_mix}"
+        );
+
+        // 3. Dory2 XML parser (`ghost` rejected & preserved in visible text; `time` extracted)
+        let dory_sample = "Hi <tool_call><function=ghost><parameter=x>1</parameter></function></tool_call> <tool_call><function=time><parameter=tz>UTC</parameter></function></tool_call>";
+        let (vis_dory, calls_dory) =
+            crate::dory2_gpu::parse_dory2_xml_tool_calls_for_tools(dory_sample, &declared_time);
+        assert_eq!(
+            calls_dory.len(),
+            1,
+            "#1483: Dory2 must accept only offered `time`"
+        );
+        assert!(calls_dory[0].contains("\"name\":\"time\""));
+        assert!(
+            vis_dory.contains("<function=ghost>"),
+            "#1483: Dory2 rejected unoffered block should stay in visible text fail-closed: {vis_dory}"
+        );
+        let (_, calls_dory_empty) =
+            crate::dory2_gpu::parse_dory2_xml_tool_calls_for_tools(dory_sample, &[]);
+        assert!(
+            calls_dory_empty.is_empty(),
+            "#1483: Dory2 with empty tools must accept 0 calls"
+        );
+
+        // 4. Reconcile finish_reason: unoffered-only yields 0 valid calls -> Stop (never ToolCalls)
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::ToolCalls, 0, false),
+            FinishReason::Stop
         );
     }
 

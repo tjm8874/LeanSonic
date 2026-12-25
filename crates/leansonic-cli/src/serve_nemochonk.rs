@@ -690,6 +690,7 @@ impl NemoChonkServingBackend {
 struct NcChannelDecoder {
     state: u64,
     tools_active: bool,
+    declared_tools: Option<Vec<String>>,
     tok_tool_calls: u32,
     tok_args: u32,
     reasoning_ids: Vec<u32>,
@@ -706,6 +707,7 @@ impl NcChannelDecoder {
         Self {
             state: NC_CH_VISIBLE_1367_SSOT,
             tools_active,
+            declared_tools: None,
             tok_tool_calls,
             tok_args,
             reasoning_ids: Vec::new(),
@@ -716,6 +718,19 @@ impl NcChannelDecoder {
             cur_tool_args: Vec::new(),
             tool_calls_json: Vec::new(),
         }
+    }
+
+    /// Construct with the request's declared OpenAI tools so unoffered tool names are rejected
+    /// fail-closed via Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir` (`#1483`).
+    fn new_with_tools(
+        tools_active: bool,
+        tok_tool_calls: u32,
+        tok_args: u32,
+        tools: &[leansonic_core::serving::OpenAiToolDef],
+    ) -> Self {
+        let mut dec = Self::new(tools_active, tok_tool_calls, tok_args);
+        dec.declared_tools = Some(tools.iter().map(|t| t.name.clone()).collect());
+        dec
     }
 
     #[inline]
@@ -737,10 +752,20 @@ impl NcChannelDecoder {
             leansonic_core::config::parse_json(args_val),
             Ok(leansonic_core::config::JsonVal::Object(_))
         );
-        if leansonic_core::generated_low_ir::nc_tool_call_args_accept_1389_ir(
-            !name.is_empty(),
-            args_valid_json_obj,
-        ) {
+        let is_declared = match &self.declared_tools {
+            Some(declared) => declared.iter().any(|t| t == name),
+            None => true,
+        };
+        let name_allowed = leansonic_core::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+            self.tools_active,
+            is_declared,
+        );
+        if name_allowed
+            && leansonic_core::generated_low_ir::nc_tool_call_args_accept_1389_ir(
+                !name.is_empty(),
+                args_valid_json_obj,
+            )
+        {
             let mut obj = String::with_capacity(name.len() + args_val.len() + 32);
             obj.push_str("{\"name\":\"");
             push_nc_json_escaped(&mut obj, name);
@@ -1056,7 +1081,12 @@ impl ServingBackend for NemoChonkServingBackend {
         }
 
         let tok_tool_calls = self.tok.tok_tool_calls();
-        let mut ch_dec = NcChannelDecoder::new(tools_active, tok_tool_calls, self.tok.tok_args());
+        let mut ch_dec = NcChannelDecoder::new_with_tools(
+            tools_active,
+            tok_tool_calls,
+            self.tok.tok_args(),
+            &req.tools,
+        );
         let mut all_generated: Vec<u32> = Vec::with_capacity(max_new.min(4096));
         let tok_ref = &self.tok;
 
@@ -1613,6 +1643,51 @@ mod tests {
             1,
             "#1389: InklingChannelDecoder must filter out malformed JSON tool_calls"
         );
+
+        //   (5) Issue #1483: NcChannelDecoder & InklingChannelDecoder reject unoffered tool names
+        //       when `req.tools` only declares `["time"]` (`basalt#4522/PR#4616`, `Strata#11587`).
+        let offered_time = vec![OpenAiToolDef {
+            name: "time".to_string(),
+            description: "Current time".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        }];
+        let mut dec_1483 =
+            NcChannelDecoder::new_with_tools(true, TOK_TOOL_CALLS, TOK_ARGS, &offered_time);
+        let mut seq_1483 = vec![TOK_TOOL_CALLS];
+        seq_1483.extend(tok.encode_ordinary("ghost"));
+        seq_1483.push(TOK_ARGS);
+        seq_1483.extend(tok.encode_ordinary("{}"));
+        seq_1483.push(TOK_TOOL_CALLS);
+        seq_1483.extend(tok.encode_ordinary("time"));
+        seq_1483.push(TOK_ARGS);
+        seq_1483.extend(tok.encode_ordinary("{\"tz\":\"UTC\"}"));
+        let mut gen_1483 = Vec::new();
+        for tid in seq_1483 {
+            dec_1483.push_tok(tid, &tok, &mut gen_1483, &mut |_| {});
+        }
+        dec_1483.finish(&mut |_| {});
+        let parsed_1483 = parse_inkling_json_tool_calls(&dec_1483.tool_calls_json);
+        assert_eq!(
+            parsed_1483.len(),
+            1,
+            "#1483: NcChannelDecoder must reject unoffered `ghost` and keep offered `time`"
+        );
+        assert_eq!(parsed_1483[0].name, "time");
+
+        let mut ink_dec_1483 = crate::InklingChannelDecoder::new_for_effort("low");
+        let ghost_payload = br#"{"name":"ghost","arguments":{}}"#;
+        let time_payload = br#"{"name":"time","arguments":{"tz":"UTC"}}"#;
+        ink_dec_1483.push_token_with(200_005, |_| b"");
+        ink_dec_1483.push_token_with(10, |_| ghost_payload.as_slice());
+        ink_dec_1483.push_token_with(200_005, |_| b"");
+        ink_dec_1483.push_token_with(11, |_| time_payload.as_slice());
+        let ink_1483 = ink_dec_1483.tool_calls_json_for_tools(&offered_time);
+        assert_eq!(
+            ink_1483.len(),
+            1,
+            "#1483: InklingChannelDecoder::tool_calls_json_for_tools must drop `ghost` and keep `time`"
+        );
+        assert!(ink_1483[0].contains("\"time\""));
         let parsed_ink = parse_inkling_json_tool_calls(&ink_calls);
         assert_eq!(parsed_ink.len(), 1);
         assert_eq!(parsed_ink[0].name, "get_weather");

@@ -509,6 +509,23 @@ fn format_json_val(v: &crate::config::JsonVal) -> String {
 /// Parse Dory2.0 XML `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`
 /// blocks out of visible assistant text, returning `(cleaned_visible_text, tool_calls_json)`.
 pub fn parse_dory2_xml_tool_calls(visible: &str) -> (String, Vec<String>) {
+    parse_dory2_xml_tool_calls_inner(visible, None)
+}
+
+/// Variant of `parse_dory2_xml_tool_calls` that rejects any `<function=NAME>` not declared in
+/// `tools`, governed by Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir` (`#1483`).
+/// Rejected blocks are preserved fail-closed in `cleaned_visible_text` and omitted from `tool_calls`.
+pub fn parse_dory2_xml_tool_calls_for_tools(
+    visible: &str,
+    tools: &[crate::serving::OpenAiToolDef],
+) -> (String, Vec<String>) {
+    parse_dory2_xml_tool_calls_inner(visible, Some(tools))
+}
+
+fn parse_dory2_xml_tool_calls_inner(
+    visible: &str,
+    allowed_tools: Option<&[crate::serving::OpenAiToolDef]>,
+) -> (String, Vec<String>) {
     let mut calls = Vec::new();
     let mut cleaned = String::with_capacity(visible.len());
     let mut rest = visible;
@@ -521,7 +538,9 @@ pub fn parse_dory2_xml_tool_calls(visible: &str) -> (String, Vec<String>) {
             rest = "";
             break;
         };
+        let block_full = &rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()];
         let body = &after[..end];
+        let mut accepted = false;
         if let Some(fn_start) = body.find("<function=") {
             let fn_after = &body[fn_start + "<function=".len()..];
             if let Some(gt) = fn_after.find('>') {
@@ -547,7 +566,14 @@ pub fn parse_dory2_xml_tool_calls(visible: &str) -> (String, Vec<String>) {
                     params.push((pname, raw_val.to_string()));
                     p_rest = &pv_after[pe + "</parameter>".len()..];
                 }
-                if !fn_name.is_empty() {
+                let name_allowed = match allowed_tools {
+                    Some(tools) => crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                        !tools.is_empty(),
+                        crate::serving::is_declared_openai_tool_name(fn_name, tools),
+                    ),
+                    None => !fn_name.is_empty(),
+                };
+                if !fn_name.is_empty() && name_allowed {
                     let mut args_obj = String::from("{");
                     for (idx, (pk, pv)) in params.iter().enumerate() {
                         if idx > 0 {
@@ -572,8 +598,12 @@ pub fn parse_dory2_xml_tool_calls(visible: &str) -> (String, Vec<String>) {
                         format_json_val(&crate::config::JsonVal::Str(args_obj)),
                     );
                     calls.push(call_json);
+                    accepted = true;
                 }
             }
+        }
+        if !accepted && allowed_tools.is_some() {
+            cleaned.push_str(block_full);
         }
         rest = &after[end + "</tool_call>".len()..];
     }
