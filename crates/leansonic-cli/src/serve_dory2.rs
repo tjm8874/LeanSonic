@@ -17,7 +17,9 @@ use leansonic_core::dory2_gpu::{
     DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
-    dory2_loop_draft_enabled_1423_ir, dory2_valid_num_loops_1423_ir,
+    dory2_gamma_clamp_1465_ir, dory2_loop_draft_enabled_1423_ir, dory2_serve_max_new_clamp_1465_ir,
+    dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
+    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tok_is_stop_1465_ir, dory2_valid_num_loops_1423_ir,
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
@@ -67,11 +69,12 @@ impl Dory2ServingBackend {
         let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
-        let gamma = std::env::var("LEANSONIC_DORY2_GAMMA")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4usize)
-            .clamp(1, 7);
+        let gamma = dory2_gamma_clamp_1465_ir(
+            std::env::var("LEANSONIC_DORY2_GAMMA")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4u64),
+        ) as usize;
 
         Ok(Self {
             state: Mutex::new(Dory2ServeState {
@@ -190,15 +193,17 @@ impl ServingBackend for Dory2ServingBackend {
         };
         let prompt_ids = guard.gpu.tokenizer().encode(&formatted_prompt);
         let prompt_len = prompt_ids.len();
-        if prompt_len >= self.max_ctx {
+        if !dory2_serve_prompt_fits_ctx_1465_ir(prompt_len as u64, self.max_ctx as u64) {
             return Err(format!(
                 "prompt length {prompt_len} exceeds Dory2 max_ctx {}",
                 self.max_ctx
             ));
         }
-        let max_new = req
-            .max_tokens
-            .clamp(1, self.max_ctx.saturating_sub(prompt_len));
+        let max_new = dory2_serve_max_new_clamp_1465_ir(
+            req.max_tokens as u64,
+            prompt_len as u64,
+            self.max_ctx as u64,
+        ) as usize;
 
         let mut grammar = req.response_format.as_ref().and_then(|rf| {
             CompiledGrammar::from_response_format_shared(
@@ -218,7 +223,11 @@ impl ServingBackend for Dory2ServingBackend {
             );
 
         let mut in_think = enable_thinking;
-        let need_first_logits = (grammar.is_some() && !in_think) || suppress_tool_call_tok;
+        let need_first_logits = dory2_serve_need_first_logits_1465_ir(
+            grammar.is_some(),
+            in_think,
+            suppress_tool_call_tok,
+        );
         let (first_tok, cached_tokens, first_logits_opt) = {
             let st = &mut *guard;
             st.gpu.prefill_with_prefix_cache_for_grammar(
@@ -252,7 +261,7 @@ impl ServingBackend for Dory2ServingBackend {
             };
             let mut stopped = false;
             while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
-                if DORY2_STOP_TOKENS.contains(&cur) {
+                if dory2_tok_is_stop_1465_ir(cur as u64) {
                     stopped = true;
                     break;
                 }
@@ -305,7 +314,7 @@ impl ServingBackend for Dory2ServingBackend {
             };
             let mut stopped = false;
             while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
-                if DORY2_STOP_TOKENS.contains(&cur) {
+                if dory2_tok_is_stop_1465_ir(cur as u64) {
                     stopped = true;
                     break;
                 }
@@ -394,7 +403,10 @@ impl ServingBackend for Dory2ServingBackend {
             tool_calls_json,
             token_ids: all_generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_len.saturating_sub(cached_tokens).div_ceil(512),
+            prefill_chunks_executed: dory2_serve_prefill_chunks_1465_ir(
+                prompt_len as u64,
+                cached_tokens as u64,
+            ) as usize,
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

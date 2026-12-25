@@ -5,18 +5,25 @@
 
 use std::collections::HashMap;
 
+use crate::generated_low_ir::dory2_tok_is_special_id_1465_ir;
+use crate::generated_spec::{
+    DORY2_TOK_BOS_1465_SSOT, DORY2_TOK_EOS_LEGACY_1465_SSOT, DORY2_TOK_IM_END_1465_SSOT,
+    DORY2_TOK_IM_START_1465_SSOT, DORY2_TOK_THINK_1465_SSOT, DORY2_TOK_THINK_END_1465_SSOT,
+    DORY2_TOK_TOOL_CALL_1465_SSOT, DORY2_TOK_TOOL_CALL_END_1465_SSOT,
+    DORY2_TOK_TOOL_RESP_1465_SSOT, DORY2_TOK_TOOL_RESP_END_1465_SSOT,
+};
 use crate::serving::{ChatTurnRef, OpenAiToolDef, ToolChoice};
 
-pub const DORY2_TOK_BOS: u32 = 1;
-pub const DORY2_TOK_EOS_LEGACY: u32 = 2;
-pub const DORY2_TOK_IM_START: u32 = 10;
-pub const DORY2_TOK_IM_END: u32 = 11;
-pub const DORY2_TOK_THINK: u32 = 12;
-pub const DORY2_TOK_THINK_END: u32 = 13;
-pub const DORY2_TOK_TOOL_CALL: u32 = 14;
-pub const DORY2_TOK_TOOL_CALL_END: u32 = 15;
-pub const DORY2_TOK_TOOL_RESP: u32 = 16;
-pub const DORY2_TOK_TOOL_RESP_END: u32 = 17;
+pub const DORY2_TOK_BOS: u32 = DORY2_TOK_BOS_1465_SSOT;
+pub const DORY2_TOK_EOS_LEGACY: u32 = DORY2_TOK_EOS_LEGACY_1465_SSOT;
+pub const DORY2_TOK_IM_START: u32 = DORY2_TOK_IM_START_1465_SSOT;
+pub const DORY2_TOK_IM_END: u32 = DORY2_TOK_IM_END_1465_SSOT;
+pub const DORY2_TOK_THINK: u32 = DORY2_TOK_THINK_1465_SSOT;
+pub const DORY2_TOK_THINK_END: u32 = DORY2_TOK_THINK_END_1465_SSOT;
+pub const DORY2_TOK_TOOL_CALL: u32 = DORY2_TOK_TOOL_CALL_1465_SSOT;
+pub const DORY2_TOK_TOOL_CALL_END: u32 = DORY2_TOK_TOOL_CALL_END_1465_SSOT;
+pub const DORY2_TOK_TOOL_RESP: u32 = DORY2_TOK_TOOL_RESP_1465_SSOT;
+pub const DORY2_TOK_TOOL_RESP_END: u32 = DORY2_TOK_TOOL_RESP_END_1465_SSOT;
 
 pub const DORY2_STOP_TOKENS: [u32; 2] = [DORY2_TOK_IM_END, DORY2_TOK_EOS_LEGACY];
 
@@ -69,7 +76,7 @@ impl Dory2Tokenizer {
         for (idx, tok) in tokens.iter().enumerate() {
             let id = idx as u32;
             token_to_id.insert(tok.clone(), id);
-            let is_special = id < 100
+            let is_special = dory2_tok_is_special_id_1465_ir(id as u64)
                 && (tok.starts_with("<|")
                     || tok.starts_with("<think")
                     || tok.starts_with("</think")

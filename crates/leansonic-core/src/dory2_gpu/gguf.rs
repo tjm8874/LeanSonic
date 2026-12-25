@@ -10,9 +10,19 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-pub const GGML_TYPE_F32: u32 = 0;
-pub const GGML_TYPE_Q8_0: u32 = 8;
-pub const GGML_TYPE_BF16: u32 = 30;
+use crate::generated_low_ir::{
+    dory2_gguf_quick_kv_cap_1465_ir, dory2_gguf_scalar_bytes_1465_ir,
+    dory2_gguf_tensor_bytes_1465_ir, dory2_gguf_tensor_valid_1465_ir,
+    dory2_gguf_version_ok_1465_ir,
+};
+use crate::generated_spec::{
+    DORY2_GGML_TYPE_BF16_1465_SSOT, DORY2_GGML_TYPE_F32_1465_SSOT, DORY2_GGML_TYPE_Q8_0_1465_SSOT,
+    DORY2_GGUF_DEFAULT_ALIGN_1465_SSOT,
+};
+
+pub const GGML_TYPE_F32: u32 = DORY2_GGML_TYPE_F32_1465_SSOT;
+pub const GGML_TYPE_Q8_0: u32 = DORY2_GGML_TYPE_Q8_0_1465_SSOT;
+pub const GGML_TYPE_BF16: u32 = DORY2_GGML_TYPE_BF16_1465_SSOT;
 
 #[derive(Debug, Clone)]
 pub struct GgufTensorInfo {
@@ -29,23 +39,19 @@ impl GgufTensorInfo {
 
     pub fn byte_len(&self) -> Result<usize, String> {
         let n = self.n_elements();
-        match self.ggml_type {
-            GGML_TYPE_F32 => Ok(n * 4),
-            GGML_TYPE_BF16 => Ok(n * 2),
-            GGML_TYPE_Q8_0 => {
-                if !n.is_multiple_of(32) {
-                    return Err(format!(
-                        "Q8_0 tensor {} len {n} not multiple of 32",
-                        self.name
-                    ));
-                }
-                Ok((n / 32) * 34)
+        if !dory2_gguf_tensor_valid_1465_ir(self.ggml_type as u64, n as u64) {
+            if self.ggml_type == GGML_TYPE_Q8_0 {
+                return Err(format!(
+                    "Q8_0 tensor {} len {n} not multiple of 32",
+                    self.name
+                ));
             }
-            other => Err(format!(
-                "unsupported GGUF tensor type {other} for {}",
-                self.name
-            )),
+            return Err(format!(
+                "unsupported GGUF tensor type {} for {}",
+                self.ggml_type, self.name
+            ));
         }
+        Ok(dory2_gguf_tensor_bytes_1465_ir(self.ggml_type as u64, n as u64) as usize)
     }
 }
 
@@ -90,12 +96,11 @@ fn read_str<R: Read>(r: &mut R) -> Result<String, String> {
 }
 
 fn skip_scalar_bytes(t: u32) -> Result<u64, String> {
-    match t {
-        0 | 1 | 7 => Ok(1),
-        2 | 3 => Ok(2),
-        4..=6 => Ok(4),
-        10..=12 => Ok(8),
-        _ => Err(format!("invalid scalar gguf value type {t}")),
+    let sz = dory2_gguf_scalar_bytes_1465_ir(t as u64);
+    if sz == 0 {
+        Err(format!("invalid scalar gguf value type {t}"))
+    } else {
+        Ok(sz)
     }
 }
 
@@ -141,7 +146,7 @@ pub fn is_dory2_gguf(path: &Path) -> bool {
     let Ok(ver) = read_u32(&mut r) else {
         return false;
     };
-    if ver < 2 {
+    if !dory2_gguf_version_ok_1465_ir(ver as u64) {
         return false;
     }
     let Ok(_nt) = read_u64(&mut r) else {
@@ -150,7 +155,7 @@ pub fn is_dory2_gguf(path: &Path) -> bool {
     let Ok(n_kv) = read_u64(&mut r) else {
         return false;
     };
-    for _ in 0..n_kv.min(64) {
+    for _ in 0..dory2_gguf_quick_kv_cap_1465_ir(n_kv) {
         let Ok(k) = read_str(&mut r) else {
             return false;
         };
@@ -176,7 +181,7 @@ pub fn read_dory2_gguf_header(path: &Path) -> Result<Dory2GgufHeader, String> {
         return Err(format!("{}: not a GGUF file", path.display()));
     }
     let ver = read_u32(&mut r)?;
-    if ver < 2 {
+    if !dory2_gguf_version_ok_1465_ir(ver as u64) {
         return Err(format!("unsupported GGUF version {ver}"));
     }
     let n_tensors = read_u64(&mut r)?;
@@ -190,7 +195,7 @@ pub fn read_dory2_gguf_header(path: &Path) -> Result<Dory2GgufHeader, String> {
     let mut default_num_loops = 4usize;
     let mut default_last_loop = false;
     let mut rms_eps = 1e-5_f32;
-    let mut alignment = 32u64;
+    let mut alignment = DORY2_GGUF_DEFAULT_ALIGN_1465_SSOT;
     let mut vocab_tokens = Vec::new();
     let mut vocab_merges = Vec::new();
     let mut bos_token_id = 1u32;

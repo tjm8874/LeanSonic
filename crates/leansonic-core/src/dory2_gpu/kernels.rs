@@ -6,7 +6,16 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUfunction, CUmodule, CudaContextHandle,
 };
 
-pub(super) const CUDA_DORY2_SRC: &str = include_str!("../../../../kernels/dory2_sm120.cu");
+/// Returns `kernels/dory2_sm120.cu` with `kernels/include/leansonic_verified.cuh` inlined
+/// after NVRTC integer typedefs so both `nvcc` and `libnvrtc` consume the Lean 4 SSOT header (`#1465`).
+pub fn inline_dory2_cuda() -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    include_str!("../../../../kernels/dory2_sm120.cu")
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
 
 pub(super) struct Dory2KernelFns {
     _module: CUmodule,
@@ -63,7 +72,8 @@ pub(super) struct Dory2KernelFns {
 
 impl Dory2KernelFns {
     pub(super) fn compile(ctx: &CudaContextHandle) -> Result<Self, String> {
-        let ptx = compile_cuda_to_ptx_nvrtc(CUDA_DORY2_SRC, "compute_120")?;
+        let src = inline_dory2_cuda();
+        let ptx = compile_cuda_to_ptx_nvrtc(&src, "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(

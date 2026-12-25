@@ -12,7 +12,13 @@
 
 use std::collections::HashMap;
 
-use crate::generated_low_ir::{dory2_next_gamma_1447v2_ir, dory2_suffix_draft_len_1447v2_ir};
+use crate::generated_low_ir::{
+    dory2_gamma_clamp_1465_ir, dory2_next_gamma_1447v2_ir, dory2_suffix_can_index_1465_ir,
+    dory2_suffix_can_propose_1465_ir, dory2_suffix_cand_valid_1465_ir,
+    dory2_suffix_draft_len_1447v2_ir, dory2_suffix_match_continue_1465_ir,
+    dory2_suffix_match_early_stop_1465_ir, dory2_suffix_ring_evict_1465_ir,
+    dory2_suffix_want_admit_1465_ir,
+};
 use crate::generated_spec::{DORY2_MAX_GAMMA_1447V2_SSOT, DORY2_SUFFIX_MIN_MATCH_1447V2_SSOT};
 
 /// Fast zero-weight `4`-gram suffix drafter over the active token history (`prompt + generated`).
@@ -40,7 +46,7 @@ impl Dory2SuffixDrafter {
     pub fn push(&mut self, tok: u32) {
         let idx = self.history.len();
         self.history.push(tok);
-        if idx >= 3 {
+        if dory2_suffix_can_index_1465_ir(idx as u64) {
             let key = [
                 self.history[idx - 3],
                 self.history[idx - 2],
@@ -48,7 +54,7 @@ impl Dory2SuffixDrafter {
                 self.history[idx],
             ];
             let list = self.index.entry(key).or_default();
-            if list.len() >= 16 {
+            if dory2_suffix_ring_evict_1465_ir(list.len() as u64) {
                 list.remove(0);
             }
             list.push(idx);
@@ -59,7 +65,7 @@ impl Dory2SuffixDrafter {
     /// matches an earlier span in `self.history`. Returns empty `Vec` on miss.
     pub fn propose(&self, max_gamma: usize, rem_tokens: usize) -> Vec<u32> {
         let n = self.history.len();
-        if n < self.min_match + 1 || rem_tokens == 0 {
+        if !dory2_suffix_can_propose_1465_ir(n as u64, self.min_match as u64, rem_tokens as u64) {
             return Vec::new();
         }
         let last = n - 1;
@@ -78,12 +84,12 @@ impl Dory2SuffixDrafter {
         let mut best_end: Option<usize> = None;
         let mut best_len = 0usize;
         for &cand_end in cands.iter().rev() {
-            if cand_end + 1 >= last {
+            if !dory2_suffix_cand_valid_1465_ir(cand_end as u64, last as u64) {
                 continue;
             }
             // Count exact backward match length (up to 32 tokens)
             let mut m = 4usize;
-            while m < 32 && cand_end >= m && last >= m {
+            while dory2_suffix_match_continue_1465_ir(m as u64, cand_end as u64, last as u64) {
                 if self.history[cand_end - m] == self.history[last - m] {
                     m += 1;
                 } else {
@@ -93,7 +99,7 @@ impl Dory2SuffixDrafter {
             if m > best_len {
                 best_len = m;
                 best_end = Some(cand_end);
-                if m >= 16 {
+                if dory2_suffix_match_early_stop_1465_ir(m as u64) {
                     break;
                 }
             }
@@ -109,7 +115,7 @@ impl Dory2SuffixDrafter {
             max_gamma.min(DORY2_MAX_GAMMA_1447V2_SSOT) as u64,
             rem_tokens.min(avail) as u64,
         ) as usize;
-        if want < 2 {
+        if !dory2_suffix_want_admit_1465_ir(want as u64) {
             return Vec::new();
         }
         self.history[end_pos + 1..end_pos + 1 + want].to_vec()
@@ -126,7 +132,7 @@ pub struct Dory2DynamicGamma {
 
 impl Dory2DynamicGamma {
     pub fn new(base_gamma: usize, enabled: bool) -> Self {
-        let clamped = base_gamma.clamp(1, DORY2_MAX_GAMMA_1447V2_SSOT);
+        let clamped = dory2_gamma_clamp_1465_ir(base_gamma as u64) as usize;
         Self {
             base: clamped,
             cur: clamped,

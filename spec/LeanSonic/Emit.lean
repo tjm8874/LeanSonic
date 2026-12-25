@@ -71,6 +71,7 @@ import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.HardeningAudit1466_1467
 import LeanSonic.Proofs.SelfSsotAudit20_1442
+import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
@@ -1713,6 +1714,42 @@ def emitRustSpec : String :=
     , "pub const DORY2_REC_MLP_BUDGET_MARGIN_BYTES_1458_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpBudgetMarginBytes1458 ++ ";"
     , ""
+    , "// Self-SSOT % Audit #21 (`#1465`): Dory2.0-4B Tokenizer, GGUF, Prefix-Cache & Engine constants"
+    , "pub const DORY2_TOK_BOS_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokBos1465 ++ ";"
+    , "pub const DORY2_TOK_EOS_LEGACY_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokEosLegacy1465 ++ ";"
+    , "pub const DORY2_TOK_IM_START_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokImStart1465 ++ ";"
+    , "pub const DORY2_TOK_IM_END_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokImEnd1465 ++ ";"
+    , "pub const DORY2_TOK_THINK_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokThink1465 ++ ";"
+    , "pub const DORY2_TOK_THINK_END_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokThinkEnd1465 ++ ";"
+    , "pub const DORY2_TOK_TOOL_CALL_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokToolCall1465 ++ ";"
+    , "pub const DORY2_TOK_TOOL_CALL_END_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokToolCallEnd1465 ++ ";"
+    , "pub const DORY2_TOK_TOOL_RESP_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokToolResp1465 ++ ";"
+    , "pub const DORY2_TOK_TOOL_RESP_END_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2TokToolRespEnd1465 ++ ";"
+    , "pub const DORY2_GGML_TYPE_F32_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GgmlTypeF32_1465 ++ ";"
+    , "pub const DORY2_GGML_TYPE_Q8_0_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GgmlTypeQ8_0_1465 ++ ";"
+    , "pub const DORY2_GGML_TYPE_BF16_1465_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GgmlTypeBf16_1465 ++ ";"
+    , "pub const DORY2_GGUF_DEFAULT_ALIGN_1465_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GgufDefaultAlign1465 ++ ";"
+    , "pub const DORY2_ID_COUNTER_INIT_1465_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2IdCounterInit1465 ++ ";"
+    , "pub const DORY2_CONV_STATE_FLOATS_1465_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2ConvStateFloats1465 ++ ";"
+    , "pub const DORY2_MAX_VERIFY_B_1465_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2MaxVerifyB1465 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -1789,6 +1826,32 @@ def emitCudaHeader : String :=
     , "static_assert(kQ4PfMoeStages128_1442 * 128u == 512u, \"Q4 MoE 128-stage exactness\");"
     , "static_assert(kQ4FastCand2PassCap1442 * 8u + 4096u + 2048u == 16384u, \"Q4 2-pass top-k 16KiB SMEM union\");"
     , "static_assert(kQ4FastRadixCandCap1442 * 4u + 4096u == 16384u, \"Q4 radix top-k 16KiB SMEM union\");"
+    , ""
+    , "// Self-SSOT % Audit #21 (`#1465`): `kernels/dory2_sm120.cu` GDP, GQA & tile constants"
+    , "static constexpr int kDory2GroupM1465        = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GroupM1465 ++ ";"
+    , "static constexpr int kDory2GdpVCh1465        = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GdpVCh1465 ++ ";"
+    , "static constexpr int kDory2GdpKCh1465        = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GdpKCh1465 ++ ";"
+    , "static constexpr int kDory2GdpQCh1465        = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GdpQCh1465 ++ ";"
+    , "static constexpr int kDory2GdpTotalCh1465    = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GdpTotalCh1465 ++ ";"
+    , "static constexpr int kDory2GroupSz1465       = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2GroupSz1465 ++ ";"
+    , "static constexpr uint32_t kDory2SmemMax1465  = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit21_1465.dory2SmemMaxBytes1465 ++ "u;"
+    , "static constexpr float kDory2L2Eps1465       = "
+      ++ LeanSonic.Proofs.SelfSsotAudit21_1465.dory2L2EpsLiteral1465 ++ ";"
+    , "static constexpr float kDory2QScale1465      = "
+      ++ LeanSonic.Proofs.SelfSsotAudit21_1465.dory2QScaleLiteral1465 ++ ";"
+    , "static constexpr float kDory2AttnScale1465   = "
+      ++ LeanSonic.Proofs.SelfSsotAudit21_1465.dory2AttnScaleLiteral1465 ++ ";"
+    , ""
+    , "static_assert(kDory2GdpVCh1465 + kDory2GdpKCh1465 + kDory2GdpQCh1465 == kDory2GdpTotalCh1465, \"Dory2 GDP channel sum\");"
+    , "static_assert(kDory2GroupSz1465 * 8 == 3072, \"Dory2 group RMSNorm partition\");"
+    , "static_assert(kDory2SmemMax1465 <= 65536u, \"Dory2 SMEM within 64KiB SM120 carveout\");"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -2662,6 +2725,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
         LeanSonic.Proofs.HardeningAudit1466_1467.hardeningAudit1466_1467Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
+        LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxContractPurityAndFloat1450Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++

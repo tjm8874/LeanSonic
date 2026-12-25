@@ -3553,6 +3553,190 @@ pub const fn q4_qsa_use_o_nv_1442_ir(is_bf16_o: bool, has_o_nv: bool, kv_mode: u
     (((((!(is_bf16_o)) && has_o_nv) && (((kv_mode) != (2u64)) || nvfp4_use_tc)) && ((32u64) <= (b))) && (((b).saturating_mul(8192u64)) <= (x_bf16_bytes)))
 }
 
+/// SSOT #1465: GGUF version >= 2 check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gguf_version_ok_1465_ir(ver: u64) -> bool {
+    ((2u64) <= (ver))
+}
+
+/// SSOT #1465: fail-closed GGUF tensor type (F32/BF16/aligned Q8_0) check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gguf_tensor_valid_1465_ir(ggml_type: u64, n_elems: u64) -> bool {
+    (((ggml_type) == (0u64)) || (((ggml_type) == (30u64)) || (((ggml_type) == (8u64)) && (((match (n_elems).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64)))))
+}
+
+/// SSOT #1465: exact GGUF tensor payload bytes (0 for invalid/unaligned).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gguf_tensor_bytes_1465_ir(ggml_type: u64, n_elems: u64) -> u64 {
+    (if ((ggml_type) == (0u64)) { (n_elems).saturating_mul(4u64) } else { (if ((ggml_type) == (30u64)) { (n_elems).saturating_mul(2u64) } else { (if (((ggml_type) == (8u64)) && (((match (n_elems).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64))) { ((match (n_elems).checked_div(32u64) { Some(v) => v, None => 0u64 })).saturating_mul(34u64) } else { 0u64 }) }) })
+}
+
+/// SSOT #1465: GGUF scalar metadata byte width (0 for invalid).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gguf_scalar_bytes_1465_ir(val_type: u64) -> u64 {
+    (if (((val_type) == (0u64)) || (((val_type) == (1u64)) || ((val_type) == (7u64)))) { 1u64 } else { (if (((val_type) == (2u64)) || ((val_type) == (3u64))) { 2u64 } else { (if (((val_type) == (4u64)) || (((val_type) == (5u64)) || ((val_type) == (6u64)))) { 4u64 } else { (if (((val_type) == (10u64)) || (((val_type) == (11u64)) || ((val_type) == (12u64)))) { 8u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1465: cap quick GGUF architecture probe to 64 KV entries.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gguf_quick_kv_cap_1465_ir(n_kv: u64) -> u64 {
+    ({ let _a = n_kv; let _b = 64u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1465: Dory2 special token ID upper bound (< 100).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_tok_is_special_id_1465_ir(id: u64) -> bool {
+    ((id) < (100u64))
+}
+
+/// SSOT #1465: Dory2 stop token check (<|im_end|> or legacy EOS).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_tok_is_stop_1465_ir(id: u64) -> bool {
+    (((id) == (11u64)) || ((id) == (2u64)))
+}
+
+/// SSOT #1465: 4-gram suffix index entry gate (idx >= 3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_can_index_1465_ir(idx: u64) -> bool {
+    ((3u64) <= (idx))
+}
+
+/// SSOT #1465: suffix bucket ring eviction gate (len >= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_ring_evict_1465_ir(list_len: u64) -> bool {
+    ((16u64) <= (list_len))
+}
+
+/// SSOT #1465: suffix proposal eligibility gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_can_propose_1465_ir(hist_len: u64, min_match: u64, rem_tokens: u64) -> bool {
+    ((((min_match).saturating_add(1u64)) <= (hist_len)) && ((0u64) < (rem_tokens)))
+}
+
+/// SSOT #1465: suffix candidate strict predecessor check (cand_end + 1 < last).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_cand_valid_1465_ir(cand_end: u64, last: u64) -> bool {
+    (((cand_end).saturating_add(1u64)) < (last))
+}
+
+/// SSOT #1465: backward suffix match loop bound (m < 32 && m <= cand_end && m <= last).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_match_continue_1465_ir(m: u64, cand_end: u64, last: u64) -> bool {
+    (((m) < (32u64)) && (((m) <= (cand_end)) && ((m) <= (last))))
+}
+
+/// SSOT #1465: suffix match early-stop gate (m >= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_match_early_stop_1465_ir(m: u64) -> bool {
+    ((16u64) <= (m))
+}
+
+/// SSOT #1465: minimum suffix draft proposal length gate (want >= 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_want_admit_1465_ir(want: u64) -> bool {
+    ((2u64) <= (want))
+}
+
+/// SSOT #1465: clamp Dory2 speculative gamma into [1, 7].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gamma_clamp_1465_ir(raw_gamma: u64) -> u64 {
+    (if ((raw_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (raw_gamma)) { 7u64 } else { raw_gamma }) })
+}
+
+/// SSOT #1465: live KV lineage ring cap eviction gate (len >= 32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_live_kv_lineage_evict_1465_ir(len: u64) -> bool {
+    ((32u64) <= (len))
+}
+
+/// SSOT #1465: prefix cache LRU eviction gate (cap > 0 && len >= cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_prefix_cache_lru_evict_1465_ir(len: u64, cap: u64) -> bool {
+    (((0u64) < (cap)) && ((cap) <= (len)))
+}
+
+/// SSOT #1465: CUDA grid.y launch bound check (1 <= grid_y <= 65535).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_grid_y_in_bounds_1465_ir(grid_y: u64) -> bool {
+    (((0u64) < (grid_y)) && ((grid_y) <= (65535u64)))
+}
+
+/// SSOT #1465: Dory2 context position capacity check (pos + add_tokens <= max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_ctx_pos_in_bounds_1465_ir(pos: u64, add_tokens: u64, max_ctx: u64) -> bool {
+    (((pos).saturating_add(add_tokens)) <= (max_ctx))
+}
+
+/// SSOT #1465: serving prompt length strictly below max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_serve_prompt_fits_ctx_1465_ir(prompt_len: u64, max_ctx: u64) -> bool {
+    ((prompt_len) < (max_ctx))
+}
+
+/// SSOT #1465: clamp max_new into [1, max_ctx - prompt_len].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_serve_max_new_clamp_1465_ir(req_max: u64, prompt_len: u64, max_ctx: u64) -> u64 {
+    (if ((req_max) < (1u64)) { 1u64 } else { (if (((max_ctx).saturating_sub(prompt_len)) < (req_max)) { (max_ctx).saturating_sub(prompt_len) } else { req_max }) })
+}
+
+/// SSOT #1465: div_ceil(prompt_len - cached_tokens, 512) prefill chunk count.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_serve_prefill_chunks_1465_ir(prompt_len: u64, cached_tokens: u64) -> u64 {
+    ({ let _d = 512u64; if _d == 0u64 { 0u64 } else { ((prompt_len).saturating_sub(cached_tokens)).div_ceil(_d) } })
+}
+
+/// SSOT #1465: need host first-step logits iff (has_grammar && !in_think) || suppress_tool_call.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_serve_need_first_logits_1465_ir(has_grammar: bool, in_think: bool, suppress_tool_call: bool) -> bool {
+    ((has_grammar && (!(in_think))) || suppress_tool_call)
+}
+
 /// SSOT #1450 (Lachesis ContractLint): tags 0..9 are pure host launch premises; >=10 are impure.
 #[inline]
 #[rustfmt::skip]
