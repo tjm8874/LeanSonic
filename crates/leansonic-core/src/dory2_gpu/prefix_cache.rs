@@ -19,13 +19,13 @@ use std::time::Instant;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
     dory2_grammar_exact_hit_has_logits_1454_ir, dory2_hist_write_preserves_row7_1479_ir,
-    dory2_kv_delta_offset_bytes_1472_ir, dory2_kv_delta_share_eligible_1472_ir,
-    dory2_kv_delta_tail_bytes_1472_ir, dory2_live_kv_lineage_evict_1465_ir,
-    dory2_live_kv_reuse_eligible_1453_ir, dory2_live_kv_shrink_len_1453_ir,
-    dory2_prefix_cache_lru_evict_1465_ir, dory2_prefix_candidate_eligible_1477_ir,
-    dory2_prefix_salt_match_1447_ir, dory2_prefix_tier_select_1447v2_ir,
-    dory2_row7_resend_hit_eligible_1479_ir, dory2_row7_resend_save_eligible_1479_ir,
-    dory2_row_needs_forbid_reselect_1473_ir,
+    dory2_host_prefix_save_eligible_1491_ir, dory2_kv_delta_offset_bytes_1472_ir,
+    dory2_kv_delta_share_eligible_1472_ir, dory2_kv_delta_tail_bytes_1472_ir,
+    dory2_live_kv_lineage_evict_1465_ir, dory2_live_kv_reuse_eligible_1453_ir,
+    dory2_live_kv_shrink_len_1453_ir, dory2_prefix_cache_lru_evict_1465_ir,
+    dory2_prefix_candidate_eligible_1477_ir, dory2_prefix_salt_match_1447_ir,
+    dory2_prefix_tier_select_1447v2_ir, dory2_row7_resend_hit_eligible_1479_ir,
+    dory2_row7_resend_save_eligible_1479_ir, dory2_row_needs_forbid_reselect_1473_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_BYTES_1454_SSOT, DORY2_ALLOW_MASK_WORDS_1454_SSOT,
@@ -884,6 +884,24 @@ impl Dory2GpuEngine {
         self.live_kv.engine_id
     }
 
+    /// Check whether ANY reusable host `FullState` (even without draft), host `Input14`,
+    /// or GPU `#1479` Row-7 resend state exists before declaring a prompt cold (`#1491`).
+    pub fn has_any_reusable_prefix_or_row7_1491(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_first_logits: bool,
+        cache: &Dory2PrefixCache,
+    ) -> bool {
+        cache
+            .find_best_for_grammar(tokens, num_loops, kv_mode, false, need_first_logits)
+            .is_some()
+            || cache.find_exact_input14_idx(tokens).is_some()
+            || self.can_hit_row7_resend(tokens, num_loops, kv_mode, true, need_first_logits)
+            || self.can_hit_row7_resend(tokens, num_loops, kv_mode, false, need_first_logits)
+    }
+
     /// Check whether a `#1479` GPU Row-7 prompt-end snapshot can satisfy an exact resend with `0`
     /// prefill chunks and `+0 B` VRAM.
     pub fn can_hit_row7_resend(
@@ -1553,7 +1571,9 @@ impl Dory2GpuEngine {
                     ib as u64,
                     cache.host_budget_bytes as u64,
                 );
-                if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT && tokens.len() <= 16_384 {
+                if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
+                    && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
+                {
                     if let Ok(new_snap) = self.capture_prefix_snapshot_with_logits_and_delta_parent(
                         tokens,
                         sync_draft_bank,
@@ -1593,7 +1613,9 @@ impl Dory2GpuEngine {
                 ib as u64,
                 cache.host_budget_bytes as u64,
             );
-            if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT && tokens.len() <= 16_384 {
+            if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
+                && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
+            {
                 if let Ok(snap) = self.capture_prefix_snapshot_with_logits(
                     tokens,
                     sync_draft_bank,
@@ -1619,7 +1641,9 @@ impl Dory2GpuEngine {
             ib as u64,
             cache.host_budget_bytes as u64,
         );
-        if tier == DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT && tokens.len() <= 16_384 {
+        if tier == DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT
+            && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
+        {
             let ckpt = self.capture_input14_checkpoint(tokens)?;
             let first_tok = self.prefill_from_input14_checkpoint(&ckpt, sync_draft_bank)?;
             let fresh_logits = if need_first_logits {
@@ -1637,7 +1661,7 @@ impl Dory2GpuEngine {
             None
         };
         if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
-            && tokens.len() <= DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT
+            && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
         {
             if let Ok(snap) = self.capture_prefix_snapshot_with_logits(
                 tokens,

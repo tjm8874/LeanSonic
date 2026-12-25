@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
     dory2_ctx_pos_in_bounds_1465_ir, dory2_grammar_batch_eligible_1480_ir,
-    dory2_sparse_lmhead_eligible_1484_ir,
+    dory2_sparse_lmhead_eligible_1484_ir, dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_WORDS_1454_SSOT, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT,
@@ -30,11 +30,38 @@ use super::{
     Dory2GpuEngine, Dory2KvMode, Dory2Linear, DORY2_TOK_IM_END, DORY2_TOK_TOOL_CALL, DORY2_VOCAB,
 };
 
-/// Graph caches & feature toggles for Batch C (`#1478`, `#1480`, `#1484`).
+/// Speculative decode telemetry counters (`loop_draft` + `Suffix` + `#1473` + `#1490`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Dory2SpecStats {
+    pub verify_rounds: usize,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+    pub total_emitted: usize,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub rollback_ms: f64,
+    pub save_hist_ms: f64,
+    pub suffix_rounds: usize,
+    pub suffix_accepted: usize,
+    pub gamma_sum: usize,
+    pub accept_hist: [usize; 8],
+    pub forbid_reselects: usize,
+    pub forbid_d2h_bytes: u64,
+    pub boundary_solo_steps: usize,
+    pub rollback_count: usize,
+    pub catchup_count: usize,
+    pub width_hist: [usize; 8],
+}
+
+/// Graph caches & feature toggles for Batch C (`#1478`, `#1480`, `#1484`) and `#1490`/`#1491`.
 pub(super) struct Dory2BatchCState {
     pub(super) fused_catchup_enabled: bool,
     pub(super) sparse_lmhead_enabled: bool,
     pub(super) grammar_batch_enabled: bool,
+    /// Issue `#1490`: `0 = legacy A`, `1 = B (rem+ctx only)`, `2 = C (rem+ctx+tier, default ON)`.
+    pub(super) spec_width_clamp_mode_1490: u8,
+    pub(super) prefill_target_layer_calls: u64,
+    pub(super) prefill_draft_layer_calls: u64,
     pub(super) fused_catchup_rounds: u64,
     pub(super) sparse_lmhead_steps: u64,
     pub(super) grammar_batch_rounds: u64,
@@ -54,6 +81,9 @@ impl Dory2BatchCState {
             fused_catchup_enabled: true,
             sparse_lmhead_enabled: true,
             grammar_batch_enabled: true,
+            spec_width_clamp_mode_1490: 2,
+            prefill_target_layer_calls: 0,
+            prefill_draft_layer_calls: 0,
             fused_catchup_rounds: 0,
             sparse_lmhead_steps: 0,
             grammar_batch_rounds: 0,
@@ -87,6 +117,75 @@ impl Dory2GpuEngine {
 
     pub fn set_grammar_batch_enabled_1480(&mut self, enabled: bool) {
         self.batch_c.grammar_batch_enabled = enabled;
+    }
+
+    /// Issue `#1490`: Configure speculative width clamping (`0 = legacy A`, `1 = B rem+ctx`, `2 = C rem+ctx+tier`).
+    pub fn set_spec_width_clamp_mode_1490(&mut self, mode: u8) {
+        self.batch_c.spec_width_clamp_mode_1490 = mode.min(2);
+    }
+
+    /// Issue `#1491`: Read cumulative `(target_layer_calls, draft_layer_calls)` executed in prefill.
+    pub fn prefill_layer_call_counts_1491(&self) -> (u64, u64) {
+        (
+            self.batch_c.prefill_target_layer_calls,
+            self.batch_c.prefill_draft_layer_calls,
+        )
+    }
+
+    /// Issue `#1491`: Reset prefill `(target, draft)` layer call counters.
+    pub fn reset_prefill_layer_call_counts_1491(&mut self) {
+        self.batch_c.prefill_target_layer_calls = 0;
+        self.batch_c.prefill_draft_layer_calls = 0;
+    }
+
+    /// Issue `#1490`: Compute Lean-governed `Bcap` for active clamp mode (`None` in legacy Mode 0).
+    #[inline]
+    pub(super) fn spec_bcap_for_mode_1490(&self, rem: usize) -> Option<usize> {
+        match self.batch_c.spec_width_clamp_mode_1490 {
+            0 => None,
+            1 => Some(dory2_spec_bcap_no_tier_1490_ir(
+                rem as u64,
+                self.pos as u64,
+                self.max_ctx as u64,
+            ) as usize),
+            _ => Some(
+                dory2_spec_bcap_1490_ir(rem as u64, self.pos as u64, self.max_ctx as u64) as usize,
+            ),
+        }
+    }
+
+    /// Issue `#1490`: Execute a 1-token boundary Solo step (`Bcap == 1` or legacy tier-cross)
+    /// with `#1473` forbidden-ID exclusion and headless `d`-loop draft bank state sync so the
+    /// draft bank never lags behind Target.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_boundary_solo_with_draft_sync_1490(
+        &mut self,
+        cur: u32,
+        pos0: usize,
+        tier0: u8,
+        draft_loops: usize,
+        forbidden_tok: Option<u32>,
+        stats: &mut Dory2SpecStats,
+    ) -> Result<u32, String> {
+        let t_step = std::time::Instant::now();
+        let mut next_tok = self.forward_token(cur)?;
+        self.sanitize_target_row_1473(0, &mut next_tok, forbidden_tok, stats)?;
+        self.run_recurrent_and_output_dev(
+            self.h_in_buf.ptr,
+            1,
+            0,
+            pos0 as i32,
+            tier0,
+            true,
+            draft_loops,
+            None,
+            false,
+            false,
+        )?;
+        stats.verify_ms += t_step.elapsed().as_secs_f64() * 1000.0;
+        stats.boundary_solo_steps += 1;
+        stats.width_hist[0] += 1;
+        Ok(next_tok)
     }
 
     pub fn batch_c_stats(&self) -> Dory2BatchCStats {
@@ -1099,5 +1198,229 @@ mod tests {
         assert!(!dory2_grammar_batch_eligible_1480_ir(
             4, 10, 510, 8192, 0, 1, true, true
         )); // tier cross rejected
+    }
+
+    /// Real Red->Green Gate 5 test for `#1490` (speculative width clamping & final-token bugfix)
+    /// and `#1491` (cold uncacheable long-prompt short-output draft prefill skip).
+    #[test]
+    fn red_green_1490_1491_spec_width_and_cold_draft_skip() {
+        use crate::generated_low_ir::{
+            dory2_cold_long_short_out_skip_draft_1491_ir, dory2_dyn_gamma_can_observe_1490_ir,
+            dory2_gqa3_tier_for_pos_1452_ir, dory2_host_prefix_save_eligible_1491_ir,
+            dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir, dory2_spec_draft_cap_1490_ir,
+            dory2_suffix_index_needed_1490_ir, dory2_tier_rows_remaining_1490_ir,
+        };
+
+        // 1. Concrete `#1490` final-token bugfix: P=8190, max_ctx=8192, max_new=2 (rem=1 after 1st)
+        // Legacy `ctx_rem = max_ctx.saturating_sub(pos + 2) = 0` dropped the 2nd token!
+        let legacy_ctx_rem = 8192usize.saturating_sub(8190 + 2);
+        assert_eq!(legacy_ctx_rem, 0);
+        assert_eq!(dory2_spec_bcap_no_tier_1490_ir(1, 8190, 8192), 1);
+        assert_eq!(dory2_spec_bcap_1490_ir(1, 8190, 8192), 1);
+        assert_eq!(dory2_spec_bcap_1490_ir(1, 8191, 8192), 0);
+
+        // 2. Concrete `#1490` tier clamping at 508, 2044, 8188 & zero-rollback at P=128, rem=1
+        assert_eq!(dory2_spec_bcap_1490_ir(1, 128, 8192), 1);
+        assert_eq!(dory2_spec_bcap_1490_ir(31, 508, 8192), 4);
+        assert_eq!(dory2_spec_draft_cap_1490_ir(4), 3);
+        assert_eq!(dory2_spec_bcap_1490_ir(31, 2044, 8192), 4);
+        assert_eq!(dory2_spec_bcap_1490_ir(31, 8188, 18432), 4);
+        assert_eq!(dory2_spec_bcap_1490_ir(31, 511, 8192), 1);
+
+        // 3. Exhaustive simulator parity vs Solo across boundaries, max_new, gamma, suffix, stop!
+        let mut legacy_mismatches = 0usize;
+        for &p in &[128usize, 508, 511, 2045, 8188, 8190, 9000] {
+            for max_new in 2usize..=10 {
+                for &ctx_extra in &[0usize, 1, 8] {
+                    let max_ctx = p + max_new + ctx_extra;
+                    for &stop_at in &[None, Some(2usize), Some(max_new)] {
+                        // Solo reference (1st token emitted at pos = p)
+                        let mut solo_emitted = 1usize;
+                        let mut solo_pos = p;
+                        let mut solo_stop = false;
+                        while solo_emitted < max_new && solo_pos + 2 <= max_ctx {
+                            solo_pos += 1;
+                            let next_ord = solo_emitted + 1;
+                            if stop_at == Some(next_ord) {
+                                solo_stop = true;
+                                break;
+                            }
+                            solo_emitted += 1;
+                        }
+                        for &gamma in &[1usize, 4, 7] {
+                            for &acc_avail in &[0usize, 1, 3, 7] {
+                                // Check Mode A (legacy), Mode B, and Mode C
+                                for mode in 0u8..=2 {
+                                    let mut emitted = 1usize;
+                                    let mut pos = p;
+                                    let mut stopped = false;
+                                    let mut rollbacks = 0usize;
+                                    while emitted < max_new {
+                                        let rem = max_new - emitted;
+                                        let g_cap = match mode {
+                                            0 => {
+                                                let cr = max_ctx.saturating_sub(pos + 2);
+                                                let m = rem.min(cr).min(7);
+                                                if m == 0 {
+                                                    break;
+                                                }
+                                                m
+                                            }
+                                            1 => {
+                                                let bc = dory2_spec_bcap_no_tier_1490_ir(
+                                                    rem as u64,
+                                                    pos as u64,
+                                                    max_ctx as u64,
+                                                )
+                                                    as usize;
+                                                if bc == 0 {
+                                                    break;
+                                                }
+                                                if bc == 1 {
+                                                    pos += 1;
+                                                    if stop_at == Some(emitted + 1) {
+                                                        stopped = true;
+                                                        break;
+                                                    }
+                                                    emitted += 1;
+                                                    continue;
+                                                }
+                                                dory2_spec_draft_cap_1490_ir(bc as u64) as usize
+                                            }
+                                            _ => {
+                                                let bc = dory2_spec_bcap_1490_ir(
+                                                    rem as u64,
+                                                    pos as u64,
+                                                    max_ctx as u64,
+                                                )
+                                                    as usize;
+                                                if bc == 0 {
+                                                    break;
+                                                }
+                                                if bc == 1 {
+                                                    pos += 1;
+                                                    if stop_at == Some(emitted + 1) {
+                                                        stopped = true;
+                                                        break;
+                                                    }
+                                                    emitted += 1;
+                                                    continue;
+                                                }
+                                                dory2_spec_draft_cap_1490_ir(bc as u64) as usize
+                                            }
+                                        };
+                                        let g_this = gamma.min(g_cap);
+                                        let t0 = dory2_gqa3_tier_for_pos_1452_ir(pos as u64);
+                                        let te =
+                                            dory2_gqa3_tier_for_pos_1452_ir((pos + g_this) as u64);
+                                        if mode == 2 {
+                                            assert_eq!(t0, te, "Mode C must never cross tier");
+                                        }
+                                        if t0 != te {
+                                            pos += 1;
+                                            if stop_at == Some(emitted + 1) {
+                                                stopped = true;
+                                                break;
+                                            }
+                                            emitted += 1;
+                                            continue;
+                                        }
+                                        let accepted = acc_avail.min(g_this);
+                                        let ec_max = (accepted + 1).min(rem);
+                                        let mut ec = ec_max;
+                                        let mut hit_s = false;
+                                        for k in 0..ec_max {
+                                            if stop_at == Some(emitted + k + 1) {
+                                                ec = k + 1;
+                                                hit_s = true;
+                                                break;
+                                            }
+                                        }
+                                        if ec < g_this + 1 {
+                                            rollbacks += 1;
+                                        }
+                                        pos += ec;
+                                        if hit_s {
+                                            emitted += ec - 1;
+                                            stopped = true;
+                                            break;
+                                        }
+                                        emitted += ec;
+                                    }
+                                    if mode == 0 {
+                                        if (emitted, pos, stopped)
+                                            != (solo_emitted, solo_pos, solo_stop)
+                                        {
+                                            legacy_mismatches += 1;
+                                        }
+                                    } else {
+                                        assert_eq!(
+                                            (emitted, pos, stopped),
+                                            (solo_emitted, solo_pos, solo_stop),
+                                            "Mode {mode} mismatch at p={p} max_new={max_new} max_ctx={max_ctx} stop={stop_at:?} gamma={gamma} acc={acc_avail}"
+                                        );
+                                        if p == 128 && max_new == 2 && stop_at.is_none() {
+                                            assert_eq!(
+                                                rollbacks, 0,
+                                                "P=128 max_new=2 must have 0 rollbacks"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            legacy_mismatches > 0,
+            "Legacy Mode A must exhibit the known ctx_rem=0 final-token bug"
+        );
+
+        // 4. Dynamic gamma clamping guard & suffix index skip
+        assert!(!dory2_dyn_gamma_can_observe_1490_ir(4, 2, 2)); // clamped full-accept: ignore
+        assert!(dory2_dyn_gamma_can_observe_1490_ir(4, 2, 1)); // clamped reject: observe
+        assert!(dory2_dyn_gamma_can_observe_1490_ir(4, 4, 4)); // unclamped full-accept: observe
+        assert!(!dory2_suffix_index_needed_1490_ir(1));
+        assert!(!dory2_suffix_index_needed_1490_ir(2));
+        assert!(dory2_suffix_index_needed_1490_ir(3));
+        assert_eq!(dory2_tier_rows_remaining_1490_ir(508), 4);
+        assert_eq!(dory2_tier_rows_remaining_1490_ir(9000), 8);
+
+        // 5. Issue `#1491`: Uncacheable long prompt + short output skip predicate
+        assert!(dory2_host_prefix_save_eligible_1491_ir(16_384));
+        assert!(!dory2_host_prefix_save_eligible_1491_ir(16_385));
+        assert!(dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 1, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        assert!(dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, false, false, true, false, false, true
+        ));
+        // Every exclusion fails closed:
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            16_384, 1, 4, 1, true, false, false, false, true, false, false, true
+        )); // cacheable
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 3, 4, 1, true, false, false, false, true, false, false, true
+        )); // max_new >= 3
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, false, false, true, true, false, true
+        )); // reusable parent / Input14 / Row7 hit
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, false, false, true, false, true, true
+        )); // keep_draft_for_resend
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, true, false, true, false, false, true
+        )); // tools present
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, true, false, false, true, false, false, true
+        )); // grammar present
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 4, 1, true, false, false, true, true, false, false, true
+        )); // thinking ON
+        assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
+            19_600, 2, 3, 1, true, false, false, false, true, false, false, true
+        )); // K != 4
     }
 }

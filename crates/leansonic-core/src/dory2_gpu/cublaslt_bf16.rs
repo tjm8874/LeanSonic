@@ -1413,6 +1413,7 @@ impl super::Dory2GpuEngine {
                 false,
                 is_last,
             )?;
+            self.batch_c.prefill_target_layer_calls += (14 + self.num_loops * 24 + 14) as u64;
             if sync_draft_bank
                 && crate::generated_low_ir::dory2_loop_draft_enabled_1423_ir(
                     self.num_loops as u64,
@@ -1432,6 +1433,7 @@ impl super::Dory2GpuEngine {
                     false,
                     false,
                 )?;
+                self.batch_c.prefill_draft_layer_calls += (self.draft_loops * 24 + 14) as u64;
             }
             offset += chunk;
         }
