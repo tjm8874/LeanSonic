@@ -31,6 +31,7 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "include/leansonic_verified.cuh"
+#include "include/common/argmax_rank_key.cuh"
 
 __device__ __forceinline__ float dory2_bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
@@ -3747,11 +3748,7 @@ extern "C" __global__ void dory2_argmax_stage2_f32(
 //   - Positive finite & `+inf` -> `bits | 0x80000000u` (`0x80000001 .. 0xFF800000`)
 
 __device__ __forceinline__ uint32_t dory2_f32_to_order_key_1454(float v) {
-    uint32_t bits = __float_as_uint(v);
-    uint32_t mag = bits & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u || bits == 0xFF800000u) return 0u;
-    if (mag == 0u) return 0x80000000u;
-    return (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+    return leansonic::common::f32_sortable_rank_u32(v);
 }
 
 extern "C" __global__ void dory2_argmax_masked_stage1_f32(

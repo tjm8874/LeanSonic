@@ -12,6 +12,7 @@ pub mod cascade_spec;
 #[cfg(test)]
 mod cert_head_e2e_tests;
 pub mod certified_head;
+pub mod common_cuda;
 pub mod config;
 pub mod cpu_governor;
 pub mod cuda_ffi;

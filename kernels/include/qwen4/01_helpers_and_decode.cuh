@@ -21,6 +21,8 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "include/leansonic_verified.cuh"
+#include "include/common/rope_dekker.cuh"
+#include "include/common/argmax_rank_key.cuh"
 
 namespace {
 
@@ -340,34 +342,8 @@ __device__ __forceinline__ float ptx_sqrt(float x) {
     return y;
 }
 
-__device__ __forceinline__ void ptx_sincos_reduced(float angle, float* s_out, float* c_out) {
-    const float turns = floorf(angle * 0.15915494309189535f + 0.5f);
-    float r = fmaf(-turns, 6.2831854820251465f, angle);
-    r = fmaf(-turns, -1.7484555314695172e-7f, r);
-    float sv, cv;
-    asm("sin.approx.ftz.f32 %0, %1;" : "=f"(sv) : "f"(r));
-    asm("cos.approx.ftz.f32 %0, %1;" : "=f"(cv) : "f"(r));
-    *s_out = sv;
-    *c_out = cv;
-}
-
-// Issue #676: High-precision RoPE phase reduction (Dekker Two-Product + 2-term Cody-Waite 2*pi).
-// Guarantees max |Δsin|, |Δcos| < 3.5e-7 vs f64 reference for all pos < 2^24 (16,777,216)
-// with zero FP64 instructions and zero extra registers.
-__device__ __forceinline__ void ptx_sincos_rope(int pos, float inv_freq, float* s_out, float* c_out) {
-    const float pf = static_cast<float>(pos);
-    const float prod_hi = pf * inv_freq;
-    const float prod_lo = fmaf(pf, inv_freq, -prod_hi);
-    const float turns = floorf(prod_hi * 0.15915494309189535f + 0.5f);
-    float r = fmaf(-turns, 6.2831854820251465f, prod_hi);
-    r = fmaf(-turns, -1.7484555314695172e-7f, r);
-    r += prod_lo;
-    float sv, cv;
-    asm("sin.approx.ftz.f32 %0, %1;" : "=f"(sv) : "f"(r));
-    asm("cos.approx.ftz.f32 %0, %1;" : "=f"(cv) : "f"(r));
-    *s_out = sv;
-    *c_out = cv;
-}
+using leansonic::common::ptx_sincos_reduced;
+using leansonic::common::ptx_sincos_rope;
 
 // 32-bit aligned byte extractor (eliminates scalar `LDG.E.[U/S]8` in SASS).
 __device__ __forceinline__ uint8_t q4_ld_u8(const uint8_t* base, size_t idx) {
@@ -389,29 +365,15 @@ __device__ __forceinline__ float softplus_f32(float x) {
 }
 
 __device__ __forceinline__ uint32_t q4_float_to_ord_u32(float f) {
-    const float clean = (f == 0.0f) ? 0.0f : f;
-    const uint32_t u = __float_as_uint(clean);
-    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+    return leansonic::common::float_to_ord_u32(f);
 }
 
 __device__ __forceinline__ float q4_ord_u32_to_float(uint32_t ord) {
-    const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (~ord);
-    return __uint_as_float(u);
+    return leansonic::common::ord_u32_to_float(ord);
 }
 
 __device__ __forceinline__ uint32_t q4_redux_max_u32(uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    uint32_t r;
-    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
-    return r;
-#else
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const uint32_t o = __shfl_xor_sync(0xffffffffu, v, off);
-        if (o > v) v = o;
-    }
-    return v;
-#endif
+    return leansonic::common::warp_max_redux_u32(v);
 }
 
 // 1-instruction Blackwell warp max via `redux.sync.max.u32` (`0-ULP` exact for non-NaN `f32`, `#751`).

@@ -33,12 +33,7 @@ const CUDA_DF2_SRC: &str = include_str!("../../../../kernels/muse_glimmer_dflash
 
 #[inline]
 pub fn cuda_mg_df2_src_nvrtc() -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    CUDA_DF2_SRC
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(CUDA_DF2_SRC)
 }
 
 pub const DF2_LAYERS: usize = MG_DF2_LAYERS_SSOT;

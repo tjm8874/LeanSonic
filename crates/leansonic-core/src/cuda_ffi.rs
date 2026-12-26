@@ -2983,6 +2983,8 @@ pub fn registered_module_has_symbol(module: CUmodule, name: &str) -> Option<bool
 /// (`sm_120a` on `cc 12.0` or `sm_121a` on `cc 12.1`, with `/tmp` content-addressed cache)
 /// when `arch` targets Blackwell, with seamless fallback to `compute_120` / `compute_121` PTX.
 pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, String> {
+    let expanded_common = crate::common_cuda::inline_common_cuda(cuda_src);
+    let cuda_src = expanded_common.as_str();
     let resolved_bw = resolve_nvrtc_blackwell_targets(arch, active_blackwell_arch());
     let want_bw_cubin = resolved_bw.is_some()
         && std::env::var("LEANSONIC_FORCE_PTX_JIT")

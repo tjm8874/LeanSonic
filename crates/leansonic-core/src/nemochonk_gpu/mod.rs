@@ -96,12 +96,7 @@ const CUDA_NC_SRC: &str = include_str!("../../../../kernels/nemochonk_sm120.cu")
 
 #[inline]
 pub fn cuda_nc_src_nvrtc() -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    CUDA_NC_SRC
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(CUDA_NC_SRC)
 }
 
 pub const NC_DIM: usize = NC_DIM_SSOT;

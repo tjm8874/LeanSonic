@@ -355,10 +355,11 @@ fn draft_sel_follows_the_better_drafter() {
 #[test]
 fn dflash2_kernels_honour_pdl_contract() {
     use crate::inkling2_dflash2::{DF2_KERNEL_NAMES, DF2_KERNEL_SRC};
-    let counts = pdl_audit(DF2_KERNEL_SRC).unwrap();
+    let full_df2 = crate::common_cuda::inline_common_cuda(DF2_KERNEL_SRC);
+    let counts = pdl_audit(&full_df2).unwrap();
     assert_eq!(counts.kernels, DF2_KERNEL_NAMES.len(), "{counts:?}");
     for name in DF2_KERNEL_NAMES {
-        assert!(DF2_KERNEL_SRC.contains(&format!(" {name}(")), "{name}");
+        assert!(full_df2.contains(&format!(" {name}(")), "{name}");
         assert!(
             !CUDA_KERNEL_SRC.contains(&format!("void {name}(")),
             "{name}"
