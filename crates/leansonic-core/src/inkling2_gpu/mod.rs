@@ -52,6 +52,10 @@ pub fn inline_inkling2_cuda(source: &str) -> String {
         .replace("#include <stdint.h>\n", "");
     let ink2 = source
         .replace(
+            "#ifndef __CUDACC_RTC__\n#include \"include/leansonic_verified.cuh\"\n#endif\n",
+            "",
+        )
+        .replace(
             "#include \"include/ink2/01_helpers_and_decode.cuh\"",
             INK2_PART_01_SRC,
         )
