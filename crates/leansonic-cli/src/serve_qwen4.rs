@@ -42,11 +42,12 @@ use leansonic_core::serving::{
 #[cfg(test)]
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
 use leansonic_core::sticky_slot::{
-    decide_prompt_park_route, plan_two_stage_single_flight_1045, resolve_prompt_park_budget_bytes,
-    select_single_flight_shared_pos_group_1058, should_coalesce_cold_follower,
-    should_swap_cold_bimodal_leader_1075, EditBoundaryTracker, EvictedSlot, GdnPromptEndStore,
-    GdnRestQuantMode, PromptParkKey, PromptParkMode, PromptParkPool, PromptParkRoute,
-    StickySlotTable, TokenByteDecoder, COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
+    decide_prompt_park_route_for_device, plan_two_stage_single_flight_1045,
+    resolve_prompt_park_budget_bytes, select_single_flight_shared_pos_group_1058,
+    should_coalesce_cold_follower, should_swap_cold_bimodal_leader_1075, EditBoundaryTracker,
+    EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkMode,
+    PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
+    COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -163,6 +164,10 @@ pub(crate) struct Q4SlotCacheManager {
     /// (proven permanently unrestorable by `#1098` even when `64`-aligned & `ExactFp32`).
     pub park_skipped_decoded_1113: u64,
     pub park_mode: PromptParkMode,
+    /// Issue `#1503` (`basalt#4675`): True when running on unified/integrated-memory GPUs
+    /// (`CU_DEVICE_ATTRIBUTE_INTEGRATED == 1`, e.g., `sm_121` DGX Spark GB10), causing
+    /// `PromptParkMode::Auto` to bypass same-pool Host-RAM D2H parking.
+    pub is_integrated_gpu: bool,
     pub disk_park: Option<StreamingDiskParkStore>,
     pub disk_park_evictions: u64,
     pub disk_park_restores: u64,
@@ -331,6 +336,7 @@ impl Q4SlotCacheManager {
             park_skipped_unaligned_1067: 0,
             park_skipped_decoded_1113: 0,
             park_mode: PromptParkMode::Auto,
+            is_integrated_gpu: false,
             disk_park: None,
             disk_park_evictions: 0,
             disk_park_restores: 0,
@@ -890,7 +896,12 @@ impl Q4SlotCacheManager {
                 }
                 let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
                 let fit = self.park_pool.classify_lower_bound_fit(lb);
-                let route = decide_prompt_park_route(self.park_mode, fit, self.disk_park.is_some());
+                let route = decide_prompt_park_route_for_device(
+                    self.park_mode,
+                    fit,
+                    self.disk_park.is_some(),
+                    self.is_integrated_gpu,
+                );
                 match route {
                     PromptParkRoute::Drop => {
                         self.park_pre_rejected += 1;
@@ -1722,7 +1733,12 @@ impl Q4SlotCacheManager {
                 if ev.should_park && y_passes_1067 && gpu.slot_pos(ev.slot_id) == ev.tokens.len() {
                     let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
                     let fit = self.park_pool.classify_lower_bound_fit(lb);
-                    let route = decide_prompt_park_route(self.park_mode, fit, true);
+                    let route = decide_prompt_park_route_for_device(
+                        self.park_mode,
+                        fit,
+                        true,
+                        self.is_integrated_gpu,
+                    );
                     if route == PromptParkRoute::StreamDisk {
                         if let Some(y_bytes) =
                             gpu.exact_stream_park_bytes(ev.slot_id, self.gdn_mode)
@@ -2457,6 +2473,11 @@ fn qwen4_scheduler(
         gpu.kv_mode_label(),
     );
     cache.park_mode = park_mode;
+    cache.is_integrated_gpu = gpu
+        .ctx
+        .device_attr(leansonic_core::cuda_ffi::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+        .unwrap_or(0)
+        != 0;
     cache.disk_park = disk_park;
     qwen4_scheduler_with_cache(gpu, cache, tok, rx, yield_cfg, yield_stats)
 }
