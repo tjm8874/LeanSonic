@@ -3745,6 +3745,46 @@ pub const fn dory2_row7_json_hit_eligible_1509_ir(has_entry: bool, enabled: bool
     ((((((((((((has_entry && enabled) && same_engine) && same_buf_gen) && same_loops) && same_kv_mode) && (!(entry_has_draft))) && (!(req_sync_draft))) && same_tokens) && kv_unmodified) && attn_covered) && need_first_logits) && entry_has_first_logits)
 }
 
+/// Issue #1518: Fail-closed eligibility guard for routing width-7 Suffix verify history into idle wy_gdp_ws.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_wy_hist_eligible_1518_ir(enabled: bool, num_loops: u64, draft_loops: u64, used_suffix: bool, g_this: u64, base_row: u64, wy_ws_bytes: u64, wy_ws_aligned_256: bool) -> bool {
+    (((((((enabled && ((num_loops) == (4u64))) && ((draft_loops) == (1u64))) && used_suffix) && ((g_this) == (7u64))) && ((base_row) == (0u64))) && ((470937600u64) <= (wy_ws_bytes))) && wy_ws_aligned_256)
+}
+
+/// Issue #1518: Exact byte offset into wy_gdp_ws for GDP history (slot, step).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_wy_hist_gdp_off_1518_ir(slot: u64, step: u64) -> u64 {
+    (((slot).saturating_mul(7u64)).saturating_add(step)).saturating_mul(786432u64)
+}
+
+/// Issue #1518: Exact byte offset into wy_gdp_ws for Conv history (slot, step).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_wy_hist_conv_off_1518_ir(slot: u64, step: u64) -> u64 {
+    (401866752u64).saturating_add((((slot).saturating_mul(7u64)).saturating_add(step)).saturating_mul(135168u64))
+}
+
+/// Issue #1519: Fail-closed eligibility guard for 2-slice reverse top-16 Suffix scan on P>16384 max_new 4..8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_short_suffix_scan_eligible_1519_ir(enabled: bool, clamp_mode: u64, hybrid_suffix: bool, use_spec: bool, prompt_len: u64, max_new: u64) -> bool {
+    ((((((enabled && ((clamp_mode) == (2u64))) && hybrid_suffix) && use_spec) && ((16384u64) < (prompt_len))) && ((4u64) <= (max_new))) && ((max_new) <= (8u64)))
+}
+
+/// Issue #1519: Returns true iff max_g_avail >= 2 (otherwise short Suffix scan is skipped).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_short_suffix_need_query_1519_ir(max_g_avail: u64) -> bool {
+    ((2u64) <= (max_g_avail))
+}
+
 /// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
 #[inline]
 #[rustfmt::skip]

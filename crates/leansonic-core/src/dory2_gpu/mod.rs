@@ -26,9 +26,12 @@ use crate::generated_low_ir::{
     dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_preserves_row7_1479_ir,
     dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
     dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
+    dory2_short_suffix_need_query_1519_ir, dory2_short_suffix_scan_eligible_1519_ir,
     dory2_spec_draft_cap_1490_ir, dory2_state_only_skip_layer51_1497_ir,
     dory2_state_only_stop_layer50_gdp_1497_ir, dory2_state_only_tail_mode_1497_ir,
-    dory2_suffix_index_needed_1490_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
+    dory2_suffix_index_needed_1490_ir, dory2_valid_num_loops_1423_ir,
+    dory2_wy_hist_conv_off_1518_ir, dory2_wy_hist_eligible_1518_ir, dory2_wy_hist_gdp_off_1518_ir,
+    dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -43,7 +46,8 @@ use crate::generated_spec::{
     DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT, DORY2_SPATIAL_CONV_TILE_T_1452_SSOT,
     DORY2_TC_BM_1447_SSOT, DORY2_TC_BN_1447_SSOT, DORY2_TOTAL_ATTN_SLOTS_1423_SSOT,
     DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
-    DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT, DORY2_WY_MIN_BATCH_1452_SSOT,
+    DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT, DORY2_WY_HIST_ALIGN_1518_SSOT,
+    DORY2_WY_HIST_ROWS_1518_SSOT, DORY2_WY_MIN_BATCH_1452_SSOT,
 };
 
 pub mod batch_c_opt;
@@ -261,9 +265,9 @@ pub struct Dory2GpuEngine {
     solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     masked_solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     spec_round_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
-    suffix_verify_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
+    suffix_verify_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8, bool), CapturedGraphExec>,
     catchup_graphs: HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
-    rollback_graphs: HashMap<(usize, usize), CapturedGraphExec>,
+    rollback_graphs: HashMap<(usize, usize, bool), CapturedGraphExec>,
 }
 
 // SAFETY: `Dory2GpuEngine` owns CUDA device handles (`CUmodule`, `CUfunction`, `DeviceBuf`)
@@ -1429,6 +1433,7 @@ impl Dory2GpuEngine {
         cond_slot: usize,
         hist_cfg: Option<(usize, usize)>,
         gdp_state_only: bool,
+        use_wy_hist: bool,
     ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         let last_loop = self.kv_mode == Dory2KvMode::LastLoop;
@@ -1741,9 +1746,19 @@ impl Dory2GpuEngine {
                     loop_k as u64,
                     num_loops as u64,
                 ) as usize;
-                // `#1440` + `#1479`: Direct history pointer offset `hist[slot].ptr + base_row * state_bytes`
-                let (hist_conv_ptr, hist_gdp_ptr, hist_rows) =
-                    if let Some((base_row, rows)) = hist_cfg {
+                // `#1440` + `#1479` + `#1518`: Direct history pointer offset (or idle `wy_gdp_ws` for `g=7` Suffix)
+                let (hist_conv_ptr, hist_gdp_ptr, hist_rows) = if let Some((base_row, rows)) =
+                    hist_cfg
+                {
+                    if use_wy_hist {
+                        debug_assert_eq!(base_row, 0);
+                        debug_assert_eq!(rows, DORY2_WY_HIST_ROWS_1518_SSOT);
+                        (
+                            self.wy_gdp_ws.ptr + dory2_wy_hist_conv_off_1518_ir(slot as u64, 0),
+                            self.wy_gdp_ws.ptr + dory2_wy_hist_gdp_off_1518_ir(slot as u64, 0),
+                            rows as i32,
+                        )
+                    } else {
                         debug_assert!(dory2_hist_write_valid_1440_ir(base_row as u64, rows as u64));
                         debug_assert!(dory2_hist_write_preserves_row7_1479_ir(
                             base_row as u64,
@@ -1757,9 +1772,10 @@ impl Dory2GpuEngine {
                             self.verify_gdp_hist[slot].ptr + g_off,
                             rows as i32,
                         )
-                    } else {
-                        (0, 0, 0)
-                    };
+                    }
+                } else {
+                    (0, 0, 0)
+                };
 
                 // `#1452` Track 1A/1B: Prefill Spatial Conv1d + Chunk-16 WY TF32 GDP (`B >= 32, no hist`)
                 if self.use_wy_gdp && hist_cfg.is_none() && b >= DORY2_WY_MIN_BATCH_1452_SSOT {
@@ -2470,6 +2486,30 @@ impl Dory2GpuEngine {
         gqa_tier: u8,
         hist_cfg: Option<(usize, usize)>,
     ) -> Result<(), String> {
+        self.run_input_block_dev_ex(
+            tok_ids_ptr,
+            h_dst_ptr,
+            b,
+            d_pos_ptr,
+            pos_offset,
+            gqa_tier,
+            hist_cfg,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_input_block_dev_ex(
+        &self,
+        tok_ids_ptr: CUdeviceptr,
+        h_dst_ptr: CUdeviceptr,
+        b: usize,
+        d_pos_ptr: CUdeviceptr,
+        pos_offset: i32,
+        gqa_tier: u8,
+        hist_cfg: Option<(usize, usize)>,
+        use_wy_hist: bool,
+    ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         match &self.embed {
             Dory2Linear::Q8Split {
@@ -2537,6 +2577,7 @@ impl Dory2GpuEngine {
                 0,
                 hist_cfg,
                 false,
+                use_wy_hist,
             )?;
         }
         Ok(())
@@ -2550,6 +2591,18 @@ impl Dory2GpuEngine {
         gqa_tier: u8,
         hist_cfg: Option<(usize, usize)>,
     ) -> Result<(), String> {
+        self.run_input_block_ex(tokens, h_dst_ptr, start_pos, gqa_tier, hist_cfg, false)
+    }
+
+    fn run_input_block_ex(
+        &self,
+        tokens: &[u32],
+        h_dst_ptr: CUdeviceptr,
+        start_pos: usize,
+        gqa_tier: u8,
+        hist_cfg: Option<(usize, usize)>,
+        use_wy_hist: bool,
+    ) -> Result<(), String> {
         let ids_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let bytes = unsafe {
             core::slice::from_raw_parts(ids_i32.as_ptr().cast::<u8>(), ids_i32.len() * 4)
@@ -2558,7 +2611,7 @@ impl Dory2GpuEngine {
         // before legacy-stream HtoD overwrites it (`#1452` multi-chunk stream-ordering fix!).
         self.ctx.sync_compute()?;
         self.tok_ids_dev.copy_from_host_bytes_fenced(bytes)?;
-        self.run_input_block_dev(
+        self.run_input_block_dev_ex(
             self.tok_ids_dev.ptr,
             h_dst_ptr,
             tokens.len(),
@@ -2566,6 +2619,7 @@ impl Dory2GpuEngine {
             start_pos as i32,
             gqa_tier,
             hist_cfg,
+            use_wy_hist,
         )
     }
 
@@ -2616,6 +2670,38 @@ impl Dory2GpuEngine {
         project_all_rows: bool,
         project_last_row: bool,
         state_only: bool,
+    ) -> Result<(), String> {
+        self.run_recurrent_and_output_dev_wy_1518(
+            h_in_ptr,
+            b,
+            d_pos_ptr,
+            pos_offset,
+            gqa_tier,
+            bank_is_draft,
+            num_loops,
+            hist_cfg,
+            project_all_rows,
+            project_last_row,
+            state_only,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_recurrent_and_output_dev_wy_1518(
+        &self,
+        h_in_ptr: CUdeviceptr,
+        b: usize,
+        d_pos_ptr: CUdeviceptr,
+        pos_offset: i32,
+        gqa_tier: u8,
+        bank_is_draft: bool,
+        num_loops: usize,
+        hist_cfg: Option<(usize, usize)>,
+        project_all_rows: bool,
+        project_last_row: bool,
+        state_only: bool,
+        use_wy_hist: bool,
     ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         let rec_start = DORY2_INPUT_LAYERS_1423_SSOT;
@@ -2699,6 +2785,7 @@ impl Dory2GpuEngine {
                     cslot,
                     hist_cfg,
                     false,
+                    use_wy_hist,
                 )?;
             }
 
@@ -2847,6 +2934,7 @@ impl Dory2GpuEngine {
                 out_cslot,
                 hist_cfg,
                 stop_gdp50,
+                use_wy_hist,
             )?;
         }
 
@@ -3051,12 +3139,23 @@ impl Dory2GpuEngine {
         let num_loops = self.num_loops;
         let draft_loops = self.draft_loops;
         let direct_hist = dory2_draft_direct_hist_enabled_1440_ir(draft_loops as u64);
-        let mut suffix_drafter = if self.hybrid_suffix_spec
+        let use_short_suffix_1519 = dory2_short_suffix_scan_eligible_1519_ir(
+            self.batch_c.short_suffix_1519_enabled,
+            self.batch_c.spec_width_clamp_mode_1490 as u64,
+            self.hybrid_suffix_spec,
+            use_spec,
+            self.last_prompt_tokens.len() as u64,
+            max_new as u64,
+        );
+        let mut suffix_drafter = if !use_short_suffix_1519
+            && self.hybrid_suffix_spec
             && (self.batch_c.spec_width_clamp_mode_1490 == 0
                 || dory2_suffix_index_needed_1490_ir(max_new.saturating_sub(out.len()) as u64))
         {
+            let t_suf = Instant::now();
             let mut sd = Dory2SuffixDrafter::new(&self.last_prompt_tokens);
             sd.push(cur);
+            stats.suffix_cpu_ms += t_suf.elapsed().as_secs_f64() * 1000.0;
             Some(sd)
         } else {
             None
@@ -3107,11 +3206,30 @@ impl Dory2GpuEngine {
                 }
             };
 
-            // `#1447` Comment B.3 + `#1490`: clamp Suffix & Loop draft BEFORE proposal (`g <= Bcap - 1`).
-            let suffix_cands = suffix_drafter
-                .as_ref()
-                .map(|sd| sd.propose(max_g_avail, max_g_avail))
-                .unwrap_or_default();
+            // `#1447` Comment B.3 + `#1490` + `#1519`: clamp Suffix & Loop draft BEFORE proposal (`g <= Bcap - 1`).
+            let suffix_cands = if use_short_suffix_1519 {
+                if dory2_short_suffix_need_query_1519_ir(max_g_avail as u64) {
+                    let t_suf = Instant::now();
+                    let cands = Dory2SuffixDrafter::propose_two_slice_reverse_1519(
+                        &self.last_prompt_tokens,
+                        &out,
+                        max_g_avail,
+                        max_g_avail,
+                    );
+                    stats.suffix_cpu_ms += t_suf.elapsed().as_secs_f64() * 1000.0;
+                    stats.short_suffix_queries_1519 += 1;
+                    cands
+                } else {
+                    Vec::new()
+                }
+            } else if let Some(sd) = suffix_drafter.as_ref() {
+                let t_suf = Instant::now();
+                let cands = sd.propose(max_g_avail, max_g_avail);
+                stats.suffix_cpu_ms += t_suf.elapsed().as_secs_f64() * 1000.0;
+                cands
+            } else {
+                Vec::new()
+            };
             let used_suffix = suffix_cands.len() >= 2;
             let requested_g = dyn_gamma.current();
             let g_this = if used_suffix {
@@ -3119,11 +3237,31 @@ impl Dory2GpuEngine {
             } else {
                 requested_g.min(max_g_avail)
             };
-            self.live_kv.on_kv_write_at(pos0);
-            self.live_kv.on_verify_hist_write(0, g_this);
-            self.logits_valid = false;
             let b_ver = g_this + 1;
             let tier_end = Self::gqa_tier_for_pos(pos0 + g_this);
+            // Issue `#1518`: route `g=7` Suffix verify history into idle `wy_gdp_ws` when proven
+            // eligible so Row-6 fork checkpoint in `verify_gdp_hist`/`verify_conv_hist` stays intact!
+            let use_wy_hist_1518 = tier0 == tier_end
+                && direct_hist
+                && dory2_wy_hist_eligible_1518_ir(
+                    self.batch_c.wy_hist_1518_enabled,
+                    num_loops as u64,
+                    draft_loops as u64,
+                    used_suffix,
+                    g_this as u64,
+                    0,
+                    self.wy_gdp_ws.byte_len as u64,
+                    self.wy_gdp_ws
+                        .ptr
+                        .is_multiple_of(DORY2_WY_HIST_ALIGN_1518_SSOT as u64),
+                );
+            self.live_kv.on_kv_write_at(pos0);
+            if !use_wy_hist_1518 {
+                self.live_kv.on_verify_hist_write(0, g_this);
+            } else {
+                stats.wy_hist_rounds_1518 += 1;
+            }
+            self.logits_valid = false;
 
             // Legacy Mode 0 / Mode 1 tier-cross fallback (Mode 2 is formally proven `tier0 == tier_end`).
             if tier0 != tier_end {
@@ -3213,11 +3351,18 @@ impl Dory2GpuEngine {
                 let d_bytes =
                     unsafe { core::slice::from_raw_parts(d_i32.as_ptr().cast::<u8>(), b_ver * 4) };
                 if self.use_cuda_graphs && direct_hist {
-                    let skey = (num_loops, draft_loops, self.kv_mode, g_this, tier0);
+                    let skey = (
+                        num_loops,
+                        draft_loops,
+                        self.kv_mode,
+                        g_this,
+                        tier0,
+                        use_wy_hist_1518,
+                    );
                     if !self.suffix_verify_graphs.contains_key(&skey) {
                         self.ctx.sync_compute()?;
                         let graph = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                            self.run_input_block_dev(
+                            self.run_input_block_dev_ex(
                                 self.draft_toks_dev.ptr,
                                 self.draft_h_in_buf.ptr,
                                 b_ver,
@@ -3225,8 +3370,9 @@ impl Dory2GpuEngine {
                                 0,
                                 tier0,
                                 Some((0, g_this)),
+                                use_wy_hist_1518,
                             )?;
-                            self.run_recurrent_and_output_dev(
+                            self.run_recurrent_and_output_dev_wy_1518(
                                 self.draft_h_in_buf.ptr,
                                 b_ver,
                                 self.d_pos_dev.ptr,
@@ -3237,9 +3383,11 @@ impl Dory2GpuEngine {
                                 Some((0, g_this)),
                                 true,
                                 false,
+                                false,
+                                use_wy_hist_1518,
                             )?;
                             self.launch_argmax_2stage(b_ver, self.target_toks_dev.ptr)?;
-                            self.run_recurrent_and_output_dev_ex(
+                            self.run_recurrent_and_output_dev_wy_1518(
                                 self.draft_h_in_buf.ptr,
                                 b_ver,
                                 self.d_pos_dev.ptr,
@@ -3251,6 +3399,7 @@ impl Dory2GpuEngine {
                                 false,
                                 false,
                                 true,
+                                use_wy_hist_1518,
                             )
                         })?;
                         self.suffix_verify_graphs.insert(skey, graph);
@@ -3280,14 +3429,15 @@ impl Dory2GpuEngine {
                     target_toks = t_i32[..b_ver].iter().map(|&x| x as u32).collect();
                 } else {
                     let t_rnd = Instant::now();
-                    self.run_input_block(
+                    self.run_input_block_ex(
                         &draft_toks[..b_ver],
                         self.draft_h_in_buf.ptr,
                         pos0,
                         tier0,
                         Some((0, g_this)),
+                        use_wy_hist_1518,
                     )?;
-                    self.run_recurrent_and_output_dev(
+                    self.run_recurrent_and_output_dev_wy_1518(
                         self.draft_h_in_buf.ptr,
                         b_ver,
                         0,
@@ -3298,9 +3448,11 @@ impl Dory2GpuEngine {
                         Some((0, g_this)),
                         true,
                         false,
+                        false,
+                        use_wy_hist_1518,
                     )?;
                     target_toks = self.argmax_logits_rows(b_ver)?;
-                    self.run_recurrent_and_output_dev_ex(
+                    self.run_recurrent_and_output_dev_wy_1518(
                         self.draft_h_in_buf.ptr,
                         b_ver,
                         0,
@@ -3312,6 +3464,7 @@ impl Dory2GpuEngine {
                         false,
                         false,
                         true,
+                        use_wy_hist_1518,
                     )?;
                     stats.verify_ms += t_rnd.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -3521,17 +3674,17 @@ impl Dory2GpuEngine {
                         dory2_fused_draft_rollback_row_1478_ir(emit_count as u64, true) as usize;
                     self.replay_split_rollback_1478(num_loops, last_step, draft_step)?;
                 } else if self.use_cuda_graphs {
-                    let rkey = (num_loops, last_step);
+                    let rkey = (num_loops, last_step, use_wy_hist_1518);
                     if !self.rollback_graphs.contains_key(&rkey) {
                         self.ctx.sync_compute()?;
                         let g = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                            self.restore_all_active_slots(num_loops, last_step)
+                            self.restore_all_active_slots_ex(num_loops, last_step, use_wy_hist_1518)
                         })?;
                         self.rollback_graphs.insert(rkey, g);
                     }
                     self.rollback_graphs.get(&rkey).unwrap().replay()?;
                 } else {
-                    self.restore_all_active_slots(num_loops, last_step)?;
+                    self.restore_all_active_slots_ex(num_loops, last_step, use_wy_hist_1518)?;
                 }
             } else if !used_suffix {
                 stats.catchup_count += 1;
@@ -3561,18 +3714,30 @@ impl Dory2GpuEngine {
                     if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
                         self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
                     }
+                    if let Some(sd) = suffix_drafter.take() {
+                        let t_drop = Instant::now();
+                        drop(sd);
+                        stats.suffix_cpu_ms += t_drop.elapsed().as_secs_f64() * 1000.0;
+                    }
                     return Ok((out, true, stats));
                 }
                 out.push(tok);
                 on_token(tok);
                 stats.total_emitted += 1;
                 if let Some(sd) = suffix_drafter.as_mut() {
+                    let t_suf = Instant::now();
                     sd.push(tok);
+                    stats.suffix_cpu_ms += t_suf.elapsed().as_secs_f64() * 1000.0;
                 }
                 cur = tok;
                 if out.len() >= max_new {
                     if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
                         self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+                    }
+                    if let Some(sd) = suffix_drafter.take() {
+                        let t_drop = Instant::now();
+                        drop(sd);
+                        stats.suffix_cpu_ms += t_drop.elapsed().as_secs_f64() * 1000.0;
                     }
                     return Ok((out, false, stats));
                 }
@@ -3580,6 +3745,11 @@ impl Dory2GpuEngine {
         }
         if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
             self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
+        }
+        if let Some(sd) = suffix_drafter.take() {
+            let t_drop = Instant::now();
+            drop(sd);
+            stats.suffix_cpu_ms += t_drop.elapsed().as_secs_f64() * 1000.0;
         }
         Ok((out, false, stats))
     }

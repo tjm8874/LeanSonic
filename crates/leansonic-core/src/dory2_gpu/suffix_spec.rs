@@ -19,7 +19,10 @@ use crate::generated_low_ir::{
     dory2_suffix_match_early_stop_1465_ir, dory2_suffix_ring_evict_1465_ir,
     dory2_suffix_want_admit_1465_ir,
 };
-use crate::generated_spec::{DORY2_MAX_GAMMA_1447V2_SSOT, DORY2_SUFFIX_MIN_MATCH_1447V2_SSOT};
+use crate::generated_spec::{
+    DORY2_MAX_GAMMA_1447V2_SSOT, DORY2_SHORT_SUFFIX_CAP_1519_SSOT,
+    DORY2_SUFFIX_MIN_MATCH_1447V2_SSOT,
+};
 
 /// Fast zero-weight `4`-gram suffix drafter over the active token history (`prompt + generated`).
 pub struct Dory2SuffixDrafter {
@@ -119,6 +122,119 @@ impl Dory2SuffixDrafter {
             return Vec::new();
         }
         self.history[end_pos + 1..end_pos + 1 + want].to_vec()
+    }
+
+    /// Issue `#1519`: Zero-index, zero-copy 2-slice reverse top-16 Suffix proposal over
+    /// `(prompt, generated)` proven `100%` identical to `Dory2SuffixDrafter::new(prompt)` +
+    /// pushing `generated` + `propose(max_gamma, rem_tokens)` (`dory2_fifo_evict_cap16_eq_reverse_take16_1519`).
+    pub fn propose_two_slice_reverse_1519(
+        prompt: &[u32],
+        generated: &[u32],
+        max_gamma: usize,
+        rem_tokens: usize,
+    ) -> Vec<u32> {
+        let p_len = prompt.len();
+        let n = p_len + generated.len();
+        let min_match = DORY2_SUFFIX_MIN_MATCH_1447V2_SSOT;
+        if !dory2_suffix_can_propose_1465_ir(n as u64, min_match as u64, rem_tokens as u64) {
+            return Vec::new();
+        }
+        #[inline(always)]
+        fn tok_at(prompt: &[u32], generated: &[u32], p_len: usize, idx: usize) -> u32 {
+            if idx < p_len {
+                prompt[idx]
+            } else {
+                generated[idx - p_len]
+            }
+        }
+        let last = n - 1;
+        let k0 = tok_at(prompt, generated, p_len, last - 3);
+        let k1 = tok_at(prompt, generated, p_len, last - 2);
+        let k2 = tok_at(prompt, generated, p_len, last - 1);
+        let k3 = tok_at(prompt, generated, p_len, last);
+
+        let mut best_end: Option<usize> = None;
+        let mut best_len = 0usize;
+        let mut seen_matches = 0usize;
+        let mut eval_cand = |cand_end: usize| -> bool {
+            // CRITICAL (`#1519`): Count EVERY matching 4-gram end (including `last` & `last - 1`)
+            // toward the cap-16 FIFO window BEFORE filtering by `dory2_suffix_cand_valid_1465_ir`.
+            seen_matches += 1;
+            if dory2_suffix_cand_valid_1465_ir(cand_end as u64, last as u64) {
+                let mut m = 4usize;
+                while dory2_suffix_match_continue_1465_ir(m as u64, cand_end as u64, last as u64) {
+                    if tok_at(prompt, generated, p_len, cand_end - m)
+                        == tok_at(prompt, generated, p_len, last - m)
+                    {
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if m > best_len {
+                    best_len = m;
+                    best_end = Some(cand_end);
+                    if dory2_suffix_match_early_stop_1465_ir(m as u64) {
+                        return true;
+                    }
+                }
+            }
+            seen_matches >= DORY2_SHORT_SUFFIX_CAP_1519_SSOT
+        };
+
+        // Phase 1: descending across `generated` and the 3-token cross-slice boundary (`pos >= p_len`).
+        let mut pos = last;
+        let mut stopped = false;
+        while pos >= p_len && pos >= 3 {
+            if tok_at(prompt, generated, p_len, pos) == k3
+                && tok_at(prompt, generated, p_len, pos - 1) == k2
+                && tok_at(prompt, generated, p_len, pos - 2) == k1
+                && tok_at(prompt, generated, p_len, pos - 3) == k0
+                && eval_cand(pos)
+            {
+                stopped = true;
+                break;
+            }
+            if pos == 3 {
+                stopped = true;
+                break;
+            }
+            pos -= 1;
+        }
+        // Phase 2: tight contiguous reverse scan inside `prompt[3..p_len]` (0 boundary branches!).
+        if !stopped && p_len >= 4 {
+            let mut idx = pos.min(p_len - 1);
+            while idx >= 3 {
+                if prompt[idx] == k3
+                    && prompt[idx - 1] == k2
+                    && prompt[idx - 2] == k1
+                    && prompt[idx - 3] == k0
+                    && eval_cand(idx)
+                {
+                    break;
+                }
+                idx -= 1;
+            }
+        }
+
+        let Some(end_pos) = best_end else {
+            return Vec::new();
+        };
+        let avail = last.saturating_sub(end_pos);
+        let want = dory2_suffix_draft_len_1447v2_ir(
+            best_len as u64,
+            min_match as u64,
+            max_gamma.min(DORY2_MAX_GAMMA_1447V2_SSOT) as u64,
+            rem_tokens.min(avail) as u64,
+        ) as usize;
+        if !dory2_suffix_want_admit_1465_ir(want as u64) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(want);
+        for j in 0..want {
+            out.push(tok_at(prompt, generated, p_len, end_pos + 1 + j));
+        }
+        out
     }
 }
 
@@ -305,5 +421,160 @@ mod tests {
         }
         assert_eq!(total_cases, 90_480);
         assert_eq!(diff_acc_cases, 36_144);
+    }
+
+    /// Issue `#1519` Real Red->Green Regression + Exhaustive Differential Equivalence:
+    /// 1. Regression `[1,2,3,4,5,6,7,8] + [9,9,3,4,5,6]*15 + [1,2,3,4,5,6]` (17 occurrences of
+    ///    4-gram `[3,4,5,6]`): `Dory2SuffixDrafter` evicts the earliest match (`[1,2,3,4,5,6,7,8]`)
+    ///    because the current position itself occupies slot #16! Failing to count `last` would
+    ///    erroneously reach match #17 and propose `[7,8]`.
+    /// 2. Differential parity across cross-slice boundaries, tie-breaking, overlapping copies,
+    ///    and 4,000+ pseudo-random `(prompt, generated)` pairs.
+    #[test]
+    fn red_green_1519_two_slice_reverse_scan_matches_hashmap_drafter_exact() {
+        // 1. Exact 17-match FIFO eviction boundary regression
+        let mut seq = vec![1u32, 2, 3, 4, 5, 6, 7, 8];
+        for _ in 0..15 {
+            seq.extend_from_slice(&[9, 9, 3, 4, 5, 6]);
+        }
+        seq.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        for split in (seq.len() - 8)..=seq.len() {
+            let (p, g) = seq.split_at(split);
+            let mut ref_sd = Dory2SuffixDrafter::new(p);
+            for &t in g {
+                ref_sd.push(t);
+            }
+            for max_g in 1..=7 {
+                let want_ref = ref_sd.propose(max_g, max_g);
+                let want_new =
+                    Dory2SuffixDrafter::propose_two_slice_reverse_1519(p, g, max_g, max_g);
+                assert!(
+                    want_ref.is_empty(),
+                    "17th match must be evicted by cap-16 FIFO (split={split}, max_g={max_g})"
+                );
+                assert_eq!(
+                    want_new, want_ref,
+                    "#1519 2-slice reverse scan MUST count current/prev matches in cap-16!"
+                );
+            }
+        }
+
+        // 2. Differential parity across small vocabularies (high collision / >16 matches / overlap)
+        let mut rng: u64 = 0x1519_cafe_babe_d00d;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+        let mut non_empty = 0usize;
+        for vocab in [1u32, 2, 3, 4, 16] {
+            for trial in 0..400 {
+                let plen = 4 + (next_u32() as usize % 80);
+                let glen = 1 + (next_u32() as usize % 8);
+                let prompt: Vec<u32> = (0..plen).map(|_| next_u32() % vocab).collect();
+                let gen: Vec<u32> = (0..glen).map(|_| next_u32() % vocab).collect();
+                let mut ref_sd = Dory2SuffixDrafter::new(&prompt);
+                for &t in &gen {
+                    ref_sd.push(t);
+                }
+                let max_g = 2 + (trial % 6);
+                let a = ref_sd.propose(max_g, max_g);
+                let b =
+                    Dory2SuffixDrafter::propose_two_slice_reverse_1519(&prompt, &gen, max_g, max_g);
+                if !a.is_empty() {
+                    non_empty += 1;
+                }
+                assert_eq!(
+                    a, b,
+                    "mismatch vocab={vocab} trial={trial} plen={plen} glen={glen}"
+                );
+            }
+        }
+        assert!(
+            non_empty > 400,
+            "differential suite must hit >400 non-empty suffix proposals"
+        );
+    }
+
+    /// Issue `#1518` Lean SSOT layout & disjointness exhaustive check across all 73×7×2 = 1,022 spans.
+    #[test]
+    fn red_green_1518_wy_hist_layout_disjoint_and_aligned() {
+        use crate::generated_low_ir::{
+            dory2_wy_hist_conv_off_1518_ir, dory2_wy_hist_eligible_1518_ir,
+            dory2_wy_hist_gdp_off_1518_ir,
+        };
+        use crate::generated_spec::{
+            DORY2_WY_HIST_ALIGN_1518_SSOT, DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT,
+            DORY2_WY_HIST_ROWS_1518_SSOT,
+        };
+        assert_eq!(DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT, 470_937_600);
+        assert!(dory2_wy_hist_eligible_1518_ir(
+            true,
+            4,
+            1,
+            true,
+            7,
+            0,
+            530_055_168,
+            true
+        ));
+        // Capacity too small (e.g., chunk cap 2048 -> 265 MiB) -> fail closed!
+        assert!(!dory2_wy_hist_eligible_1518_ir(
+            true,
+            4,
+            1,
+            true,
+            7,
+            0,
+            265_027_584,
+            true
+        ));
+        // Normal loop_draft (used_suffix = false) or g != 7 -> fail closed!
+        assert!(!dory2_wy_hist_eligible_1518_ir(
+            true,
+            4,
+            1,
+            false,
+            7,
+            0,
+            530_055_168,
+            true
+        ));
+        assert!(!dory2_wy_hist_eligible_1518_ir(
+            true,
+            4,
+            1,
+            true,
+            6,
+            0,
+            530_055_168,
+            true
+        ));
+
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(73 * 7 * 2);
+        for s in 0..73u64 {
+            for t in 0..DORY2_WY_HIST_ROWS_1518_SSOT as u64 {
+                let g0 = dory2_wy_hist_gdp_off_1518_ir(s, t);
+                let c0 = dory2_wy_hist_conv_off_1518_ir(s, t);
+                assert_eq!(g0 % DORY2_WY_HIST_ALIGN_1518_SSOT as u64, 0);
+                assert_eq!(c0 % DORY2_WY_HIST_ALIGN_1518_SSOT as u64, 0);
+                spans.push((g0, g0 + 786_432));
+                spans.push((c0, c0 + 135_168));
+            }
+        }
+        spans.sort_unstable();
+        assert_eq!(spans.len(), 1022);
+        assert_eq!(spans[0].0, 0);
+        for w in spans.windows(2) {
+            assert_eq!(
+                w[0].1, w[1].0,
+                "spans must be contiguous with 0 overlap and 0 gaps"
+            );
+        }
+        assert_eq!(
+            spans.last().unwrap().1,
+            DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT as u64
+        );
     }
 }
