@@ -7,7 +7,6 @@
 //     with FP16 activations (`half2` packed), fused Q+K+V+Gate, and `B_tile = 4` prefill GEMM.
 
 #if !defined(__CUDACC_RTC__)
-#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -19,6 +18,7 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace {
 
@@ -47,25 +47,25 @@ __device__ __forceinline__ float mg_fast_rope_freq(int two_i) {
     return y;
 }
 
-static constexpr int kMgD         = 6656;
-static constexpr int kMgInter     = 19968;
-static constexpr int kMgHeads     = 32;
-static constexpr int kMgKvHeads   = 2;
-static constexpr int kMgHeadDim   = 128;
-static constexpr int kMgQDim      = 4096;
-static constexpr int kMgKvDim     = 256;
-static constexpr int kMgQkvgTotal = kMgQDim + kMgKvDim + kMgKvDim + kMgQDim; // 8704
-static constexpr int kMgVocab     = 202048;
-static constexpr int kMgSwaWindow = 2048;
-static constexpr int kMgSwaRing   = 2112;
+static constexpr int kMgD         = leansonic::verified::kMgD1501;
+static constexpr int kMgInter     = leansonic::verified::kMgInter1501;
+static constexpr int kMgHeads     = leansonic::verified::kMgHeads1501;
+static constexpr int kMgKvHeads   = leansonic::verified::kMgKvHeads1501;
+static constexpr int kMgHeadDim   = leansonic::verified::kMgHeadDim1501;
+static constexpr int kMgQDim      = leansonic::verified::kMgQDim1501;
+static constexpr int kMgKvDim     = leansonic::verified::kMgKvDim1501;
+static constexpr int kMgQkvgTotal = leansonic::verified::kMgQkvgTotal1501; // 8704
+static constexpr int kMgVocab     = leansonic::verified::kMgVocab1501;
+static constexpr int kMgSwaWindow = leansonic::verified::kMgSwaWindow1501;
+static constexpr int kMgSwaRing   = leansonic::verified::kMgSwaRing1501;
 
-static constexpr float kMgEpsNorm     = 1.0e-5f;
-static constexpr float kMgEpsPostNorm = 1.0e-8f;
-static constexpr float kMgQkScale     = 3.87f;
-static constexpr float kMgAttnScale   = 0.08838834764831845f; // 1 / sqrt(128)
-static constexpr float kMgOutMult     = 0.19611613513818404f; // 1 / sqrt(26)
-static constexpr float kMgSoftcap     = 20.0f;
-static constexpr float kMgRopeTheta   = 500000.0f;
+static constexpr float kMgEpsNorm     = leansonic::verified::kMgEpsNorm1501;
+static constexpr float kMgEpsPostNorm = leansonic::verified::kMgEpsPostNorm1501;
+static constexpr float kMgQkScale     = leansonic::verified::kMgQkScale1501;
+static constexpr float kMgAttnScale   = leansonic::verified::kMgAttnScale1501; // 1 / sqrt(128)
+static constexpr float kMgOutMult     = leansonic::verified::kMgOutMult1501; // 1 / sqrt(26)
+static constexpr float kMgSoftcap     = leansonic::verified::kMgSoftcap1501;
+static constexpr float kMgRopeTheta   = leansonic::verified::kMgRopeTheta1501;
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -142,7 +142,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64_sm120(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kMmaZeroScaleIdx1501;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -1363,7 +1363,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) mg_gqa16_flash_attn_prefill
     const int  t_min     = (is_sliding && (q_pos + 1 > kMgSwaWindow)) ? (q_pos + 1 - kMgSwaWindow) : 0;
     const int  h_base    = kv_h * 16;
 
-    constexpr float kMgAttnScaleLog2e = kMgAttnScale * 1.4426950408889634f;
+    constexpr float kMgAttnScaleLog2e = leansonic::verified::kMgAttnScaleLog2e1501;
     const size_t qg_step = (qg_stride > 0) ? static_cast<size_t>(qg_stride) : static_cast<size_t>(kMgQDim);
 
     // 32 KiB XOR-swizzled SMEM (0 padding, 0-way bank conflicts for cp.async + ldmatrix.x4 + ldmatrix.x4.trans!)
@@ -1710,7 +1710,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
         return;
     }
 
-    constexpr float kMgAttnScaleLog2e = kMgAttnScale * 1.4426950408889634f;
+    constexpr float kMgAttnScaleLog2e = leansonic::verified::kMgAttnScaleLog2e1501;
 
     __shared__ uint16_t sm_k[64][128];
     __shared__ uint16_t sm_v[64][128];
@@ -3779,11 +3779,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_qkvg_m32_b64(
 
     const int ld_r = tid >> 2; // 0..31
     const int ld_c = tid & 3;  // 0..3
-    constexpr int K = kMgD;
-    constexpr int k_u4 = K >> 5;
-    constexpr int k_sc_u2 = K >> 7;
-    constexpr int n128 = K >> 7;
-    constexpr int num_k4 = K >> 6;
+    constexpr int K = leansonic::verified::kMgD1501;
+    constexpr int k_u4 = leansonic::verified::kMgKU4_1501;
+    constexpr int k_sc_u2 = leansonic::verified::kMgKScU2_1501;
+    constexpr int n128 = leansonic::verified::kMgKScU2_1501;
+    constexpr int num_k4 = leansonic::verified::kMgNumK4D1501;
 
     const bool vw = (m_cta + ld_r) < M;
     const bool vwsc = (tid < 32) && ((m_cta + tid) < M);
@@ -4526,8 +4526,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) mg_swiglu_quant_swizzle_nvf
     int B) {
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    constexpr int nblocks = kMgInter >> 4; // 1248 (exact multiple of 4!)
-    constexpr int num_k4  = nblocks >> 2;  // 312
+    constexpr int nblocks = leansonic::verified::kMgInterNBlocks1501; // 1248 (exact multiple of 4!)
+    constexpr int num_k4  = leansonic::verified::kMgInterNumK4_1501;  // 312
     if (row >= B) {
         for (int blk = tid; blk < nblocks; blk += 512) {
             x0_sc_swiz[mg_swizzle_sc_off(row, blk, num_k4)] = 0u;
@@ -4541,7 +4541,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) mg_swiglu_quant_swizzle_nvf
     const size_t row_base = static_cast<size_t>(row) * (2 * kMgInter);
     const uint4* g_row = reinterpret_cast<const uint4*>(gu_bf16 + row_base);
     const uint4* u_row = reinterpret_cast<const uint4*>(gu_bf16 + row_base + kMgInter);
-    constexpr int n_u4 = kMgInter >> 3; // 2496
+    constexpr int n_u4 = leansonic::verified::kMgInterNU4_1501; // 2496
 
     // 39,936 B SMEM (39.0 KiB <= 64 KiB carveout, 1 CTA/SM x 512 threads = 16 warps/SM)
     __shared__ uint16_t sm_mid[kMgInter];
@@ -4785,8 +4785,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_post_norm_res_add_prenor
     int n_splits) {
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    constexpr int nblocks = kMgD >> 4; // 416 (exact multiple of 4!)
-    constexpr int num_k4  = nblocks >> 2; // 104
+    constexpr int nblocks = leansonic::verified::kMgDNBlocks1501; // 416 (exact multiple of 4!)
+    constexpr int num_k4  = leansonic::verified::kMgNumK4D1501; // 104
     if (row >= B) {
         if (x0_sc_swiz != nullptr) {
             for (int blk = tid; blk < nblocks; blk += 256) {
@@ -4806,7 +4806,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_post_norm_res_add_prenor
     const float4* br4_s1 = (n_splits == 2)
         ? reinterpret_cast<const float4*>(branch_in + static_cast<size_t>(B + row) * kMgD)
         : nullptr;
-    constexpr int n_f4 = kMgD >> 2; // 1664
+    constexpr int n_f4 = leansonic::verified::kMgDNF4_1501; // 1664
 
     float sq = 0.0f;
     if (n_splits == 2) {
@@ -5275,7 +5275,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_gqa16_batched_splitkv_pa
     const int h_base  = kv_h * 16;
     const int slot_id = slot_ids[b];
     const int pos     = slot_pos[b];
-    constexpr float kMgAttnScaleLog2e = kMgAttnScale * 1.4426950408889634f;
+    constexpr float kMgAttnScaleLog2e = leansonic::verified::kMgAttnScaleLog2e1501;
 
     const int t_start_all = (is_sliding && (pos + 1 > kMgSwaWindow)) ? (pos + 1 - kMgSwaWindow) : 0;
     const int t_end_all   = pos + 1;

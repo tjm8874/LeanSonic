@@ -114,6 +114,118 @@ static_assert(kQ38DGroups32_1481 * 32 == kQ38Hidden1481, "Qwen3.8 D group-32 exa
 static_assert(kQ38MoeGroups32_1481 * 32 == kQ38MoeFf1481, "Qwen3.8 MoE group-32 exact");
 static_assert(kQ38SmemSafe1481 <= 65536u && kQ38GridYMax1481 <= 65535u, "Qwen3.8 SM120 limits");
 
+// Self-SSOT % Audit #23 (`#1501`): Muse-Glimmer / Muse-DFlash2 / NemoChonk / CertHead / Qwen4-DFlash2
+static constexpr int kMgD1501               = 6656;
+static constexpr int kMgInter1501           = 19968;
+static constexpr int kMgHeads1501           = 32;
+static constexpr int kMgKvHeads1501         = 2;
+static constexpr int kMgHeadDim1501         = 128;
+static constexpr int kMgQDim1501            = 4096;
+static constexpr int kMgKvDim1501           = 256;
+static constexpr int kMgQkvgTotal1501       = 8704;
+static constexpr int kMgVocab1501           = 202048;
+static constexpr int kMgSwaWindow1501       = 2048;
+static constexpr int kMgSwaRing1501         = 2112;
+static constexpr unsigned short kMmaZeroScaleIdx1501 = 0u;
+static constexpr int kMgKU4_1501            = 208;
+static constexpr int kMgKScU2_1501          = 52;
+static constexpr int kMgNumK4D1501          = 104;
+static constexpr int kMgInterNBlocks1501    = 1248;
+static constexpr int kMgInterNumK4_1501     = 312;
+static constexpr int kMgInterNU4_1501       = 2496;
+static constexpr int kMgDNBlocks1501        = 416;
+static constexpr int kMgDNF4_1501           = 1664;
+static constexpr float kMgEpsNorm1501       = 1.0e-5f;
+static constexpr float kMgEpsPostNorm1501   = 1.0e-8f;
+static constexpr float kMgQkScale1501       = 3.87f;
+static constexpr float kMgAttnScale1501     = 0.08838834764831845f;
+static constexpr float kMgAttnScaleLog2e1501 = 0.08838834764831845f * 1.4426950408889634f;
+static constexpr float kMgOutMult1501       = 0.19611613513818404f;
+static constexpr float kMgSoftcap1501       = 20.0f;
+static constexpr float kMgRopeTheta1501     = 500000.0f;
+
+static constexpr int kMgDfKvHeads1501        = 8;
+static constexpr int kMgDfKvDim1501          = 1024;
+static constexpr int kMgDfBlock1501          = 16;
+static constexpr int kMgDfGroups1501         = 416;
+static constexpr int kMgDfDynDim1501         = 1664;
+static constexpr int kMgDfRank1501           = 256;
+static constexpr int kMgDfTopK1501           = 16;
+static constexpr int kMgDfChunks1501         = 40;
+static constexpr int kMgDfTapsU4_1501        = 4160;
+static constexpr int kMgDfTopKPerThread1501  = 20;
+static constexpr int kMgDfMergeTotal1501     = 640;
+static constexpr int kMgDfMergePerThread1501 = 20;
+
+static constexpr int kNcDim1501                  = 3072;
+static constexpr int kNcVocab1501                = 262144;
+static constexpr int kNcGdpHeads1501             = 24;
+static constexpr int kNcGdpDk1501                = 128;
+static constexpr int kNcGdpDv1501                = 64;
+static constexpr int kNcGdpR1501                 = 3;
+static constexpr int kNcGdpConvCh1501            = 16896;
+static constexpr int kNcGdpVDim1501              = 1536;
+static constexpr int kNcGdpInRows1501            = 18528;
+static constexpr int kNcDsaHeads1501             = 16;
+static constexpr int kNcDsaHeadDim1501           = 256;
+static constexpr int kNcDsaIdxHeads1501          = 4;
+static constexpr int kNcDsaIdxDim1501            = 128;
+static constexpr int kNcDsaTopK1501              = 2048;
+static constexpr int kNcMoeExperts1501           = 512;
+static constexpr int kNcMoeTopK1501              = 10;
+static constexpr int kNcMoeLatentDim1501         = 768;
+static constexpr int kNcMoeHiddenDim1501         = 4096;
+static constexpr int kNcGdpReplayHeadFloats1501  = 580;
+static constexpr int kNcGdpReplayLayerFloats1501 = 13920;
+static constexpr int kNcHalfU4_1501              = 192;
+static constexpr int kNcFullU4_1501              = 384;
+static constexpr int kNcNumK4_1501               = 48;
+static constexpr int kNcMoeW1Stages1501          = 12;
+static constexpr int kNcMoeW2Stages1501          = 64;
+static constexpr float kNcMoeScale1501           = 3.16f;
+static constexpr float kNcGdpQScale1501          = 0.08838834764831845f;
+static constexpr float kNcDsaAttnScale1501       = 0.0625f;
+static constexpr float kNcIdxWScale1501          = 0.04419417382415922f;
+
+static constexpr int32_t kNcChVTiles16_1501      = 16384;
+static constexpr int32_t kNcChN64_1501           = 48;
+static constexpr int32_t kNcChNb16_1501          = 192;
+static constexpr int32_t kNcChMaxM1501           = 16;
+static constexpr int32_t kNcChMaxSuspects1501    = 16384;
+static constexpr int32_t kNcChTopKMax1501        = 64;
+static constexpr int32_t kNcChXRowU128_1501      = 192;
+static constexpr float kNcChE2M1Lut1501[16]      = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+static constexpr int kQ4Df2D1501                 = 2048;
+static constexpr int kQ4Df2Q1501                 = 2048;
+static constexpr int kQ4Df2Kv1501                = 256;
+static constexpr int kQ4Df2Groups1501            = 128;
+static constexpr int kQ4Df2Dyn1501               = 512;
+static constexpr int kQ4Df2Rank1501              = 256;
+static constexpr int kQ4Df2Top1501               = 16;
+static constexpr int kQ4Df2Taps1501              = 5;
+static constexpr int kQ4Df2Chunks1501            = 32;
+static constexpr int kQ4Df2Vocab1501             = 248320;
+static constexpr int kQ4Df2AttnWarps1501         = 8;
+static constexpr int kQ4Df2SplitKvSplits1501     = 16;
+static constexpr int kQ4Df2SplitKvTile1501       = 8;
+static constexpr int kQ4Df2Top16PartPer1501      = 31;
+static constexpr int kQ4Df2Top16PartKeep1501     = 6;
+static constexpr int kQ4Df2SelectPer1501         = 3;
+static constexpr int kQ4Df2C32_1501              = 64;
+static constexpr int kQ4Df2C64_1501              = 32;
+
+static_assert(kMgHeads1501 * kMgHeadDim1501 == kMgQDim1501 && kMgSwaWindow1501 + 64 == kMgSwaRing1501, "MG geometry SSOT");
+static_assert(kMgInter1501 * 2 + 64 <= 65536 && 2 * (kMgD1501 * 4 + 36) <= 65536, "MG SM120 64KiB carveout");
+static_assert(kMgVocab1501 <= kMgDfChunks1501 * kMgDfTopKPerThread1501 * 256, "MG DF2 chunk coverage");
+static_assert(kNcGdpConvCh1501 + kNcGdpVDim1501 + kNcGdpHeads1501 * kNcGdpR1501 + kNcGdpHeads1501 == kNcGdpInRows1501, "NC GDP channels");
+static_assert(8 * kNcHalfU4_1501 * 16 <= 31744, "NC FP16 SMEM <= 31KiB");
+static_assert(kNcChVTiles16_1501 * 16 == kNcVocab1501 && kNcChMaxSuspects1501 <= 65535, "NC CertHead grid Y <= 65535");
+static_assert(kQ4Df2Chunks1501 * 7760 == kQ4Df2Vocab1501 && 7760 <= kQ4Df2Top16PartPer1501 * 256, "Q4 DF2 chunk coverage");
+
+#define NC_SSOT_SM120_BLOCKSCALE_ON_1501 1
+#define NC_SSOT_SM120_BLOCKSCALE_OFF_1501 0
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

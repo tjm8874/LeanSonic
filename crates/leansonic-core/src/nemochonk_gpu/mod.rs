@@ -94,6 +94,16 @@ use crate::safetensors::ShardedSafeTensors;
 
 const CUDA_NC_SRC: &str = include_str!("../../../../kernels/nemochonk_sm120.cu");
 
+#[inline]
+pub fn cuda_nc_src_nvrtc() -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    CUDA_NC_SRC
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
+
 pub const NC_DIM: usize = NC_DIM_SSOT;
 pub const NC_HIDDEN_DIM: usize = NC_DENSE_HIDDEN_SSOT;
 pub const NC_VOCAB: usize = NC_VOCAB_SSOT;
@@ -434,7 +444,8 @@ struct NcKernelFns {
 
 impl NcKernelFns {
     fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let img = compile_cuda_to_ptx_nvrtc(CUDA_NC_SRC, "compute_120")?;
+        let src = cuda_nc_src_nvrtc();
+        let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(

@@ -8,7 +8,6 @@
 //   - All `__global__` entrypoints prefixed `nc_` (`ChangeImpactAndNonInterference.lean`).
 
 #if !defined(__CUDACC_RTC__)
-#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -20,31 +19,32 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace {
 
-static constexpr int kNcDim             = 3072;
-static constexpr int kNcVocab           = 262144;
-static constexpr int kNcGdpHeads        = 24;
-static constexpr int kNcGdpDk           = 128;
-static constexpr int kNcGdpDv           = 64;
-static constexpr int kNcGdpR            = 3;
-static constexpr int kNcGdpConvCh       = 16896; // 3072 + 9216 + 4608
-static constexpr int kNcGdpVDim         = 1536;  // 24 * 64
-static constexpr int kNcGdpInRows       = 18528; // 16896 + 1536 + 72 + 24
-static constexpr int kNcDsaHeads        = 16;
-static constexpr int kNcDsaHeadDim      = 256;
-static constexpr int kNcDsaIdxHeads     = 4;
-static constexpr int kNcDsaIdxDim       = 128;
-static constexpr int kNcDsaTopK         = 2048;
-static constexpr int kNcMoeExperts      = 512;
-static constexpr int kNcMoeTopK         = 10;
-static constexpr int kNcMoeLatentDim    = 768;
-static constexpr int kNcMoeHiddenDim    = 4096;
-static constexpr float kNcMoeScale      = 3.16f;
-static constexpr float kNcGdpQScale     = 0.08838834764831845f; // 1 / sqrt(128)
-static constexpr float kNcDsaAttnScale  = 0.0625f;              // 1 / sqrt(256)
-static constexpr float kNcIdxWScale     = 0.04419417382415922f; // 1 / sqrt(128 * 4)
+static constexpr int kNcDim             = leansonic::verified::kNcDim1501;
+static constexpr int kNcVocab           = leansonic::verified::kNcVocab1501;
+static constexpr int kNcGdpHeads        = leansonic::verified::kNcGdpHeads1501;
+static constexpr int kNcGdpDk           = leansonic::verified::kNcGdpDk1501;
+static constexpr int kNcGdpDv           = leansonic::verified::kNcGdpDv1501;
+static constexpr int kNcGdpR            = leansonic::verified::kNcGdpR1501;
+static constexpr int kNcGdpConvCh       = leansonic::verified::kNcGdpConvCh1501; // 3072 + 9216 + 4608
+static constexpr int kNcGdpVDim         = leansonic::verified::kNcGdpVDim1501;  // 24 * 64
+static constexpr int kNcGdpInRows       = leansonic::verified::kNcGdpInRows1501; // 16896 + 1536 + 72 + 24
+static constexpr int kNcDsaHeads        = leansonic::verified::kNcDsaHeads1501;
+static constexpr int kNcDsaHeadDim      = leansonic::verified::kNcDsaHeadDim1501;
+static constexpr int kNcDsaIdxHeads     = leansonic::verified::kNcDsaIdxHeads1501;
+static constexpr int kNcDsaIdxDim       = leansonic::verified::kNcDsaIdxDim1501;
+static constexpr int kNcDsaTopK         = leansonic::verified::kNcDsaTopK1501;
+static constexpr int kNcMoeExperts      = leansonic::verified::kNcMoeExperts1501;
+static constexpr int kNcMoeTopK         = leansonic::verified::kNcMoeTopK1501;
+static constexpr int kNcMoeLatentDim    = leansonic::verified::kNcMoeLatentDim1501;
+static constexpr int kNcMoeHiddenDim    = leansonic::verified::kNcMoeHiddenDim1501;
+static constexpr float kNcMoeScale      = leansonic::verified::kNcMoeScale1501;
+static constexpr float kNcGdpQScale     = leansonic::verified::kNcGdpQScale1501; // 1 / sqrt(128)
+static constexpr float kNcDsaAttnScale  = leansonic::verified::kNcDsaAttnScale1501; // 1 / sqrt(256)
+static constexpr float kNcIdxWScale     = leansonic::verified::kNcIdxWScale1501; // 1 / sqrt(128 * 4)
 
 __device__ __forceinline__ float nc_bf16_to_f32(uint16_t b) {
     return __int_as_float(static_cast<int>(static_cast<uint32_t>(b) << 16));
@@ -2266,8 +2266,8 @@ extern "C" __global__ void nc_bf16_gemv_batch_wshare(
 //   [384..576): v[3][64]
 //   [576..579): beta[3] (post-sigmoid)
 //   [579]:      decay (post-exp)
-constexpr int kNcGdpReplayHeadFloats = 580;
-constexpr int kNcGdpReplayLayerFloats = kNcGdpHeads * kNcGdpReplayHeadFloats; // 13,920
+constexpr int kNcGdpReplayHeadFloats = leansonic::verified::kNcGdpReplayHeadFloats1501;
+constexpr int kNcGdpReplayLayerFloats = leansonic::verified::kNcGdpReplayLayerFloats1501; // 13,920
 
 // Read-only batched Conv1d (k=4) + SiLU for speculative verify (`B <= 4`).
 // Keeps `conv_state` untouched at `pos0` (0 B pre-verify snapshot!), writes compact raw QKV
@@ -3616,9 +3616,9 @@ __device__ __forceinline__ void nc_nvfp4_gemv_lmhead_8r_ksplit_impl(
     int M
 ) {
     extern __shared__ uint4 s_x[]; // [8, 192] uint4 FP16 = 24,576 B (24 KiB)
-    constexpr int kHalfU4 = 192;   // 1536 / 8
-    constexpr int kFullU4 = 384;   // 3072 / 8
-    constexpr int kNumK4 = 48;     // (3072 / 16) / 4 = 192 / 4
+    constexpr int kHalfU4 = leansonic::verified::kNcHalfU4_1501;   // 1536 / 8
+    constexpr int kFullU4 = leansonic::verified::kNcFullU4_1501;   // 3072 / 8
+    constexpr int kNumK4 = leansonic::verified::kNcNumK4_1501;     // (3072 / 16) / 4 = 192 / 4
 
     const int tid = threadIdx.x;   // 0..255 (8 warps = 16 vocab rows/CTA)
     const int warp = tid >> 5;
@@ -5462,9 +5462,9 @@ extern "C" __global__ void nc_dsa_mqa_prefill_fused16_int8(
 // ============================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-#define NC_HAS_SM120_BLOCKSCALE 1
+#define NC_HAS_SM120_BLOCKSCALE NC_SSOT_SM120_BLOCKSCALE_ON_1501
 #else
-#define NC_HAS_SM120_BLOCKSCALE 0
+#define NC_HAS_SM120_BLOCKSCALE NC_SSOT_SM120_BLOCKSCALE_OFF_1501
 #endif
 
 __device__ __forceinline__ uint32_t nc_smem_u32_ptr(const void* p) {
@@ -5579,7 +5579,7 @@ __device__ __forceinline__ void nc_mma_nvfp4_m16n8k64(
     unsigned sfa, unsigned sfb
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kMmaZeroScaleIdx1501;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -5956,7 +5956,7 @@ extern "C" __global__ void nc_moe_grouped_w1_tc(
     __shared__ uint32_t s_wsc[2][128];
     __shared__ uint32_t s_xsc[2][64];
 
-    constexpr int kStages = 12; // 768 / 64 = 12
+    constexpr int kStages = leansonic::verified::kNcMoeW1Stages1501; // 768 / 64 = 12
     const uint4* w4 = reinterpret_cast<const uint4*>(
         w1_data + (static_cast<size_t>(slot) * kNcMoeHiddenDim + m0) * 384);
     const uint16_t* ws16 = reinterpret_cast<const uint16_t*>(
@@ -6107,7 +6107,7 @@ extern "C" __global__ void nc_moe_grouped_w2_tc(
     __shared__ uint32_t s_wsc[2][128];
     __shared__ uint32_t s_xsc[2][64];
 
-    constexpr int kStages = 64; // 4096 / 64 = 64
+    constexpr int kStages = leansonic::verified::kNcMoeW2Stages1501; // 4096 / 64 = 64
     const uint4* w4 = reinterpret_cast<const uint4*>(
         w2_data + (static_cast<size_t>(slot) * kNcMoeLatentDim + m0) * 2048);
     const uint16_t* ws16 = reinterpret_cast<const uint16_t*>(

@@ -34,6 +34,16 @@ use super::dense_quant::NcLinearPtr;
 const NC_CERT_HEAD_CUDA_SRC: &str =
     include_str!("../../../../kernels/include/nemochonk_cert_head_sm120.cuh");
 
+#[inline]
+pub fn nc_cert_head_cuda_src_nvrtc() -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    NC_CERT_HEAD_CUDA_SRC
+        .replace("#include \"leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"leansonic_verified.cuh\"", &verified)
+}
+
 const NC_CH_VOCAB: usize = NC_CERT_HEAD_VOCAB_1388_SSOT;
 const NC_CH_DIM: usize = NC_CERT_HEAD_DIM_1388_SSOT;
 const NC_CH_VTILES16: usize = NC_CERT_HEAD_VTILES16_1388_SSOT;
@@ -154,7 +164,8 @@ impl NcCertHeadGpu {
             return Ok(None);
         }
 
-        let ptx = compile_cuda_to_ptx_nvrtc(NC_CERT_HEAD_CUDA_SRC, "compute_120a")?;
+        let src = nc_cert_head_cuda_src_nvrtc();
+        let ptx = compile_cuda_to_ptx_nvrtc(&src, "compute_120a")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(
