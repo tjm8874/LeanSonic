@@ -6099,8 +6099,7 @@ mod tests {
         use std::sync::Arc;
 
         let path = std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF");
-        let run_mode =
-            std::env::var("DORY2_1508_1509_MODE").unwrap_or_else(|_| "full".to_string());
+        let run_mode = std::env::var("DORY2_1508_1509_MODE").unwrap_or_else(|_| "full".to_string());
         let n_pairs: usize = std::env::var("DORY2_1508_1509_N")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -6399,12 +6398,18 @@ mod tests {
                     run_grammar_1508(&mut eng, &p_rec, schema_records, s_rec, false, graph_on);
                 let (r_on, _, _) =
                     run_grammar_1508(&mut eng, &p_rec, schema_records, s_rec, true, graph_on);
-                assert_eq!(r_off, r_on, "#1508 sanitizer enum_records 0-ULP graph={graph_on}");
+                assert_eq!(
+                    r_off, r_on,
+                    "#1508 sanitizer enum_records 0-ULP graph={graph_on}"
+                );
                 let (c_off, _, _) =
                     run_grammar_1508(&mut eng, &p_city, schema_city, s_city, false, graph_on);
                 let (c_on, _, _) =
                     run_grammar_1508(&mut eng, &p_city, schema_city, s_city, true, graph_on);
-                assert_eq!(c_off, c_on, "#1508 sanitizer city_weather 0-ULP graph={graph_on}");
+                assert_eq!(
+                    c_off, c_on,
+                    "#1508 sanitizer city_weather 0-ULP graph={graph_on}"
+                );
             }
             if run_mode == "sanitizer_1508" {
                 eprintln!("[#1508 SANITIZER_1508 PASS] ({dev}) enum_records + city_weather Graph ON & OFF 0-ULP");
@@ -6413,18 +6418,45 @@ mod tests {
             let mut cache = Dory2PrefixCache::new(1024 * 1024 * 1024);
             eng.invalidate_row7_resend();
             eng.reset_live_kv_stats();
-            let (tx1, lx1, c1, _, _) =
-                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_x_obj, 16, true, true);
-            let (ty1, ly1, c2, _, _) =
-                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_y_arr, 16, true, true);
-            let (tx2, lx2, c3, _, _) =
-                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_x_obj, 16, true, false);
+            let (tx1, lx1, c1, _, _) = run_1509_item(
+                &mut eng,
+                &mut cache,
+                &long_prompt,
+                schema_x_obj,
+                16,
+                true,
+                true,
+            );
+            let (ty1, ly1, c2, _, _) = run_1509_item(
+                &mut eng,
+                &mut cache,
+                &long_prompt,
+                schema_y_arr,
+                16,
+                true,
+                true,
+            );
+            let (tx2, lx2, c3, _, _) = run_1509_item(
+                &mut eng,
+                &mut cache,
+                &long_prompt,
+                schema_x_obj,
+                16,
+                true,
+                false,
+            );
             assert_eq!(c1, 0);
             assert_eq!(c2, long_p);
             assert_eq!(c3, long_p);
-            assert_eq!(lx1, ly1, "#1509 raw first_logits MUST be 0-ULP identical across schemas");
+            assert_eq!(
+                lx1, ly1,
+                "#1509 raw first_logits MUST be 0-ULP identical across schemas"
+            );
             assert_eq!(lx1, lx2);
-            assert_ne!(tx1[0], ty1[0], "#1509 X vs Y MUST select distinct first token IDs!");
+            assert_ne!(
+                tx1[0], ty1[0],
+                "#1509 X vs Y MUST select distinct first token IDs!"
+            );
             assert_eq!(tx1, tx2, "#1509 X resend MUST be 0-ULP identical!");
             let st = eng.live_kv_stats();
             assert_eq!(st.row7_json_saves, 1);
@@ -6554,25 +6586,83 @@ mod tests {
         for graph_on in [false, true] {
             let mut cache_off = Dory2PrefixCache::new(1024 * 1024 * 1024);
             eng.invalidate_row7_resend();
-            let ref_x = run_1509_item(&mut eng, &mut cache_off, &long_prompt, schema_x_obj, 32, false, graph_on);
-            let ref_y = run_1509_item(&mut eng, &mut cache_off, &long_prompt, schema_y_arr, 32, false, graph_on);
-            assert_ne!(ref_x.0[0], ref_y.0[0], "#1509 X vs Y first token MUST differ!");
+            let ref_x = run_1509_item(
+                &mut eng,
+                &mut cache_off,
+                &long_prompt,
+                schema_x_obj,
+                32,
+                false,
+                graph_on,
+            );
+            let ref_y = run_1509_item(
+                &mut eng,
+                &mut cache_off,
+                &long_prompt,
+                schema_y_arr,
+                32,
+                false,
+                graph_on,
+            );
+            assert_ne!(
+                ref_x.0[0], ref_y.0[0],
+                "#1509 X vs Y first token MUST differ!"
+            );
 
             // Also capture exact next-step dense logits after stepping first token of Y (Arm A)
             eng.invalidate_row7_resend();
             eng.set_row7_json_reuse_enabled_1509(false);
-            let _ = eng.prefill_with_prefix_cache_for_grammar(&long_prompt, false, true, &mut cache_off).unwrap();
+            let _ = eng
+                .prefill_with_prefix_cache_for_grammar(&long_prompt, false, true, &mut cache_off)
+                .unwrap();
             let _ = eng.forward_token(ref_y.0[0]).unwrap();
-            let next_logits_ref: Vec<u32> = eng.read_last_logits().unwrap().iter().map(|x| x.to_bits()).collect();
+            let next_logits_ref: Vec<u32> = eng
+                .read_last_logits()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
 
             // Arm B: X -> Y -> Y -> X on same 19,600-token prompt
             let mut cache_on = Dory2PrefixCache::new(1024 * 1024 * 1024);
             eng.invalidate_row7_resend();
             eng.reset_live_kv_stats();
-            let b_x1 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_x_obj, 32, true, graph_on);
-            let b_y1 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_y_arr, 32, true, graph_on);
-            let b_y2 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_y_arr, 32, true, graph_on);
-            let b_x2 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_x_obj, 32, true, graph_on);
+            let b_x1 = run_1509_item(
+                &mut eng,
+                &mut cache_on,
+                &long_prompt,
+                schema_x_obj,
+                32,
+                true,
+                graph_on,
+            );
+            let b_y1 = run_1509_item(
+                &mut eng,
+                &mut cache_on,
+                &long_prompt,
+                schema_y_arr,
+                32,
+                true,
+                graph_on,
+            );
+            let b_y2 = run_1509_item(
+                &mut eng,
+                &mut cache_on,
+                &long_prompt,
+                schema_y_arr,
+                32,
+                true,
+                graph_on,
+            );
+            let b_x2 = run_1509_item(
+                &mut eng,
+                &mut cache_on,
+                &long_prompt,
+                schema_x_obj,
+                32,
+                true,
+                graph_on,
+            );
             assert_eq!(b_x1.0, ref_x.0, "#1509 X1 toks mismatch graph={graph_on}");
             assert_eq!(b_y1.0, ref_y.0, "#1509 Y1 toks mismatch graph={graph_on}");
             assert_eq!(b_y2.0, ref_y.0, "#1509 Y2 toks mismatch graph={graph_on}");
@@ -6592,8 +6682,16 @@ mod tests {
                 .unwrap();
             assert_eq!(clen, long_p);
             let _ = eng.forward_token(ref_y.0[0]).unwrap();
-            let next_logits_b: Vec<u32> = eng.read_last_logits().unwrap().iter().map(|x| x.to_bits()).collect();
-            assert_eq!(next_logits_ref, next_logits_b, "#1509 next-step dense logits 0-ULP mismatch graph={graph_on}");
+            let next_logits_b: Vec<u32> = eng
+                .read_last_logits()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
+            assert_eq!(
+                next_logits_ref, next_logits_b,
+                "#1509 next-step dense logits 0-ULP mismatch graph={graph_on}"
+            );
             // Mutual exclusion: `#1479` spec request MUST NOT hit `#1509` JSON Row-7!
             assert!(!eng.can_hit_row7_resend(&long_prompt, 4, Dory2KvMode::PerLoop, true, false));
             assert!(eng.can_hit_row7_json_1509(&long_prompt, 4, Dory2KvMode::PerLoop, false, true));
@@ -6604,10 +6702,42 @@ mod tests {
         let run_1509_seq = |e: &mut Dory2GpuEngine, use_1509: bool| -> (f64, f64, f64) {
             let mut cache = Dory2PrefixCache::new(1024 * 1024 * 1024);
             e.invalidate_row7_resend();
-            let r1 = run_1509_item(e, &mut cache, &long_prompt, schema_x_obj, 32, use_1509, true);
-            let r2 = run_1509_item(e, &mut cache, &long_prompt, schema_y_arr, 32, use_1509, true);
-            let r3 = run_1509_item(e, &mut cache, &long_prompt, schema_y_arr, 32, use_1509, true);
-            let r4 = run_1509_item(e, &mut cache, &long_prompt, schema_x_obj, 32, use_1509, true);
+            let r1 = run_1509_item(
+                e,
+                &mut cache,
+                &long_prompt,
+                schema_x_obj,
+                32,
+                use_1509,
+                true,
+            );
+            let r2 = run_1509_item(
+                e,
+                &mut cache,
+                &long_prompt,
+                schema_y_arr,
+                32,
+                use_1509,
+                true,
+            );
+            let r3 = run_1509_item(
+                e,
+                &mut cache,
+                &long_prompt,
+                schema_y_arr,
+                32,
+                use_1509,
+                true,
+            );
+            let r4 = run_1509_item(
+                e,
+                &mut cache,
+                &long_prompt,
+                schema_x_obj,
+                32,
+                use_1509,
+                true,
+            );
             let cold_ms = r1.4;
             let resend_ttft_med = {
                 let mut v = vec![r2.3, r3.3, r4.3];
@@ -6696,14 +6826,21 @@ mod tests {
         let d_w_sc = DeviceBuf::alloc_zeroed(&ctx, n * n_blks * 2).unwrap();
         let d_x_i8 = DeviceBuf::alloc_zeroed(&ctx, max_b * k).unwrap();
         let d_x_sc = DeviceBuf::alloc_zeroed(&ctx, max_b * n_blks * 4).unwrap();
-        let d_masks = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ALLOW_MASK_BYTES_1454_SSOT).unwrap();
-        let d_keys = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
-        let d_ids = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
+        let d_masks =
+            DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ALLOW_MASK_BYTES_1454_SSOT).unwrap();
+        let d_keys =
+            DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
+        let d_ids =
+            DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
         let d_out = DeviceBuf::alloc_zeroed(&ctx, max_b * 4).unwrap();
         // Dense reference buffers for exact 0-ULP comparison
         let d_logits = DeviceBuf::alloc_zeroed(&ctx, max_b * n * 4).unwrap();
-        let d_rkeys = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
-        let d_rids = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
+        let d_rkeys =
+            DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4)
+                .unwrap();
+        let d_rids =
+            DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4)
+                .unwrap();
         let d_rout = DeviceBuf::alloc_zeroed(&ctx, max_b * 4).unwrap();
 
         // Populate deterministic non-zero Q8 weights/scales/activations on a spread of rows + masks
@@ -6924,15 +7061,25 @@ mod tests {
 
             let mut out_1508 = vec![0i32; b];
             let mut out_ref = vec![0i32; b];
-            let o1_b = unsafe { core::slice::from_raw_parts_mut(out_1508.as_mut_ptr().cast(), b * 4) };
-            let or_b = unsafe { core::slice::from_raw_parts_mut(out_ref.as_mut_ptr().cast(), b * 4) };
+            let o1_b =
+                unsafe { core::slice::from_raw_parts_mut(out_1508.as_mut_ptr().cast(), b * 4) };
+            let or_b =
+                unsafe { core::slice::from_raw_parts_mut(out_ref.as_mut_ptr().cast(), b * 4) };
             d_out.copy_to_host_bytes(o1_b).unwrap();
             d_rout.copy_to_host_bytes(or_b).unwrap();
-            assert_eq!(out_1508, out_ref, "#1508 sanitizer probe B={b} 0-ULP mismatch!");
+            assert_eq!(
+                out_1508, out_ref,
+                "#1508 sanitizer probe B={b} 0-ULP mismatch!"
+            );
             if b >= 4 {
-                assert_eq!(out_1508[3], DORY2_TOK_IM_END as i32, "empty mask must hit fallback");
+                assert_eq!(
+                    out_1508[3], DORY2_TOK_IM_END as i32,
+                    "empty mask must hit fallback"
+                );
             }
         }
-        eprintln!("[#1508 EXACT-SIZE SANITIZER PROBE PASS] B={{2,4,7}} 0-ULP + empty-mask fallback");
+        eprintln!(
+            "[#1508 EXACT-SIZE SANITIZER PROBE PASS] B={{2,4,7}} 0-ULP + empty-mask fallback"
+        );
     }
 }
