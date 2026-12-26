@@ -44,8 +44,12 @@ const INK2_PART_05_SRC: &str =
 const INK2_PART_06_SRC: &str =
     include_str!("../../../../kernels/include/ink2/06_bounded_kv_merge.cuh");
 
-/// Inlines `include/ink2/01..05.cuh` + `include/certified_head_sm120.cuh` for `Inkling-2` NVRTC (`#499`).
+/// Inlines `include/ink2/01..06.cuh`, `include/leansonic_verified.cuh`, and
+/// `include/certified_head_sm120.cuh` for `Inkling-2` NVRTC (`#499`, `#1520`).
 pub fn inline_inkling2_cuda(source: &str) -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
     let ink2 = source
         .replace(
             "#include \"include/ink2/01_helpers_and_decode.cuh\"",
@@ -70,8 +74,15 @@ pub fn inline_inkling2_cuda(source: &str) -> String {
         .replace(
             "#include \"include/ink2/06_bounded_kv_merge.cuh\"",
             INK2_PART_06_SRC,
-        );
+        )
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified);
     crate::certified_head::inline_cuda(&ink2)
+}
+
+/// Returns the fully inlined `inkling2_sm120.cu` source ready for NVRTC compilation (`#1520`).
+pub fn cuda_ink2_src_nvrtc() -> String {
+    inline_inkling2_cuda(CUDA_KERNEL_SRC)
 }
 
 pub const D: usize = crate::generated_spec::INK2_D_SSOT;

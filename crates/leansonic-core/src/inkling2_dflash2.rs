@@ -53,6 +53,17 @@ const DF2_CHUNKS: usize = crate::generated_spec::INK2_DF2_CHUNKS_SSOT;
 /// generation; it is compiled only when a DFlash 2 checkpoint is selected.
 pub const DF2_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_dflash2_sm120.cu");
 
+/// Returns `inkling2_dflash2_sm120.cu` with `leansonic_verified.cuh` inlined after NVRTC typedefs (`#1520`).
+#[inline]
+pub fn ink2_df2_kernel_src_nvrtc() -> String {
+    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    DF2_KERNEL_SRC
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
+
 /// Entry points of [`DF2_KERNEL_SRC`], in [`Df2ModuleFns`] field order.
 pub const DF2_KERNEL_NAMES: [&str; 20] = [
     "df2_block_init",
@@ -107,7 +118,7 @@ pub struct Df2ModuleFns {
 pub fn load_dflash2_kernels(ctx: &CudaContextHandle) -> Result<Df2ModuleFns, String> {
     let image = match std::env::var("LEANSONIC_DF2_CUBIN_PATH") {
         Ok(path) => std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?,
-        Err(_) => compile_cuda_to_ptx_nvrtc(DF2_KERNEL_SRC, "compute_120")?,
+        Err(_) => compile_cuda_to_ptx_nvrtc(&ink2_df2_kernel_src_nvrtc(), "compute_120")?,
     };
     let mut module: CUmodule = core::ptr::null_mut();
     unsafe {

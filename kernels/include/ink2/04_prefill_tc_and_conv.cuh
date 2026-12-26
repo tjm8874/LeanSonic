@@ -731,12 +731,12 @@ __device__ __forceinline__ void grouped_nvfp4_tc_impl(
     int32_t exp_begin,
     int32_t exp_end,
     void* __restrict__ output_raw) {
-    constexpr int kCols = GateUp ? kD : kFf;        // 2304 or 1152
-    constexpr int kStages64 = kCols / 64;           // 36 or 18
-    constexpr int kWRowU128 = kCols / 32;           // 72 or 36
-    constexpr int kWScRowU32 = kCols / 64;          // 36 or 18 (`uint32_t`s)
-    constexpr int kXRowU128 = 2 * (kCols / 32);     // 144 or 72
-    constexpr int kXScRowU64 = kCols / 64;          // 36 or 18 (`uint2`s)
+    constexpr int kCols = GateUp ? leansonic::verified::kInk2D1520 : leansonic::verified::kInk2Ff1520;        // 2304 or 1152
+    constexpr int kStages64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;           // 36 or 18
+    constexpr int kWRowU128 = GateUp ? leansonic::verified::kInk2Cols32D_1520 : leansonic::verified::kInk2Cols32Ff_1520;           // 72 or 36
+    constexpr int kWScRowU32 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18 (`uint32_t`s)
+    constexpr int kXRowU128 = GateUp ? leansonic::verified::kInk2Cols16D_1520 : leansonic::verified::kInk2Cols16Ff_1520;     // 144 or 72
+    constexpr int kXScRowU64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18 (`uint2`s)
 
     extern __shared__ __align__(16) uint8_t dyn_nvfp4_smem[];
     Nvfp4TcSmem256x128_3Stage* s = reinterpret_cast<Nvfp4TcSmem256x128_3Stage*>(dyn_nvfp4_smem);
@@ -1198,12 +1198,12 @@ __device__ __forceinline__ void grouped_nvfp4_tc_1term_k128_impl(
     int32_t exp_end,
     void* __restrict__ output_raw) {
 #if INK2_HAS_SM120_BLOCKSCALE
-    constexpr int kCols = GateUp ? kD : kFf;        // 2304 or 1152
-    constexpr int kStages64 = kCols / 64;           // 36 or 18
-    constexpr int kStages128 = kCols / 128;         // 18 or 9
-    constexpr int kWRowU128 = kCols / 32;           // 72 or 36
-    constexpr int kWScRowU32 = kCols / 64;          // 36 or 18
-    constexpr int kXScRowU64 = kCols / 64;          // 36 or 18
+    constexpr int kCols = GateUp ? leansonic::verified::kInk2D1520 : leansonic::verified::kInk2Ff1520;        // 2304 or 1152
+    constexpr int kStages64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;           // 36 or 18
+    constexpr int kStages128 = GateUp ? leansonic::verified::kInk2Cols128D_1520 : leansonic::verified::kInk2Cols128Ff_1520;         // 18 or 9
+    constexpr int kWRowU128 = GateUp ? leansonic::verified::kInk2Cols32D_1520 : leansonic::verified::kInk2Cols32Ff_1520;           // 72 or 36
+    constexpr int kWScRowU32 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18
+    constexpr int kXScRowU64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18
 
     extern __shared__ __align__(16) uint8_t dyn_nvfp4_k128_smem[];
     Nvfp4TcSmem256x128_1TermK128* s = reinterpret_cast<Nvfp4TcSmem256x128_1TermK128*>(dyn_nvfp4_k128_smem);
@@ -1697,12 +1697,12 @@ __device__ __forceinline__ void grouped_nvfp4_tc_t160_impl(
     int32_t exp_begin,
     int32_t exp_end,
     void* __restrict__ output_raw) {
-    constexpr int kCols = GateUp ? kD : kFf;        // 2304 or 1152
-    constexpr int kStages64 = kCols / 64;           // 36 or 18
-    constexpr int kWRowU128 = kCols / 32;           // 72 or 36
-    constexpr int kWScRowU32 = kCols / 64;          // 36 or 18
-    constexpr int kXRowU128 = 2 * (kCols / 32);     // 144 or 72
-    constexpr int kXScRowU64 = kCols / 64;          // 36 or 18
+    constexpr int kCols = GateUp ? leansonic::verified::kInk2D1520 : leansonic::verified::kInk2Ff1520;        // 2304 or 1152
+    constexpr int kStages64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;           // 36 or 18
+    constexpr int kWRowU128 = GateUp ? leansonic::verified::kInk2Cols32D_1520 : leansonic::verified::kInk2Cols32Ff_1520;           // 72 or 36
+    constexpr int kWScRowU32 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18
+    constexpr int kXRowU128 = GateUp ? leansonic::verified::kInk2Cols16D_1520 : leansonic::verified::kInk2Cols16Ff_1520;     // 144 or 72
+    constexpr int kXScRowU64 = GateUp ? leansonic::verified::kInk2Cols64D_1520 : leansonic::verified::kInk2Cols64Ff_1520;          // 36 or 18
 
     extern __shared__ __align__(16) uint8_t dyn_nvfp4_t160_smem[];
     Nvfp4TcSmem192x160_3Stage* s = reinterpret_cast<Nvfp4TcSmem192x160_3Stage*>(dyn_nvfp4_t160_smem);
@@ -2177,9 +2177,9 @@ __device__ __forceinline__ void grouped_mxfp8_tc_impl(
     const int32_t* __restrict__ input_ids,
     const int32_t* __restrict__ exp_pairs,
     void* __restrict__ output_raw) {
-    constexpr int kCols = GateUp ? kD : kFf;  // 2304 or 1152
-    constexpr int kU128 = kCols / 16;         // 144 or 72
-    constexpr int kKTiles = kCols / 128;      // 18 or 9
+    constexpr int kCols = GateUp ? leansonic::verified::kInk2D1520 : leansonic::verified::kInk2Ff1520;  // 2304 or 1152
+    constexpr int kU128 = GateUp ? leansonic::verified::kInk2Cols16D_1520 : leansonic::verified::kInk2Cols16Ff_1520;         // 144 or 72
+    constexpr int kKTiles = GateUp ? leansonic::verified::kInk2Cols128D_1520 : leansonic::verified::kInk2Cols128Ff_1520;      // 18 or 9
 
     extern __shared__ __align__(16) uint8_t dyn_mxfp8_smem[];
     Mxfp8TcSmem128x128* s = reinterpret_cast<Mxfp8TcSmem128x128*>(dyn_mxfp8_smem);
@@ -2311,7 +2311,7 @@ __device__ __forceinline__ void grouped_mxfp8_tc_impl(
             }
 
             auto run_ks = [&](auto ks_tag) {
-                constexpr int KS = decltype(ks_tag)::k;
+                constexpr int KS = decltype(ks_tag)::k + leansonic::verified::kInk2Zero1520;
                 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     if (wm * 32 + mt * 16 < live) {
@@ -2517,9 +2517,9 @@ __device__ __forceinline__ void grouped_mxfp8_tc_t160_impl(
     const int32_t* __restrict__ input_ids,
     const int32_t* __restrict__ exp_pairs,
     void* __restrict__ output_raw) {
-    constexpr int kCols = GateUp ? kD : kFf;  // 2304 or 1152
-    constexpr int kU128 = kCols / 16;         // 144 or 72
-    constexpr int kKTiles = kCols / 128;      // 18 or 9
+    constexpr int kCols = GateUp ? leansonic::verified::kInk2D1520 : leansonic::verified::kInk2Ff1520;  // 2304 or 1152
+    constexpr int kU128 = GateUp ? leansonic::verified::kInk2Cols16D_1520 : leansonic::verified::kInk2Cols16Ff_1520;         // 144 or 72
+    constexpr int kKTiles = GateUp ? leansonic::verified::kInk2Cols128D_1520 : leansonic::verified::kInk2Cols128Ff_1520;      // 18 or 9
 
     extern __shared__ __align__(16) uint8_t dyn_mxfp8_t160_smem[];
     Mxfp8TcSmem160x128* s = reinterpret_cast<Mxfp8TcSmem160x128*>(dyn_mxfp8_t160_smem);
@@ -2656,7 +2656,7 @@ __device__ __forceinline__ void grouped_mxfp8_tc_t160_impl(
             }
 
             auto run_ks = [&](auto ks_tag) {
-                constexpr int KS = decltype(ks_tag)::k;
+                constexpr int KS = decltype(ks_tag)::k + leansonic::verified::kInk2Zero1520;
                 #pragma unroll
                 for (int mt = 0; mt < 5; ++mt) {
                     if (wm * 80 + mt * 16 < live) {
@@ -2948,7 +2948,7 @@ __device__ __forceinline__ void flash_attn_tc_q8_b_impl(
     (void)pos_q0;
     (void)pos_q1;
 
-    constexpr bool kFar = !kInt8 && kSplit;
+    constexpr bool kFar = (!kInt8 && kSplit) && (leansonic::verified::kInk2One1520 != 0);
     // Load `Q` (`16 x 128`) and `R` (`16 x 16`): stage `kk = 6..7` in `u.far.qf_hi` for `kFar` so far loop saves `8` regs!
     uint32_t qf[8][4];
     {

@@ -123,6 +123,7 @@ import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
 import LeanSonic.Proofs.SelfSsotAudit23_1501
+import LeanSonic.Proofs.SelfSsotAudit24_1520
 import LeanSonic.Proofs.LowRustIrCodeGenSound1488
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Export.PlanFfi

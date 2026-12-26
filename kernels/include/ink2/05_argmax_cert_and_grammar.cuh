@@ -380,7 +380,7 @@ extern "C" __global__ void ink2_ctrl_apply_tc_b(
     float (*sm_tg)[36] = reinterpret_cast<float (*)[36]>(sm_ghi);
     float (*sm_tf)[36] = reinterpret_cast<float (*)[36]>(sm_glo);
     const int ch_local = wr * 8 + g;
-    constexpr float kInv256 = 1.0f / 256.0f;
+    constexpr float kInv256 = leansonic::verified::kInk2Inv256_1520;
     #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
         #pragma unroll
@@ -397,7 +397,7 @@ extern "C" __global__ void ink2_ctrl_apply_tc_b(
     const int tr_in_warp = lane >> 3; // 0..3 (4 token rows per warp per step)
     const int c4 = lane & 7;          // 0..7 (8 float4s = 32 contiguous floats = 128 B)
     const int c_cta4 = c_cta >> 2;
-    constexpr int kD4 = kD >> 2;
+    constexpr int kD4 = leansonic::verified::kInk2D4_1520;
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int tr = p * 32 + warp_id * 4 + tr_in_warp;
@@ -531,7 +531,7 @@ extern "C" __global__ void ink2_depth_mix_multi_b(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int total_states = n_blocks + append_cur;
-    constexpr float inv_sqrt_d = 0.020833333333333332f;
+    constexpr float inv_sqrt_d = leansonic::verified::kInk2InvSqrtD1520;
 
     for (int s = 0; s < total_states; ++s) {
         // Same element -> thread mapping and accumulation order as `ink2_depth_mix` (#88).
@@ -717,7 +717,7 @@ extern "C" __global__ void ink2_depth_mix_multi_ctrl_norm_bf16_b(
     const int lane = tid & 31;
     const int total_states = n_blocks + append_cur;
     const int n_ctrls = broadcast3 ? 3 : n_q;
-    constexpr float inv_sqrt_d = 0.020833333333333332f;
+    constexpr float inv_sqrt_d = leansonic::verified::kInk2InvSqrtD1520;
 
     const float4* q4_base = reinterpret_cast<const float4*>(queries);
     float4 q0_r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q0_r1 = q0_r0, q0_r2 = q0_r0;
@@ -1834,7 +1834,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
     uint32_t* __restrict__ out_q8_u32,          // [B, 768]
     float* __restrict__ out_sc64,               // [B, 48]
     const float* __restrict__ slot_bias = nullptr) {
-    constexpr int kChunk = 64;
+    constexpr int kChunk = leansonic::verified::kInk2Chunk64_1520;
     __shared__ float smem_q[3][kHd];
     __shared__ float smem_r[3][kRel];
     __shared__ float smem_m[8][3];
@@ -2020,7 +2020,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_dec_impl(
                     o[hh][3] = __fmaf_rn(o[hh][3], alpha, __fmul_rn(p, v3));
                 }
             };
-            constexpr int kGroup = 2;
+            constexpr int kGroup = leansonic::verified::kInk2Group2_1520;
             int jj = warp_id;
             int j = j0 + jj;
             uint64_t wk[kGroup], wv[kGroup];
@@ -2325,7 +2325,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_verify_impl(
     uint32_t* done_cnt,                         // [B * 8] zeroed retirement counters
     uint32_t* __restrict__ out_q8_u32,          // [B, 768] or [B, 1536]
     float* __restrict__ out_sc64) {             // [B, 48] or [B, 384]
-    constexpr int kChunk = 64;
+    constexpr int kChunk = leansonic::verified::kInk2Chunk64_1520;
     __shared__ float smem_q[kRowsPerCta][3][kHd];
     __shared__ float smem_r[kRowsPerCta][3][kRel];
     __shared__ float smem_m[8][3];
@@ -2446,7 +2446,7 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_verify_impl(
             sc = sc_buf[static_cast<size_t>(row) * 8u + kvh];
         };
 
-        constexpr int kGroup = 2;
+        constexpr int kGroup = leansonic::verified::kInk2Group2_1520;
         int jj = warp_id;
         int j = j0 + jj;
         if constexpr (kInt8) {
@@ -2931,8 +2931,8 @@ __device__ __forceinline__ void gqa_attn_split_fused_q8_verify_tc16_impl(
     uint32_t* done_cnt,                         // [B * 8]
     uint32_t* __restrict__ out_q8_u32,          // [B, 768] or [B, 1536]
     float* __restrict__ out_sc64) {             // [B, 48] or [B, 384]
-    constexpr int kChunk = 64;
-    constexpr int kStride = 136; // 128 + 8 halfs (+16 B padding -> 0 bank conflicts)
+    constexpr int kChunk = leansonic::verified::kInk2Chunk64_1520;
+    constexpr int kStride = leansonic::verified::kInk2SmemStride136_1520; // 128 + 8 halfs (+16 B padding -> 0 bank conflicts)
     __shared__ uint16_t smem_q[48][kStride];    // 13,056 B
     union KvMergeSmem {
         struct {
@@ -3405,7 +3405,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void ink2_argmax_par_and_inc_pos
     float best_v = -1e30f;
     int best_i = 0;
     const float4* logits4 = reinterpret_cast<const float4*>(logits);
-    constexpr int kVec4 = kVocab / 4; // 50,014 (`200,056` floats)
+    constexpr int kVec4 = leansonic::verified::kInk2VocabVec4_1520; // 50,014 (`200,056` floats)
     for (int i4 = bx * 256 + tid; i4 < kVec4; i4 += 32 * 256) {
         const float4 v4 = logits4[i4];
         const int base = i4 * 4;
@@ -3508,7 +3508,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void ink2_argmax_par_b(
     logits_base = pdl_in(logits_base);
 
     const float2* logits2 = reinterpret_cast<const float2*>(logits_base + static_cast<size_t>(b) * kVocab);
-    constexpr int kVec2 = kVocab / 2; // 100,029 (`200,058` floats exact!)
+    constexpr int kVec2 = leansonic::verified::kInk2VocabVec2_1520; // 100,029 (`200,058` floats exact!)
     float best_v = -1e30f;
     int best_i = 0;
     for (int i2 = bx * 256 + tid; i2 < kVec2; i2 += 32 * 256) {

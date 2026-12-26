@@ -21,7 +21,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -31,10 +30,11 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace leansonic::inkling2_df2 {
 
-static constexpr int kD = 2304;
+static constexpr int kD = leansonic::verified::kInk2D1520;
 
 // Helpers copied from `inkling2_sm120.cu` (same PTX).
 
@@ -164,12 +164,12 @@ __device__ __forceinline__ float head_norm_neox_rope128(
 // bilinear path selector. Draft rows only propose tokens, so this arithmetic never reaches
 // the target's outputs. Block = 8 rows (anchor + 7 masks), D = 2304.
 // ============================================================================
-constexpr int kDf2Q = 4096;
-constexpr int kDf2Kv = 1024;
-constexpr int kDf2Groups = kD / 16;    // 144
-constexpr int kDf2Dyn = 4 * kDf2Groups; // 576
-constexpr int kDf2Rank = 256;
-constexpr int kDf2Top = 16;
+constexpr int kDf2Q = leansonic::verified::kInk2Df2Q1520;
+constexpr int kDf2Kv = leansonic::verified::kInk2Df2Kv1520;
+constexpr int kDf2Groups = leansonic::verified::kInk2Df2Groups1520;    // 144
+constexpr int kDf2Dyn = leansonic::verified::kInk2Df2Dyn1520; // 576
+constexpr int kDf2Rank = leansonic::verified::kInk2Df2Rank1520;
+constexpr int kDf2Top = leansonic::verified::kInk2Df2Top1520;
 
 // x[t] = rms_norm(embed[tok_t]) * embed_norm with tok_0 = anchor, tok_t = mask_tok. The mask
 // rows are constant: with `use_cache` they are copied from `mask_row` (written by a
@@ -571,7 +571,7 @@ extern "C" __global__ void __launch_bounds__(512) df2_attn_q8(
     int32_t kv_bf16) {
     pdl_wait();
     pdl_trigger();
-    constexpr int kW = 16;
+    constexpr int kW = leansonic::verified::kInk2Df2W1520;
     __shared__ float smem_m[kW];
     __shared__ float smem_l[kW];
     __shared__ float smem_o[kW][128];
@@ -662,8 +662,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) df2_attn_q8_gqa4x8_split(
     float* __restrict__ split_out) {    // [8, 8, 32, 130]: [split, t, h, (m, l, o[128])]
     pdl_wait();
     pdl_trigger();
-    constexpr int kSplits = 8;
-    constexpr int kTile = 8;
+    constexpr int kSplits = leansonic::verified::kInk2Df2Splits1520;
+    constexpr int kTile = leansonic::verified::kInk2Df2Tile1520;
     __shared__ float4 s_k[kTile][32];   // 4,096 B
     __shared__ float4 s_v[kTile][32];   // 4,096 B
 
@@ -781,7 +781,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) df2_attn_q8_gqa4x8_merge(
     float* __restrict__ xs) {            // [8, 4096 / 64]
     pdl_wait();
     pdl_trigger();
-    constexpr int kSplits = 8;
+    constexpr int kSplits = leansonic::verified::kInk2Df2Splits1520;
     __shared__ float smem_out[128];      // 512 B
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -874,7 +874,7 @@ __device__ __forceinline__ bool df2_before(float va, int ia, float vb, int ib) {
     return va > vb || (va == vb && ia < ib);
 }
 
-constexpr int kDf2Chunks = 40;  // <= 5,002 tokens per chunk -> <= 20 items/thread in registers!
+constexpr int kDf2Chunks = leansonic::verified::kInk2Df2Chunks1520;  // <= 5,002 tokens per chunk -> <= 20 items/thread in registers!
 
 // Block-wide argmax over per-thread `(bv, bi)` candidates (`df2_before` tie-breaking) using
 // double-buffered warp-leader scratch `red_v8[8], red_i8[8]` (only ONE `__syncthreads()` per pick!).
@@ -918,7 +918,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
     pdl_wait();
     pdl_trigger();
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
-    constexpr int kPer = 20;                     // 20 * 256 = 5,120 >= ceil(200064 / 40) = 5,002
+    constexpr int kPer = leansonic::verified::kInk2Df2Per1520;                     // 20 * 256 = 5,120 >= ceil(200064 / 40) = 5,002
     __shared__ float red_m[8];                   //   32 B
     __shared__ float red_l[8];                   //   32 B
     __shared__ float sw_v[8][kDf2Top];           //  512 B
@@ -1067,7 +1067,7 @@ extern "C" __global__ void __launch_bounds__(32) df2_top16_merge(
     float* __restrict__ lse) {       // [rows, 2]: full-vocabulary softcapped (m, l)
     pdl_wait();
     pdl_trigger();
-    constexpr int kPer = 20;         // 20 * 32 = 640 == kDf2Chunks * kDf2Top
+    constexpr int kPer = leansonic::verified::kInk2Df2Per1520;         // 20 * 32 = 640 == kDf2Chunks * kDf2Top
     const int lane = threadIdx.x;
     const int r = blockIdx.x;
     const float* in = part + static_cast<size_t>(r) * kDf2Chunks * 34;
@@ -1152,7 +1152,7 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
     pdl_wait();
     pdl_trigger();
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
-    constexpr int kDf2Vocab = 200058;
+    constexpr int kDf2Vocab = leansonic::verified::kInk2Vocab1520;
     __shared__ float sg[8][kDf2Rank];            // 8,192 B
     __shared__ float s_sc[kDf2Top];
     __shared__ int s_id[kDf2Top];
@@ -1307,7 +1307,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_q4_head(
     int32_t y_stride) {
     __shared__ uint4 sx[8][kD / 16];         // 18,432 B
     __shared__ float sxs[8][kD / 64];
-    constexpr int kC32 = kD / 32, kC64 = kD / 64; // 72, 36
+    constexpr int kC32 = leansonic::verified::kInk2Cols32D_1520, kC64 = leansonic::verified::kInk2Cols64D_1520; // 72, 36
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int tiles = (rows + 15) >> 4;
@@ -1556,8 +1556,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) df2_lm_head_shortlist_rejec
     float* __restrict__ chunk_out) {          // [M, n_chunks, 4]: (m_out, s_out, best_key, best_tok_bits)
     pdl_wait();
     pdl_trigger();
-    constexpr int kCols16 = kD / 16;          // 144
-    constexpr int kCols64 = kD / 64;          // 36
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16D_1520;          // 144
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64D_1520;          // 36
     __shared__ uint4 sx[kCols16];             // 2,304 B
     __shared__ float sxs[kCols64];            //   144 B
     __shared__ int32_t s_sup[kDf2Top];        //    64 B

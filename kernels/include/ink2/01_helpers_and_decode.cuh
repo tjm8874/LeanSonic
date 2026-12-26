@@ -20,7 +20,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -30,20 +29,21 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace leansonic::inkling2 {
 
-static constexpr int kD = 2304;
-[[maybe_unused]] static constexpr int kHead = 24;
-[[maybe_unused]] static constexpr int kKv = 8;
-static constexpr int kHd = 128;
-static constexpr int kRel = 16;
-static constexpr int kExtent = 1024;
-[[maybe_unused]] static constexpr int kExp = 128;
-static constexpr int kTopK = 8;
-static constexpr int kFf = 1152;
-[[maybe_unused]] static constexpr int kRank = 64;
-static constexpr int kVocab = 200058;
+static constexpr int kD = leansonic::verified::kInk2D1520;
+[[maybe_unused]] static constexpr int kHead = leansonic::verified::kInk2Head1520;
+[[maybe_unused]] static constexpr int kKv = leansonic::verified::kInk2Kv1520;
+static constexpr int kHd = leansonic::verified::kInk2Hd1520;
+static constexpr int kRel = leansonic::verified::kInk2Rel1520;
+static constexpr int kExtent = leansonic::verified::kInk2Extent1520;
+[[maybe_unused]] static constexpr int kExp = leansonic::verified::kInk2Exp1520;
+static constexpr int kTopK = leansonic::verified::kInk2TopK1520;
+static constexpr int kFf = leansonic::verified::kInk2Ff1520;
+[[maybe_unused]] static constexpr int kRank = leansonic::verified::kInk2Rank1520;
+static constexpr int kVocab = leansonic::verified::kInk2Vocab1520;
 
 __device__ __forceinline__ float ptx_tanh(float x) {
     float y;
@@ -747,7 +747,7 @@ extern "C" __global__ void ink2_ctrl_down_r4_fast(
     const float* __restrict__ inv_msg,        // [n_ctrls]
     const uint4* __restrict__ down_bf16_u128, // [n_ctrls, 64, 576]
     float* __restrict__ g_out_base) {         // [n_ctrls, 64]
-    constexpr int kRows = 4;
+    constexpr int kRows = leansonic::verified::kInk2Rows4_1520;
     __shared__ float partial[kRows][8];
 
     const int first_row = blockIdx.x * kRows; // 0..60
@@ -993,7 +993,7 @@ extern "C" __global__ void ink2_bf16_gemv(
     if (cols8 == 288) {
         // D = 2304 (router): issue all 9 weight loads of this lane before `pdl_wait()` and the FMA
         // chain, keeping the same per-lane order (c8 = lane + 32 i) and therefore the same result.
-        constexpr int kIters = 288 / 32;
+        constexpr int kIters = leansonic::verified::kInk2Iters288Div32_1520;
         uint4 w[kIters];
         if (row < rows) {
             #pragma unroll
@@ -1409,7 +1409,7 @@ extern "C" __global__ void ink2_router_gemv_topk8(
     const int lane = threadIdx.x & 31;     // 0..31
     const uint4* w_row = w_bf16_u128 + static_cast<size_t>(row) * 288u;
 
-    constexpr int kIters = 288 / 32;       // 9
+    constexpr int kIters = leansonic::verified::kInk2Iters288Div32_1520;       // 9
     uint4 w[kIters];
     #pragma unroll
     for (int i = 0; i < kIters; ++i) {
@@ -1534,7 +1534,7 @@ __device__ __forceinline__ unsigned expert_scale_word(const unsigned* scales, un
     const unsigned bit = index * (4u * Bits);
     const unsigned word = bit >> 5;
     const unsigned fields = __funnelshift_r(scales[word], scales[word + 1], bit & 31);
-    constexpr unsigned mask = (1u << Bits) - 1;
+    constexpr unsigned mask = (leansonic::verified::kInk2OneU1520 << Bits) - leansonic::verified::kInk2OneU1520;
     return Base * 0x01010101u | (fields & mask)
         | (((fields >> Bits) & mask) << 8)
         | (((fields >> (2 * Bits)) & mask) << 16)
@@ -1906,7 +1906,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_down_xw, , (
     const float* __restrict__ sel_wts,     // [8]
     float* __restrict__ moe_out),
     (w2_u128, s2_u32, act4, sel_ids, sel_wts, moe_out)) {
-    constexpr int kRows = 2;
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;
     __shared__ float smem_dot[kRows][kTopK];
 
     const int tid = threadIdx.x;
@@ -2141,9 +2141,9 @@ extern "C" __global__ void ink2_q8_dp4a_gemv_c3072(
     int32_t rows,
     int32_t cols,
     float softcap) {
-    constexpr int kCols16 = 3072 / 16;
-    constexpr int kCols64 = 3072 / 64;
-    constexpr int kIters = kCols16 / 32;
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16Q_1520;
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64Q_1520;
+    constexpr int kIters = leansonic::verified::kInk2ItersQ_1520;
     __shared__ uint4 smem_x[kCols16];
     __shared__ float smem_xsc[kCols64];
 
@@ -2231,9 +2231,9 @@ extern "C" __global__ __launch_bounds__(256, 6) void ink2_q8_dp4a_gemv_c3072_r1(
     int32_t rows,
     int32_t cols,
     float softcap) {
-    constexpr int kCols16 = 3072 / 16;
-    constexpr int kCols64 = 3072 / 64;
-    constexpr int kIters = kCols16 / 32; // 6
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16Q_1520;
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64Q_1520;
+    constexpr int kIters = leansonic::verified::kInk2ItersQ_1520; // 6
     __shared__ uint4 smem_x[kCols16];
     __shared__ float smem_xsc[kCols64];
 
@@ -2303,8 +2303,8 @@ extern "C" __global__ void ink2_q8_dp4a_gemv_c2304(
     int32_t rows,
     int32_t cols,
     float softcap) {
-    constexpr int kCols16 = 2304 / 16; // 144 = 4 * 32 + 16
-    constexpr int kCols64 = 2304 / 64; // 36
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16D_1520; // 144 = 4 * 32 + 16
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64D_1520; // 36
     __shared__ uint4 smem_x[kCols16];
     __shared__ float smem_xsc[kCols64];
 
@@ -2421,8 +2421,8 @@ extern "C" __global__ __launch_bounds__(256, 5) void ink2_q8_dp4a_gemv_c2304_r1(
     int32_t rows,
     int32_t cols,
     float softcap) {
-    constexpr int kCols16 = 2304 / 16; // 144 = 4 * 32 + 16
-    constexpr int kCols64 = 2304 / 64; // 36
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16D_1520; // 144 = 4 * 32 + 16
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64D_1520; // 36
     __shared__ uint4 smem_x[kCols16];
     __shared__ float smem_xsc[kCols64];
 
@@ -2909,8 +2909,8 @@ extern "C" __global__ void ink2_gather_nvfp4_up_192(
     const uint4* __restrict__ mapped, const int32_t* __restrict__ selected,
     uint4* __restrict__ staged, int first_channel) {
     pdl_wait();
-    constexpr int vectors_per_channel = 2 * 72;
-    constexpr int tile_vectors = 192 * vectors_per_channel;
+    constexpr int vectors_per_channel = leansonic::verified::kInk2VecsPerCh1520;
+    constexpr int tile_vectors = leansonic::verified::kInk2TileVecs1520;
     const int slot = blockIdx.y;
     const int first = (selected[slot] * kFf + first_channel) * vectors_per_channel;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < tile_vectors;
@@ -2931,7 +2931,7 @@ INK2_SCALE_KERNEL(ink2_moe_nvfp4_dp4a_up_half_staged, (
     // Four warps produce four channels. Each half warp handles one of the
     // two interleaved rows (gate/up), so their SiTU needs no CTA barrier.
     const int lane = threadIdx.x & 31;
-    constexpr int tile_channels = 192;
+    constexpr int tile_channels = leansonic::verified::kInk2TileCh1520;
     const int local_channel = blockIdx.x * 4 + threadIdx.x / 32;
     const int channel = first_channel + local_channel;
     const int k = blockIdx.y;
@@ -3030,7 +3030,7 @@ template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_m
     const int32_t* __restrict__ sel_ids,   // [8]
     const float* __restrict__ sel_wts,     // [8]
     float* __restrict__ moe_out) {         // [2304]
-    constexpr int kRows = 2;           // grid = kD / 2 = 1,152 CTAs
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;           // grid = kD / 2 = 1,152 CTAs
     __shared__ float smem_dot[kRows][kTopK];
 
     const int tid = threadIdx.x;
@@ -3834,7 +3834,7 @@ extern "C" __global__ void ink2_ctrl_down_r8_t2_b(
     float* __restrict__ g_out_base,           // [n_ctrls, B, 64]
     int32_t B) {
     pdl_wait();
-    constexpr int Rows = 8, Tokens = 2;
+    constexpr int Rows = leansonic::verified::kInk2Rows8_1520, Tokens = leansonic::verified::kInk2Toks2_1520;
     __shared__ float norm_sums[Tokens][2][8];
     __shared__ float inv[Tokens][2];
     __shared__ float cur_tile[Tokens][kD];
