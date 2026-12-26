@@ -21,8 +21,8 @@ use leansonic_core::serving::json_escape;
 use leansonic_core::sha256::sha256_hex;
 use leansonic_tuner::hive_core::{
     authorize_role, can_publish_issue, constant_time_eq, idle_streak_next, idle_trigger_ready,
-    is_lease_reclaimable, merge_should_take_incoming, watchdog_admits_cycle, HiveCallerRole,
-    HiveTaskState, HiveVerificationEvidence,
+    is_lease_reclaimable, merge_should_absorb_published_dedup, merge_should_take_incoming,
+    watchdog_admits_cycle, HiveCallerRole, HiveTaskState, HiveVerificationEvidence,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -163,16 +163,45 @@ pub fn merge_ledgers_idempotent(local: &mut HiveLedger, incoming: &HiveLedger) -
                 inc.core.epoch,
                 inc.core.promoted,
             ) {
-                let mut merged = inc.clone();
-                if merged.discovery_receipt.is_none() {
-                    merged.discovery_receipt = loc.discovery_receipt.clone();
+                if loc.core.state.is_terminal() {
+                    // `#1526`: Same-state, same-epoch terminal promotion absorption preserves
+                    // local `core.epoch` and existing `verify_receipt` strictly untouched.
+                    let loc_mut = &mut local.tasks[pos];
+                    loc_mut.core.promoted = true;
+                    loc_mut.published_dedup = true;
+                    loc_mut.core.attempts = loc_mut.core.attempts.max(inc.core.attempts);
+                    if loc_mut.discovery_receipt.is_none() {
+                        loc_mut.discovery_receipt = inc.discovery_receipt.clone();
+                    }
+                    if loc_mut.verify_receipt.is_none() {
+                        loc_mut.verify_receipt = inc.verify_receipt.clone();
+                    }
+                } else {
+                    let mut merged = inc.clone();
+                    if merged.discovery_receipt.is_none() {
+                        merged.discovery_receipt = loc.discovery_receipt.clone();
+                    }
+                    if merged.verify_receipt.is_none() {
+                        merged.verify_receipt = loc.verify_receipt.clone();
+                    }
+                    merged.core.attempts = loc.core.attempts.max(inc.core.attempts);
+                    merged.core.promoted = loc.core.promoted || inc.core.promoted;
+                    merged.published_dedup =
+                        loc.published_dedup || inc.published_dedup || merged.core.promoted;
+                    local.tasks[pos] = merged;
                 }
-                if merged.verify_receipt.is_none() {
-                    merged.verify_receipt = loc.verify_receipt.clone();
-                }
-                merged.core.attempts = loc.core.attempts.max(inc.core.attempts);
-                merged.core.promoted = loc.core.promoted || inc.core.promoted;
-                local.tasks[pos] = merged;
+                summary.merged_updates += 1;
+            } else if merge_should_absorb_published_dedup(
+                same_target,
+                loc.core.state,
+                loc.published_dedup,
+                inc.core.state,
+                inc.core.promoted || inc.published_dedup,
+            ) {
+                // `#1526`: Cross-epoch (or peer dedup) published info is recorded strictly in
+                // `published_dedup` for duplicate prevention WITHOUT mutating `core.epoch`,
+                // `core.promoted`, or `verify_receipt`.
+                local.tasks[pos].published_dedup = true;
                 summary.merged_updates += 1;
             } else {
                 summary.duplicates_ignored += 1;
@@ -1291,15 +1320,16 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
     let mut skipped_guard: u64 = 0;
     let mut skipped_idle_streak: u64 = 0;
     let mut auto_replans: u64 = 0;
-    let mut idle_streak_secs: u64 = 0;
+    let mut idle_tracker = HiveIdleWatchTracker::new(idle_trigger_secs);
     let mut last_trial_done: Option<Instant> = None;
     let mut stop_reason = "max_cycles_or_wall_reached".to_string();
 
     while cycles < max_cycles && t_start.elapsed().as_secs() < max_wall_secs {
         cycles += 1;
+        let now_mono_secs = t_start.elapsed().as_secs();
         let stop_sentinel = ledger_dir.join(STOP_SENTINEL_FILE).exists();
         if stop_sentinel {
-            idle_streak_secs = idle_streak_next(idle_streak_secs, 0, false, false, true);
+            let _ = idle_tracker.observe(now_mono_secs, false, false, true);
             skipped_stop += 1;
             stop_reason = "stop_sentinel_detected".into();
             break;
@@ -1333,16 +1363,12 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
             trial_budget_secs,
             ledger.budget.remaining_secs(),
         );
-        // Lean 4 SSOT continuous idle-streak tracker (`hive_idle_streak_next_1498_ir`):
-        // advances by `poll_step` only while GPU is idle & foreground is quiet; resets to 0 on any activity!
-        let poll_step = if cycles == 1 && idle_trigger_secs > 0 && interval_secs > 0 {
-            interval_secs
-        } else {
-            interval_secs.max(if idle_trigger_secs > 0 { 1 } else { 0 })
-        };
-        idle_streak_secs =
-            idle_streak_next(idle_streak_secs, poll_step, ok, fg_active, stop_sentinel);
-        let streak_ready = idle_trigger_ready(idle_streak_secs, idle_trigger_secs);
+        // Lean 4 SSOT continuous idle-streak tracker (`hive_idle_streak_next_1498_ir`, `#1525`):
+        // - First observation and first observation after any reset ALWAYS credit 0s.
+        // - Subsequent consecutive idle samples advance strictly by monotonic wall-clock delta.
+        let (observed_streak_secs, streak_ready) =
+            idle_tracker.observe(now_mono_secs, ok, fg_active, stop_sentinel);
+        let idle_streak_secs = idle_tracker.streak_secs();
         let state_path = ledger_dir.join("watch_state.json");
         let _ = fs::write(
             &state_path,
@@ -1368,15 +1394,15 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
         } else if !streak_ready {
             skipped_idle_streak += 1;
             println!(
-                "[hive watch] cycle {cycles}: idle accumulating ({idle_streak_secs}/{idle_trigger_secs}s, waiting for continuous idle trigger)"
+                "[hive watch] cycle {cycles}: idle accumulating ({observed_streak_secs}/{idle_trigger_secs}s, waiting for continuous idle trigger)"
             );
         } else {
             admitted += 1;
             println!(
-                "[hive watch] cycle {cycles}: RELEASED PROBE (idle_streak={idle_streak_secs}/{idle_trigger_secs}s, disk={disk_free_mib}MiB, fg_probe={fg_ms:.1}ms, dry_run={dry_run})"
+                "[hive watch] cycle {cycles}: RELEASED PROBE (idle_streak={observed_streak_secs}/{idle_trigger_secs}s, disk={disk_free_mib}MiB, fg_probe={fg_ms:.1}ms, dry_run={dry_run})"
             );
-            // Reset idle streak after releasing a probe so the next probe waits a fresh continuous idle window!
-            idle_streak_secs = 0;
+            // Reset idle streak & anchor after releasing a probe so the next probe waits a fresh continuous idle window!
+            idle_tracker.reset();
             if !dry_run {
                 let allow_csv = allow_gpus
                     .iter()
@@ -1448,6 +1474,7 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let idle_streak_secs = idle_tracker.streak_secs();
     let uptime_secs = t_start.elapsed().as_secs();
     let receipt_path = ledger_dir.join("watch_receipt.json");
     let receipt_json = format!(
@@ -1719,19 +1746,22 @@ pub fn cmd_publish(args: &[String]) -> Result<(), String> {
 
         // Lean 4 SSOT isolated publisher gate (`hive_publish_admit_1498_ir`)
         let dry_or_live_opt_in = if execute { opt_in_enabled } else { true };
+        let already_published =
+            ledger.tasks[idx].core.promoted || ledger.tasks[idx].published_dedup;
         if !can_publish_issue(
             dry_or_live_opt_in,
             HiveCallerRole::Publisher,
             ledger.tasks[idx].core.state,
-            ledger.tasks[idx].core.promoted,
+            already_published,
             existing_found,
             hygiene_clean,
             ledger.daily_issues_emitted,
             ledger.policy.daily_issue_cap,
         ) {
             println!(
-                "[hive publish] blocked `{label}` by Lean publisher guard (promoted={}, hygiene={hygiene_clean}, daily={}/{})",
+                "[hive publish] blocked `{label}` by Lean publisher guard (promoted={}, published_dedup={}, hygiene={hygiene_clean}, daily={}/{})",
                 ledger.tasks[idx].core.promoted,
+                ledger.tasks[idx].published_dedup,
                 ledger.daily_issues_emitted,
                 ledger.policy.daily_issue_cap
             );
@@ -1794,6 +1824,7 @@ pub fn cmd_publish(args: &[String]) -> Result<(), String> {
         };
 
         ledger.tasks[idx].core.promoted = true;
+        ledger.tasks[idx].published_dedup = true;
         ledger.tasks[idx].last_note = format!("published via isolated publisher -> {issue_ref}");
         ledger.daily_issues_emitted += 1;
         ledger.save_atomic(&ledger_dir)?;
@@ -1806,6 +1837,68 @@ pub fn cmd_publish(args: &[String]) -> Result<(), String> {
         ledger.daily_issues_emitted, ledger.policy.daily_issue_cap
     );
     Ok(())
+}
+
+/// Monotonic-clock continuous idle-streak tracker (`#1525`, backed by `hive_idle_streak_next_1498_ir`).
+/// First observation and first observation after any activity/stop/probe-release reset ALWAYS
+/// record `0s` elapsed; subsequent consecutive idle samples advance strictly by monotonic elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiveIdleWatchTracker {
+    idle_trigger_secs: u64,
+    idle_streak_secs: u64,
+    last_idle_sample_secs: Option<u64>,
+}
+
+impl HiveIdleWatchTracker {
+    pub const fn new(idle_trigger_secs: u64) -> Self {
+        Self {
+            idle_trigger_secs,
+            idle_streak_secs: 0,
+            last_idle_sample_secs: None,
+        }
+    }
+
+    pub const fn streak_secs(&self) -> u64 {
+        self.idle_streak_secs
+    }
+
+    pub fn reset(&mut self) {
+        self.idle_streak_secs = 0;
+        self.last_idle_sample_secs = None;
+    }
+
+    /// Observe one poll cycle at monotonic timestamp `now_mono_secs`.
+    /// Returns `(observed_streak_secs, trigger_ready)`.
+    pub fn observe(
+        &mut self,
+        now_mono_secs: u64,
+        gpu_idle_ok: bool,
+        fg_active: bool,
+        stop_sentinel: bool,
+    ) -> (u64, bool) {
+        let (has_prev, elapsed_secs) = match self.last_idle_sample_secs {
+            Some(prev) => (true, now_mono_secs.saturating_sub(prev)),
+            None => (false, 0),
+        };
+        let next = idle_streak_next(
+            self.idle_streak_secs,
+            elapsed_secs,
+            elapsed_secs,
+            has_prev,
+            gpu_idle_ok,
+            fg_active,
+            stop_sentinel,
+        );
+        self.idle_streak_secs = next;
+        if gpu_idle_ok && !fg_active && !stop_sentinel {
+            self.last_idle_sample_secs = Some(now_mono_secs);
+            let ready = idle_trigger_ready(self.idle_streak_secs, self.idle_trigger_secs);
+            (self.idle_streak_secs, ready)
+        } else {
+            self.last_idle_sample_secs = None;
+            (0, false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1883,6 +1976,7 @@ mod tests {
             tuner_score: 33.4,
             sol_bw_mbps: 1_117_200,
             core,
+            published_dedup: promoted,
             discovery_receipt: None,
             verify_receipt,
             last_note: "test".into(),
@@ -1900,7 +1994,7 @@ mod tests {
             false,
         ));
 
-        // Incoming stale Queued / Rejected must NEVER overwrite Validated
+        // 1. Incoming stale Queued / Rejected must NEVER overwrite Validated
         let mut stale = HiveLedger::new(1800, HivePolicy::default());
         stale.tasks.push(make_task(
             "t1",
@@ -1913,8 +2007,61 @@ mod tests {
         assert_eq!(s1.merged_updates, 0);
         assert_eq!(s1.duplicates_ignored, 1);
         assert_eq!(loc.tasks[0].core.state, HiveTaskState::Validated);
+        assert_eq!(loc.tasks[0].core.epoch, 2);
+        assert_eq!(loc.tasks[0].verify_receipt.as_ref().unwrap().epoch, 2);
 
-        // Incoming promoted=true on same Validated IS absorbed monotonically
+        // 2. `#1526` Gate 3 — incoming epoch=1 promoted=true must NEVER regress epoch 2->1
+        //    or overwrite verify_receipt.epoch=2; records ONLY separate `published_dedup = true`.
+        let mut old_ep1 = HiveLedger::new(1800, HivePolicy::default());
+        old_ep1.tasks.push(make_task(
+            "t1",
+            "rtx_pro_5000_72gb_cc120",
+            HiveTaskState::Validated,
+            1,
+            true,
+        ));
+        let s_ep1 = merge_ledgers_idempotent(&mut loc, &old_ep1);
+        assert_eq!(s_ep1.merged_updates, 1);
+        assert_eq!(loc.tasks[0].core.epoch, 2);
+        assert_eq!(loc.tasks[0].verify_receipt.as_ref().unwrap().epoch, 2);
+        assert!(!loc.tasks[0].core.promoted);
+        assert!(loc.tasks[0].published_dedup);
+        // Publisher guard blocks duplicate publishing using `promoted || published_dedup`
+        assert!(!can_publish_issue(
+            true,
+            HiveCallerRole::Publisher,
+            loc.tasks[0].core.state,
+            loc.tasks[0].core.promoted || loc.tasks[0].published_dedup,
+            false,
+            true,
+            0,
+            2,
+        ));
+        // Resend of epoch=1 is strictly idempotent (0 updates)
+        let s_ep1_dup = merge_ledgers_idempotent(&mut loc, &old_ep1);
+        assert_eq!(s_ep1_dup.merged_updates, 0);
+        assert_eq!(s_ep1_dup.duplicates_ignored, 1);
+
+        // 3. `#1526` Gate 3 — incoming epoch=3 promoted=true also preserves terminal epoch=2
+        //    and verify_receipt.epoch=2 (no overwrite on mismatched terminal epoch).
+        let mut ep3 = HiveLedger::new(1800, HivePolicy::default());
+        ep3.tasks.push(make_task(
+            "t1",
+            "rtx_pro_5000_72gb_cc120",
+            HiveTaskState::Validated,
+            3,
+            true,
+        ));
+        let s_ep3 = merge_ledgers_idempotent(&mut loc, &ep3);
+        assert_eq!(s_ep3.merged_updates, 0);
+        assert_eq!(s_ep3.duplicates_ignored, 1);
+        assert_eq!(loc.tasks[0].core.epoch, 2);
+        assert_eq!(loc.tasks[0].verify_receipt.as_ref().unwrap().epoch, 2);
+        assert!(!loc.tasks[0].core.promoted);
+        assert!(loc.tasks[0].published_dedup);
+
+        // 4. `#1526` Gate 3 — incoming same epoch=2 promoted=true IS absorbed monotonically
+        //    while keeping epoch=2 and local verify_receipt.epoch=2 intact.
         let mut prom = HiveLedger::new(1800, HivePolicy::default());
         prom.tasks.push(make_task(
             "t1",
@@ -1925,12 +2072,61 @@ mod tests {
         ));
         let s2 = merge_ledgers_idempotent(&mut loc, &prom);
         assert_eq!(s2.merged_updates, 1);
+        assert_eq!(loc.tasks[0].core.epoch, 2);
+        assert_eq!(loc.tasks[0].verify_receipt.as_ref().unwrap().epoch, 2);
         assert!(loc.tasks[0].core.promoted);
+        assert!(loc.tasks[0].published_dedup);
 
-        // Second identical merge is strictly idempotent (0 updates)
+        // 5. Resend of epoch=2 (and epoch=1, epoch=3) is strictly idempotent (0 updates)
         let s3 = merge_ledgers_idempotent(&mut loc, &prom);
         assert_eq!(s3.merged_updates, 0);
         assert_eq!(s3.duplicates_ignored, 1);
+        let s4 = merge_ledgers_idempotent(&mut loc, &old_ep1);
+        assert_eq!(s4.merged_updates, 0);
+        assert_eq!(s4.duplicates_ignored, 1);
+        let s5 = merge_ledgers_idempotent(&mut loc, &ep3);
+        assert_eq!(s5.merged_updates, 0);
+        assert_eq!(s5.duplicates_ignored, 1);
+
+        // 6. Independent fresh local epoch=2 merged directly with epoch=3 promoted=true absorbs published_dedup
+        let mut loc_fresh = HiveLedger::new(1800, HivePolicy::default());
+        loc_fresh.tasks.push(make_task(
+            "t1",
+            "rtx_pro_5000_72gb_cc120",
+            HiveTaskState::Validated,
+            2,
+            false,
+        ));
+        let sf = merge_ledgers_idempotent(&mut loc_fresh, &ep3);
+        assert_eq!(sf.merged_updates, 1);
+        assert_eq!(loc_fresh.tasks[0].core.epoch, 2);
+        assert_eq!(loc_fresh.tasks[0].verify_receipt.as_ref().unwrap().epoch, 2);
+        assert!(!loc_fresh.tasks[0].core.promoted);
+        assert!(loc_fresh.tasks[0].published_dedup);
+    }
+
+    #[test]
+    fn idle_watch_tracker_enforces_monotonic_clock_and_zero_first_sample_1525() {
+        let mut tr = HiveIdleWatchTracker::new(900);
+        // t=0s: first observation MUST credit 0s and reject
+        assert_eq!(tr.observe(0, true, false, false), (0, false));
+        // t=899s: 899s elapsed < 900s -> MUST reject
+        assert_eq!(tr.observe(899, true, false, false), (899, false));
+        // t=900s: 900s elapsed == 900s -> FIRST admit!
+        assert_eq!(tr.observe(900, true, false, false), (900, true));
+        tr.reset();
+        // Immediately after probe release: first idle sample MUST be 0s (not 1s or interval)
+        assert_eq!(tr.observe(901, true, false, false), (0, false));
+        // Accumulate 500s of idle
+        assert_eq!(tr.observe(1401, true, false, false), (500, false));
+        // Foreground activity interrupts idle -> immediate reset to 0s
+        assert_eq!(tr.observe(1410, false, true, false), (0, false));
+        // First idle observation right after activity MUST be 0s (NOT 10s, NOT 900s)
+        assert_eq!(tr.observe(1420, true, false, false), (0, false));
+        // 899s after recovery -> still rejected
+        assert_eq!(tr.observe(2319, true, false, false), (899, false));
+        // 900s after recovery -> admitted
+        assert_eq!(tr.observe(2320, true, false, false), (900, true));
     }
 
     #[test]

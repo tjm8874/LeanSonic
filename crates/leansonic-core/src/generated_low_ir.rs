@@ -3793,12 +3793,20 @@ pub const fn hive_lease_reclaimable_1498_ir(state: u64, now_secs: u64, lease_exp
     (((state) == (1u64)) && (((lease_expiry_secs) <= (now_secs)) || (same_host && (((lease_boot_hi) != (host_boot_hi)) || ((lease_boot_lo) != (host_boot_lo))))))
 }
 
-/// Issue `#1498` Phase 2: Idempotent monotonic coordinator ledger merge predicate (never regresses terminal states or cross-target merges).
+/// Issue `#1498`/`#1526`: Idempotent monotonic coordinator ledger merge predicate (never regresses terminal states, never replaces terminal epoch/verify_receipt on mismatched epochs).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn hive_merge_take_incoming_1498_ir(target_match: bool, loc_state: u64, loc_epoch: u64, loc_promoted: bool, inc_state: u64, inc_epoch: u64, inc_promoted: bool) -> bool {
-    (target_match && (((((loc_state) == (4u64)) || ((loc_state) == (5u64))) && ((((inc_state) == (loc_state)) && (!(loc_promoted))) && inc_promoted)) || ((!((((loc_state) == (4u64)) || ((loc_state) == (5u64))))) && (((((inc_state) == (4u64)) || ((inc_state) == (5u64))) && (((0u64) < (inc_epoch)) && ((loc_epoch) <= (inc_epoch)))) || ((!((((inc_state) == (4u64)) || ((inc_state) == (5u64))))) && (((loc_epoch) < (inc_epoch)) || (((loc_epoch) == (inc_epoch)) && ((loc_state) < (inc_state)))))))))
+    (target_match && (((((loc_state) == (4u64)) || ((loc_state) == (5u64))) && (((((inc_state) == (loc_state)) && ((inc_epoch) == (loc_epoch))) && (!(loc_promoted))) && inc_promoted)) || ((!((((loc_state) == (4u64)) || ((loc_state) == (5u64))))) && (((((inc_state) == (4u64)) || ((inc_state) == (5u64))) && (((0u64) < (inc_epoch)) && ((loc_epoch) <= (inc_epoch)))) || ((!((((inc_state) == (4u64)) || ((inc_state) == (5u64))))) && (((loc_epoch) < (inc_epoch)) || (((loc_epoch) == (inc_epoch)) && ((loc_state) < (inc_state)))))))))
+}
+
+/// Issue `#1526`: Separate terminal-state published-dedup absorption predicate (prevents duplicate Issue publishing across epochs without mutating local epoch or verify_receipt).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_merge_absorb_published_dedup_1498_ir(target_match: bool, loc_state: u64, loc_published_dedup: bool, inc_state: u64, inc_published: bool) -> bool {
+    ((((target_match && (((loc_state) == (4u64)) || ((loc_state) == (5u64)))) && ((inc_state) == (loc_state))) && (!(loc_published_dedup))) && inc_published)
 }
 
 /// Issue `#1498` Phase 2: Bearer-token & caller-role isolation gate (GPU worker cannot authorize publisher writes).
@@ -3825,12 +3833,12 @@ pub const fn hive_watchdog_admit_1498_ir(stop_sentinel: bool, foreground_active:
     (((((((!(stop_sentinel)) && (!(foreground_active))) && telemetry_ok) && cooldown_elapsed) && ((min_disk_mib) <= (disk_free_mib))) && ((0u64) < (trial_budget_secs))) && ((trial_budget_secs) <= (remaining_budget_secs)))
 }
 
-/// Issue `#1498` Phase 3: Continuous idle-streak transition (saturating add while idle; immediate reset to 0 on GPU/foreground/STOP activity).
+/// Issue `#1498`/`#1525`: Continuous idle-streak transition (first/post-reset sample strictly 0s; subsequent idle samples bounded by monotonic_elapsed_secs; immediate reset to 0 on activity/STOP).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
-pub const fn hive_idle_streak_next_1498_ir(prev_streak_secs: u64, poll_interval_secs: u64, gpu_idle_ok: bool, fg_active: bool, stop_sentinel: bool) -> u64 {
-    (if ((gpu_idle_ok && (!(fg_active))) && (!(stop_sentinel))) { (prev_streak_secs).saturating_add(poll_interval_secs) } else { 0u64 })
+pub const fn hive_idle_streak_next_1498_ir(prev_streak_secs: u64, requested_step_secs: u64, monotonic_elapsed_secs: u64, has_prev_idle_sample: bool, gpu_idle_ok: bool, fg_active: bool, stop_sentinel: bool) -> u64 {
+    (if (((has_prev_idle_sample && gpu_idle_ok) && (!(fg_active))) && (!(stop_sentinel))) { (prev_streak_secs).saturating_add(({ let _a = requested_step_secs; let _b = monotonic_elapsed_secs; if _a <= _b { _a } else { _b } })) } else { 0u64 })
 }
 
 /// Issue `#1498` Phase 3: Continuous idle-trigger readiness (`streak_secs >= trigger_secs`, default `900s` = 15 min).

@@ -11,7 +11,8 @@ use crate::{
 use leansonic_core::generated_low_ir::{
     hive_auth_role_admit_1498_ir, hive_can_promote_1498_ir, hive_evidence_passes_1498_ir,
     hive_idle_gpu_admit_1498_ir, hive_idle_streak_next_1498_ir, hive_idle_trigger_ready_1498_ir,
-    hive_lease_eligible_1498_ir, hive_lease_reclaimable_1498_ir, hive_merge_take_incoming_1498_ir,
+    hive_lease_eligible_1498_ir, hive_lease_reclaimable_1498_ir,
+    hive_merge_absorb_published_dedup_1498_ir, hive_merge_take_incoming_1498_ir,
     hive_publish_admit_1498_ir, hive_schedule_family_eligible_1498_ir, hive_watchdog_admit_1498_ir,
 };
 use leansonic_core::generated_spec::{
@@ -788,6 +789,24 @@ pub const fn merge_should_take_incoming(
     )
 }
 
+/// Lean-verified cross-epoch published-dedup absorption predicate (`#1526`):
+/// absorbs duplicate-prevention status without mutating terminal `epoch`, `promoted`, or `verify_receipt`.
+pub const fn merge_should_absorb_published_dedup(
+    same_target: bool,
+    loc_state: HiveTaskState,
+    loc_published_dedup: bool,
+    inc_state: HiveTaskState,
+    inc_published: bool,
+) -> bool {
+    hive_merge_absorb_published_dedup_1498_ir(
+        same_target,
+        loc_state.code(),
+        loc_published_dedup,
+        inc_state.code(),
+        inc_published,
+    )
+}
+
 /// Lean-verified bearer-token & role isolation guard (`Worker` can never authorize `Publisher`).
 pub const fn authorize_role(
     token_match: bool,
@@ -845,19 +864,24 @@ pub const fn watchdog_admits_cycle(
     )
 }
 
-/// Lean-verified Phase 3 continuous idle-streak transition (`PrivateHivePhase2_1498.lean`):
-/// advances `prev_streak_secs` by `poll_interval_secs` iff the GPU is idle with no foreground
-/// demand and no `STOP` sentinel; otherwise resets immediately to `0`.
+/// Lean-verified Phase 3 continuous idle-streak transition (`PrivateHivePhase2_1498.lean`, `#1525`):
+/// - Returns `0` on the first observation or immediately after any reset (`has_prev_idle_sample == false`).
+/// - Otherwise advances `prev_streak_secs` by `min(requested_step_secs, monotonic_elapsed_secs)` iff
+///   the GPU is idle with no foreground demand and no `STOP` sentinel; resets immediately to `0` on activity.
 pub const fn idle_streak_next(
     prev_streak_secs: u64,
-    poll_interval_secs: u64,
+    requested_step_secs: u64,
+    monotonic_elapsed_secs: u64,
+    has_prev_idle_sample: bool,
     gpu_idle_ok: bool,
     fg_active: bool,
     stop_sentinel: bool,
 ) -> u64 {
     hive_idle_streak_next_1498_ir(
         prev_streak_secs,
-        poll_interval_secs,
+        requested_step_secs,
+        monotonic_elapsed_secs,
+        has_prev_idle_sample,
         gpu_idle_ok,
         fg_active,
         stop_sentinel,
@@ -1555,7 +1579,39 @@ mod tests {
             9,
             false
         ));
-        // Terminal Validated absorbs promoted: false -> true (monotonic), never true -> false
+        // Terminal Validated absorbs promoted: false -> true ONLY on exact matching epoch (`#1526`)
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            false,
+            HiveTaskState::Validated,
+            1, // stale epoch=1 must NEVER overwrite epoch=2
+            true
+        ));
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            false,
+            HiveTaskState::Validated,
+            3, // cross-epoch must NEVER overwrite terminal epoch=2 record
+            true
+        ));
+        assert!(merge_should_absorb_published_dedup(
+            true,
+            HiveTaskState::Validated,
+            false,
+            HiveTaskState::Validated,
+            true
+        ));
+        assert!(!merge_should_absorb_published_dedup(
+            true,
+            HiveTaskState::Validated,
+            true,
+            HiveTaskState::Validated,
+            true
+        ));
         assert!(merge_should_take_incoming(
             true,
             HiveTaskState::Validated,
@@ -1705,12 +1761,17 @@ mod tests {
             assert!(w2.iter().all(|c| c.family.is_eligible()));
         }
 
-        // 7. Phase 3 continuous 15-minute idle-streak state machine invariants
-        assert_eq!(idle_streak_next(0, 30, true, false, false), 30);
-        assert_eq!(idle_streak_next(870, 30, true, false, false), 900);
-        assert_eq!(idle_streak_next(870, 30, false, false, false), 0);
-        assert_eq!(idle_streak_next(870, 30, true, true, false), 0);
-        assert_eq!(idle_streak_next(870, 30, true, false, true), 0);
+        // 7. Phase 3 continuous 15-minute idle-streak state machine invariants (`#1525`)
+        // First observation or immediately after reset (`has_prev_idle_sample = false`) ALWAYS credits 0s
+        assert_eq!(idle_streak_next(0, 900, 900, false, true, false, false), 0);
+        assert_eq!(idle_streak_next(0, 30, 0, true, true, false, false), 0);
+        // Bounded strictly by monotonic_elapsed_secs
+        assert_eq!(idle_streak_next(0, 900, 30, true, true, false, false), 30);
+        assert_eq!(idle_streak_next(0, 30, 30, true, true, false, false), 30);
+        assert_eq!(idle_streak_next(870, 30, 30, true, true, false, false), 900);
+        assert_eq!(idle_streak_next(870, 30, 30, true, false, false, false), 0);
+        assert_eq!(idle_streak_next(870, 30, 30, true, true, true, false), 0);
+        assert_eq!(idle_streak_next(870, 30, 30, true, true, false, true), 0);
         assert!(!idle_trigger_ready(899, 900));
         assert!(idle_trigger_ready(900, 900));
         assert!(idle_trigger_ready(930, 900));

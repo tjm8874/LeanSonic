@@ -922,9 +922,73 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     let plan_out = String::from_utf8_lossy(&plan.stdout);
     assert!(plan_out.contains("candidates=8"), "got: {plan_out}");
 
-    // 2. Continuous idle-trigger watchdog: trigger=3s, interval=0 (1s virtual step/cycle), max_cycles=5
-    //    Cycles 1,2 accumulate (1/3s, 2/3s -> skipped_idle_streak=2), cycle 3 triggers (3/3s -> admitted=1, resets to 0),
-    //    cycles 4,5 accumulate again (1/3s, 2/3s -> skipped_idle_streak=4)!
+    // 2a. `#1525` Real Red->Green CLI repro: trigger=900s, interval=900s, max_cycles=1 MUST NOT bypass at t=0s!
+    let watch_900 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "watch",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0",
+            "--idle-trigger-secs",
+            "900",
+            "--interval-secs",
+            "900",
+            "--max-cycles",
+            "1",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hive watch --idle-trigger-secs 900 --interval-secs 900 --max-cycles 1");
+    assert!(
+        watch_900.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&watch_900.stderr)
+    );
+    let w900_out = String::from_utf8_lossy(&watch_900.stdout);
+    assert!(
+        w900_out.contains("admitted=0"),
+        "900s idle trigger must NOT admit at t=0s: {w900_out}"
+    );
+    assert!(
+        w900_out.contains("skipped_idle_streak=1"),
+        "expected 1 idle-accumulating cycle at t=0s: {w900_out}"
+    );
+
+    // 2b. `#1525` Real wall-clock test: trigger=2s, interval=1s, max_cycles=2 (~1s elapsed) MUST reject
+    let watch_short = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "watch",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0",
+            "--idle-trigger-secs",
+            "2",
+            "--interval-secs",
+            "1",
+            "--max-cycles",
+            "2",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hive watch --idle-trigger-secs 2 --interval-secs 1 --max-cycles 2");
+    assert!(
+        watch_short.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&watch_short.stderr)
+    );
+    let ws_out = String::from_utf8_lossy(&watch_short.stdout);
+    assert!(
+        ws_out.contains("admitted=0"),
+        "trigger=2s must NOT admit after only 1s elapsed: {ws_out}"
+    );
+
+    // 2c. Real wall-clock trigger: trigger=2s, interval=1s, max_cycles=4 (~3s elapsed):
+    //     Cycle 1 (0s: 0/2s), Cycle 2 (1s: 1/2s), Cycle 3 (2s: 2/2s -> RELEASED PROBE + reset),
+    //     Cycle 4 (3s: post-reset first sample 0/2s) => admitted=1, skipped_idle_streak=3!
     let watch = Command::new(leansonic_bin())
         .args([
             "hive",
@@ -934,15 +998,15 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
             "--allow-gpus",
             "0",
             "--idle-trigger-secs",
-            "3",
+            "2",
             "--interval-secs",
-            "0",
+            "1",
             "--max-cycles",
-            "5",
+            "4",
             "--dry-run",
         ])
         .output()
-        .expect("run hive watch --idle-trigger-secs 3");
+        .expect("run hive watch --idle-trigger-secs 2 --interval-secs 1 --max-cycles 4");
     assert!(
         watch.status.success(),
         "stderr={}",
@@ -951,15 +1015,15 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     let w_out = String::from_utf8_lossy(&watch.stdout);
     assert!(
         w_out.contains("admitted=1"),
-        "expected exactly 1 release in 5 cycles with trigger=3: {w_out}"
+        "expected exactly 1 release after 2s real idle time: {w_out}"
     );
     assert!(
-        w_out.contains("skipped_idle_streak=4"),
-        "expected 4 idle-accumulating cycles: {w_out}"
+        w_out.contains("skipped_idle_streak=3"),
+        "expected 3 idle-accumulating cycles (0s, 1s, post-reset 0s): {w_out}"
     );
     let state_json = fs::read_to_string(ledger.join("watch_state.json")).unwrap();
     assert!(
-        state_json.contains("\"idle_trigger_secs\": 3"),
+        state_json.contains("\"idle_trigger_secs\": 2"),
         "state={state_json}"
     );
 
