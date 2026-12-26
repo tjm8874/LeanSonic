@@ -72,8 +72,13 @@ use dflash2::{
 };
 
 #[inline]
-fn cuda_mg_src() -> &'static str {
+pub fn cuda_mg_src() -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
     include_str!("../../../../kernels/muse_glimmer_sm120.cu")
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
 }
 
 pub const MG_D: usize = MG_D_SSOT;
@@ -1319,7 +1324,8 @@ struct MgKernelFns {
 
 impl MgKernelFns {
     fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let img = compile_cuda_to_ptx_nvrtc(cuda_mg_src(), "compute_120")?;
+        let src = cuda_mg_src();
+        let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(

@@ -7,7 +7,6 @@
 //   - candidate_selector: hidden_projection BF16 [256, 6656], pred/succ codebooks BF16 [202048, 256]
 
 #if !defined(__CUDACC_RTC__)
-#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -19,6 +18,7 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace {
 
@@ -35,26 +35,26 @@ __device__ __forceinline__ float df_fast_rope_freq(int two_i) {
     return y;
 }
 
-static constexpr int kDfD          = 6656;
-static constexpr int kDfInter      = 19968;
-static constexpr int kDfHeads      = 32;
-static constexpr int kDfKvHeads    = 8;
-static constexpr int kDfHeadDim    = 128;
-static constexpr int kDfQDim       = 4096;
-static constexpr int kDfKvDim      = 1024;
-static constexpr int kDfVocab      = 202048;
-static constexpr int kDfBlock      = 16;
-static constexpr int kDfSwaWindow  = 2048;
-static constexpr int kDfSwaRing    = 2112;
-static constexpr int kDfGroups     = 416;   // 6656 / 16
-static constexpr int kDfDynDim     = 1664;  // 4 * 416
-static constexpr int kDfRank       = 256;
-static constexpr int kDfTopK       = 16;
-static constexpr int kDfChunks     = 40;    // ceil(202048 / 40) = 5052 <= 20 * 256 = 5120
-static constexpr float kDfEps      = 1.0e-5f;
-static constexpr float kDfAttnScale = 0.08838834764831845f; // 1 / sqrt(128)
-static constexpr float kDfRopeTheta = 500000.0f;
-static constexpr float kDfOutMult   = 0.19611613513818404f;
+static constexpr int kDfD          = leansonic::verified::kMgD1501;
+static constexpr int kDfInter      = leansonic::verified::kMgInter1501;
+static constexpr int kDfHeads      = leansonic::verified::kMgHeads1501;
+static constexpr int kDfKvHeads    = leansonic::verified::kMgDfKvHeads1501;
+static constexpr int kDfHeadDim    = leansonic::verified::kMgHeadDim1501;
+static constexpr int kDfQDim       = leansonic::verified::kMgQDim1501;
+static constexpr int kDfKvDim      = leansonic::verified::kMgDfKvDim1501;
+static constexpr int kDfVocab      = leansonic::verified::kMgVocab1501;
+static constexpr int kDfBlock      = leansonic::verified::kMgDfBlock1501;
+static constexpr int kDfSwaWindow  = leansonic::verified::kMgSwaWindow1501;
+static constexpr int kDfSwaRing    = leansonic::verified::kMgSwaRing1501;
+static constexpr int kDfGroups     = leansonic::verified::kMgDfGroups1501;   // 6656 / 16
+static constexpr int kDfDynDim     = leansonic::verified::kMgDfDynDim1501;  // 4 * 416
+static constexpr int kDfRank       = leansonic::verified::kMgDfRank1501;
+static constexpr int kDfTopK       = leansonic::verified::kMgDfTopK1501;
+static constexpr int kDfChunks     = leansonic::verified::kMgDfChunks1501;    // ceil(202048 / 40) = 5052 <= 20 * 256 = 5120
+static constexpr float kDfEps      = leansonic::verified::kMgEpsNorm1501;
+static constexpr float kDfAttnScale = leansonic::verified::kMgAttnScale1501; // 1 / sqrt(128)
+static constexpr float kDfRopeTheta = leansonic::verified::kMgRopeTheta1501;
+static constexpr float kDfOutMult   = leansonic::verified::kMgOutMult1501;
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -337,7 +337,7 @@ extern "C" __global__ void mg_df2_gather_taps_f16(
     const int32_t* __restrict__ src_rows) {
     const int out_r = static_cast<int>(blockIdx.y);
     const int src_r = src_rows[out_r];
-    constexpr int kU4 = (5 * kDfD) / 8; // 4160 uint4 per row
+    constexpr int kU4 = leansonic::verified::kMgDfTapsU4_1501; // 4160 uint4 per row
     const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (idx < kU4) {
         const uint4* s4 = reinterpret_cast<const uint4*>(src_taps) + static_cast<size_t>(src_r) * kU4;
@@ -993,7 +993,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) mg_df2_bidir_attn_tc(
 
     const int t_min0 = (ctx_len + r0 + 1 > kDfSwaWindow) ? (ctx_len + r0 + 1 - kDfSwaWindow) : 0;
     const int t_min1 = (ctx_len + r1 + 1 > kDfSwaWindow) ? (ctx_len + r1 + 1 - kDfSwaWindow) : 0;
-    constexpr float kDfAttnScaleLog2e = kDfAttnScale * 1.4426950408889634f;
+    constexpr float kDfAttnScaleLog2e = leansonic::verified::kMgAttnScaleLog2e1501;
 
     __shared__ uint16_t sm_k[64][128];
     __shared__ uint16_t sm_v[64][128];
@@ -1300,7 +1300,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
     const bool apply_scale = (row_scales != nullptr);
     const float gs = apply_scale ? row_scales[r] : 1.0f;
 
-    constexpr int kPer = 20;
+    constexpr int kPer = leansonic::verified::kMgDfTopKPerThread1501;
     const int base_id = i0 + tid;
     float rv[kPer];
     uint32_t alive = 0u;
@@ -1389,8 +1389,8 @@ extern "C" __global__ void __launch_bounds__(32) mg_df2_top16_merge(
     const float* src = part + static_cast<size_t>(r) * kDfChunks * 32;
     int32_t* dst = cand + static_cast<size_t>(r) * 32;
 
-    constexpr int kTotal = kDfChunks * kDfTopK; // 640
-    constexpr int kPer = (kTotal + 31) / 32;    // 20
+    constexpr int kTotal = leansonic::verified::kMgDfMergeTotal1501; // 640
+    constexpr int kPer = leansonic::verified::kMgDfMergePerThread1501;    // 20
     float rv[kPer];
     int ri[kPer];
     #pragma unroll

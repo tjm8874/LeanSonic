@@ -22,7 +22,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -32,19 +31,20 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace leansonic::qwen4_df2 {
 
-static constexpr int kD = 2048;
-static constexpr int kDf2Q = 2048;          // 16 Q heads x 128
-static constexpr int kDf2Kv = 256;          // 2 KV heads x 128 (GQA 8:1!)
-static constexpr int kDf2Groups = kD / 16;  // 128
-static constexpr int kDf2Dyn = 4 * kDf2Groups; // 512
-static constexpr int kDf2Rank = 256;
-static constexpr int kDf2Top = 16;
-static constexpr int kDf2Taps = 5;          // [19, 23, 27, 31, 35] -> 5 * 2048 = 10240
-static constexpr int kDf2Chunks = 32;       // 248320 / 32 = 7760 <= 31 * 256 = 7936 (enables 1-warp zero-sync merge!)
-static constexpr int kDf2Vocab = 248320;
+static constexpr int kD = leansonic::verified::kQ4Df2D1501;
+static constexpr int kDf2Q = leansonic::verified::kQ4Df2Q1501;          // 16 Q heads x 128
+static constexpr int kDf2Kv = leansonic::verified::kQ4Df2Kv1501;          // 2 KV heads x 128 (GQA 8:1!)
+static constexpr int kDf2Groups = leansonic::verified::kQ4Df2Groups1501;  // 128
+static constexpr int kDf2Dyn = leansonic::verified::kQ4Df2Dyn1501; // 512
+static constexpr int kDf2Rank = leansonic::verified::kQ4Df2Rank1501;
+static constexpr int kDf2Top = leansonic::verified::kQ4Df2Top1501;
+static constexpr int kDf2Taps = leansonic::verified::kQ4Df2Taps1501;          // [19, 23, 27, 31, 35] -> 5 * 2048 = 10240
+static constexpr int kDf2Chunks = leansonic::verified::kQ4Df2Chunks1501;       // 248320 / 32 = 7760 <= 31 * 256 = 7936 (enables 1-warp zero-sync merge!)
+static constexpr int kDf2Vocab = leansonic::verified::kQ4Df2Vocab1501;
 
 __device__ __forceinline__ float ptx_tanh(float x) {
     float y;
@@ -739,7 +739,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_attn_q8(
     pdl_wait();
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
-    constexpr int kW = 8;
+    constexpr int kW = leansonic::verified::kQ4Df2AttnWarps1501;
     __shared__ float smem_m[kW];
     __shared__ float smem_l[kW];
     __shared__ float smem_o[kW][128];
@@ -834,8 +834,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     pdl_trigger();
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
-    constexpr int kSplits = 16;
-    constexpr int kTile = 8;
+    constexpr int kSplits = leansonic::verified::kQ4Df2SplitKvSplits1501;
+    constexpr int kTile = leansonic::verified::kQ4Df2SplitKvTile1501;
     const int sp = blockIdx.y;          // 0..15
     const int total = hi - lo;
     const int chunk = (total + kSplits - 1) / kSplits;
@@ -965,7 +965,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) q4_df2_attn_gqa8x8_merge(
     int32_t prune_empty) {
     pdl_wait();
     pdl_trigger();
-    constexpr int kSplits = 16;
+    constexpr int kSplits = leansonic::verified::kQ4Df2SplitKvSplits1501;
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
     const int total = hi - lo;
@@ -1076,8 +1076,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_top16_part(
     pdl_trigger();
     const bool use_cap = (cap > 0.0f);
     const float inv_cap = use_cap ? __fdividef(1.0f, cap) : 0.0f;
-    constexpr int kPer = 31;           // 31 * 256 = 7,936 >= 248320 / 32 = 7,760!
-    constexpr int kKeep = 6;
+    constexpr int kPer = leansonic::verified::kQ4Df2Top16PartPer1501;           // 31 * 256 = 7,936 >= 248320 / 32 = 7,760!
+    constexpr int kKeep = leansonic::verified::kQ4Df2Top16PartKeep1501;
     __shared__ float red_m[8];
     __shared__ float red_l[8];
     __shared__ alignas(16) float sw_v[8][kDf2Top];
@@ -1435,7 +1435,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_df2_top16_merge(
         return;
     }
 
-    constexpr int kPer = 3;          // 256 * 3 = 768 >= 640
+    constexpr int kPer = leansonic::verified::kQ4Df2SelectPer1501;          // 256 * 3 = 768 >= 640
     __shared__ float s_wv[8];
     __shared__ int s_wi[8];
     __shared__ float s_wm[8];
@@ -1965,7 +1965,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_df2_q4_head(
     int32_t y_stride) {
     __shared__ uint4 sx[8][kD / 16];         // 16,384 B
     __shared__ float sxs[8][kD / 64];        //  1,024 B
-    constexpr int kC32 = kD / 32, kC64 = kD / 64; // 64, 32
+    constexpr int kC32 = leansonic::verified::kQ4Df2C32_1501;
+    constexpr int kC64 = leansonic::verified::kQ4Df2C64_1501; // 64, 32
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int tiles = (rows + 15) >> 4;
@@ -2779,7 +2780,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_df2_attn_q8_batch(
     int32_t is_causal,
     const int32_t* __restrict__ slot_metas) { // [C, 4]: [ring_seq, pos0, lo, hi]
     pdl_wait();
-    constexpr int kW = 8;
+    constexpr int kW = leansonic::verified::kQ4Df2AttnWarps1501;
     __shared__ float smem_m[kW];
     __shared__ float smem_l[kW];
     __shared__ float smem_o[kW][128];

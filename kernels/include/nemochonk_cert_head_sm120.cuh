@@ -23,17 +23,18 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "leansonic_verified.cuh"
 
 namespace nc_cert_head {
 
-static constexpr int32_t kNcVocab        = 262144;
-static constexpr int32_t kNcDim          = 3072;
-static constexpr int32_t kNcChVTiles16   = 16384; // 262144 / 16
-static constexpr int32_t kNcChN64        = 48;    // 3072 / 64 (exact multiple of 8)
-static constexpr int32_t kNcChNb16       = 192;   // 3072 / 16 (exact multiple of 32)
-static constexpr int32_t kNcChMaxM       = 16;
-static constexpr int32_t kNcChMaxSuspects = 16384;
-static constexpr int32_t kNcChTopKMax    = 64;
+static constexpr int32_t kNcVocab        = leansonic::verified::kNcVocab1501;
+static constexpr int32_t kNcDim          = leansonic::verified::kNcDim1501;
+static constexpr int32_t kNcChVTiles16   = leansonic::verified::kNcChVTiles16_1501; // 262144 / 16
+static constexpr int32_t kNcChN64        = leansonic::verified::kNcChN64_1501;      // 3072 / 64 (exact multiple of 8)
+static constexpr int32_t kNcChNb16       = leansonic::verified::kNcChNb16_1501;     // 3072 / 16 (exact multiple of 32)
+static constexpr int32_t kNcChMaxM       = leansonic::verified::kNcChMaxM1501;
+static constexpr int32_t kNcChMaxSuspects = leansonic::verified::kNcChMaxSuspects1501;
+static constexpr int32_t kNcChTopKMax    = leansonic::verified::kNcChTopKMax1501;
 
 __device__ __forceinline__ float pos_inf() { return __uint_as_float(0x7F800000u); }
 __device__ __forceinline__ float neg_inf() { return __uint_as_float(0xFF800000u); }
@@ -102,8 +103,14 @@ __device__ __forceinline__ float f16_to_f32(uint32_t h16) {
 
 __device__ __forceinline__ float nvfp4_e2m1_prmt_f32(uint32_t code) {
     static constexpr float kLut[16] = {
-        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        leansonic::verified::kNcChE2M1Lut1501[0],  leansonic::verified::kNcChE2M1Lut1501[1],
+        leansonic::verified::kNcChE2M1Lut1501[2],  leansonic::verified::kNcChE2M1Lut1501[3],
+        leansonic::verified::kNcChE2M1Lut1501[4],  leansonic::verified::kNcChE2M1Lut1501[5],
+        leansonic::verified::kNcChE2M1Lut1501[6],  leansonic::verified::kNcChE2M1Lut1501[7],
+        leansonic::verified::kNcChE2M1Lut1501[8],  leansonic::verified::kNcChE2M1Lut1501[9],
+        leansonic::verified::kNcChE2M1Lut1501[10], leansonic::verified::kNcChE2M1Lut1501[11],
+        leansonic::verified::kNcChE2M1Lut1501[12], leansonic::verified::kNcChE2M1Lut1501[13],
+        leansonic::verified::kNcChE2M1Lut1501[14], leansonic::verified::kNcChE2M1Lut1501[15]
     };
     return kLut[code & 15u];
 }
@@ -261,7 +268,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     int lane) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     (void)sm_x_stage_u32; (void)sm_x_sc_stage; (void)nt; (void)u; (void)lane;
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kMmaZeroScaleIdx1501;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -802,7 +809,7 @@ extern "C" __global__ void __launch_bounds__(256, 5) nc_cert_head_proxy_scan_mxf
     const int t = lane & 3;
     const int sfa_row = ((lane & 1) << 3) | g;
     const int tile16 = static_cast<int>(blockIdx.x) * 8 + warp_id;
-    constexpr int x_row_u128 = kNcChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kNcChXRowU128_1501;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[static_cast<size_t>(kNcChMaxM) * kNcVocab + 16384u] = 1.0f;

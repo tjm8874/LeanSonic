@@ -31,6 +31,16 @@ use super::{GpuOrMappedBuf, Nvfp4WeightGpu, MG_D, MG_INTER, MG_VOCAB};
 
 const CUDA_DF2_SRC: &str = include_str!("../../../../kernels/muse_glimmer_dflash2_sm120.cu");
 
+#[inline]
+pub fn cuda_mg_df2_src_nvrtc() -> String {
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    CUDA_DF2_SRC
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
+
 pub const DF2_LAYERS: usize = MG_DF2_LAYERS_SSOT;
 pub const DF2_HEADS: usize = MG_DF2_HEADS_SSOT;
 pub const DF2_KV_HEADS: usize = MG_DF2_KV_HEADS_SSOT;
@@ -201,7 +211,8 @@ pub(super) struct Df2KernelFns {
 
 impl Df2KernelFns {
     fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let img = compile_cuda_to_ptx_nvrtc(CUDA_DF2_SRC, "compute_120")?;
+        let src = cuda_mg_df2_src_nvrtc();
+        let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(

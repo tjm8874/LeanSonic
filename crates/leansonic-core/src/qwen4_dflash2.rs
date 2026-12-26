@@ -153,6 +153,16 @@ struct Df2CompactVocab {
 }
 
 pub const Q4_DF2_KERNEL_SRC: &str = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
+
+#[inline]
+pub fn q4_df2_kernel_src_nvrtc() -> String {
+    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    Q4_DF2_KERNEL_SRC
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
 pub(crate) type Df2DraftOut = (
     Vec<u32>,
     Option<(u32, f32)>,
@@ -230,7 +240,8 @@ unsafe impl Sync for Q4Df2Kernels {}
 
 impl Q4Df2Kernels {
     pub fn compile(ctx: &CudaContextHandle) -> Result<Self, String> {
-        let ptx = compile_cuda_to_ptx_nvrtc(Q4_DF2_KERNEL_SRC, "compute_120")?;
+        let src = q4_df2_kernel_src_nvrtc();
+        let ptx = compile_cuda_to_ptx_nvrtc(&src, "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(
