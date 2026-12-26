@@ -96,6 +96,7 @@ import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Proofs.MuseGlimmerSwaCheckpoints
+import LeanSonic.Proofs.MuseGlimmerSwaRetainAndExact1535_1536
 import LeanSonic.Proofs.MuseGlimmer16GbRecipe
 import LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
@@ -3248,6 +3249,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkV381Ssot1285.nemoChonkV381Ssot1285Fns ++
         LeanSonic.Proofs.MuseGlimmerV381PerfSsot.museGlimmerV381PerfSsotFns ++
         LeanSonic.Proofs.MuseGlimmerSwaCheckpoints.museGlimmerSwaCheckpointsFns ++
+        LeanSonic.Proofs.MuseGlimmerSwaRetainAndExact1535_1536.museGlimmerSwaRetainAndExact1535_1536Fns ++
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
         LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.museGlimmerBasinStageReuse1298Fns ++
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++

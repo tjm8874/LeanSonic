@@ -9585,6 +9585,22 @@ pub const fn mg_swa_ckpt_match_plan_ir(snap_pos: u64, new_prompt_len: u64, lcp: 
     (if ((((((((((((((!(basin_enabled)) && ((2048u64) <= (lcp))) && ((lcp) <= (snap_pos))) && ((lcp) < (new_prompt_len))) && ((lcp) <= (global_valid_prefix))) && ((lcp) <= (gpu_full_cap))) && ((ckpt_swa_ring_cap) == (engine_swa_ring_cap))) && ((2048u64) < (engine_swa_ring_cap))) && ((2048u64) <= (win_rows))) && ((win_rows) <= (snap_pos))) && ((win_rows) <= (engine_swa_ring_cap))) && (((snap_pos).saturating_sub(lcp)) <= ((win_rows).saturating_sub(2048u64)))) && ((ckpt_has_df2 && df2_enabled) || ((!(ckpt_has_df2)) && (!(df2_enabled))))) && ((!(df2_enabled)) || (((ckpt_df2_ctx_len) == (snap_pos)) && (((snap_pos).saturating_sub(lcp)) <= (64u64))))) { lcp } else { 0u64 })
 }
 
+/// Issue `#1535`: True iff 2-slot Muse-Glimmer SWA checkpoint pool should retain existing `shared` root `R` after saving new `latest` `RXY` (because `RXY` can rewind to `RX` within window/DF2 bounds while `R` lies outside `RXY`'s rewind window).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_ckpt_retain_shared_after_save_1535_ir(max_slots: u64, old_shared_snap_pos: u64, old_latest_snap_pos: u64, old_latest_lcp: u64, new_snap_pos: u64, new_swa_ring_cap: u64, engine_swa_ring_cap: u64, new_win_rows: u64, new_df2_ctx_len: u64, old_shared_valid: bool, new_has_df2: bool, df2_enabled: bool, basin_enabled: bool) -> bool {
+    ((((((((((((((((!(basin_enabled)) && ((2u64) <= (max_slots))) && old_shared_valid) && ((old_shared_snap_pos) < (old_latest_snap_pos))) && ((old_latest_lcp) == (old_latest_snap_pos))) && ((old_latest_snap_pos) < (new_snap_pos))) && ((2048u64) <= (old_latest_snap_pos))) && ((new_swa_ring_cap) == (engine_swa_ring_cap))) && ((2048u64) < (engine_swa_ring_cap))) && ((2048u64) <= (new_win_rows))) && ((new_win_rows) <= (new_snap_pos))) && ((new_win_rows) <= (engine_swa_ring_cap))) && (((new_snap_pos).saturating_sub(old_latest_snap_pos)) <= ((new_win_rows).saturating_sub(2048u64)))) && ((new_has_df2 && df2_enabled) || ((!(new_has_df2)) && (!(df2_enabled))))) && ((!(df2_enabled)) || (((new_df2_ctx_len) == (new_snap_pos)) && (((new_snap_pos).saturating_sub(old_latest_snap_pos)) <= (64u64))))) && ((((new_win_rows).saturating_sub(2048u64)) < ((new_snap_pos).saturating_sub(old_shared_snap_pos))) || (df2_enabled && ((64u64) < ((new_snap_pos).saturating_sub(old_shared_snap_pos))))))
+}
+
+/// Issue `#1536`: Separate fail-closed exact-match Muse-Glimmer SWA checkpoint reuse planner (returns `N` iff `snap_pos == N == lcp`, Global KV `[0..N)` intact, verified cold first greedy token present, plain greedy `max_new > 1`, and SWA/DF2 rings exact; else 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_ckpt_exact_match_plan_1536_ir(snap_pos: u64, new_prompt_len: u64, lcp: u64, global_valid_prefix: u64, gpu_full_cap: u64, ckpt_swa_ring_cap: u64, engine_swa_ring_cap: u64, win_rows: u64, ckpt_df2_ctx_len: u64, ckpt_df2_active_rows: u64, max_new: u64, ckpt_has_df2: bool, df2_enabled: bool, basin_enabled: bool, ckpt_has_verified_cold_first_tok: bool, is_plain_greedy_eligible: bool) -> u64 {
+    (if ((((((((((((((((!(basin_enabled)) && is_plain_greedy_eligible) && ckpt_has_verified_cold_first_tok) && ((1u64) < (max_new))) && ((2048u64) <= (new_prompt_len))) && ((snap_pos) == (new_prompt_len))) && ((lcp) == (new_prompt_len))) && ((new_prompt_len) <= (global_valid_prefix))) && ((new_prompt_len) <= (gpu_full_cap))) && ((ckpt_swa_ring_cap) == (engine_swa_ring_cap))) && ((2048u64) < (engine_swa_ring_cap))) && ((2048u64) <= (win_rows))) && ((win_rows) <= (snap_pos))) && ((win_rows) <= (engine_swa_ring_cap))) && ((ckpt_has_df2 && df2_enabled) || ((!(ckpt_has_df2)) && (!(df2_enabled))))) && ((!(df2_enabled)) || (((ckpt_df2_ctx_len) == (snap_pos)) && ((ckpt_df2_active_rows) == (({ let _a = snap_pos; let _b = 2112u64; if _a <= _b { _a } else { _b } })))))) { new_prompt_len } else { 0u64 })
+}
+
 /// SSOT #1293: computes resident Muse-Glimmer layers from free VRAM (52 on >=24GB, ~42 on 16GB with 2 staging slots).
 #[inline]
 #[rustfmt::skip]

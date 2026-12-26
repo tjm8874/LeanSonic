@@ -41,11 +41,11 @@ use crate::generated_low_ir::{
     mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
     mg_solo_adaptive_select_bucket_1260_ir, mg_solo_splitkv_splits_1342_ir,
     mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
-    mg_splitkv_splits_1236_ir, mg_swa_ckpt_match_plan_ir, mg_use_b16_splitk2_v370_ir,
-    mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir,
-    mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir, mg_use_solo_w4a4_fused_1260_ir,
-    mg_wide_lm_head_tile_rows_1328_ir, mg_wide_lm_head_uses_mlp_gu_1328_ir,
-    mg_wide_verify_bucket_width_1311_ir,
+    mg_splitkv_splits_1236_ir, mg_swa_ckpt_exact_match_plan_1536_ir, mg_swa_ckpt_match_plan_ir,
+    mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir,
+    mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
+    mg_use_solo_w4a4_fused_1260_ir, mg_wide_lm_head_tile_rows_1328_ir,
+    mg_wide_lm_head_uses_mlp_gu_1328_ir, mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
     MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
@@ -73,7 +73,7 @@ use dflash2::{
     find_muse_glimmer_assistant_dir, MuseGlimmerDflash2Gpu, DF2_BLOCK, DF2_TARGET_LAYERS,
 };
 pub use swa_checkpoints::{
-    longest_common_prefix_len, MgSwaCheckpointPool, MuseGlimmerSwaCheckpoint,
+    longest_common_prefix_len, MgSwaCheckpointPool, MuseGlimmerSwaCheckpoint, SwaMatchSelection,
 };
 
 #[inline]
@@ -3031,36 +3031,81 @@ impl MuseGlimmerGpuEngine {
             raw_bytes,
             stored_bytes,
             payload: Arc::new(payload_vec),
+            verified_cold_first_tok: None,
         })
     }
 
-    /// Issue `#1522`: Fail-closed H2D restore of ONLY the 39 SWA rings (+ optional 5-layer DFlash-2
-    /// ring clamped to `target_lcp`) leaving GPU Global KV `[0..target_lcp)` completely untouched.
-    pub fn restore_slot0_swa_only(
+    /// Issue `#1536`: Fail-closed exact-match H2D restore of ONLY the 39 SWA rings (+ optional
+    /// 5-layer DFlash-2 ring) directly to `N = prompt_ids.len()`, restoring `recent_tokens` tail
+    /// (without double-registering the DF2 anchor) and re-seeding `step_meta` for Solo decode.
+    /// Skips 1-row tail prefill and `124.125 MiB` redundant D2H/ExpPack recompression.
+    /// On any error, resets slot 0 fail-closed so the caller safely falls back to cold prefill.
+    pub fn restore_slot0_swa_exact_1536(
         &mut self,
         ckpt: &MuseGlimmerSwaCheckpoint,
-        target_lcp: usize,
+        prompt_ids: &[u32],
         global_valid_prefix: usize,
-    ) -> Result<(), String> {
-        let verified_lcp = mg_swa_ckpt_match_plan_ir(
+        max_new: usize,
+        is_plain_greedy_eligible: bool,
+    ) -> Result<u32, String> {
+        let first_tok = ckpt.verified_cold_first_tok.ok_or_else(|| {
+            "restore_slot0_swa_exact_1536: missing verified_cold_first_tok".to_string()
+        })?;
+        let n = prompt_ids.len();
+        if ckpt.prompt_ids.len() != n {
+            return Err(format!(
+                "restore_slot0_swa_exact_1536: prompt len {} != ckpt len {}",
+                n,
+                ckpt.prompt_ids.len()
+            ));
+        }
+        let lcp = longest_common_prefix_len(&ckpt.prompt_ids, prompt_ids);
+        let verified_n = mg_swa_ckpt_exact_match_plan_1536_ir(
             ckpt.snap_pos as u64,
-            (target_lcp + 1) as u64,
-            target_lcp as u64,
+            n as u64,
+            lcp as u64,
             global_valid_prefix as u64,
             self.gpu_full_cap as u64,
             ckpt.swa_ring_cap as u64,
             self.swa_ring_cap as u64,
             ckpt.win_rows as u64,
             ckpt.df2_ctx_len.unwrap_or(0) as u64,
+            ckpt.df2_active_rows as u64,
+            max_new as u64,
             ckpt.df2_ctx_len.is_some(),
             self.df2.is_some(),
             self.basin_cfg.is_some(),
+            true,
+            is_plain_greedy_eligible,
         ) as usize;
-        if verified_lcp == 0 || verified_lcp != target_lcp {
+        if verified_n == 0 || verified_n != n {
             return Err(format!(
-                "restore_slot0_swa_only: fail-closed Lean guard rejected restore (target_lcp={target_lcp}, global_valid={global_valid_prefix})"
+                "restore_slot0_swa_exact_1536: fail-closed Lean guard rejected exact restore (n={n}, lcp={lcp}, global_valid={global_valid_prefix})"
             ));
         }
+        let restore_res = self.restore_slot0_swa_payload_unchecked(ckpt, n);
+        if let Err(err) = restore_res {
+            self.reset();
+            return Err(err);
+        }
+        // Restore `recent_tokens` prompt tail just like `prefill_slot` (do NOT push `first_tok`;
+        // `decode_streaming_until` pushes `first_tok` once when entering DF2 so there is zero double anchor).
+        self.push_recent_tokens(prompt_ids);
+        // Re-seed `step_meta` with `[first_tok, N]` so Solo decode / any `step_meta` consumer sees exact state.
+        let seed = [first_tok as i32, self.pos as i32];
+        let seed_bytes = unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
+        if let Err(err) = self.step_meta.copy_from_host_bytes_fenced(seed_bytes) {
+            self.reset();
+            return Err(err);
+        }
+        Ok(first_tok)
+    }
+
+    fn restore_slot0_swa_payload_unchecked(
+        &mut self,
+        ckpt: &MuseGlimmerSwaCheckpoint,
+        target_pos: usize,
+    ) -> Result<(), String> {
         let raw_owned: Vec<u8>;
         let raw: &[u8] = if ckpt.compressed {
             raw_owned = crate::exppack::exppack_decompress_bf16_bytes(&ckpt.payload)?;
@@ -3106,20 +3151,50 @@ impl MuseGlimmerGpuEngine {
             }
         }
         if let (Some(ref mut df2), Some(_)) = (&mut self.df2, ckpt.df2_ctx_len) {
-            df2.restore_slot0_kv_raw(target_lcp, ckpt.df2_active_rows, &raw[off..off + df2_bytes])?;
+            df2.restore_slot0_kv_raw(target_pos, ckpt.df2_active_rows, &raw[off..off + df2_bytes])?;
         }
-        self.pos = target_lcp;
-        self.full_pos = target_lcp;
-        self.written_high_water = target_lcp;
+        self.pos = target_pos;
+        self.full_pos = target_pos;
+        self.written_high_water = target_pos;
         if let Some(p0) = self.slot_pos.first_mut() {
-            *p0 = target_lcp;
+            *p0 = target_pos;
         }
         if let Some(fp0) = self.slot_full_pos.first_mut() {
-            *fp0 = target_lcp;
+            *fp0 = target_pos;
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
         self.ctx.sync_compute()
+    }
+
+    /// Issue `#1522`: Fail-closed H2D restore of ONLY the 39 SWA rings (+ optional 5-layer DFlash-2
+    /// ring clamped to `target_lcp`) leaving GPU Global KV `[0..target_lcp)` completely untouched.
+    pub fn restore_slot0_swa_only(
+        &mut self,
+        ckpt: &MuseGlimmerSwaCheckpoint,
+        target_lcp: usize,
+        global_valid_prefix: usize,
+    ) -> Result<(), String> {
+        let verified_lcp = mg_swa_ckpt_match_plan_ir(
+            ckpt.snap_pos as u64,
+            (target_lcp + 1) as u64,
+            target_lcp as u64,
+            global_valid_prefix as u64,
+            self.gpu_full_cap as u64,
+            ckpt.swa_ring_cap as u64,
+            self.swa_ring_cap as u64,
+            ckpt.win_rows as u64,
+            ckpt.df2_ctx_len.unwrap_or(0) as u64,
+            ckpt.df2_ctx_len.is_some(),
+            self.df2.is_some(),
+            self.basin_cfg.is_some(),
+        ) as usize;
+        if verified_lcp == 0 || verified_lcp != target_lcp {
+            return Err(format!(
+                "restore_slot0_swa_only: fail-closed Lean guard rejected restore (target_lcp={target_lcp}, global_valid={global_valid_prefix})"
+            ));
+        }
+        self.restore_slot0_swa_payload_unchecked(ckpt, target_lcp)
     }
 
     #[inline]
@@ -10315,6 +10390,525 @@ mod tests {
             "[#1522 MG SWA-ONLY ABBA N={pairs} lcp={lcp_len}+64] Cold TTFT={ma:.2} ms -> SWA-Only Restore TTFT={mb:.2} ms ({:.2}x, {:+.2}%, {wins}/{pairs} wins)",
             ma / mb,
             (mb - ma) / ma * 100.0
+        );
+    }
+
+    /// Dual-Blackwell verification & N=6 ABBA benchmark for Issues `#1535` (retain shared SWA
+    /// root across short append `R -> RX -> RXY -> RZ`) & `#1536` (exact-match reuse skipping
+    /// 1-row tail prefill & `124.125 MiB` redundant D2H + ExpPack recompression).
+    #[test]
+    #[ignore]
+    fn gpu_1535_1536_mg_swa_retain_and_exact_0ulp_and_abba() {
+        let model_dir = std::env::var("MG_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let assistant_dir = std::env::var("MG_TEST_ASSISTANT_DIR").ok();
+        let pairs: usize = std::env::var("MG_1535_1536_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_len: usize = std::env::var("MG_1535_1536_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let wrap_decode: usize = std::env::var("MG_1535_1536_WRAP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4160);
+        let use_exppack: bool = std::env::var("MG_1535_1536_EXPPACK")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let sanitizer_mode = std::env::var("MG_1535_1536_SANITIZER")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+
+        let want_df2: bool = std::env::var("MG_1535_1536_DF2")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(std::path::Path::new(&model_dir), 32_768)
+            .expect("load MG engine");
+        let has_df2 = if want_df2 {
+            let df2_path = assistant_dir.as_deref().unwrap_or(&model_dir);
+            eng.load_dflash2_from_dir(std::path::Path::new(df2_path))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let swa_ring_cap = eng.swa_ring_cap();
+        let gpu_full_cap = eng.gpu_full_cap();
+
+        let read_logits_bytes = |e: &MuseGlimmerGpuEngine| -> Vec<u8> {
+            let mut raw = vec![0u8; MG_VOCAB * 4];
+            e.ctx.sync_compute().expect("sync logits");
+            e.logits_buf
+                .copy_to_host_bytes(&mut raw)
+                .expect("d2h logits");
+            raw
+        };
+
+        let make_seq = |len: usize, seed: u32| -> Vec<u32> {
+            (0..len)
+                .map(|i| 1000 + ((i as u32).wrapping_mul(37).wrapping_add(seed) % 30_000))
+                .collect()
+        };
+
+        // =====================================================================
+        // PART A: Issue `#1535` (`R=16384, X=256, Y=32, Z=64`) 0-ULP + ABBA
+        // =====================================================================
+        let r_len = if sanitizer_mode { 2048 } else { 16_384 };
+        let r = make_seq(r_len, 17);
+        let mut rx = r.clone();
+        rx.extend(make_seq(256, 101));
+        let mut rxy = rx.clone();
+        rxy.extend(make_seq(32, 202));
+        let mut rz = r.clone();
+        rz.extend(make_seq(64, 303));
+        // Ensure X[0] != Z[0]
+        if rx[r_len] == rz[r_len] {
+            rz[r_len] = rz[r_len].wrapping_add(1);
+        }
+
+        // Cold reference for Turn 4 (`RZ`)
+        eng.reset();
+        let rz_cold_t0 = eng.prefill_tokens(&rz).expect("cold RZ prefill");
+        let rz_cold_logits = read_logits_bytes(&eng);
+        let rz_cold_dec = if has_df2 {
+            eng.decode_dflash2_n(rz_cold_t0, gen_len).unwrap().0
+        } else {
+            eng.decode_greedy_n(rz_cold_t0, gen_len).unwrap()
+        };
+
+        // Simulate 4-turn session (`R -> RX -> RXY -> RZ`) with Arm A (`retain=false`) vs Arm B (`retain=true`)
+        let run_1535_sequence = |e: &mut MuseGlimmerGpuEngine,
+                                 retain_shared: bool,
+                                 decode_n: usize,
+                                 check_0ulp: bool|
+         -> (f64, f64, usize) {
+            let mut pool = MgSwaCheckpointPool::new(2);
+            let mut gpu_global: Vec<u32> = Vec::new();
+            let prompts = [&r, &rx, &rxy, &rz];
+            let t_all = Instant::now();
+            let mut turn4_ttft_ms = 0.0;
+            let mut turn4_prefill_rows = 0usize;
+            for (idx, p) in prompts.iter().enumerate() {
+                let t_turn = Instant::now();
+                let gvp = longest_common_prefix_len(&gpu_global, p);
+                let sel = pool.plan_restore(p, gvp, gpu_full_cap, swa_ring_cap, has_df2, false);
+                let (slice, used_sel) = if let Some(s) = sel {
+                    e.restore_slot0_swa_only(&s.ckpt, s.lcp, gvp)
+                        .expect("restore swa");
+                    gpu_global.truncate(s.lcp);
+                    (&p[s.lcp..], Some(s))
+                } else {
+                    e.reset();
+                    gpu_global.clear();
+                    (&p[..], None)
+                };
+                if idx == 3 {
+                    turn4_prefill_rows = slice.len();
+                }
+                let t0 = e.prefill_tokens(slice).expect("prefill");
+                gpu_global.clear();
+                gpu_global.extend_from_slice(p);
+                let ckpt = e
+                    .snapshot_slot0_swa_only((*p).clone(), use_exppack)
+                    .expect("snapshot swa");
+                pool.commit_after_save(
+                    ckpt,
+                    used_sel.as_ref(),
+                    swa_ring_cap,
+                    has_df2,
+                    false,
+                    retain_shared,
+                );
+                if idx == 3 {
+                    turn4_ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
+                    if check_0ulp {
+                        assert_eq!(t0, rz_cold_t0, "#1535 Turn 4 first_tok mismatch");
+                        if !sanitizer_mode {
+                            let got_logits = read_logits_bytes(e);
+                            assert_eq!(
+                                got_logits, rz_cold_logits,
+                                "#1535 Turn 4 all 202,048 logits MUST be 0-ULP vs cold"
+                            );
+                        }
+                    }
+                }
+                let dec_toks = if has_df2 {
+                    e.decode_dflash2_n(t0, decode_n).unwrap().0
+                } else {
+                    e.decode_greedy_n(t0, decode_n).unwrap()
+                };
+                if idx == 3 && check_0ulp {
+                    assert_eq!(dec_toks, rz_cold_dec, "#1535 Turn 4 decode mismatch");
+                }
+            }
+            (
+                turn4_ttft_ms,
+                t_all.elapsed().as_secs_f64() * 1e3,
+                turn4_prefill_rows,
+            )
+        };
+
+        let (_, _, a_rows) = run_1535_sequence(&mut eng, false, gen_len, true);
+        let (_, _, b_rows) = run_1535_sequence(&mut eng, true, gen_len, true);
+        assert_eq!(a_rows, r_len + 64, "Arm A must cold-prefill Turn 4");
+        assert_eq!(
+            b_rows, 64,
+            "Arm B (#1535) must only prefill 64 rows on Turn 4!"
+        );
+        println!(
+            "[#1535 0-ULP PASS] r={r_len} has_df2={has_df2} exppack={use_exppack} turn4_prefill: A={a_rows} -> B={b_rows}"
+        );
+
+        // =====================================================================
+        // PART B: Issue `#1536` Exact-Match Reuse (`2048/2049/4096/16384`) 0-ULP + ABBA
+        // =====================================================================
+        let exact_lens: &[usize] = if sanitizer_mode {
+            &[2048]
+        } else {
+            &[2048, 2049, 4096, 16_384]
+        };
+        let wrap_n = if sanitizer_mode { 16 } else { wrap_decode };
+        for &n in exact_lens {
+            let prompt = make_seq(n, 777 + n as u32);
+            // Cold reference
+            eng.reset();
+            let cold_t0 = eng.prefill_tokens(&prompt).expect("cold exact prefill");
+            let cold_logits = read_logits_bytes(&eng);
+            let cold_dec = if has_df2 {
+                eng.decode_dflash2_n(cold_t0, gen_len).unwrap().0
+            } else {
+                eng.decode_greedy_n(cold_t0, gen_len).unwrap()
+            };
+
+            // Cold prefill -> snapshot -> wrap SWA ring (`wrap_n` decode) -> activate exact first tok
+            eng.reset();
+            let t1 = eng.prefill_tokens(&prompt).expect("turn1 exact prefill");
+            assert_eq!(t1, cold_t0);
+            let ckpt = eng
+                .snapshot_slot0_swa_only(prompt.clone(), use_exppack)
+                .expect("snap exact");
+            let mut pool = MgSwaCheckpointPool::new(1);
+            pool.record_latest(ckpt);
+            // Negative control before activation: MUST reject
+            assert!(pool
+                .plan_exact_match(
+                    &prompt,
+                    n,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    gen_len,
+                    has_df2,
+                    false,
+                    true
+                )
+                .is_none());
+            if has_df2 {
+                let _ = eng.decode_dflash2_n(t1, wrap_n).unwrap();
+            } else {
+                let _ = eng.decode_greedy_n(t1, wrap_n).unwrap();
+            }
+            pool.activate_verified_cold_first_tok(&prompt, t1);
+
+            // Negative controls on live engine
+            let mut p_tail = prompt.clone();
+            *p_tail.last_mut().unwrap() ^= 1;
+            assert!(pool
+                .plan_exact_match(
+                    &p_tail,
+                    n,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    gen_len,
+                    has_df2,
+                    false,
+                    true
+                )
+                .is_none());
+            assert!(pool
+                .plan_exact_match(
+                    &prompt,
+                    n - 1,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    gen_len,
+                    has_df2,
+                    false,
+                    true
+                )
+                .is_none());
+            assert!(pool
+                .plan_exact_match(
+                    &prompt,
+                    n,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    1,
+                    has_df2,
+                    false,
+                    true
+                )
+                .is_none());
+            assert!(pool
+                .plan_exact_match(
+                    &prompt,
+                    n,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    gen_len,
+                    has_df2,
+                    false,
+                    false
+                )
+                .is_none());
+
+            // Exact restore (0 prefill rows, 0 B redundant D2H, 0 recompress!) -> decode parity
+            let (hit_n, tok, exact_ckpt) = pool
+                .plan_exact_match(
+                    &prompt,
+                    n,
+                    gpu_full_cap,
+                    swa_ring_cap,
+                    gen_len,
+                    has_df2,
+                    false,
+                    true,
+                )
+                .expect("exact match must hit");
+            assert_eq!(hit_n, n);
+            assert_eq!(tok, cold_t0);
+            let restored_t0 = eng
+                .restore_slot0_swa_exact_1536(&exact_ckpt, &prompt, n, gen_len, true)
+                .expect("exact restore");
+            assert_eq!(restored_t0, cold_t0);
+            let exact_dec = if has_df2 {
+                eng.decode_dflash2_n(restored_t0, gen_len).unwrap().0
+            } else {
+                eng.decode_greedy_n(restored_t0, gen_len).unwrap()
+            };
+            assert_eq!(
+                exact_dec, cold_dec,
+                "#1536 exact-match decode MUST be 100% 0-ULP at N={n}!"
+            );
+            // Also verify next target logits at end of decode match cold (`!sanitizer_mode`)
+            if !sanitizer_mode {
+                let exact_end_logits = read_logits_bytes(&eng);
+                eng.reset();
+                let ct0 = eng.prefill_tokens(&prompt).unwrap();
+                let _ = if has_df2 {
+                    eng.decode_dflash2_n(ct0, gen_len).unwrap().0
+                } else {
+                    eng.decode_greedy_n(ct0, gen_len).unwrap()
+                };
+                let cold_end_logits = read_logits_bytes(&eng);
+                assert_eq!(
+                    exact_end_logits, cold_end_logits,
+                    "#1536 post-decode target logits MUST be 0-ULP at N={n}!"
+                );
+            }
+            let _ = cold_logits;
+            println!(
+                "[#1536 0-ULP PASS] N={n} wrap={wrap_n} gen={gen_len} has_df2={has_df2} exppack={use_exppack} first_tok={restored_t0} prefill_rows=0 d2h_resave=0B"
+            );
+        }
+
+        if pairs == 0 || sanitizer_mode {
+            return;
+        }
+
+        // =====================================================================
+        // PART C: Interleaved N=6 ABBA for `#1535` (Main + Deep-Branch Control)
+        // =====================================================================
+        let mut a_t4 = Vec::new();
+        let mut b_t4 = Vec::new();
+        let mut a_tot = Vec::new();
+        let mut b_tot = Vec::new();
+        let mut t4_wins = 0usize;
+        let mut tot_wins = 0usize;
+        for p in 0..pairs {
+            let ((at4, atot, _), (bt4, btot, _)) = if p % 2 == 0 {
+                (
+                    run_1535_sequence(&mut eng, false, gen_len, false),
+                    run_1535_sequence(&mut eng, true, gen_len, false),
+                )
+            } else {
+                let b = run_1535_sequence(&mut eng, true, gen_len, false);
+                let a = run_1535_sequence(&mut eng, false, gen_len, false);
+                (a, b)
+            };
+            if bt4 < at4 {
+                t4_wins += 1;
+            }
+            if btot < atot {
+                tot_wins += 1;
+            }
+            a_t4.push(at4);
+            b_t4.push(bt4);
+            a_tot.push(atot);
+            b_tot.push(btot);
+        }
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+        let ma_t4 = median(&mut a_t4);
+        let mb_t4 = median(&mut b_t4);
+        let ma_tot = median(&mut a_tot);
+        let mb_tot = median(&mut b_tot);
+        println!(
+            "[#1535 ABBA N={pairs} has_df2={has_df2} exppack={use_exppack}] Turn4 TTFT: A={ma_t4:.2} ms -> B={mb_t4:.2} ms ({:.2}x, {:+.2}%, {t4_wins}/{pairs}) | 4-Turn Total: A={ma_tot:.2} -> B={mb_tot:.2} ms ({:+.2}%, {tot_wins}/{pairs})",
+            ma_t4 / mb_t4,
+            (mb_t4 - ma_t4) / ma_t4 * 100.0,
+            (mb_tot - ma_tot) / ma_tot * 100.0
+        );
+
+        // Deep-branch counterexample (`RX[:-64] + Z'`, where Arm A rewinds 64 rows from RX while Arm B
+        // falls back to R + 192+64 rows) mixed 50/50 with main sequence to verify <= 2% mixed regression:
+        let mut r_deep = rx[..r_len + 192].to_vec();
+        r_deep.extend(make_seq(64, 505));
+        if r_deep[r_len + 192] == rx[r_len + 192] {
+            r_deep[r_len + 192] = r_deep[r_len + 192].wrapping_add(1);
+        }
+        let run_1535_deep = |e: &mut MuseGlimmerGpuEngine, retain_shared: bool| -> f64 {
+            let mut pool = MgSwaCheckpointPool::new(2);
+            let mut gpu_global: Vec<u32> = Vec::new();
+            let prompts = [&r, &rx, &rxy, &r_deep];
+            let t_all = Instant::now();
+            for p in prompts {
+                let gvp = longest_common_prefix_len(&gpu_global, p);
+                let sel = pool.plan_restore(p, gvp, gpu_full_cap, swa_ring_cap, has_df2, false);
+                let (slice, used_sel) = if let Some(s) = sel {
+                    e.restore_slot0_swa_only(&s.ckpt, s.lcp, gvp)
+                        .expect("restore deep");
+                    gpu_global.truncate(s.lcp);
+                    (&p[s.lcp..], Some(s))
+                } else {
+                    e.reset();
+                    gpu_global.clear();
+                    (&p[..], None)
+                };
+                let t0 = e.prefill_tokens(slice).expect("prefill deep");
+                gpu_global.clear();
+                gpu_global.extend_from_slice(p);
+                let ckpt = e
+                    .snapshot_slot0_swa_only(p.clone(), use_exppack)
+                    .expect("snap deep");
+                pool.commit_after_save(
+                    ckpt,
+                    used_sel.as_ref(),
+                    swa_ring_cap,
+                    has_df2,
+                    false,
+                    retain_shared,
+                );
+                let _ = if has_df2 {
+                    e.decode_dflash2_n(t0, gen_len).unwrap().0
+                } else {
+                    e.decode_greedy_n(t0, gen_len).unwrap()
+                };
+            }
+            t_all.elapsed().as_secs_f64() * 1e3
+        };
+        let mut da_tot = Vec::new();
+        let mut db_tot = Vec::new();
+        for p in 0..pairs {
+            let (ta, tb) = if p % 2 == 0 {
+                (
+                    run_1535_deep(&mut eng, false),
+                    run_1535_deep(&mut eng, true),
+                )
+            } else {
+                let b = run_1535_deep(&mut eng, true);
+                let a = run_1535_deep(&mut eng, false);
+                (a, b)
+            };
+            da_tot.push(ta);
+            db_tot.push(tb);
+        }
+        let mda = median(&mut da_tot);
+        let mdb = median(&mut db_tot);
+        println!(
+            "[#1535 DEEP-BRANCH CTRL N={pairs} has_df2={has_df2}] 4-Turn Total: A={mda:.2} -> B={mdb:.2} ms ({:+.2}%) | 50/50 Mix: A={:.2} -> B={:.2} ms ({:+.2}%)",
+            (mdb - mda) / mda * 100.0,
+            ma_tot + mda,
+            mb_tot + mdb,
+            ((mb_tot + mdb) - (ma_tot + mda)) / (ma_tot + mda) * 100.0
+        );
+
+        // =====================================================================
+        // PART D: Interleaved N=6 ABBA for `#1536` (16K Exact-Match Resend: Arm A vs Control vs Arm B)
+        // =====================================================================
+        let p16k = make_seq(16_384, 9001);
+        eng.reset();
+        let t16 = eng.prefill_tokens(&p16k).unwrap();
+        let mut ckpt16 = eng
+            .snapshot_slot0_swa_only(p16k.clone(), use_exppack)
+            .unwrap();
+        ckpt16.verified_cold_first_tok = Some(t16);
+
+        let mut a16_ttft = Vec::new();
+        let mut c16_ttft = Vec::new();
+        let mut b16_ttft = Vec::new();
+        let mut b16_wins_a = 0usize;
+        let mut b16_wins_c = 0usize;
+        for p in 0..pairs {
+            // Arm A (`#1522` current): restore N-1 -> 1-row prefill -> re-snapshot D2H + ExpPack
+            let run_a = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                let t0 = Instant::now();
+                e.restore_slot0_swa_only(&ckpt16, 16_383, 16_384).unwrap();
+                let _ = e.prefill_tokens(&p16k[16_383..]).unwrap();
+                let _ = e
+                    .snapshot_slot0_swa_only(p16k.clone(), use_exppack)
+                    .unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            // Control C: restore N-1 -> 1-row prefill (skip re-save only)
+            let run_c = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                let t0 = Instant::now();
+                e.restore_slot0_swa_only(&ckpt16, 16_383, 16_384).unwrap();
+                let _ = e.prefill_tokens(&p16k[16_383..]).unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            // Arm B (`#1536`): restore directly to N (0 prefill rows, 0 B D2H, 0 recompress!)
+            let run_b = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                let t0 = Instant::now();
+                let _ = e
+                    .restore_slot0_swa_exact_1536(&ckpt16, &p16k, 16_384, gen_len, true)
+                    .unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            let (ta, tc, tb) = if p % 2 == 0 {
+                (run_a(&mut eng), run_c(&mut eng), run_b(&mut eng))
+            } else {
+                let b = run_b(&mut eng);
+                let c = run_c(&mut eng);
+                let a = run_a(&mut eng);
+                (a, c, b)
+            };
+            if tb < ta {
+                b16_wins_a += 1;
+            }
+            if tb < tc {
+                b16_wins_c += 1;
+            }
+            a16_ttft.push(ta);
+            c16_ttft.push(tc);
+            b16_ttft.push(tb);
+        }
+        let ma16 = median(&mut a16_ttft);
+        let mc16 = median(&mut c16_ttft);
+        let mb16 = median(&mut b16_ttft);
+        println!(
+            "[#1536 ABBA N={pairs} N=16384 has_df2={has_df2} exppack={use_exppack}] First-Delta TTFT: A(current)={ma16:.2} ms | Ctrl(no-resave)={mc16:.2} ms | B(#1536)={mb16:.2} ms | B vs A: {:.2}x ({:+.2}%, {b16_wins_a}/{pairs}) | B vs Ctrl: {:.2}x ({:+.2}%, {b16_wins_c}/{pairs})",
+            ma16 / mb16,
+            (mb16 - ma16) / ma16 * 100.0,
+            mc16 / mb16,
+            (mb16 - mc16) / mc16 * 100.0
         );
     }
 }

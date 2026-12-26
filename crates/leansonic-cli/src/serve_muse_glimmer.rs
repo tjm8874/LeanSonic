@@ -1764,6 +1764,18 @@ fn spawn_mg_batch_scheduler(
 }
 
 #[inline]
+fn mg_swa_retain_shared_1535_enabled() -> bool {
+    std::env::var("LEANSONIC_MG_SWA_RETAIN_SHARED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+fn mg_swa_exact_reuse_1536_enabled() -> bool {
+    std::env::var("LEANSONIC_MG_SWA_EXACT_REUSE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
 fn mg_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_MG_PREFIX_REUSE").ok().as_deref() == Some("1")
 }
@@ -2126,29 +2138,68 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     0
                 };
-                // Issue `#1522`: Opt-in 2-slot Host-RAM SWA-only ring checkpoint restore when live
-                // slot-0 SWA ring has wrapped (`reuse_len == 0`) while GPU Global KV `[0..lcp)` is intact.
+                // Issue `#1522` / `#1535` / `#1536`: Opt-in 2-slot Host-RAM SWA-only ring
+                // checkpoints when live slot-0 SWA ring has wrapped (`reuse_len == 0`) while GPU
+                // Global KV `[0..lcp)` is intact.
                 let mut swa_ckpt_reuse_len = 0usize;
+                let mut swa_restore_sel: Option<
+                    leansonic_core::muse_glimmer_gpu::SwaMatchSelection,
+                > = None;
+                let mut swa_exact_first_tok: Option<u32> = None;
                 let swa_ckpt_enabled = prefix_state.swa_ckpts.max_slots() > 0;
+                let is_plain_greedy_exact_1536 = req.tools.is_empty()
+                    && req.tool_choice.is_none()
+                    && req.reasoning_budget_tokens.is_none()
+                    && req.response_format.is_none()
+                    && max_new > 1;
                 if reuse_len == 0 && swa_ckpt_enabled && !engine.basin_enabled() {
                     let global_valid_prefix =
                         leansonic_core::muse_glimmer_gpu::longest_common_prefix_len(
                             &prefix_state.gpu_global_tokens,
                             &prompt_ids,
                         );
-                    if let Some((lcp, ckpt)) = prefix_state.swa_ckpts.match_and_promote(
-                        &prompt_ids,
-                        global_valid_prefix,
-                        engine.gpu_full_cap(),
-                        engine.swa_ring_cap(),
-                        self.use_dflash2,
-                        engine.basin_enabled(),
-                    ) {
-                        if engine
-                            .restore_slot0_swa_only(&ckpt, lcp, global_valid_prefix)
-                            .is_ok()
-                        {
-                            swa_ckpt_reuse_len = lcp;
+                    // `#1536`: Exact-match reuse (`snap_pos == N == global_valid_prefix`) skipping
+                    // 1-row tail prefill and redundant `124.125 MiB` D2H + ExpPack recompression.
+                    if mg_swa_exact_reuse_1536_enabled() && is_plain_greedy_exact_1536 {
+                        if let Some((_n, _tok, ckpt)) = prefix_state.swa_ckpts.plan_exact_match(
+                            &prompt_ids,
+                            global_valid_prefix,
+                            engine.gpu_full_cap(),
+                            engine.swa_ring_cap(),
+                            max_new,
+                            self.use_dflash2,
+                            engine.basin_enabled(),
+                            is_plain_greedy_exact_1536,
+                        ) {
+                            if let Ok(restored_tok) = engine.restore_slot0_swa_exact_1536(
+                                &ckpt,
+                                &prompt_ids,
+                                global_valid_prefix,
+                                max_new,
+                                is_plain_greedy_exact_1536,
+                            ) {
+                                swa_exact_first_tok = Some(restored_tok);
+                            }
+                        }
+                    }
+                    // `#1522` + `#1535`: Strict-prefix restore with deferred promotion (`R` retained
+                    // across short append `Y` when `RXY` can rewind back to `RX`).
+                    if swa_exact_first_tok.is_none() {
+                        if let Some(sel) = prefix_state.swa_ckpts.plan_restore(
+                            &prompt_ids,
+                            global_valid_prefix,
+                            engine.gpu_full_cap(),
+                            engine.swa_ring_cap(),
+                            self.use_dflash2,
+                            engine.basin_enabled(),
+                        ) {
+                            if engine
+                                .restore_slot0_swa_only(&sel.ckpt, sel.lcp, global_valid_prefix)
+                                .is_ok()
+                            {
+                                swa_ckpt_reuse_len = sel.lcp;
+                                swa_restore_sel = Some(sel);
+                            }
                         }
                     }
                 }
@@ -2156,6 +2207,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 // slot-0 and SWA-only checkpoints cannot satisfy the incoming prompt directly.
                 let mut parked_reuse_len = 0usize;
                 if reuse_len == 0
+                    && swa_exact_first_tok.is_none()
                     && swa_ckpt_reuse_len == 0
                     && mg_prefix_reuse_enabled()
                     && !engine.basin_enabled()
@@ -2183,37 +2235,56 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
                     prefix_state.invalidate();
                 }
-                let prefill_slice = if reuse_len > 0 && reuse_len < prompt_ids.len() {
-                    engine.restore_prefix_pos_slot0(reuse_len);
-                    prefix_state.gpu_global_tokens.truncate(reuse_len);
-                    &prompt_ids[reuse_len..]
-                } else if swa_ckpt_reuse_len > 0 && swa_ckpt_reuse_len < prompt_ids.len() {
-                    prefix_state.gpu_global_tokens.truncate(swa_ckpt_reuse_len);
-                    &prompt_ids[swa_ckpt_reuse_len..]
-                } else if parked_reuse_len > 0 && parked_reuse_len < prompt_ids.len() {
-                    &prompt_ids[parked_reuse_len..]
+                let was_cold_prefill_1536 = reuse_len == 0
+                    && swa_exact_first_tok.is_none()
+                    && swa_ckpt_reuse_len == 0
+                    && parked_reuse_len == 0;
+                let first_tok = if let Some(exact_tok) = swa_exact_first_tok {
+                    // `#1536`: 0 prefill chunks, 0 B redundant checkpoint D2H/recompression;
+                    // Global KV `[0..N)` and existing checkpoint Arc remain intact.
+                    prefill_chunks_executed = 0;
+                    exact_tok
                 } else {
-                    engine.reset();
+                    let prefill_slice = if reuse_len > 0 && reuse_len < prompt_ids.len() {
+                        engine.restore_prefix_pos_slot0(reuse_len);
+                        prefix_state.gpu_global_tokens.truncate(reuse_len);
+                        &prompt_ids[reuse_len..]
+                    } else if swa_ckpt_reuse_len > 0 && swa_ckpt_reuse_len < prompt_ids.len() {
+                        prefix_state.gpu_global_tokens.truncate(swa_ckpt_reuse_len);
+                        &prompt_ids[swa_ckpt_reuse_len..]
+                    } else if parked_reuse_len > 0 && parked_reuse_len < prompt_ids.len() {
+                        &prompt_ids[parked_reuse_len..]
+                    } else {
+                        engine.reset();
+                        prefix_state.gpu_global_tokens.clear();
+                        &prompt_ids[..]
+                    };
+                    prefill_chunks_executed = prefill_slice.len().div_ceil(chunk_cap);
+                    let ft = engine.prefill_tokens(prefill_slice)?;
                     prefix_state.gpu_global_tokens.clear();
-                    &prompt_ids[..]
-                };
-                prefill_chunks_executed = prefill_slice.len().div_ceil(chunk_cap);
-                let first_tok = engine.prefill_tokens(prefill_slice)?;
-                prefix_state.gpu_global_tokens.clear();
-                prefix_state
-                    .gpu_global_tokens
-                    .extend_from_slice(&prompt_ids);
-                if swa_ckpt_enabled
-                    && !engine.basin_enabled()
-                    && prompt_ids.len() >= leansonic_core::generated_spec::MG_SWA_WINDOW_SSOT
-                    && prompt_ids.len() <= engine.gpu_full_cap()
-                {
-                    if let Ok(ckpt) =
-                        engine.snapshot_slot0_swa_only(prompt_ids.clone(), mg_exppack_enabled())
+                    prefix_state
+                        .gpu_global_tokens
+                        .extend_from_slice(&prompt_ids);
+                    if swa_ckpt_enabled
+                        && !engine.basin_enabled()
+                        && prompt_ids.len() >= leansonic_core::generated_spec::MG_SWA_WINDOW_SSOT
+                        && prompt_ids.len() <= engine.gpu_full_cap()
                     {
-                        prefix_state.swa_ckpts.record_latest(ckpt);
+                        if let Ok(ckpt) =
+                            engine.snapshot_slot0_swa_only(prompt_ids.clone(), mg_exppack_enabled())
+                        {
+                            prefix_state.swa_ckpts.commit_after_save(
+                                ckpt,
+                                swa_restore_sel.as_ref(),
+                                engine.swa_ring_cap(),
+                                self.use_dflash2,
+                                engine.basin_enabled(),
+                                mg_swa_retain_shared_1535_enabled(),
+                            );
+                        }
                     }
-                }
+                    ft
+                };
                 let forced_tool_prefix_1502: Option<Vec<u32>> = if !req.tools.is_empty() {
                     match req.tool_choice.as_ref() {
                         Some(ToolChoice::Required) => {
@@ -2390,11 +2461,15 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     }
                     (em, hs)
                 };
-                if mg_prefix_reuse_enabled()
-                    && !cancel.load(Ordering::Relaxed)
-                    && !forced_close_injected
-                {
-                    prefix_state.commit(&prompt_ids);
+                if !cancel.load(Ordering::Relaxed) && !forced_close_injected {
+                    if swa_ckpt_enabled && was_cold_prefill_1536 && is_plain_greedy_exact_1536 {
+                        prefix_state
+                            .swa_ckpts
+                            .activate_verified_cold_first_tok(&prompt_ids, first_tok);
+                    }
+                    if mg_prefix_reuse_enabled() {
+                        prefix_state.commit(&prompt_ids);
+                    }
                 }
                 (em, hs)
             }

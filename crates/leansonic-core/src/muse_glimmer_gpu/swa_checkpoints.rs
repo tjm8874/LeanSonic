@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use crate::generated_low_ir::mg_swa_ckpt_match_plan_ir;
+use crate::generated_low_ir::{
+    mg_swa_ckpt_exact_match_plan_1536_ir, mg_swa_ckpt_match_plan_ir,
+    mg_swa_ckpt_retain_shared_after_save_1535_ir,
+};
 use crate::generated_spec::{
     MG_SWA_CKPT_MAX_SLACK_1522_SSOT, MG_SWA_CKPT_MAX_SLOTS_1522_SSOT, MG_SWA_WINDOW_SSOT,
 };
@@ -27,6 +30,10 @@ pub struct MuseGlimmerSwaCheckpoint {
     pub raw_bytes: usize,
     pub stored_bytes: usize,
     pub payload: Arc<Vec<u8>>,
+    /// Issue `#1536`: Verified first greedy token ID obtained from `step_meta` on a normal,
+    /// uncancelled cold prefill (activated ONLY after normal turn completion; `None` for partial
+    /// restores, cancelled turns, or non-plain-greedy configurations; zero logits saved).
+    pub verified_cold_first_tok: Option<u32>,
 }
 
 impl MuseGlimmerSwaCheckpoint {
@@ -86,6 +93,63 @@ impl MuseGlimmerSwaCheckpoint {
             basin_enabled,
         ) as usize
     }
+
+    /// Issue `#1536`: Evaluates Lean 4 SSOT `mg_swa_ckpt_exact_match_plan_1536_ir` for an exact
+    /// full-prompt match (`snap_pos == new_prompt_ids.len() == lcp`) carrying a verified cold first
+    /// greedy token ID. Returns `Some((N, first_tok))` iff ALL fail-closed invariants hold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_exact_match(
+        &self,
+        new_prompt_ids: &[u32],
+        global_valid_prefix: usize,
+        gpu_full_cap: usize,
+        engine_swa_ring_cap: usize,
+        max_new: usize,
+        df2_enabled: bool,
+        basin_enabled: bool,
+        is_plain_greedy_eligible: bool,
+    ) -> Option<(usize, u32)> {
+        let first_tok = self.verified_cold_first_tok?;
+        if self.prompt_ids.len() != new_prompt_ids.len() {
+            return None;
+        }
+        let lcp = longest_common_prefix_len(&self.prompt_ids, new_prompt_ids);
+        let plan = mg_swa_ckpt_exact_match_plan_1536_ir(
+            self.snap_pos as u64,
+            new_prompt_ids.len() as u64,
+            lcp as u64,
+            global_valid_prefix as u64,
+            gpu_full_cap as u64,
+            self.swa_ring_cap as u64,
+            engine_swa_ring_cap as u64,
+            self.win_rows as u64,
+            self.df2_ctx_len.unwrap_or(0) as u64,
+            self.df2_active_rows as u64,
+            max_new as u64,
+            self.df2_ctx_len.is_some(),
+            df2_enabled,
+            basin_enabled,
+            true,
+            is_plain_greedy_eligible,
+        ) as usize;
+        if plan == new_prompt_ids.len() && plan > 0 {
+            Some((plan, first_tok))
+        } else {
+            None
+        }
+    }
+}
+
+/// Issue `#1535`: Read-only selection returned by `plan_restore` so promotion into `ckpt_shared`
+/// is deferred until AFTER the new `latest` checkpoint has been saved cleanly.
+#[derive(Clone)]
+pub struct SwaMatchSelection {
+    pub lcp: usize,
+    pub ckpt: MuseGlimmerSwaCheckpoint,
+    pub matched_latest: bool,
+    pub shared_was_valid: bool,
+    pub old_shared_snap_pos: usize,
+    pub old_latest_snap_pos: usize,
 }
 
 #[inline]
@@ -172,6 +236,166 @@ impl MgSwaCheckpointPool {
         }
     }
 
+    /// Issue `#1535`: Pure read-only lookup separating the restored checkpoint (`RX`) from the
+    /// retained `ckpt_shared` (`R`). Does NOT mutate pool slots during lookup so restore/prefill/save
+    /// failures never expose partial promotions.
+    pub fn plan_restore(
+        &self,
+        new_prompt_ids: &[u32],
+        global_valid_prefix: usize,
+        gpu_full_cap: usize,
+        engine_swa_ring_cap: usize,
+        df2_enabled: bool,
+        basin_enabled: bool,
+    ) -> Option<SwaMatchSelection> {
+        if self.max_slots == 0 || basin_enabled {
+            return None;
+        }
+        let latest_lcp = self.ckpt_latest.as_ref().map_or(0, |c| {
+            c.plan_match(
+                new_prompt_ids,
+                global_valid_prefix,
+                gpu_full_cap,
+                engine_swa_ring_cap,
+                df2_enabled,
+                basin_enabled,
+            )
+        });
+        let shared_lcp = self.ckpt_shared.as_ref().map_or(0, |c| {
+            c.plan_match(
+                new_prompt_ids,
+                global_valid_prefix,
+                gpu_full_cap,
+                engine_swa_ring_cap,
+                df2_enabled,
+                basin_enabled,
+            )
+        });
+        if latest_lcp == 0 && shared_lcp == 0 {
+            return None;
+        }
+        let old_shared_snap_pos = self.ckpt_shared.as_ref().map_or(0, |c| c.snap_pos);
+        let old_latest_snap_pos = self.ckpt_latest.as_ref().map_or(0, |c| c.snap_pos);
+        if latest_lcp >= shared_lcp {
+            let ckpt = self.ckpt_latest.clone()?;
+            Some(SwaMatchSelection {
+                lcp: latest_lcp,
+                ckpt,
+                matched_latest: true,
+                shared_was_valid: shared_lcp > 0,
+                old_shared_snap_pos,
+                old_latest_snap_pos,
+            })
+        } else {
+            let ckpt = self.ckpt_shared.clone()?;
+            Some(SwaMatchSelection {
+                lcp: shared_lcp,
+                ckpt,
+                matched_latest: false,
+                shared_was_valid: true,
+                old_shared_snap_pos,
+                old_latest_snap_pos,
+            })
+        }
+    }
+
+    /// Issue `#1535`: Atomically updates `ckpt_shared` and `ckpt_latest` ONLY after `new_ckpt`
+    /// has been snapshotted cleanly. When `retain_shared_enabled` is true and Lean 4 SSOT
+    /// `mg_swa_ckpt_retain_shared_after_save_1535_ir` approves, keeps existing `ckpt_shared` (`R`)
+    /// instead of promoting `old_latest` (`RX`) because `new_ckpt` (`RXY`) already covers rewind
+    /// back to `RX`.
+    pub fn commit_after_save(
+        &mut self,
+        new_ckpt: MuseGlimmerSwaCheckpoint,
+        restore_sel: Option<&SwaMatchSelection>,
+        engine_swa_ring_cap: usize,
+        df2_enabled: bool,
+        basin_enabled: bool,
+        retain_shared_enabled: bool,
+    ) {
+        if self.max_slots == 0 {
+            return;
+        }
+        if let Some(sel) = restore_sel {
+            if sel.matched_latest && self.max_slots >= 2 {
+                let retain_shared = retain_shared_enabled
+                    && self.ckpt_shared.is_some()
+                    && mg_swa_ckpt_retain_shared_after_save_1535_ir(
+                        self.max_slots as u64,
+                        sel.old_shared_snap_pos as u64,
+                        sel.old_latest_snap_pos as u64,
+                        sel.lcp as u64,
+                        new_ckpt.snap_pos as u64,
+                        new_ckpt.swa_ring_cap as u64,
+                        engine_swa_ring_cap as u64,
+                        new_ckpt.win_rows as u64,
+                        new_ckpt.df2_ctx_len.unwrap_or(0) as u64,
+                        sel.shared_was_valid,
+                        new_ckpt.df2_ctx_len.is_some(),
+                        df2_enabled,
+                        basin_enabled,
+                    );
+                if !retain_shared {
+                    // Standard `#1522` O(1) Arc slab promotion to shared slot.
+                    self.ckpt_shared = Some(sel.ckpt.clone());
+                }
+            }
+        }
+        self.ckpt_latest = Some(new_ckpt);
+    }
+
+    /// Issue `#1536`: Pure read-only lookup for an exact full-prompt match carrying a verified
+    /// cold first greedy token ID (`ckpt_latest` checked first, then `ckpt_shared`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_exact_match(
+        &self,
+        new_prompt_ids: &[u32],
+        global_valid_prefix: usize,
+        gpu_full_cap: usize,
+        engine_swa_ring_cap: usize,
+        max_new: usize,
+        df2_enabled: bool,
+        basin_enabled: bool,
+        is_plain_greedy_eligible: bool,
+    ) -> Option<(usize, u32, MuseGlimmerSwaCheckpoint)> {
+        if self.max_slots == 0 || basin_enabled || !is_plain_greedy_eligible {
+            return None;
+        }
+        for ckpt in [&self.ckpt_latest, &self.ckpt_shared].into_iter().flatten() {
+            if let Some((n, first_tok)) = ckpt.plan_exact_match(
+                new_prompt_ids,
+                global_valid_prefix,
+                gpu_full_cap,
+                engine_swa_ring_cap,
+                max_new,
+                df2_enabled,
+                basin_enabled,
+                is_plain_greedy_eligible,
+            ) {
+                return Some((n, first_tok, ckpt.clone()));
+            }
+        }
+        None
+    }
+
+    /// Issue `#1536`: Activates `verified_cold_first_tok` on `ckpt_latest` ONLY after a normal,
+    /// uncancelled cold prefill turn completes cleanly (never exposes partial/cancelled state).
+    pub fn activate_verified_cold_first_tok(&mut self, prompt_ids: &[u32], first_tok: u32) {
+        if let Some(ref mut latest) = self.ckpt_latest {
+            if latest.prompt_ids == prompt_ids {
+                latest.verified_cold_first_tok = Some(first_tok);
+            }
+        }
+    }
+
+    /// Returns `(shared_snap_pos, latest_snap_pos)` for diagnostics and testing.
+    pub fn slot_snap_positions(&self) -> (Option<usize>, Option<usize>) {
+        (
+            self.ckpt_shared.as_ref().map(|c| c.snap_pos),
+            self.ckpt_latest.as_ref().map(|c| c.snap_pos),
+        )
+    }
+
     /// Records the post-prefill SWA-only checkpoint into `ckpt_latest`.
     pub fn record_latest(&mut self, ckpt: MuseGlimmerSwaCheckpoint) {
         if self.max_slots == 0 {
@@ -211,6 +435,7 @@ mod tests {
             raw_bytes: MG_SWA_CKPT_RAW_BYTES_DEFAULT_1522_SSOT,
             stored_bytes: 16,
             payload: Arc::new(vec![0u8; 16]),
+            verified_cold_first_tok: None,
         }
     }
 
@@ -305,6 +530,208 @@ mod tests {
         }
         for p in (16_385 - 2176)..16_385 {
             assert!(visited[p % 2560], "missing logical row {p}");
+        }
+    }
+
+    #[test]
+    fn red_green_1535_retain_shared_across_short_append_and_boundaries() {
+        let r: Vec<u32> = (1..=16_384).collect();
+        let mut rx = r.clone();
+        rx.extend(100_001..=100_256); // X = 256
+        let mut rxy = rx.clone();
+        rxy.extend(200_001..=200_032); // Y = 32
+        let mut rz = r.clone();
+        rz.extend(300_001..=300_064); // Z = 64 (diverges from X at token 0)
+
+        // Arm A (`retain_shared_enabled = false`): Turn 3 overwrites shared R with RX -> Turn 4 RZ misses!
+        let mut pool_a = MgSwaCheckpointPool::new(2);
+        pool_a.commit_after_save(
+            fake_ckpt(r.clone(), 4096, true),
+            None,
+            4096,
+            true,
+            false,
+            false,
+        );
+        let sel2a = pool_a
+            .plan_restore(&rx, 16_384, 32_768, 4096, true, false)
+            .unwrap();
+        assert_eq!(sel2a.lcp, 16_384);
+        pool_a.commit_after_save(
+            fake_ckpt(rx.clone(), 4096, true),
+            Some(&sel2a),
+            4096,
+            true,
+            false,
+            false,
+        );
+        let sel3a = pool_a
+            .plan_restore(&rxy, 16_640, 32_768, 4096, true, false)
+            .unwrap();
+        assert_eq!(sel3a.lcp, 16_640);
+        pool_a.commit_after_save(
+            fake_ckpt(rxy.clone(), 4096, true),
+            Some(&sel3a),
+            4096,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(pool_a.slot_snap_positions(), (Some(16_640), Some(16_672)));
+        assert!(pool_a
+            .plan_restore(&rz, 16_672, 32_768, 4096, true, false)
+            .is_none());
+
+        // Arm B (`retain_shared_enabled = true`): Turn 3 restores RX, retains shared R, saves RXY -> Turn 4 RZ hits R!
+        let mut pool_b = MgSwaCheckpointPool::new(2);
+        pool_b.commit_after_save(
+            fake_ckpt(r.clone(), 4096, true),
+            None,
+            4096,
+            true,
+            false,
+            true,
+        );
+        let sel2b = pool_b
+            .plan_restore(&rx, 16_384, 32_768, 4096, true, false)
+            .unwrap();
+        pool_b.commit_after_save(
+            fake_ckpt(rx.clone(), 4096, true),
+            Some(&sel2b),
+            4096,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(pool_b.slot_snap_positions(), (Some(16_384), Some(16_640)));
+        let sel3b = pool_b
+            .plan_restore(&rxy, 16_640, 32_768, 4096, true, false)
+            .unwrap();
+        assert_eq!(sel3b.lcp, 16_640);
+        // Save failure simulation: if commit_after_save is NOT called, pool stays completely unmodified!
+        assert_eq!(pool_b.slot_snap_positions(), (Some(16_384), Some(16_640)));
+        // Save succeeds -> retains R (16_384) in shared, stores RXY (16_672) in latest!
+        pool_b.commit_after_save(
+            fake_ckpt(rxy.clone(), 4096, true),
+            Some(&sel3b),
+            4096,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(pool_b.slot_snap_positions(), (Some(16_384), Some(16_672)));
+        // Turn 4 RZ hits R = 16_384 (64-row tail prefill instead of 16,448 cold)!
+        let sel4b = pool_b
+            .plan_restore(&rz, 16_672, 32_768, 4096, true, false)
+            .unwrap();
+        assert_eq!(sel4b.lcp, 16_384);
+        assert!(!sel4b.matched_latest);
+        // Also RX + Z' can still rewind from RXY (32 <= 64)!
+        let mut rx_branch = rx.clone();
+        rx_branch.push(999_999);
+        let sel_rx = pool_b
+            .plan_restore(&rx_branch, 16_672, 32_768, 4096, true, false)
+            .unwrap();
+        assert_eq!(sel_rx.lcp, 16_640);
+
+        // Exact boundaries: DF2 ON 64 (retain) vs 65 (promote); DF2 OFF 128 (retain) vs 129 (promote)
+        for &(df2, y_len, expect_retain) in &[
+            (true, 64usize, true),
+            (true, 65, false),
+            (false, 128, true),
+            (false, 129, false),
+        ] {
+            let mut p = MgSwaCheckpointPool::new(2);
+            p.commit_after_save(
+                fake_ckpt(r.clone(), 4096, df2),
+                None,
+                4096,
+                df2,
+                false,
+                true,
+            );
+            let s2 = p
+                .plan_restore(&rx, 16_384, 32_768, 4096, df2, false)
+                .unwrap();
+            p.commit_after_save(
+                fake_ckpt(rx.clone(), 4096, df2),
+                Some(&s2),
+                4096,
+                df2,
+                false,
+                true,
+            );
+            let mut rxy_b = rx.clone();
+            rxy_b.extend((400_000u32..).take(y_len));
+            let s3 = p
+                .plan_restore(&rxy_b, 16_640, 32_768, 4096, df2, false)
+                .unwrap();
+            p.commit_after_save(
+                fake_ckpt(rxy_b, 4096, df2),
+                Some(&s3),
+                4096,
+                df2,
+                false,
+                true,
+            );
+            let expected_shared = if expect_retain {
+                Some(16_384)
+            } else {
+                Some(16_640)
+            };
+            assert_eq!(
+                p.slot_snap_positions().0,
+                expected_shared,
+                "boundary df2={df2} y={y_len} failed"
+            );
+        }
+    }
+
+    #[test]
+    fn red_green_1536_exact_match_reuse_and_negative_controls() {
+        for &n in &[2048usize, 2049, 4096, 16_384] {
+            let p: Vec<u32> = (10..10 + n as u32).collect();
+            let mut pool = MgSwaCheckpointPool::new(1);
+            pool.record_latest(fake_ckpt(p.clone(), 4096, true));
+            // Before activation (e.g. cancelled/incomplete turn): MUST reject!
+            assert!(pool
+                .plan_exact_match(&p, n, 32_768, 4096, 16, true, false, true)
+                .is_none());
+            // Activate after normal cold turn completion:
+            pool.activate_verified_cold_first_tok(&p, 4242);
+            let (hit_n, tok, _) = pool
+                .plan_exact_match(&p, n, 32_768, 4096, 16, true, false, true)
+                .expect("exact match must hit after activation");
+            assert_eq!(hit_n, n);
+            assert_eq!(tok, 4242);
+
+            // Negative controls (all MUST fail closed to None):
+            // 1. 1-token tail diff
+            let mut p_tail = p.clone();
+            *p_tail.last_mut().unwrap() ^= 1;
+            assert!(pool
+                .plan_exact_match(&p_tail, n, 32_768, 4096, 16, true, false, true)
+                .is_none());
+            // 2. Global KV 1-row short (N - 1)
+            assert!(pool
+                .plan_exact_match(&p, n - 1, 32_768, 4096, 16, true, false, true)
+                .is_none());
+            // 3. max_new == 1
+            assert!(pool
+                .plan_exact_match(&p, n, 32_768, 4096, 1, true, false, true)
+                .is_none());
+            // 4. Non-plain-greedy (tools/budget/grammar/logprobs)
+            assert!(pool
+                .plan_exact_match(&p, n, 32_768, 4096, 16, true, false, false)
+                .is_none());
+            // 5. DF2 config change
+            assert!(pool
+                .plan_exact_match(&p, n, 32_768, 4096, 16, false, false, true)
+                .is_none());
+            // 6. BasinKV enabled
+            assert!(pool
+                .plan_exact_match(&p, n, 32_768, 4096, 16, true, true, true)
+                .is_none());
         }
     }
 }
