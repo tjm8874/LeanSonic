@@ -4348,7 +4348,9 @@ mod df2_ring_park_tests_694 {
         // Real Red->Green regression (#732): every compact-vocab head-quantization kernel MUST
         // validate `raw_r < 0 || raw_r >= kDf2Vocab` before casting `row_ids[r]` to `size_t`, so
         // an empty ring sentinel (`-1`) can never sign-extend and read before `lm_head`!
-        let src = include_str!("../../../kernels/qwen4_dflash2_sm120.cu");
+        let src = crate::common_cuda::inline_common_cuda(include_str!(
+            "../../../kernels/qwen4_dflash2_sm120.cu"
+        ));
         for kname in [
             "__global__ void q4_df2_bf16_to_q4(",
             "__global__ void q4_df2_q8row_to_q4(",

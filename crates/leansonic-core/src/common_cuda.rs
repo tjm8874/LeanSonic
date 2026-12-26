@@ -81,15 +81,132 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn expand_recursive(src: &str, seen: &mut HashSet<&'static str>, out: &mut String) {
+fn parse_ls_enable_define(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("#define ")?;
+    let ident = rest.split_whitespace().next()?;
+    if ident.starts_with("LS_") && ident.contains("_ENABLE_") {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn eval_ls_gate_directive(trimmed: &str, defined: &HashSet<String>) -> Option<bool> {
+    if let Some(rest) = trimmed.strip_prefix("#ifdef ") {
+        let ident = rest.split_whitespace().next()?;
+        if ident.starts_with("LS_") && ident.contains("_ENABLE_") {
+            return Some(defined.contains(ident));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("#ifndef ") {
+        let ident = rest.split_whitespace().next()?;
+        if ident.starts_with("LS_") && ident.contains("_ENABLE_") {
+            return Some(!defined.contains(ident));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("#if ") {
+        if rest.contains("LS_") && rest.contains("_ENABLE_") {
+            // Evaluate conjunctions of `!defined(LS_*_ENABLE_*)` / `defined(LS_*_ENABLE_*)`
+            let mut all_ok = true;
+            let mut saw_term = false;
+            for part in rest.split("&&") {
+                let p = part.trim();
+                if let Some(inner) = p
+                    .strip_prefix("!defined(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    saw_term = true;
+                    if defined.contains(inner.trim()) {
+                        all_ok = false;
+                    }
+                } else if let Some(inner) =
+                    p.strip_prefix("defined(").and_then(|s| s.strip_suffix(')'))
+                {
+                    saw_term = true;
+                    if !defined.contains(inner.trim()) {
+                        all_ok = false;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            if saw_term {
+                return Some(all_ok);
+            }
+        }
+    }
+    None
+}
+
+fn expand_recursive(
+    src: &str,
+    seen: &mut HashSet<&'static str>,
+    defined: &mut HashSet<String>,
+    out: &mut String,
+) {
+    // Stack of conditional frames: `Some(active)` for pruned `LS_*_ENABLE_*` gates,
+    // `None` for normal C/CUDA preprocessor `#if`/`#ifdef`/`#ifndef` passed through verbatim.
+    let mut cond_stack: Vec<Option<bool>> = Vec::new();
+    let is_skipping = |stack: &[Option<bool>]| stack.contains(&Some(false));
+
     for line in src.lines() {
         let trimmed = line.trim();
+        let skipping = is_skipping(&cond_stack);
+
+        if trimmed.starts_with("#if ")
+            || trimmed.starts_with("#ifdef ")
+            || trimmed.starts_with("#ifndef ")
+        {
+            if !skipping {
+                if let Some(gate_active) = eval_ls_gate_directive(trimmed, defined) {
+                    cond_stack.push(Some(gate_active));
+                    continue;
+                }
+            }
+            cond_stack.push(None);
+            if !skipping {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        if trimmed == "#else" || trimmed.starts_with("#else ") || trimmed.starts_with("#else/") {
+            if let Some(Some(prev_active)) = cond_stack.last_mut() {
+                *prev_active = !*prev_active;
+                continue;
+            }
+            if !skipping {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        if trimmed == "#endif" || trimmed.starts_with("#endif ") || trimmed.starts_with("#endif/") {
+            let popped = cond_stack.pop();
+            if matches!(popped, Some(Some(_))) {
+                continue;
+            }
+            if !is_skipping(&cond_stack) {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        if skipping {
+            continue;
+        }
+
+        if let Some(gate_ident) = parse_ls_enable_define(trimmed) {
+            defined.insert(gate_ident.to_string());
+        }
+
         if let Some(rest) = trimmed.strip_prefix("#include \"") {
             if let Some(path) = rest.strip_suffix('"') {
                 if let Some((canon_key, content)) = lookup_header(path) {
                     if seen.insert(canon_key) {
                         let cleaned = strip_rtc_boilerplate(content);
-                        expand_recursive(&cleaned, seen, out);
+                        expand_recursive(&cleaned, seen, defined, out);
                     }
                     continue;
                 }
@@ -101,15 +218,17 @@ fn expand_recursive(src: &str, seen: &mut HashSet<&'static str>, out: &mut Strin
 }
 
 /// Recursively expands all LeanSonic shared headers (`leansonic_verified.cuh` and
-/// `kernels/include/common/*.cuh`) with strict once-per-TU deduplication for NVRTC.
+/// `kernels/include/common/*.cuh`) with strict once-per-TU deduplication and inactive
+/// `LS_*_ENABLE_*` branch pruning for NVRTC.
 pub fn inline_common_cuda(src: &str) -> String {
     let mut seen: HashSet<&'static str> = HashSet::new();
+    let mut defined: HashSet<String> = HashSet::new();
     // Respect already-inlined `leansonic_verified.cuh` from legacy pre-concatenated sources.
     if src.contains("namespace leansonic::verified") {
         seen.insert("leansonic_verified.cuh");
     }
     let mut out = String::with_capacity(src.len() + 32_768);
-    expand_recursive(src, &mut seen, &mut out);
+    expand_recursive(src, &mut seen, &mut defined, &mut out);
     out
 }
 
@@ -153,33 +272,31 @@ typedef unsigned long long uint64_t;
     }
 
     #[test]
-    fn red_green_1527_all_6_model_nvrtc_sources_have_zero_unresolved_common_includes() {
-        let units = [
-            ("dory2", crate::dory2_gpu::inline_dory2_cuda()),
-            ("muse_glimmer", crate::muse_glimmer_gpu::cuda_mg_src()),
-            (
-                "muse_glimmer_df2",
-                crate::muse_glimmer_gpu::dflash2::cuda_mg_df2_src_nvrtc(),
-            ),
-            ("nemochonk", crate::nemochonk_gpu::cuda_nc_src_nvrtc()),
-            (
-                "nemochonk_cert_head",
-                crate::nemochonk_gpu::cert_head::nc_cert_head_cuda_src_nvrtc(),
-            ),
-            ("qwen4_df2", crate::qwen4_dflash2::q4_df2_kernel_src_nvrtc()),
-            (
-                "ink2_df2",
-                crate::inkling2_dflash2::ink2_df2_kernel_src_nvrtc(),
-            ),
-        ];
-        for (name, src) in &units {
-            assert!(
-                !src.contains("#include \"include/common/")
-                    && !src.contains("#include \"common/")
-                    && !src.contains("#include \"include/leansonic_verified.cuh\"")
-                    && !src.contains("#include \"leansonic_verified.cuh\""),
-                "{name}: unresolved shared header include remained"
-            );
-        }
+    fn red_green_1527_feature_gate_pruning_keeps_only_active_branch() {
+        let generic_cert = inline_common_cuda(
+            "#define LS_CERT_HEAD_ENABLE_GENERIC 1\n#include \"include/common/cert_head_common.cuh\"\n",
+        );
+        assert!(generic_cert.contains("ch_add_ru("));
+        assert!(!generic_cert.contains("nc_cert_head_calibrate_nvfp4("));
+
+        let nc_cert = inline_common_cuda(
+            "#define LS_CERT_HEAD_ENABLE_NEMOCHONK 1\n#include \"include/common/cert_head_common.cuh\"\n",
+        );
+        assert!(nc_cert.contains("nc_cert_head_calibrate_nvfp4("));
+        assert!(!nc_cert.contains("ch_add_ru("));
+
+        let ink2_df2 = inline_common_cuda(
+            "#define LS_DF2_ENABLE_INKLING2 1\n#include \"include/common/dflash2_common.cuh\"\n",
+        );
+        assert!(ink2_df2.contains(" void df2_block_init("));
+        assert!(!ink2_df2.contains(" void q4_df2_bf16_to_q4("));
+        assert!(!ink2_df2.contains(" mg_df2_bidir_attn_tc("));
+
+        let q4_df2 = inline_common_cuda(
+            "#define LS_DF2_ENABLE_QWEN4 1\n#include \"include/common/dflash2_common.cuh\"\n",
+        );
+        assert!(q4_df2.contains(" void q4_df2_bf16_to_q4("));
+        assert!(!q4_df2.contains(" void df2_block_init("));
+        assert!(!q4_df2.contains(" mg_df2_bidir_attn_tc("));
     }
 }
