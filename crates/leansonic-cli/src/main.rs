@@ -4272,6 +4272,21 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --prefill-yield-chunk: {raw}"))?;
                 prefill_yield_chunk_opt = Some(val);
             }
+            "--swa-checkpoints" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --swa-checkpoints")?;
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --swa-checkpoints: {raw}"))?;
+                env::set_var("LEANSONIC_MG_SWA_CHECKPOINTS", val.to_string());
+            }
+            other if other.starts_with("--swa-checkpoints=") => {
+                let raw = &other["--swa-checkpoints=".len()..];
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --swa-checkpoints: {raw}"))?;
+                env::set_var("LEANSONIC_MG_SWA_CHECKPOINTS", val.to_string());
+            }
             other => return Err(format!("unrecognized `serve` option `{other}`")),
         }
         i += 1;

@@ -9433,6 +9433,14 @@ pub const fn mg_prefix_reuse_plan_1278_ir(old_prompt_len: u64, new_prompt_len: u
     ({ let p: u64 = ((match (old_prompt_len).checked_div(chunk_cap) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_cap); (if (((0u64) < (chunk_cap)) && (((0u64) < (old_prompt_len)) && (((old_prompt_len) < (new_prompt_len)) && (((lcp_len) == (old_prompt_len)) && (((0u64) < (p)) && (((target_hw) <= ((p).saturating_add(chunk_cap))) && ((!(df2_enabled)) || (((old_prompt_len) <= (df2_commit)) && ((df2_commit) <= (new_prompt_len)))))))))) { p } else { 0u64 }) })
 }
 
+/// Issue `#1522`: Fail-closed Muse-Glimmer SWA-only ring checkpoint match planner (returns reusable `lcp` iff Global KV `[0..lcp)` is intact, SWA ring window covers `[lcp-2047, lcp)`, and DF2 slack <= 64; else 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_ckpt_match_plan_ir(snap_pos: u64, new_prompt_len: u64, lcp: u64, global_valid_prefix: u64, gpu_full_cap: u64, ckpt_swa_ring_cap: u64, engine_swa_ring_cap: u64, win_rows: u64, ckpt_df2_ctx_len: u64, ckpt_has_df2: bool, df2_enabled: bool, basin_enabled: bool) -> u64 {
+    (if ((((((((((((((!(basin_enabled)) && ((2048u64) <= (lcp))) && ((lcp) <= (snap_pos))) && ((lcp) < (new_prompt_len))) && ((lcp) <= (global_valid_prefix))) && ((lcp) <= (gpu_full_cap))) && ((ckpt_swa_ring_cap) == (engine_swa_ring_cap))) && ((2048u64) < (engine_swa_ring_cap))) && ((2048u64) <= (win_rows))) && ((win_rows) <= (snap_pos))) && ((win_rows) <= (engine_swa_ring_cap))) && (((snap_pos).saturating_sub(lcp)) <= ((win_rows).saturating_sub(2048u64)))) && ((ckpt_has_df2 && df2_enabled) || ((!(ckpt_has_df2)) && (!(df2_enabled))))) && ((!(df2_enabled)) || (((ckpt_df2_ctx_len) == (snap_pos)) && (((snap_pos).saturating_sub(lcp)) <= (64u64))))) { lcp } else { 0u64 })
+}
+
 /// SSOT #1293: computes resident Muse-Glimmer layers from free VRAM (52 on >=24GB, ~42 on 16GB with 2 staging slots).
 #[inline]
 #[rustfmt::skip]
