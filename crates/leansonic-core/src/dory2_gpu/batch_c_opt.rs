@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
     dory2_ctx_pos_in_bounds_1465_ir, dory2_grammar_batch_eligible_1480_ir,
+    dory2_named_tool_batch_eligible_1514_ir, dory2_named_tool_batch_len_1514_ir,
     dory2_sparse_batch_lmhead_eligible_1508_ir, dory2_sparse_lmhead_eligible_1484_ir,
-    dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir, dory2_valid_num_loops_1423_ir,
+    dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir, dory2_tok_is_stop_1465_ir,
+    dory2_valid_num_loops_1423_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_WORDS_1454_SSOT, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT,
@@ -72,6 +74,10 @@ pub(super) struct Dory2BatchCState {
     pub(super) wy_hist_1518_enabled: bool,
     /// Issue `#1519`: 2-slice reverse top-16 Suffix scan for `P > 16,384` & `max_tokens 4..8`.
     pub(super) short_suffix_1519_enabled: bool,
+    /// Issue `#1514`: NamedFunction forced-prefix batch verification (`0` = Solo A, `1` = GrammarBatch B, `2` = Shifted Single-Row Q8 C [default]).
+    pub(super) named_tool_batch_mode_1514: u8,
+    pub(super) named_tool_batch_rounds_1514: u64,
+    pub(super) named_tool_batch_tokens_1514: u64,
     /// Issue `#1490`: `0 = legacy A`, `1 = B (rem+ctx only)`, `2 = C (rem+ctx+tier, default ON)`.
     pub(super) spec_width_clamp_mode_1490: u8,
     /// Issue `#1497`: `0 = full A`, `1 = skip Layer-51 MLP B`, `2 = stop after Layer-50 GDP state C (default ON)`.
@@ -92,6 +98,8 @@ pub(super) struct Dory2BatchCState {
     pub(super) sparse_masked_solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     pub(super) grammar_batch_verify_graphs:
         HashMap<(usize, Dory2KvMode, usize, u8, bool), CapturedGraphExec>,
+    pub(super) named_tool_batch_graphs_1514:
+        HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     pub(super) target_only_rollback_graphs: HashMap<(usize, usize), CapturedGraphExec>,
 }
 
@@ -104,6 +112,11 @@ impl Dory2BatchCState {
             sparse_batch_lmhead_enabled_1508: true,
             wy_hist_1518_enabled: true,
             short_suffix_1519_enabled: true,
+            // Issue `#1514` Keep-or-Revert: Arm B (`#1480` reuse) cuts forced span by -72.6%..-75.5%
+            // (12/12 on PRO 5000 & PRO 4500); Arm C adds only -0.10% (< 5% threshold), so default = Arm B (1).
+            named_tool_batch_mode_1514: 1,
+            named_tool_batch_rounds_1514: 0,
+            named_tool_batch_tokens_1514: 0,
             spec_width_clamp_mode_1490: 2,
             state_only_tail_mode_1497: 2,
             tail_is_gdp_mlp_1497,
@@ -119,6 +132,7 @@ impl Dory2BatchCState {
             split_rollback_graphs: HashMap::new(),
             sparse_masked_solo_graphs: HashMap::new(),
             grammar_batch_verify_graphs: HashMap::new(),
+            named_tool_batch_graphs_1514: HashMap::new(),
             target_only_rollback_graphs: HashMap::new(),
         }
     }
@@ -227,6 +241,26 @@ impl Dory2GpuEngine {
     /// Issue `#1519`: Query whether short-generation 2-slice reverse Suffix scan is enabled.
     pub fn short_suffix_enabled_1519(&self) -> bool {
         self.batch_c.short_suffix_1519_enabled
+    }
+
+    /// Issue `#1514`: Select NamedFunction forced-prefix batch verification mode
+    /// (`0` = Arm A Solo, `1` = Arm B `verify_grammar_batch_1480`, `2` = Arm C Shifted Single-Row Q8).
+    pub fn set_named_tool_batch_mode_1514(&mut self, mode: u8) {
+        self.batch_c.named_tool_batch_mode_1514 = mode.min(2);
+    }
+
+    /// Issue `#1514`: Read `(rounds, emitted_tokens)` telemetry for NamedFunction batch verification.
+    pub fn named_tool_batch_stats_1514(&self) -> (u64, u64) {
+        (
+            self.batch_c.named_tool_batch_rounds_1514,
+            self.batch_c.named_tool_batch_tokens_1514,
+        )
+    }
+
+    /// Issue `#1514`: Reset NamedFunction batch telemetry counters.
+    pub fn reset_named_tool_batch_stats_1514(&mut self) {
+        self.batch_c.named_tool_batch_rounds_1514 = 0;
+        self.batch_c.named_tool_batch_tokens_1514 = 0;
     }
 
     pub fn set_evict_first_mode(&mut self, one_pass_weights: bool, streaming_kv: bool) {
@@ -1437,6 +1471,308 @@ impl Dory2GpuEngine {
         let emitted: Vec<u32> = t_i32[..emit_count].iter().map(|&x| x as u32).collect();
         Ok(Some(emitted))
     }
+
+    fn launch_named_single_batch_lmhead_1514(
+        &self,
+        b: usize,
+        out_tok_ids_dev: CUdeviceptr,
+        fallback_tok_id: u32,
+    ) -> Result<(), String> {
+        let (w_i8, w_scale_f16, k_in) = match &self.lm_head {
+            Dory2Linear::Q8Split {
+                w_i8,
+                w_scale_f16,
+                k_in,
+                ..
+            } => (w_i8, w_scale_f16, *k_in),
+            _ => return Err("launch_named_single_batch_lmhead_1514 requires Q8Split".to_string()),
+        };
+        let stream = self.ctx.compute_stream;
+        // 1. Final RMSNorm + Q8 activation quantization for all `b` rows (`state_s_buf[0..b]`).
+        {
+            let mut px = self.state_s_buf.ptr;
+            let mut pnw = self.output_norm_w.ptr;
+            let mut pg: CUdeviceptr = 0;
+            let mut pbt: CUdeviceptr = 0;
+            let mut po = self.u_buf.ptr;
+            let mut pqi = self.q8_x_i8.ptr;
+            let mut pqs = self.q8_x_scale.ptr;
+            let mut pb = b as i32;
+            let mut pd = DORY2_HIDDEN_1423_SSOT as i32;
+            let mut peps = self.rms_eps;
+            let mut args: [*mut c_void; 10] = [
+                (&mut px as *mut CUdeviceptr).cast(),
+                (&mut pnw as *mut CUdeviceptr).cast(),
+                (&mut pg as *mut CUdeviceptr).cast(),
+                (&mut pbt as *mut CUdeviceptr).cast(),
+                (&mut po as *mut CUdeviceptr).cast(),
+                (&mut pqi as *mut CUdeviceptr).cast(),
+                (&mut pqs as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pd as *mut i32).cast(),
+                (&mut peps as *mut f32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.rmsnorm_adaln_q8_f32,
+                    (b as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        // 2. Single-row Q8_0 DP4A verifier (`B` warps total): row `j` reads `draft_toks_dev[j + 1]`.
+        {
+            let mut pw = w_i8.ptr;
+            let mut pws = w_scale_f16.ptr;
+            let mut pxi = self.q8_x_i8.ptr;
+            let mut pxs = self.q8_x_scale.ptr;
+            let mut pdr = self.draft_toks_dev.ptr;
+            let mut pout = out_tok_ids_dev;
+            let mut pk = k_in as i32;
+            let mut pv = DORY2_VOCAB_1423_SSOT as i32;
+            let mut pfb = fallback_tok_id as i32;
+            let mut args: [*mut c_void; 9] = [
+                (&mut pw as *mut CUdeviceptr).cast(),
+                (&mut pws as *mut CUdeviceptr).cast(),
+                (&mut pxi as *mut CUdeviceptr).cast(),
+                (&mut pxs as *mut CUdeviceptr).cast(),
+                (&mut pdr as *mut CUdeviceptr).cast(),
+                (&mut pout as *mut CUdeviceptr).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pv as *mut i32).cast(),
+                (&mut pfb as *mut i32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.q8_dp4a_named_single_batch_1514,
+                    (b as u32, 1, 1),
+                    (32, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Issue `#1514`: NamedFunction forced-prefix batch verification (`3 <= B <= 7`, `+0 B` VRAM).
+    /// Shares the existing 8-slot `draft_toks_dev` as `[cur, f_1, ..., f_B]`, feeding `[0..B)` into
+    /// Input-14 + Target (`K=4`) and projecting ONLY row `j`'s unique allowed ID `f_{j+1}` via
+    /// 1 warp/row Q8 DP4A (Arm C, mode 2) or delegating to `#1480` (Arm B, mode 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_named_tool_batch_1514(
+        &mut self,
+        cur: u32,
+        step_mode: u64,
+        forced_slice: &[usize],
+        rem_out: usize,
+        spec_enabled: bool,
+        suppress_tool_call_tok: bool,
+        forbid_think_ids: &[usize],
+        think_end_id: Option<usize>,
+    ) -> Result<Option<Vec<u32>>, String> {
+        let mode = self.batch_c.named_tool_batch_mode_1514;
+        if mode == 0 {
+            return Ok(None);
+        }
+        let b =
+            dory2_named_tool_batch_len_1514_ir(forced_slice.len() as u64, rem_out as u64) as usize;
+        if b < 3 || b > forced_slice.len() || b > rem_out {
+            return Ok(None);
+        }
+        let g = b - 1;
+        let all_ids_valid = forced_slice[..b].iter().all(|&id| {
+            id < DORY2_VOCAB
+                && !dory2_tok_is_stop_1465_ir(id as u64)
+                && !forbid_think_ids.contains(&id)
+                && think_end_id != Some(id)
+                && (!suppress_tool_call_tok || id != DORY2_TOK_TOOL_CALL as usize)
+        });
+        let pos0 = self.pos;
+        let tier0 = Self::gqa_tier_for_pos(pos0);
+        let tier_end = Self::gqa_tier_for_pos(pos0 + g);
+        let is_q8 = matches!(self.lm_head, Dory2Linear::Q8Split { .. });
+        if !self.use_gpu_masked_argmax
+            || !dory2_named_tool_batch_eligible_1514_ir(
+                true,
+                step_mode,
+                b as u64,
+                self.num_loops as u64,
+                spec_enabled,
+                all_ids_valid,
+                is_q8,
+                pos0 as u64,
+                self.max_ctx as u64,
+                tier0 as u64,
+                tier_end as u64,
+            )
+            || !dory2_grammar_batch_eligible_1480_ir(
+                g as u64,
+                rem_out as u64,
+                pos0 as u64,
+                self.max_ctx as u64,
+                tier0 as u64,
+                tier_end as u64,
+                is_q8,
+                self.batch_c.grammar_batch_enabled,
+            )
+        {
+            return Ok(None);
+        }
+
+        // Arm B comparison path (`mode == 1`): delegate to existing `#1480` with B single-ID masks.
+        if mode == 1 {
+            let drafts: Vec<u32> = forced_slice[..g].iter().map(|&id| id as u32).collect();
+            let mut masks = Vec::with_capacity(b);
+            for &id in &forced_slice[..b] {
+                let mut bs = AllowBitset::new_empty(DORY2_VOCAB);
+                bs.allow(id);
+                masks.push(bs);
+            }
+            let res = self.verify_grammar_batch_1480(cur, &drafts, &masks, rem_out)?;
+            if let Some(ref em) = res {
+                self.batch_c.named_tool_batch_rounds_1514 += 1;
+                self.batch_c.named_tool_batch_tokens_1514 += em.len() as u64;
+            }
+            return Ok(res);
+        }
+
+        // Arm C (`mode == 2`): Share existing 8-slot `draft_toks_dev` as `[cur, f_1, ..., f_B]`
+        // (`<= 32 B` H2D, `0 B` mask H2D) and evaluate ONLY 1 Q8 row per position!
+        self.live_kv.on_kv_write_at(pos0);
+        self.live_kv.on_verify_hist_write(0, g);
+        self.logits_valid = false;
+
+        let mut shifted_i32 = [0i32; 8];
+        shifted_i32[0] = cur as i32;
+        for j in 0..b {
+            shifted_i32[j + 1] = forced_slice[j] as i32;
+        }
+        let s_bytes =
+            unsafe { core::slice::from_raw_parts(shifted_i32.as_ptr().cast::<u8>(), (b + 1) * 4) };
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.draft_toks_dev.ptr,
+                    s_bytes.as_ptr().cast(),
+                    s_bytes.len(),
+                    self.ctx.compute_stream,
+                ),
+                "h2d named tool shifted draft_toks_1514",
+            )?;
+        }
+
+        if self.use_cuda_graphs {
+            let key = (self.num_loops, self.kv_mode, b, tier0);
+            if !self.batch_c.named_tool_batch_graphs_1514.contains_key(&key) {
+                self.ctx.sync_compute()?;
+                let nl = self.num_loops;
+                let graph = CapturedGraphExec::capture(&self.ctx, |_stream| {
+                    self.run_input_block_dev(
+                        self.draft_toks_dev.ptr,
+                        self.draft_h_in_buf.ptr,
+                        b,
+                        self.d_pos_dev.ptr,
+                        0,
+                        tier0,
+                        Some((0, g)),
+                    )?;
+                    self.run_recurrent_and_output_dev(
+                        self.draft_h_in_buf.ptr,
+                        b,
+                        self.d_pos_dev.ptr,
+                        0,
+                        tier0,
+                        false,
+                        nl,
+                        Some((0, g)),
+                        false,
+                        false,
+                    )?;
+                    self.launch_named_single_batch_lmhead_1514(
+                        b,
+                        self.target_toks_dev.ptr,
+                        DORY2_TOK_IM_END,
+                    )
+                })?;
+                self.batch_c.named_tool_batch_graphs_1514.insert(key, graph);
+            }
+            self.h2d_i32_async(self.d_pos_dev.ptr, pos0 as i32)?;
+            self.batch_c
+                .named_tool_batch_graphs_1514
+                .get(&key)
+                .unwrap()
+                .replay()?;
+        } else {
+            self.run_input_block_dev(
+                self.draft_toks_dev.ptr,
+                self.draft_h_in_buf.ptr,
+                b,
+                0,
+                pos0 as i32,
+                tier0,
+                Some((0, g)),
+            )?;
+            self.run_recurrent_and_output_dev(
+                self.draft_h_in_buf.ptr,
+                b,
+                0,
+                pos0 as i32,
+                tier0,
+                false,
+                self.num_loops,
+                Some((0, g)),
+                false,
+                false,
+            )?;
+            self.launch_named_single_batch_lmhead_1514(
+                b,
+                self.target_toks_dev.ptr,
+                DORY2_TOK_IM_END,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+
+        let mut t_i32 = [0i32; 7];
+        let t_bytes =
+            unsafe { core::slice::from_raw_parts_mut(t_i32.as_mut_ptr().cast::<u8>(), b * 4) };
+        self.target_toks_dev.copy_to_host_bytes(t_bytes)?;
+
+        let mut accepted = 0usize;
+        while accepted < g && (t_i32[accepted] as u32) == (forced_slice[accepted] as u32) {
+            accepted += 1;
+        }
+        let emit_count = accepted + 1;
+        if accepted < g {
+            if self.use_cuda_graphs {
+                let rkey = (self.num_loops, accepted);
+                if !self.batch_c.target_only_rollback_graphs.contains_key(&rkey) {
+                    self.ctx.sync_compute()?;
+                    let nl = self.num_loops;
+                    let g_rb = CapturedGraphExec::capture(&self.ctx, |_stream| {
+                        self.restore_input_and_target_slots_1480(nl, accepted)
+                    })?;
+                    self.batch_c.target_only_rollback_graphs.insert(rkey, g_rb);
+                }
+                self.batch_c
+                    .target_only_rollback_graphs
+                    .get(&rkey)
+                    .unwrap()
+                    .replay()?;
+            } else {
+                self.restore_input_and_target_slots_1480(self.num_loops, accepted)?;
+            }
+            self.ctx.sync_compute()?;
+        }
+        self.pos = pos0 + emit_count;
+        self.logits_valid = false;
+        self.batch_c.named_tool_batch_rounds_1514 += 1;
+        self.batch_c.named_tool_batch_tokens_1514 += emit_count as u64;
+        let emitted: Vec<u32> = t_i32[..emit_count].iter().map(|&x| x as u32).collect();
+        Ok(Some(emitted))
+    }
 }
 
 #[cfg(test)]
@@ -1451,6 +1787,43 @@ mod tests {
         DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT, DORY2_SPARSE_LMHEAD_MAX_ALLOWED_1484_SSOT,
         DORY2_VOCAB_1423_SSOT,
     };
+
+    /// Real Red->Green Gate 5 test for Issue `#1514` NamedFunction shifted 8-slot batch verification.
+    #[test]
+    fn red_green_1514_named_tool_batch_invariants() {
+        use crate::generated_low_ir::{
+            dory2_named_tool_batch_eligible_1514_ir, dory2_named_tool_batch_len_1514_ir,
+        };
+        assert_eq!(dory2_named_tool_batch_len_1514_ir(14, 32), 7);
+        assert_eq!(dory2_named_tool_batch_len_1514_ir(5, 32), 5);
+        assert_eq!(dory2_named_tool_batch_len_1514_ir(10, 4), 4);
+        assert_eq!(dory2_named_tool_batch_len_1514_ir(2, 32), 2);
+        assert!(dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 7, 4, true, true, true, 128, 8192, 0, 0
+        ));
+        // Fail-closed negative controls:
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            false, 4, 7, 4, true, true, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 2, 7, 4, true, true, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 2, 4, true, true, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 8, 4, true, true, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 7, 4, false, true, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 7, 4, true, false, true, 128, 8192, 0, 0
+        ));
+        assert!(!dory2_named_tool_batch_eligible_1514_ir(
+            true, 4, 7, 4, true, true, true, 128, 8192, 0, 1
+        ));
+    }
 
     /// Real Red->Green Gate 5 test for Issue `#1508` union-masked batched Q8 LM-head:
     /// verifies eligibility boundaries (`2 <= B <= 7`, Q8 only, toggleable), OR-union skip

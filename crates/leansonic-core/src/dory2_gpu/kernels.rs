@@ -28,6 +28,7 @@ pub(super) struct Dory2KernelFns {
     pub(super) q8_dp4a_gemm_b8_f32: CUfunction,
     pub(super) q8_dp4a_masked_batch_lmhead_argmax_stage1_1508: CUfunction,
     pub(super) argmax_masked_batch_stage2_1024_1508: CUfunction,
+    pub(super) q8_dp4a_named_single_batch_1514: CUfunction,
     pub(super) q8_dp4a_gdp6_b1_f32: CUfunction,
     pub(super) q8_dp4a_gdp6_b8_f32: CUfunction,
     pub(super) q8_dp4a_gqa3_b1_f32: CUfunction,
@@ -113,6 +114,7 @@ impl Dory2KernelFns {
             argmax_masked_batch_stage2_1024_1508: get(
                 "dory2_argmax_masked_batch_stage2_1024_1508",
             )?,
+            q8_dp4a_named_single_batch_1514: get("dory2_q8_dp4a_named_single_batch_1514")?,
             q8_dp4a_gdp6_b1_f32: get("dory2_q8_dp4a_gdp6_b1_f32")?,
             q8_dp4a_gdp6_b8_f32: get("dory2_q8_dp4a_gdp6_b8_f32")?,
             q8_dp4a_gqa3_b1_f32: get("dory2_q8_dp4a_gqa3_b1_f32")?,

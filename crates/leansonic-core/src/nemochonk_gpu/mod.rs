@@ -3123,6 +3123,44 @@ impl NemoChonkGpuEngine {
         )
     }
 
+    /// Issue `#1513` Arm C: Dedicated Lean-verified fail-closed eligibility check and direct
+    /// `O(1)` 1-tile `NcSparseTileArg1422` encoding for `ToolChoiceEnforcer` `mode 2/4` forced
+    /// single-token steps (`0` bitset words allocated, `1` tile, `1` pair, `16,383` empty CTAs,
+    /// `8 B` D2H key; never spoofs grammar `normal_visible_step`).
+    #[inline]
+    pub fn tool_force_single_tile_1513(
+        &self,
+        enabled: bool,
+        forcing_active: bool,
+        step_mode: u64,
+        single_tok: Option<usize>,
+        conflict_forbid_think: bool,
+    ) -> Option<(NcSparseTileArg1422, u32)> {
+        use crate::generated_low_ir::{
+            nc_sparse_tile_pack_1422_ir, nc_tool_force_single_tile_eligible_1513_ir,
+        };
+        let tok_id = single_tok.unwrap_or(NC_VOCAB);
+        if !nc_tool_force_single_tile_eligible_1513_ir(
+            enabled,
+            forcing_active,
+            step_mode,
+            single_tok.is_some(),
+            tok_id as u64,
+            NC_VOCAB as u64,
+            conflict_forbid_think,
+            self.is_output_weight_nvfp4(),
+            self.dsa_out_bf16.byte_len as u64,
+            self.dsa_out_bf16.ptr % 8,
+        ) {
+            return None;
+        }
+        let mut arg = NcSparseTileArg1422::default();
+        let tile_id = (tok_id >> 4) as u64;
+        let lane_mask = 1u64 << (tok_id & 15);
+        arg.packed[0] = nc_sparse_tile_pack_1422_ir(tile_id, lane_mask) as u32;
+        Some((arg, tok_id as u32))
+    }
+
     /// Issue `#1422`: Single-kernel fused sparse-tile NVFP4 LM Head projection + FTZ-immune `u64`
     /// rank-key argmax (`+0 B` device VRAM, `0 B` explicit mask H2D, `<= 256 B` D2H, `logits_valid = false`).
     ///

@@ -513,6 +513,18 @@ impl ToolChoiceEnforcer {
         self.is_forced_choice() && !self.is_satisfied()
     }
 
+    /// Returns `true` iff thinking-open tokens are currently forbidden (`#1513`).
+    #[inline]
+    pub fn is_thinking_forbidden(&self) -> bool {
+        self.forbid_thinking
+    }
+
+    /// Returns `true` iff `tok_id` conflicts with `forbid_thinking` suppression (`#1513`).
+    #[inline]
+    pub fn conflicts_with_forbid_thinking(&self, tok_id: usize) -> bool {
+        self.forbid_thinking && self.think_open_token_ids.contains(&tok_id)
+    }
+
     /// Returns `Some(tok)` when the current step deterministically forces a single exact token ID
     /// (`step_mode == 4` or `step_mode == 2` with a single opener token).
     #[inline]

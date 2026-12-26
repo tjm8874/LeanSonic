@@ -570,11 +570,54 @@ impl ServingBackend for Dory2ServingBackend {
                         if pre_gen.len() >= max_new {
                             break;
                         }
-                        cur_tok = if let Some(bs) = enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT) {
-                            guard.gpu.forward_token_sparse_masked_1484(cur_tok, &bs)?
+                        // Issue `#1514`: Batch-verify 3..=7 forced NamedFunction prefix IDs in 1 pass
+                        // using shared 8-slot `draft_toks_dev` + 1 warp/row Q8 projection (`+0 B` VRAM).
+                        let rem_out = max_new - pre_gen.len();
+                        let forbid_think_ids = if !enable_thinking {
+                            &[DORY2_TOK_THINK as usize][..]
                         } else {
-                            guard.gpu.forward_token(cur_tok)?
+                            &[][..]
                         };
+                        if let Some(emitted) = guard.gpu.verify_named_tool_batch_1514(
+                            cur_tok,
+                            enf.step_mode(),
+                            enf.remaining_forced_prefix(),
+                            rem_out,
+                            self.spec_enabled,
+                            suppress_tool_call_tok,
+                            forbid_think_ids,
+                            Some(DORY2_TOK_THINK_END as usize),
+                        )? {
+                            let n_em = emitted.len();
+                            for &tok in &emitted[..n_em - 1] {
+                                if dory2_tok_is_stop_1465_ir(tok as u64) {
+                                    stopped_early = true;
+                                    break;
+                                }
+                                if tok == DORY2_TOK_THINK {
+                                    in_think = true;
+                                } else if tok == DORY2_TOK_THINK_END {
+                                    in_think = false;
+                                } else if in_think {
+                                    reasoning_ids.push(tok);
+                                } else {
+                                    visible_ids.push(tok);
+                                }
+                                enf.observe_token(tok as usize);
+                                pre_gen.push(tok);
+                            }
+                            if stopped_early || pre_gen.len() >= max_new {
+                                break;
+                            }
+                            cur_tok = emitted[n_em - 1];
+                        } else {
+                            cur_tok = if let Some(bs) = enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT)
+                            {
+                                guard.gpu.forward_token_sparse_masked_1484(cur_tok, &bs)?
+                            } else {
+                                guard.gpu.forward_token(cur_tok)?
+                            };
+                        }
                     }
                 }
                 if stopped_early || pre_gen.len() >= max_new {

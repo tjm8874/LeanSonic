@@ -1677,3 +1677,11 @@ pub const DORY2_WY_HIST_ROWS_1518_SSOT: usize = 7;
 pub const DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT: usize = 470937600;
 pub const DORY2_WY_HIST_ALIGN_1518_SSOT: usize = 256;
 pub const DORY2_SHORT_SUFFIX_CAP_1519_SSOT: usize = 16;
+
+// Issues `#1513` & `#1514`: Tool-Choice Forcing Fast Paths (NemoChonk & Dory2)
+pub const NC_TOOL_FORCE_SINGLE_EMPTY_CTAS_1513_SSOT: usize = 16383;
+pub const NC_TOOL_FORCE_SINGLE_BUILT_TILES_1513_SSOT: usize = 1;
+pub const DORY2_NAMED_BATCH_MIN_B_1514_SSOT: usize = 3;
+pub const DORY2_NAMED_BATCH_MAX_B_1514_SSOT: usize = 7;
+pub const DORY2_NAMED_BATCH_XI8_STRIDE_1514_SSOT: usize = 3072;
+pub const DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT: usize = 96;
