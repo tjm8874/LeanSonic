@@ -3729,12 +3729,12 @@ pub const fn hive_can_promote_1498_ir(state: u64, live_epoch: u64, msg_epoch: u6
     (((state) == (4u64)) && (((0u64) < (live_epoch)) && (((live_epoch) == (msg_epoch)) && ((!(already_promoted)) && (evidence_ok && (target_digest_match && daily_cap_remaining))))))
 }
 
-/// Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or host rebooted (`boot_id` changed).
+/// Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or the same host rebooted (`same_host && boot_id` changed).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
-pub const fn hive_lease_reclaimable_1498_ir(state: u64, now_secs: u64, lease_expiry_secs: u64, lease_boot_hi: u64, lease_boot_lo: u64, host_boot_hi: u64, host_boot_lo: u64) -> bool {
-    (((state) == (1u64)) && ((((lease_expiry_secs) <= (now_secs)) || ((lease_boot_hi) != (host_boot_hi))) || ((lease_boot_lo) != (host_boot_lo))))
+pub const fn hive_lease_reclaimable_1498_ir(state: u64, now_secs: u64, lease_expiry_secs: u64, same_host: bool, lease_boot_hi: u64, lease_boot_lo: u64, host_boot_hi: u64, host_boot_lo: u64) -> bool {
+    (((state) == (1u64)) && (((lease_expiry_secs) <= (now_secs)) || (same_host && (((lease_boot_hi) != (host_boot_hi)) || ((lease_boot_lo) != (host_boot_lo))))))
 }
 
 /// Issue `#1498` Phase 2: Idempotent monotonic coordinator ledger merge predicate (never regresses terminal states or cross-target merges).

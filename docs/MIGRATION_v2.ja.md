@@ -88,3 +88,4 @@ Blackwell `sm_120+` GPU（例: RTX PRO 4500 / RTX PRO 5000）でQwen4-35B-A3Bを
 - `LEANSONIC_HIVE_TOKEN`（既定未設定・`hive serve-coord` / `worker` / `sync` で必須）：ループバック限定コーディネータ認証用の共有 Bearer トークン（定数時間比較＋Lean 4 `hive_auth_role_admit_1498_ir`）。
 - `LEANSONIC_HIVE_PUBLISH_OPT_IN`（既定未設定/`0`・`--execute` と併用して `1` を明示設定）：分離された `leansonic hive publish` の実 GitHub 起票オプトイン（既定はドライラン、GPU ワーカーからは使用不可）。
 - `LEANSONIC_HIVE_BOOT_ID`（`/proc/sys/kernel/random/boot_id` が無い非 Linux 環境用の任意フォールバック）：再起動安全リース回収（`hive_lease_reclaimable_1498_ir`）に用いるブート識別子。
+- `LEANSONIC_HIVE_HOST_ID`（マルチホスト `hive worker` / `serve-coord` 用の任意ホスト識別子オーバーライド）：Coordinator の RAM 内でのみハッシュ化して物理ホスト単位で再起動リース回収をスコープ（`hive_cross_host_unexpired_lease_never_reclaimed_1498`）。公開レシートや台帳 JSON には一切出力しない。

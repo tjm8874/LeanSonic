@@ -779,3 +779,119 @@ fn e2e_hive_phase2_isolated_publisher_opt_in_mock_gh_and_dedup() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_hive_phase2_multihost_distinct_boot_id_never_steals_active_lease() {
+    let dir = fresh_tmp_dir("p2_multihost_boot");
+    let coord_ledger = dir.join("coord_ledger");
+
+    // 1. Plan tasks for two SKUs across two distinct hosts (`pro5000` on Host A, `5060ti` on Host B)
+    for sku in ["pro5000", "5060ti"] {
+        let plan = Command::new(leansonic_bin())
+            .args([
+                "hive",
+                "plan",
+                "--phase2",
+                "--sku",
+                sku,
+                "--ledger",
+                coord_ledger.to_str().unwrap(),
+            ])
+            .output()
+            .expect("plan sku");
+        assert!(
+            plan.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&plan.stderr)
+        );
+    }
+
+    // 2. Launch authenticated coordinator on loopback
+    let port = free_loopback_port();
+    let token = "test-hive-multihost-1498";
+    let mut coord = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "serve-coord",
+            "--ledger",
+            coord_ledger.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--token-env",
+            "HIVE_TEST_MH_TOK",
+            "--lease-ttl-secs",
+            "300",
+        ])
+        .env("HIVE_TEST_MH_TOK", token)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn serve-coord");
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "coordinator failed to bind on port {port}");
+
+    // 3. Host A (`host=1:1`, `boot=100:200`) claims Task 1 on `pro5000`
+    let claim_host_a = r#"{"sku_key":"rtx_pro_5000_72gb_cc120","host_hi":1,"host_lo":1,"boot_hi":100,"boot_lo":200,"trial_budget_secs":60}"#;
+    let (c1, b1) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_host_a);
+    assert_eq!(c1, 200);
+    assert!(b1.contains("\"claimed\":true"), "b1={b1}");
+    let id_a = b1
+        .split("\"task_id\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 4. Host B (`host=2:2`, DIFFERENT `boot=999:888`) claims on `5060ti`.
+    //    MUST NOT falsely reclaim Host A's active unexpired `pro5000` lease!
+    let claim_host_b = r#"{"sku_key":"rtx_5060_ti_16gb_cc120","host_hi":2,"host_lo":2,"boot_hi":999,"boot_lo":888,"trial_budget_secs":60}"#;
+    let (c2, b2) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_host_b);
+    assert_eq!(c2, 200);
+    assert!(b2.contains("\"claimed\":true"), "b2={b2}");
+
+    // 5. Host A's active lease MUST STILL be leased at epoch=1 (heartbeat 200 OK!)
+    let (hb_a, hb_body) = raw_http_req(
+        port,
+        "POST",
+        "/v1/heartbeat",
+        Some(token),
+        &format!("{{\"task_id\":\"{id_a}\",\"epoch\":1}}"),
+    );
+    assert_eq!(
+        hb_a, 200,
+        "Host B's distinct boot_id MUST NOT reclaim Host A's active lease (got HTTP {hb_a}: {hb_body})"
+    );
+
+    // 6. Another claim from Host A (`host=1:1`) with SAME boot gets a DISJOINT task (never id_a!)
+    let (c3, b3) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_host_a);
+    assert_eq!(c3, 200);
+    assert!(b3.contains("\"claimed\":true"), "b3={b3}");
+    assert!(
+        !b3.contains(&format!("\"task_id\":\"{id_a}\"")),
+        "Host A same-boot must NOT re-claim still-active id_a={id_a}, got b3={b3}"
+    );
+
+    // 7. When Host A ITSELF reboots (`host=1:1`, NEW `boot=777:666`), its own lease IS reclaimed at epoch=2!
+    let claim_host_a_reboot = r#"{"sku_key":"rtx_pro_5000_72gb_cc120","host_hi":1,"host_lo":1,"boot_hi":777,"boot_lo":666,"trial_budget_secs":60}"#;
+    let (c4, b4) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_host_a_reboot);
+    assert_eq!(c4, 200);
+    assert!(
+        b4.contains(&format!("\"task_id\":\"{id_a}\"")) && b4.contains("\"epoch\":2"),
+        "expected same-host reboot reclaim of id_a={id_a} at epoch=2, got b4={b4}"
+    );
+
+    let (c_shut, _) = raw_http_req(port, "POST", "/v1/shutdown", Some(token), "{}");
+    assert_eq!(c_shut, 200);
+    let _ = coord.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

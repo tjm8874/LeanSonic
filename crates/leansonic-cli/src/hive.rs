@@ -18,9 +18,10 @@ use leansonic_core::generated_spec::HIVE_DEFAULT_MAX_REGRESSION_BPS_1498_SSOT;
 use leansonic_core::serving::json_escape;
 use leansonic_core::sha256::sha256_hex;
 use leansonic_tuner::hive_core::{
-    plan_dory2_phase1_candidates, plan_dory2_phase2_candidates, HiveBudgetLedger, HiveError,
-    HiveIdleTelemetry, HivePolicy, HiveScheduleFamily, HiveTargetIdentity, HiveTaskCore,
-    HiveTaskRole, HiveTaskState, HiveVerificationEvidence,
+    plan_dory2_phase1_candidates, plan_dory2_phase2_candidates,
+    plan_dory2_phase2_extended_candidates, HiveBudgetLedger, HiveError, HiveIdleTelemetry,
+    HivePolicy, HiveScheduleFamily, HiveTargetIdentity, HiveTaskCore, HiveTaskRole, HiveTaskState,
+    HiveVerificationEvidence,
 };
 use leansonic_tuner::BlackwellSkuProfile;
 use std::collections::BTreeMap;
@@ -714,16 +715,26 @@ fn j_bool(obj: &Json, k: &str) -> Result<bool, String> {
 #[derive(Debug, Clone, Copy)]
 struct Dory2ProbeConfig {
     use_gdp_192cta: bool,
+    use_gqa3_splitkv: bool,
+    use_wy_gdp: bool,
     prefill_chunk: usize,
     use_graph: bool,
+    num_loops: usize,
+    prompt_len: Option<usize>,
+    gen_tokens: Option<usize>,
     is_prefill_only: bool,
 }
 
 fn parse_dory2_knob(knob: &str) -> Result<Dory2ProbeConfig, String> {
     let mut cfg = Dory2ProbeConfig {
         use_gdp_192cta: true,
+        use_gqa3_splitkv: true,
+        use_wy_gdp: true,
         prefill_chunk: 4096,
         use_graph: true,
+        num_loops: 4,
+        prompt_len: None,
+        gen_tokens: None,
         is_prefill_only: false,
     };
     for part in knob.split(',') {
@@ -740,6 +751,8 @@ fn parse_dory2_knob(knob: &str) -> Result<Dory2ProbeConfig, String> {
                 "192" => cfg.use_gdp_192cta = true,
                 other => return Err(format!("unsupported gdp_cta={other} (must be 96 or 192)")),
             },
+            "gqa3_splitkv" => cfg.use_gqa3_splitkv = v.trim() != "0",
+            "wy_gdp" => cfg.use_wy_gdp = v.trim() != "0",
             "prefill_chunk" => {
                 let c: usize = v
                     .trim()
@@ -752,7 +765,27 @@ fn parse_dory2_knob(knob: &str) -> Result<Dory2ProbeConfig, String> {
                 cfg.is_prefill_only = true;
             }
             "graph" => cfg.use_graph = v.trim() != "0",
-            "gqa3_splitkv" | "wy_gdp" | "k" => {}
+            "k" => {
+                let loops: usize = v.trim().parse().map_err(|_| format!("bad k={v}"))?;
+                if !(1..=4).contains(&loops) {
+                    return Err(format!("out-of-range k={loops} (must be 1..=4)"));
+                }
+                cfg.num_loops = loops;
+            }
+            "p" => {
+                let plen: usize = v.trim().parse().map_err(|_| format!("bad p={v}"))?;
+                if !(64..=32768).contains(&plen) {
+                    return Err(format!("out-of-range p={plen} (must be 64..=32768)"));
+                }
+                cfg.prompt_len = Some(plen);
+            }
+            "gen" => {
+                let glen: usize = v.trim().parse().map_err(|_| format!("bad gen={v}"))?;
+                if !(1..=1024).contains(&glen) {
+                    return Err(format!("out-of-range gen={glen} (must be 1..=1024)"));
+                }
+                cfg.gen_tokens = Some(glen);
+            }
             other => return Err(format!("unknown knob key `{other}`")),
         }
     }
@@ -765,10 +798,10 @@ fn run_dory2_arm(
     prompt_ids: &[u32],
     gen_tokens: usize,
 ) -> Result<(f64, String), String> {
-    gpu.set_num_loops(4)?;
+    gpu.set_num_loops(cfg.num_loops)?;
     gpu.set_use_cuda_graphs(cfg.use_graph);
-    gpu.set_decode_opt_mode(true, cfg.use_gdp_192cta);
-    gpu.set_prefill_opt_mode(true, Some(cfg.prefill_chunk));
+    gpu.set_decode_opt_mode(cfg.use_gqa3_splitkv, cfg.use_gdp_192cta);
+    gpu.set_prefill_opt_mode(cfg.use_wy_gdp, Some(cfg.prefill_chunk));
     gpu.reset()?;
 
     let mut out_bytes = Vec::with_capacity((gen_tokens + 4) * 4);
@@ -847,16 +880,15 @@ fn cmd_probe_dory2(args: &[String]) -> Result<(), String> {
     let base_cfg = parse_dory2_knob(&base_knob)?;
     let cand_cfg = parse_dory2_knob(&cand_knob)?;
 
-    let prompt_len = if base_cfg.is_prefill_only || cand_cfg.is_prefill_only {
-        8192usize
-    } else {
-        128usize
-    };
-    let gen_tokens = if base_cfg.is_prefill_only || cand_cfg.is_prefill_only {
-        1usize
-    } else {
-        256usize
-    };
+    let is_prefill = base_cfg.is_prefill_only || cand_cfg.is_prefill_only;
+    let prompt_len = base_cfg
+        .prompt_len
+        .or(cand_cfg.prompt_len)
+        .unwrap_or(if is_prefill { 8192 } else { 128 });
+    let gen_tokens = base_cfg
+        .gen_tokens
+        .or(cand_cfg.gen_tokens)
+        .unwrap_or(if is_prefill { 1 } else { 256 });
     let max_ctx = (prompt_len + gen_tokens + 256).max(1024);
 
     let t_start = Instant::now();
@@ -901,13 +933,19 @@ fn cmd_probe_dory2(args: &[String]) -> Result<(), String> {
 
     let gpu_secs = t_start.elapsed().as_secs().max(1);
     let dispatch_proof = format!(
-        "dory2_probe:base(cta192={},chunk={},graph={})->cand(cta192={},chunk={},graph={}),p={},gen={},seed={}",
+        "dory2_probe:base(cta192={},splitkv={},wy={},chunk={},graph={},k={})->cand(cta192={},splitkv={},wy={},chunk={},graph={},k={}),p={},gen={},seed={}",
         base_cfg.use_gdp_192cta,
+        base_cfg.use_gqa3_splitkv,
+        base_cfg.use_wy_gdp,
         base_cfg.prefill_chunk,
         base_cfg.use_graph,
+        base_cfg.num_loops,
         cand_cfg.use_gdp_192cta,
+        cand_cfg.use_gqa3_splitkv,
+        cand_cfg.use_wy_gdp,
         cand_cfg.prefill_chunk,
         cand_cfg.use_graph,
+        cand_cfg.num_loops,
         prompt_len,
         gen_tokens,
         prompt_seed + seed_offset
@@ -1176,6 +1214,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     let mut daily_budget_min: u64 = 30;
     let mut dry_run = false;
     let mut phase2 = false;
+    let mut extended = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1204,6 +1243,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
             }
             "--dry-run" => dry_run = true,
             "--phase2" => phase2 = true,
+            "--extended" => extended = true,
             other => return Err(format!("unknown hive plan arg `{other}`")),
         }
         i += 1;
@@ -1236,7 +1276,9 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
         )
     };
 
-    let planned = if phase2 {
+    let planned = if extended {
+        plan_dory2_phase2_extended_candidates(&sku_profile)?
+    } else if phase2 {
         plan_dory2_phase2_candidates(&sku_profile)?
     } else {
         plan_dory2_phase1_candidates(&sku_profile)?
