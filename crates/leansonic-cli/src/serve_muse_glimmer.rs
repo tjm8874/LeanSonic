@@ -1768,6 +1768,17 @@ fn mg_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_MG_PREFIX_REUSE").ok().as_deref() == Some("1")
 }
 
+/// Issue `#1522`: Opt-in 2-slot Host-RAM SWA-only ring checkpoints (`--swa-checkpoints <N>` or
+/// `LEANSONIC_MG_SWA_CHECKPOINTS=<N>`, default `0` = disabled, capped at `2` slots).
+#[inline]
+fn mg_swa_checkpoints_slots() -> usize {
+    std::env::var("LEANSONIC_MG_SWA_CHECKPOINTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(leansonic_core::generated_spec::MG_SWA_CKPT_MAX_SLOTS_1522_SSOT)
+}
+
 fn mg_exppack_enabled() -> bool {
     std::env::var("LEANSONIC_EXPPACK_KV")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -1871,12 +1882,29 @@ impl MgSessionParkPool {
     }
 }
 
-/// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`) + multi-session `PromptParkPool` (`#1425`).
-#[derive(Default)]
+/// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`), multi-session `PromptParkPool`
+/// (`#1425`), and opt-in 2-slot Host-RAM SWA-only ring checkpoints (`#1522`).
 struct MgSinglePrefixState {
     prompt_ids: Vec<u32>,
+    /// Exact token sequence currently resident in GPU slot-0 Global KV `[0..len)` (`#1522`).
+    gpu_global_tokens: Vec<u32>,
     valid: bool,
     park_pool: MgSessionParkPool,
+    swa_ckpts: leansonic_core::muse_glimmer_gpu::MgSwaCheckpointPool,
+}
+
+impl Default for MgSinglePrefixState {
+    fn default() -> Self {
+        Self {
+            prompt_ids: Vec::new(),
+            gpu_global_tokens: Vec::new(),
+            valid: false,
+            park_pool: MgSessionParkPool::default(),
+            swa_ckpts: leansonic_core::muse_glimmer_gpu::MgSwaCheckpointPool::new(
+                mg_swa_checkpoints_slots(),
+            ),
+        }
+    }
 }
 
 impl MgSinglePrefixState {
@@ -2098,10 +2126,40 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     0
                 };
+                // Issue `#1522`: Opt-in 2-slot Host-RAM SWA-only ring checkpoint restore when live
+                // slot-0 SWA ring has wrapped (`reuse_len == 0`) while GPU Global KV `[0..lcp)` is intact.
+                let mut swa_ckpt_reuse_len = 0usize;
+                let swa_ckpt_enabled = prefix_state.swa_ckpts.max_slots() > 0;
+                if reuse_len == 0 && swa_ckpt_enabled && !engine.basin_enabled() {
+                    let global_valid_prefix =
+                        leansonic_core::muse_glimmer_gpu::longest_common_prefix_len(
+                            &prefix_state.gpu_global_tokens,
+                            &prompt_ids,
+                        );
+                    if let Some((lcp, ckpt)) = prefix_state.swa_ckpts.match_and_promote(
+                        &prompt_ids,
+                        global_valid_prefix,
+                        engine.gpu_full_cap(),
+                        engine.swa_ring_cap(),
+                        self.use_dflash2,
+                        engine.basin_enabled(),
+                    ) {
+                        if engine
+                            .restore_slot0_swa_only(&ckpt, lcp, global_valid_prefix)
+                            .is_ok()
+                        {
+                            swa_ckpt_reuse_len = lcp;
+                        }
+                    }
+                }
                 // Issue `#1425`: Pop-Before-Park (`#728`) multi-session Host-RAM parking when live
-                // slot-0 cannot satisfy the incoming prompt directly.
+                // slot-0 and SWA-only checkpoints cannot satisfy the incoming prompt directly.
                 let mut parked_reuse_len = 0usize;
-                if reuse_len == 0 && mg_prefix_reuse_enabled() && !engine.basin_enabled() {
+                if reuse_len == 0
+                    && swa_ckpt_reuse_len == 0
+                    && mg_prefix_reuse_enabled()
+                    && !engine.basin_enabled()
+                {
                     let popped = prefix_state
                         .park_pool
                         .pop_longest_strict_prefix(&prompt_ids);
@@ -2118,6 +2176,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     if let Some((pop_toks, pop_snap)) = popped {
                         if engine.restore_slot0_state(&pop_snap).is_ok() {
                             parked_reuse_len = pop_toks.len();
+                            prefix_state.gpu_global_tokens = pop_toks;
                         }
                     }
                 } else {
@@ -2126,15 +2185,35 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 }
                 let prefill_slice = if reuse_len > 0 && reuse_len < prompt_ids.len() {
                     engine.restore_prefix_pos_slot0(reuse_len);
+                    prefix_state.gpu_global_tokens.truncate(reuse_len);
                     &prompt_ids[reuse_len..]
+                } else if swa_ckpt_reuse_len > 0 && swa_ckpt_reuse_len < prompt_ids.len() {
+                    prefix_state.gpu_global_tokens.truncate(swa_ckpt_reuse_len);
+                    &prompt_ids[swa_ckpt_reuse_len..]
                 } else if parked_reuse_len > 0 && parked_reuse_len < prompt_ids.len() {
                     &prompt_ids[parked_reuse_len..]
                 } else {
                     engine.reset();
+                    prefix_state.gpu_global_tokens.clear();
                     &prompt_ids[..]
                 };
                 prefill_chunks_executed = prefill_slice.len().div_ceil(chunk_cap);
                 let first_tok = engine.prefill_tokens(prefill_slice)?;
+                prefix_state.gpu_global_tokens.clear();
+                prefix_state
+                    .gpu_global_tokens
+                    .extend_from_slice(&prompt_ids);
+                if swa_ckpt_enabled
+                    && !engine.basin_enabled()
+                    && prompt_ids.len() >= leansonic_core::generated_spec::MG_SWA_WINDOW_SSOT
+                    && prompt_ids.len() <= engine.gpu_full_cap()
+                {
+                    if let Ok(ckpt) =
+                        engine.snapshot_slot0_swa_only(prompt_ids.clone(), mg_exppack_enabled())
+                    {
+                        prefix_state.swa_ckpts.record_latest(ckpt);
+                    }
+                }
                 let forced_tool_prefix_1502: Option<Vec<u32>> = if !req.tools.is_empty() {
                     match req.tool_choice.as_ref() {
                         Some(ToolChoice::Required) => {
