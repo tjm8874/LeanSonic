@@ -36,6 +36,17 @@ use crate::safetensors::MappedSafeTensors;
 
 const MEMT_CUDA_SRC: &str = include_str!("../../../kernels/inkling2_memt_sm120.cu");
 
+/// Returns `inkling2_memt_sm120.cu` with `leansonic_verified.cuh` inlined after NVRTC typedefs (`#1520`).
+#[inline]
+pub fn ink2_memt_kernel_src_nvrtc() -> String {
+    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    MEMT_CUDA_SRC
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+}
+
 /// Number of Global Attention visits in Inkling-2-Mini's 48-visit looped schedule.
 pub const MEMT_NUM_SLOTS: usize = INK2_MEMT_NUM_SLOTS_SSOT;
 /// Model hidden width (`D = 2304`).
@@ -326,7 +337,7 @@ impl Inkling2MemTSidecarGpu {
         let kw = mem_heads * MEMT_HD;
 
         // Compile clean-room MIT SM120 CUDA kernels via NVRTC.
-        let ptx = compile_cuda_to_ptx_nvrtc(MEMT_CUDA_SRC, "compute_120")?;
+        let ptx = compile_cuda_to_ptx_nvrtc(&ink2_memt_kernel_src_nvrtc(), "compute_120")?;
         let mut module: CUmodule = std::ptr::null_mut();
         unsafe {
             check_cu(

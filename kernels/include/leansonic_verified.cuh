@@ -226,6 +226,83 @@ static_assert(kQ4Df2Chunks1501 * 7760 == kQ4Df2Vocab1501 && 7760 <= kQ4Df2Top16P
 #define NC_SSOT_SM120_BLOCKSCALE_ON_1501 1
 #define NC_SSOT_SM120_BLOCKSCALE_OFF_1501 0
 
+// Issue #1520 (Self-SSOT Audit #24): Inkling-2-Mini 7-File CUDA Const SSOT (`01..05.cuh`, `dflash2`, `memt`)
+static constexpr int kInk2D1520                  = 2304;
+static constexpr int kInk2Head1520               = 24;
+static constexpr int kInk2Kv1520                 = 8;
+static constexpr int kInk2Hd1520                 = 128;
+static constexpr int kInk2Rel1520                = 16;
+static constexpr int kInk2Extent1520             = 1024;
+static constexpr int kInk2Exp1520                = 128;
+static constexpr int kInk2TopK1520               = 8;
+static constexpr int kInk2Ff1520                 = 1152;
+static constexpr int kInk2Rank1520               = 64;
+static constexpr int kInk2Vocab1520              = 200058;
+static constexpr int kInk2QDim1520               = 3072;
+static constexpr int kInk2KvDim1520              = 1024;
+static constexpr int kInk2Zero1520               = 0;
+static constexpr unsigned short kInk2ZeroU16_1520 = 0u;
+static constexpr int kInk2One1520                = 1;
+static constexpr unsigned kInk2OneU1520          = 1u;
+static constexpr int kInk2Rows2_1520             = 2;
+static constexpr int kInk2Rows4_1520             = 4;
+static constexpr int kInk2Rows8_1520             = 8;
+static constexpr int kInk2Rows16_1520            = 16;
+static constexpr int kInk2Toks2_1520             = 2;
+static constexpr int kInk2Toks4_1520             = 4;
+static constexpr int kInk2Toks8_1520             = 8;
+static constexpr int kInk2Blk16_1520             = 16;
+static constexpr int kInk2Iters288Div32_1520     = 9;
+static constexpr int kInk2Cols16Q_1520           = 192;
+static constexpr int kInk2Cols64Q_1520           = 48;
+static constexpr int kInk2ItersQ_1520            = 6;
+static constexpr int kInk2Cols16D_1520           = 144;
+static constexpr int kInk2Cols32D_1520           = 72;
+static constexpr int kInk2Cols64D_1520           = 36;
+static constexpr int kInk2Cols128D_1520          = 18;
+static constexpr int kInk2Cols16Ff_1520          = 72;
+static constexpr int kInk2Cols32Ff_1520          = 36;
+static constexpr int kInk2Cols64Ff_1520          = 18;
+static constexpr int kInk2Cols128Ff_1520         = 9;
+static constexpr int kInk2VecsPerCh1520          = 144;
+static constexpr int kInk2TileCh1520             = 192;
+static constexpr int kInk2TileVecs1520           = 27648;
+static constexpr int kInk2Chunk64_1520           = 64;
+static constexpr int kInk2Group2_1520            = 2;
+static constexpr int kInk2Steps8_1520            = 8;
+static constexpr int kInk2SmemStride136_1520     = 136;
+static constexpr int kInk2D4_1520                = 576;
+static constexpr int kInk2VocabVec4_1520         = 50014;
+static constexpr int kInk2VocabVec2_1520         = 100029;
+static constexpr float kInk2Inv256_1520          = 1.0f / 256.0f;
+static constexpr float kInk2InvSqrtD1520         = 0.020833333333333332f;
+
+static constexpr int kInk2Df2Q1520               = 4096;
+static constexpr int kInk2Df2Kv1520              = 1024;
+static constexpr int kInk2Df2Groups1520          = 144;
+static constexpr int kInk2Df2Dyn1520             = 576;
+static constexpr int kInk2Df2Rank1520            = 256;
+static constexpr int kInk2Df2Top1520             = 16;
+static constexpr int kInk2Df2W1520               = 16;
+static constexpr int kInk2Df2Splits1520          = 8;
+static constexpr int kInk2Df2Tile1520            = 8;
+static constexpr int kInk2Df2Chunks1520          = 40;
+static constexpr int kInk2Df2Per1520             = 20;
+
+static constexpr int kInk2MemD1520               = 2304;
+static constexpr int kInk2MemHd1520              = 128;
+static constexpr float kInk2MemEps1520           = 1e-6f;
+static constexpr float kInk2MemSoftcap1520       = 2.0f;
+static constexpr float kInk2InvSqrt128_1520      = 0.08838834764831845f;
+
+static_assert(kInk2Head1520 * kInk2Hd1520 == kInk2QDim1520 && kInk2Kv1520 * kInk2Hd1520 == kInk2KvDim1520, "Ink2 GQA geometry SSOT");
+static_assert(kInk2Chunk64_1520 * kInk2SmemStride136_1520 * 4 <= 65536, "Ink2 0-bank-conflict SMEM <= 64KiB");
+static_assert(kInk2Vocab1520 <= kInk2Df2Chunks1520 * kInk2Df2Per1520 * 256, "Ink2 DF2 chunk coverage");
+static_assert((kInk2MemHd1520 * (kInk2MemHd1520 + 1) + kInk2MemHd1520 * 3 + 4) * 4 <= 101376, "Ink2 MemT SMEM <= 99KiB");
+
+#define INK2_SSOT_SM120_BLOCKSCALE_ON_1520 1
+#define INK2_SSOT_SM120_BLOCKSCALE_OFF_1520 0
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

@@ -838,7 +838,7 @@ __device__ __forceinline__ void gqa_rel_sink_attn_q8(
             o3 = o3 * alpha + p * v3;
         };
         if constexpr (PipelineDecode) {
-            constexpr int steps = 8;
+            constexpr int steps = leansonic::verified::kInk2Steps8_1520;
             for (; j + (steps - 1) * 8 < n; j += steps * 8) {
                 uint32_t keys[steps], values[steps];
                 float kscales[steps], vscales[steps], scores[steps];
@@ -876,7 +876,7 @@ __device__ __forceinline__ void gqa_rel_sink_attn_q8(
         if constexpr (PipelineDecode) {
             // Only 24 CTAs serve one token. Issue independent K/V loads and
             // dot products ahead of the sequential online-softmax recurrence.
-            constexpr int steps = 8;
+            constexpr int steps = leansonic::verified::kInk2Steps8_1520;
             for (; j + (steps - 1) * 8 < n; j += steps * 8) {
                 uint64_t keys[steps], values[steps];
                 float scores[steps];
@@ -1945,9 +1945,9 @@ extern "C" __global__ void ink2_wo_conv4_save_c3072(
     float* __restrict__ cur_inout,         // [2304]
     float* __restrict__ save_prev_out,     // nullable (`d_blocks[blk]` when `is_block_start`)
     int32_t do_res_add) {
-    constexpr int kCols16 = 3072 / 16;
-    constexpr int kCols64 = 3072 / 64;
-    constexpr int kIters = kCols16 / 32;
+    constexpr int kCols16 = leansonic::verified::kInk2Cols16Q_1520;
+    constexpr int kCols64 = leansonic::verified::kInk2Cols64Q_1520;
+    constexpr int kIters = leansonic::verified::kInk2ItersQ_1520;
     __shared__ uint4 smem_x[kCols16];
     __shared__ float smem_xsc[kCols64];
 
@@ -2065,7 +2065,7 @@ template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_m
     const float4* __restrict__ w_conv4,    // [2304]
     float* __restrict__ hist3,             // [2304 * 3]
     float* __restrict__ cur_inout) {       // [2304]
-    constexpr int kRows = 2;
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;
     __shared__ float smem_dot[kRows][kTopK];
 
     const int tid = threadIdx.x;
@@ -2179,7 +2179,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_down_xw_conv, , (
     float* __restrict__ hist3,             // [2304 * 3]
     float* __restrict__ cur_inout),        // [2304]
     (w2_u128, s2_u32, act4, sel_ids, sel_wts, w_conv4, hist3, cur_inout)) {
-    constexpr int kRows = 2;
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;
     __shared__ float smem_dot[kRows][kTopK];
 
     const int tid = threadIdx.x;
@@ -2617,7 +2617,7 @@ extern "C" __global__ void ink2_bf16_gemv_router_b8(
     const int row = blockIdx.x;
     const int lane = threadIdx.x & 31;
     const uint4* w_row = w_bf16_u128 + static_cast<size_t>(row) * 288u;
-    constexpr int kIters = 288 / 32;
+    constexpr int kIters = leansonic::verified::kInk2Iters288Div32_1520;
     uint4 w[kIters];
     #pragma unroll
     for (int i = 0; i < kIters; ++i) w[i] = w_row[lane + 32 * i];
@@ -2775,7 +2775,7 @@ __device__ __forceinline__ void verify_gate_up_q8(
     const int cnt = exp_counts[ex];
     if (cnt <= 0) return;
 
-    constexpr int kTileT = StageMajor ? 4 : 8;
+    constexpr int kTileT = StageMajor ? leansonic::verified::kInk2Toks4_1520 : leansonic::verified::kInk2Toks8_1520;
     __shared__ float smem_ch[kTileT][16];
     __shared__ int32_t smem_pairs[kTileT];
 
@@ -3165,7 +3165,7 @@ template<bool PackedScales, class Weight> __device__ __forceinline__ void ink2_m
     float* __restrict__ cur_inout,             // [B, 2304]
     float* __restrict__ seq_out,               // nullable ([3 + B, 2304])
     int32_t B) {
-    constexpr int kRows = 2;
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;
     __shared__ float smem_pair_y[64][kRows];   // 512 B
     __shared__ float smem_x[8][kRows];         //  64 B -> 576 B total user SMEM
 
@@ -3491,7 +3491,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down_conv, __launch_bounds__(256, 2), 
     float* __restrict__ seq_out,               // nullable ([3 + B, 2304])
     int32_t B),
     (w2_u128, s2_u32, act4_base, active_exps, exp_counts, exp_pairs, sel_wts, w_conv4, hist3, cur_inout, seq_out, B)) {
-    constexpr int kRows = 2;
+    constexpr int kRows = leansonic::verified::kInk2Rows2_1520;
     __shared__ float smem_pair_y[64][kRows];
     __shared__ float smem_x[8][kRows];
 
@@ -3661,9 +3661,9 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_verify_down_conv, __launch_bounds__(256, 2), 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
     (defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH_SPECIFIC__ == 1200 || __CUDA_ARCH_SPECIFIC__ == 1210)) || \
     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200 || __CUDA_ARCH_FAMILY_SPECIFIC__ == 1210))
-#define INK2_HAS_SM120_BLOCKSCALE 1
+#define INK2_HAS_SM120_BLOCKSCALE INK2_SSOT_SM120_BLOCKSCALE_ON_1520
 #else
-#define INK2_HAS_SM120_BLOCKSCALE 0
+#define INK2_HAS_SM120_BLOCKSCALE INK2_SSOT_SM120_BLOCKSCALE_OFF_1520
 #endif
 
 namespace leansonic::inkling2 {
@@ -4010,7 +4010,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     (void)sm_a_r0_lo; (void)sm_a_r0_hi; (void)sm_a_r1_lo; (void)sm_a_r1_hi;
     (void)sm_b_c0_lo; (void)sm_b_c0_hi; (void)sm_b_c1_lo; (void)sm_b_c1_hi;
     (void)sfa_r0; (void)sfa_r1; (void)sfb_c0; (void)sfb_c1;
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kInk2ZeroU16_1520;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -4054,7 +4054,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
 
 template <int V>
 struct KsConst {
-    static constexpr int k = V;
+    static constexpr int k = V + leansonic::verified::kInk2Zero1520;
 };
 
 template <int KS>
@@ -4066,8 +4066,8 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
 #if INK2_HAS_SM120_BLOCKSCALE
     (void)smem_a_row0; (void)smem_a_row1; (void)smem_b_col0; (void)smem_b_col1;
     (void)sfa0_f; (void)sfa1_f; (void)sfb0_f; (void)sfb1_f;
-    constexpr unsigned short kBid = static_cast<unsigned short>(KS);
-    constexpr unsigned short kTid = 0;
+    constexpr unsigned short kBid = static_cast<unsigned short>(KS + leansonic::verified::kInk2Zero1520);
+    constexpr unsigned short kTid = leansonic::verified::kInk2ZeroU16_1520;
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"

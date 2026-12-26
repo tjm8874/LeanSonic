@@ -8,7 +8,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -19,14 +18,15 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace {
 
-constexpr int kMemD = 2304;
-constexpr int kMemHD = 128;
-constexpr float kMemEps = 1e-6f;
-constexpr float kMemSoftcap = 2.0f;
-constexpr float kInvSqrt128 = 0.08838834764831845f; // 1.0f / sqrt(128.0f)
+constexpr int kMemD = leansonic::verified::kInk2MemD1520;
+constexpr int kMemHD = leansonic::verified::kInk2MemHd1520;
+constexpr float kMemEps = leansonic::verified::kInk2MemEps1520;
+constexpr float kMemSoftcap = leansonic::verified::kInk2MemSoftcap1520;
+constexpr float kInvSqrt128 = leansonic::verified::kInk2InvSqrt128_1520; // 1.0f / sqrt(128.0f)
 
 __device__ __forceinline__ float memt_rsqrt(float x) {
     float y;

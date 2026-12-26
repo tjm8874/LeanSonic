@@ -6,7 +6,7 @@ extern "C" __global__ void ink2_ctrl_apply_t8_b(
     const uint4* __restrict__ forget_bf16_u128,
     int32_t B) {
     pdl_wait();
-    constexpr int Tokens = 8;
+    constexpr int Tokens = leansonic::verified::kInk2Toks8_1520;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int tiles = (B + Tokens - 1) / Tokens;
     const int ctrl = blockIdx.y / tiles;
@@ -948,7 +948,7 @@ extern "C" __global__ void ink2_bf16_gemv_router_b(
     const int row = blockIdx.x;
     const int lane = threadIdx.x & 31;
     const uint4* w_row = w_bf16_u128 + static_cast<size_t>(row) * 288u;
-    constexpr int kIters = 288 / 32;
+    constexpr int kIters = leansonic::verified::kInk2Iters288Div32_1520;
     uint4 w[kIters];
     #pragma unroll
     for (int i = 0; i < kIters; ++i) w[i] = w_row[lane + 32 * i];
@@ -1185,9 +1185,9 @@ __device__ __forceinline__ void grouped_nvfp4_mma(
     const int count = exp_counts[expert];
     if (count == 0) return;
 
-    constexpr int rows = 16;
-    constexpr int tokens = 8;
-    constexpr int groups = (GateUp ? kD : kFf) / 16;
+    constexpr int rows = leansonic::verified::kInk2Rows16_1520;
+    constexpr int tokens = leansonic::verified::kInk2Toks8_1520;
+    constexpr int groups = GateUp ? leansonic::verified::kInk2Cols16D_1520 : leansonic::verified::kInk2Cols16Ff_1520;
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     const int lane = tid % 32;
@@ -1412,7 +1412,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_grouped_up_situ, , (
     if (cnt == 0) return;
 
     // Stage four float4 planes so adjacent warp lanes read adjacent 16-byte vectors.
-    constexpr int kPlaneStride = 144;
+    constexpr int kPlaneStride = leansonic::verified::kInk2Cols16D_1520;
     __shared__ float4 smem_x4[4][576];     // 36,864 B
     __shared__ float smem_gu[4][8];
     __shared__ int32_t smem_pairs[4];
@@ -1503,7 +1503,7 @@ INK2_INDEXED_KERNEL(ink2_moe_mxfp8_grouped_down, , (
     if (cnt == 0) return;
 
     // Stage four float4 planes so adjacent warp lanes read adjacent 16-byte vectors.
-    constexpr int kPlaneStride = 72;
+    constexpr int kPlaneStride = leansonic::verified::kInk2Cols32D_1520;
     __shared__ float4 smem_a4[8][288];     // 36,864 B
     __shared__ int32_t smem_pairs[8];
 
@@ -3626,7 +3626,7 @@ __device__ __forceinline__ void gqa_attn_split_body(
     const int2* __restrict__ ms_rows = nullptr, // kMs: per-row {pos, seq} (#107)
     long long seq_kv_bytes = 0,
     int32_t seq_scale_floats = 0) {
-    constexpr int kChunk = 64;
+    constexpr int kChunk = leansonic::verified::kInk2Chunk64_1520;
     __shared__ float smem_q[3][kHd];
     __shared__ float smem_r[3][kRel];
     __shared__ float smem_rel[3][kChunk];
@@ -3734,7 +3734,7 @@ __device__ __forceinline__ void gqa_attn_split_body(
 
         if constexpr (kInt8 && kI8Group2) {
             // Issue #1347: kGroup = 2 software-pipelined INT8 KV prefetch (4 rows in flight, <= 64 regs, 0-ULP).
-            constexpr int kGroup = 2;
+            constexpr int kGroup = leansonic::verified::kInk2Group2_1520;
             int jj = warp_id;
             int j = j0 + jj;
             uint32_t wk[kGroup], wv[kGroup];
@@ -3948,7 +3948,7 @@ __device__ __forceinline__ void gqa_attn_split_body(
                     o[hh][3] = o[hh][3] * alpha + p * v3;
                 }
             };
-            constexpr int kGroup = 2;  // 4 / 8 keys per group measured slower (registers)
+            constexpr int kGroup = leansonic::verified::kInk2Group2_1520;  // 4 / 8 keys per group measured slower (registers)
             int jj = warp_id;
             int j = j0 + jj;
             uint64_t wk[kGroup], wv[kGroup];
