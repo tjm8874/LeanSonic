@@ -350,6 +350,9 @@ pub struct HiveTaskRecord {
     pub tuner_score: f64,
     pub sol_bw_mbps: u64,
     pub core: HiveTaskCore,
+    /// Separate duplicate-prevention flag tracking cross-epoch published status (`#1526`)
+    /// without mutating local terminal `core.epoch`, `core.promoted`, or `verify_receipt`.
+    pub published_dedup: bool,
     pub discovery_receipt: Option<HiveTrialReceipt>,
     pub verify_receipt: Option<HiveTrialReceipt>,
     pub last_note: String,
@@ -415,7 +418,7 @@ impl HiveLedger {
                 out.push_str(",\n");
             }
             out.push_str(&format!(
-                "    {{\n      \"task_id\": \"{}\",\n      \"label\": \"{}\",\n      \"role\": \"{}\",\n      \"family\": \"{}\",\n      \"state\": \"{}\",\n      \"epoch\": {},\n      \"attempts\": {},\n      \"lease_expiry_secs\": {},\n      \"promoted\": {},\n      \"tuner_score\": {:.6},\n      \"sol_bw_mbps\": {},\n      \"hypothesis\": \"{}\",\n      \"last_note\": \"{}\",\n      \"identity\": {{\"source_commit\": \"{}\", \"contract_rev\": \"{}\", \"model_digest\": \"{}\", \"shape_key\": \"{}\", \"baseline_knob\": \"{}\", \"candidate_knob\": \"{}\", \"sku_key\": \"{}\", \"driver_key\": \"{}\", \"power_profile\": \"{}\", \"fixture_digest\": \"{}\"}},\n      \"discovery_receipt\": {},\n      \"verify_receipt\": {}\n    }}",
+                "    {{\n      \"task_id\": \"{}\",\n      \"label\": \"{}\",\n      \"role\": \"{}\",\n      \"family\": \"{}\",\n      \"state\": \"{}\",\n      \"epoch\": {},\n      \"attempts\": {},\n      \"lease_expiry_secs\": {},\n      \"promoted\": {},\n      \"published_dedup\": {},\n      \"tuner_score\": {:.6},\n      \"sol_bw_mbps\": {},\n      \"hypothesis\": \"{}\",\n      \"last_note\": \"{}\",\n      \"identity\": {{\"source_commit\": \"{}\", \"contract_rev\": \"{}\", \"model_digest\": \"{}\", \"shape_key\": \"{}\", \"baseline_knob\": \"{}\", \"candidate_knob\": \"{}\", \"sku_key\": \"{}\", \"driver_key\": \"{}\", \"power_profile\": \"{}\", \"fixture_digest\": \"{}\"}},\n      \"discovery_receipt\": {},\n      \"verify_receipt\": {}\n    }}",
                 json_escape(&t.task_id),
                 json_escape(&t.label),
                 t.role.as_str(),
@@ -425,6 +428,7 @@ impl HiveLedger {
                 t.core.attempts,
                 t.core.lease_expiry_secs,
                 t.core.promoted,
+                t.published_dedup,
                 t.tuner_score,
                 t.sol_bw_mbps,
                 json_escape(&t.hypothesis),
@@ -517,6 +521,10 @@ impl HiveLedger {
                 target_digest_hi: hi,
                 target_digest_lo: lo,
             };
+            let published_dedup = match item.get("published_dedup") {
+                Some(Json::Bool(b)) => *b,
+                _ => core.promoted,
+            };
             let discovery_receipt = parse_receipt_opt(item.get("discovery_receipt"))?;
             let verify_receipt = parse_receipt_opt(item.get("verify_receipt"))?;
             tasks.push(HiveTaskRecord {
@@ -528,6 +536,7 @@ impl HiveLedger {
                 tuner_score: j_f64(item, "tuner_score")?,
                 sol_bw_mbps: j_u64(item, "sol_bw_mbps")?,
                 core,
+                published_dedup,
                 discovery_receipt,
                 verify_receipt,
                 last_note: j_str(item, "last_note")?,
@@ -1336,6 +1345,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
             tuner_score: c.tuner_score,
             sol_bw_mbps: c.sol_bw_mbps,
             core: HiveTaskCore::new(c.family, hi, lo),
+            published_dedup: false,
             discovery_receipt: None,
             verify_receipt: None,
             last_note: "planned via leansonic-tuner SM120 cliff pruner".into(),
@@ -1776,6 +1786,7 @@ fn cmd_draft(args: &[String]) -> Result<(), String> {
     for idx in 0..ledger.tasks.len() {
         if ledger.tasks[idx].core.state != HiveTaskState::Validated
             || ledger.tasks[idx].core.promoted
+            || ledger.tasks[idx].published_dedup
         {
             continue;
         }
@@ -2075,6 +2086,7 @@ mod tests {
             tuner_score: c.tuner_score,
             sol_bw_mbps: c.sol_bw_mbps,
             core: HiveTaskCore::new(c.family, hi, lo),
+            published_dedup: false,
             discovery_receipt: None,
             verify_receipt: None,
             last_note: "unit".into(),
@@ -2139,6 +2151,7 @@ mod tests {
             tuner_score: cands[0].tuner_score,
             sol_bw_mbps: cands[0].sol_bw_mbps,
             core: HiveTaskCore::new(cands[0].family, hi, lo),
+            published_dedup: false,
             discovery_receipt: None,
             verify_receipt: None,
             last_note: String::new(),
