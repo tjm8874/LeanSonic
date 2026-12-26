@@ -500,23 +500,84 @@ fn hostname() -> String {
 }
 
 #[cfg(unix)]
-mod lock {
-    use std::fs::File;
+pub mod lock {
+    use std::fs::{File, OpenOptions};
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_EX: i32 = 2;
-    /// Shared cross-agent GPU lock (#6): `/tmp/leansonic-gpu-<host>-<pci index>.lock`.
-    pub struct GpuLock(#[allow(dead_code)] File);
-    pub fn acquire(path: &str) -> Result<GpuLock, String> {
-        let f = File::create(path).map_err(|e| format!("open {path}: {e}"))?;
-        // SAFETY: valid fd owned by `f` for the lifetime of the returned guard.
-        let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-        if rc != 0 {
-            return Err(format!("flock {path} failed"));
+    const LOCK_NB: i32 = 4;
+
+    /// Unified cross-convention physical GPU lock (`#1498`): acquires ALL canonical lock paths
+    /// for a physical GPU in deterministic lexicographical order so `leansonic_contribute`
+    /// (`/tmp/gpu<idx>.lock`), `bench-matrix` (`/tmp/leansonic-gpu-<host>-<idx>.lock`), and
+    /// PCI-bus normalized `/tmp/leansonic-pci-<bus>.lock` are mutually exclusive with zero
+    /// deadlock risk.
+    pub struct GpuLock(#[allow(dead_code)] Vec<File>);
+
+    pub fn canonical_gpu_lock_paths(host: &str, idx: usize, pci_bus_id: &str) -> Vec<String> {
+        let mut paths = vec![
+            format!("/tmp/gpu{idx}.lock"),
+            format!("/tmp/leansonic-gpu-{host}-{idx}.lock"),
+        ];
+        let norm_bus: String = pci_bus_id
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        if !norm_bus.is_empty() {
+            paths.push(format!("/tmp/leansonic-pci-{norm_bus}.lock"));
         }
-        Ok(GpuLock(f))
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    pub fn acquire_paths(paths: &[String], nonblocking: bool) -> Result<GpuLock, String> {
+        let mut sorted: Vec<String> = paths.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let op = if nonblocking {
+            LOCK_EX | LOCK_NB
+        } else {
+            LOCK_EX
+        };
+        let mut held = Vec::with_capacity(sorted.len());
+        for path in &sorted {
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("open {path}: {e}"))?;
+            // SAFETY: valid fd owned by `f` for the lifetime of the returned guard.
+            let rc = unsafe { flock(f.as_raw_fd(), op) };
+            if rc != 0 {
+                return Err(format!(
+                    "flock {path} failed ({})",
+                    if nonblocking {
+                        "busy/contended"
+                    } else {
+                        "lock error"
+                    }
+                ));
+            }
+            held.push(f);
+        }
+        Ok(GpuLock(held))
+    }
+
+    pub fn acquire_unified(
+        host: &str,
+        idx: usize,
+        pci_bus_id: &str,
+        nonblocking: bool,
+    ) -> Result<GpuLock, String> {
+        let paths = canonical_gpu_lock_paths(host, idx, pci_bus_id);
+        acquire_paths(&paths, nonblocking)
     }
 }
 
@@ -1200,11 +1261,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             });
         let lock_path = format!("/tmp/leansonic-gpu-{host}-{idx}.lock");
         eprintln!(
-            "[bench-matrix] GPU {idx} {} — waiting for {lock_path}",
+            "[bench-matrix] GPU {idx} {} — waiting for unified locks ({lock_path} + /tmp/gpu{idx}.lock)",
             info.name
         );
         #[cfg(unix)]
-        let _guard = lock::acquire(&lock_path)?;
+        let _guard = lock::acquire_unified(&host, idx, &info.pci_bus_id, false)?;
         let foreign = foreign_processes(&info.pci_bus_id);
         if !foreign.is_empty() {
             eprintln!("[bench-matrix] GPU {idx} has other compute processes: {foreign:?}");

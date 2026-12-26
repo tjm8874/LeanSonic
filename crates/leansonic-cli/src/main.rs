@@ -8,6 +8,7 @@ mod bench_matrix;
 mod canary;
 mod eval_kld;
 mod eval_memt;
+mod hive;
 mod multiseq;
 mod serve_batch;
 mod serve_dory2;
@@ -100,6 +101,7 @@ fn print_help() {
     println!("  leansonic multiseq --weights <dir> --slots <C> --tokens <spec> [--gen N] [--spec K] [--ctx N] [--repeat R]");
     println!("  leansonic bench-matrix --weights <dir> [--gpus all|0,1] [--n 5] [--ctx 20480] [--spec-prompts <dir>] [--quick] [--out <json>]");
     println!("  leansonic bench-matrix --merge <a.json> <b.json> ...   Combine per-host results into one 4-GPU table");
+    println!("  leansonic hive <plan|status|run|verify|draft|stop>     Private Hive opportunistic idle-GPU scheduler (#1498)");
     println!("  leansonic eval-kld (--weights <dir> | --logits-f32 <file|->) --ref <reference.kld> [--start-chunk INDEX] [--chunks COUNT]");
     println!(
         "  leansonic canary --weights <dir> [--short-only] [--long] [--long-only] [--no-spec]"
@@ -5429,6 +5431,13 @@ fn main() -> ExitCode {
             }
         },
         Some("bench-matrix") => match bench_matrix::run(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("hive") => match hive::run(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

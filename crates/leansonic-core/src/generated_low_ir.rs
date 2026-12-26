@@ -3689,6 +3689,46 @@ pub const fn dory2_state_only_stop_layer50_gdp_1497_ir(eff_mode: u64, layer_idx:
     (((eff_mode) == (2u64)) && ((layer_idx) == (50u64)))
 }
 
+/// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_schedule_family_eligible_1498_ir(family_code: u64, exact_order_preserving: bool) -> bool {
+    (exact_order_preserving && ((family_code) <= (2u64)))
+}
+
+/// Issue `#1498`: Fail-closed idle GPU admission (allowlist, observable telemetry, 0 foreign procs, idle VRAM/temp/headroom/window).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_idle_gpu_admit_1498_ir(allowlisted: bool, telemetry_ok: bool, foreign_procs: u64, used_vram_mib: u64, max_idle_vram_mib: u64, free_vram_mib: u64, req_vram_mib: u64, temp_c: u64, max_temp_c: u64, idle_secs: u64, min_idle_secs: u64) -> bool {
+    (allowlisted && (telemetry_ok && (((foreign_procs) == (0u64)) && (((used_vram_mib) <= (max_idle_vram_mib)) && (((req_vram_mib) <= (free_vram_mib)) && (((temp_c) <= (max_temp_c)) && ((min_idle_secs) <= (idle_secs))))))))
+}
+
+/// Issue `#1498`: Single-live-lease eligibility (Queued, retryable Interrupted, or expired Leased; never terminal).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_lease_eligible_1498_ir(state: u64, attempts: u64, max_retries: u64, now_secs: u64, lease_expiry_secs: u64, budget_ok: bool, idle_ok: bool, family_ok: bool) -> bool {
+    (budget_ok && (idle_ok && (family_ok && (((state) == (0u64)) || ((((state) == (6u64)) && ((attempts) < (max_retries))) || (((state) == (1u64)) && (((lease_expiry_secs) <= (now_secs)) && ((attempts) < (max_retries)))))))))
+}
+
+/// Issue `#1498`: Independent verification evidence gate (0-ULP, held-out, foreground, ABBA rounds >= max(4, min_rounds), CI lower > 0, gain >= min_gain_bps).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_evidence_passes_1498_ir(exact_0ulp: bool, held_out: bool, foreground_ok: bool, target_digest_match: bool, abba_ci_lo_positive: bool, abba_rounds: u64, min_rounds: u64, abba_mean_gain_bps: u64, min_gain_bps: u64, abba_ci_lo_bps: u64) -> bool {
+    (exact_0ulp && (held_out && (foreground_ok && (target_digest_match && (abba_ci_lo_positive && (((min_rounds) <= (abba_rounds)) && (((4u64) <= (abba_rounds)) && (((min_gain_bps) <= (abba_mean_gain_bps)) && ((0u64) < (abba_ci_lo_bps))))))))))
+}
+
+/// Issue `#1498`: One-shot idempotent Issue-draft promotion gate (Validated, live epoch match, not already promoted, target digest match, cap remaining).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_can_promote_1498_ir(state: u64, live_epoch: u64, msg_epoch: u64, already_promoted: bool, evidence_ok: bool, target_digest_match: bool, daily_cap_remaining: bool) -> bool {
+    (((state) == (4u64)) && (((0u64) < (live_epoch)) && (((live_epoch) == (msg_epoch)) && ((!(already_promoted)) && (evidence_ok && (target_digest_match && daily_cap_remaining))))))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]
