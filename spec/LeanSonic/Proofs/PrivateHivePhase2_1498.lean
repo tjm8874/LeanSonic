@@ -45,14 +45,16 @@ def hiveMaxMultiModelFamilyCode1498 : Nat := 5
 -- ============================================================================
 
 /-- A `Leased` task (`state = 1`) is reclaimable iff its lease deadline expired OR
-    the leasing host rebooted (`boot_id` mismatch). Active unexpired same-boot leases
-    are NEVER reclaimable (mutual exclusion preserved). -/
+    the **same** physical host rebooted (`sameHost = true ∧ boot_id` mismatch).
+    Active unexpired leases on the same boot OR held by a different host (`sameHost = false`)
+    are NEVER reclaimable (multi-host mutual exclusion preserved). -/
 def hiveLeaseReclaimable1498
-    (state nowSecs leaseExpirySecs leaseBootHi leaseBootLo hostBootHi hostBootLo : Nat) : Bool :=
+    (state nowSecs leaseExpirySecs : Nat)
+    (sameHost : Bool)
+    (leaseBootHi leaseBootLo hostBootHi hostBootLo : Nat) : Bool :=
   decide (state = hiveStateLeased1498) &&
   (decide (leaseExpirySecs ≤ nowSecs) ||
-   !decide (leaseBootHi = hostBootHi) ||
-   !decide (leaseBootLo = hostBootLo))
+   (sameHost && (!decide (leaseBootHi = hostBootHi) || !decide (leaseBootLo = hostBootLo))))
 
 /-- Monotonic idempotent coordinator ledger merge predicate: returns `true` iff the
     incoming task record strictly supersedes the local record for the same canonical target.
@@ -120,30 +122,43 @@ def hiveWatchdogAdmit1498
     reclaimable. -/
 theorem hive_active_same_boot_lease_never_reclaimed_1498
     (nowSecs leaseExpirySecs bHi bLo : Nat) (hUnexp : nowSecs < leaseExpirySecs) :
-    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs bHi bLo bHi bLo = false ∧
-    (∀ s, hiveIsTerminalState1498 s = true →
-      ∀ hHi hLo, hiveLeaseReclaimable1498 s nowSecs leaseExpirySecs bHi bLo hHi hLo = false) := by
+    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs true bHi bLo bHi bLo = false ∧
+    (∀ s sh, hiveIsTerminalState1498 s = true →
+      ∀ hHi hLo, hiveLeaseReclaimable1498 s nowSecs leaseExpirySecs sh bHi bLo hHi hLo = false) := by
   constructor
   · unfold hiveLeaseReclaimable1498
     have hnot : ¬ (leaseExpirySecs ≤ nowSecs) := by omega
     simp [hnot]
-  · intro s hTerm hHi hLo
+  · intro s sh hTerm hHi hLo
     unfold hiveIsTerminalState1498 hiveStateValidated1498 hiveStateRejected1498 at hTerm
     unfold hiveLeaseReclaimable1498 hiveStateLeased1498
     simp only [Bool.or_eq_true, beq_iff_eq] at hTerm
     rcases hTerm with rfl | rfl <;> simp
 
+/-- **Theorem 8b (`hive_cross_host_unexpired_lease_never_reclaimed_1498`)**:
+    In a multi-host Private Hive, an active unexpired lease held by Host A (`sameHost = false`)
+    is NEVER reclaimed by Host B regardless of Host B's distinct `boot_id`. -/
+theorem hive_cross_host_unexpired_lease_never_reclaimed_1498
+    (nowSecs leaseExpirySecs lHi lLo hHi hLo : Nat) (hUnexp : nowSecs < leaseExpirySecs) :
+    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs false lHi lLo hHi hLo = false := by
+  unfold hiveLeaseReclaimable1498
+  have hnot : ¬ (leaseExpirySecs ≤ nowSecs) := by omega
+  simp [hnot]
+
 /-- **Theorem 9 (`hive_reboot_or_expiry_reclaims_lease_1498`)**:
-    A `Leased` task is deterministically reclaimable once expired OR after host reboot. -/
+    A `Leased` task is deterministically reclaimable once expired OR after the same host reboots. -/
 theorem hive_reboot_or_expiry_reclaims_lease_1498
     (nowSecs leaseExpirySecs lHi lLo hHi hLo : Nat)
-    (hTrig : leaseExpirySecs ≤ nowSecs ∨ lHi ≠ hHi ∨ lLo ≠ hLo) :
-    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs lHi lLo hHi hLo = true := by
+    (sameHost : Bool)
+    (hTrig : leaseExpirySecs ≤ nowSecs ∨ (sameHost = true ∧ (lHi ≠ hHi ∨ lLo ≠ hLo))) :
+    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs sameHost lHi lLo hHi hLo = true := by
   unfold hiveLeaseReclaimable1498
-  rcases hTrig with hexp | hhi | hlo
+  rcases hTrig with hexp | ⟨hsh, hboot⟩
   · simp [hexp]
-  · simp [hhi]
-  · simp [hlo]
+  · subst hsh
+    rcases hboot with hhi | hlo
+    · simp [hhi]
+    · simp [hlo]
 
 /-- **Theorem 10 (`hive_merge_cross_target_rejected_1498`)**:
     Merging records from distinct canonical targets (`targetMatch = false`) is always rejected. -/
@@ -242,12 +257,13 @@ theorem hive_watchdog_fail_closed_1498
 
 def irHiveLeaseReclaimable1498Expr : BoolExpr :=
   .and (.eq (.var "state") (.lit hiveStateLeased1498))
-    (.or (.or (.le (.var "lease_expiry_secs") (.var "now_secs"))
-              (.not (.eq (.var "lease_boot_hi") (.var "host_boot_hi"))))
-         (.not (.eq (.var "lease_boot_lo") (.var "host_boot_lo"))))
+    (.or (.le (.var "lease_expiry_secs") (.var "now_secs"))
+         (.and (.var "same_host")
+               (.or (.not (.eq (.var "lease_boot_hi") (.var "host_boot_hi")))
+                    (.not (.eq (.var "lease_boot_lo") (.var "host_boot_lo"))))))
 
 theorem irHiveLeaseReclaimable1498_sound
-    (state nowSecs expSecs lHi lLo hHi hLo : Nat) :
+    (state nowSecs expSecs : Nat) (sameHost : Bool) (lHi lLo hHi hLo : Nat) :
     evalBool
       { u64Val := fun k =>
           if k == "state" then state
@@ -258,11 +274,12 @@ theorem irHiveLeaseReclaimable1498_sound
           else if k == "host_boot_hi" then hHi
           else if k == "host_boot_lo" then hLo
           else 0
-        boolVal := fun _ => false }
+        boolVal := fun k =>
+          if k == "same_host" then sameHost else false }
       irHiveLeaseReclaimable1498Expr =
-    hiveLeaseReclaimable1498 state nowSecs expSecs lHi lLo hHi hLo := by
+    hiveLeaseReclaimable1498 state nowSecs expSecs sameHost lHi lLo hHi hLo := by
   unfold irHiveLeaseReclaimable1498Expr hiveLeaseReclaimable1498 hiveStateLeased1498
-  simp [evalBool, evalU64, Nat.min_eq_right (by decide : 1 ≤ u64MaxNat), Bool.or_assoc]
+  simp [evalBool, evalU64, Nat.min_eq_right (by decide : 1 ≤ u64MaxNat)]
 
 def irHiveMergeTakeIncoming1498Expr : BoolExpr :=
   .and (.var "target_match")
@@ -408,11 +425,12 @@ theorem irHiveWatchdogAdmit1498_sound
 /-- Phase 2 LowRustIR functions emitted into `crates/leansonic-core/src/generated_low_ir.rs`. -/
 def privateHivePhase2_1498Fns : List FnDecl :=
   [ { name := "hive_lease_reclaimable_1498_ir"
-      doc := "Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or host rebooted (`boot_id` changed)."
+      doc := "Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or the same host rebooted (`same_host && boot_id` changed)."
       params :=
         [ ("state", .u64)
         , ("now_secs", .u64)
         , ("lease_expiry_secs", .u64)
+        , ("same_host", .bool)
         , ("lease_boot_hi", .u64)
         , ("lease_boot_lo", .u64)
         , ("host_boot_hi", .u64)

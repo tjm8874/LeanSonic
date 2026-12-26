@@ -56,6 +56,19 @@ pub fn current_boot_id_pair() -> (u64, u64) {
     (hi, lo)
 }
 
+/// Private hashed host identifier kept strictly in coordinator RAM for host-scoped reboot
+/// reclamation (never persisted to public receipts, drafts, or ledger JSON).
+pub fn current_host_id_pair() -> (u64, u64) {
+    let raw = env::var("LEANSONIC_HIVE_HOST_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(local_hostname_private_only);
+    let hex = sha256_hex(format!("hive-host-v1|{raw}").as_bytes());
+    let hi = u64::from_str_radix(&hex[0..16], 16).unwrap_or(1);
+    let lo = u64::from_str_radix(&hex[16..32], 16).unwrap_or(1);
+    (hi, lo)
+}
+
 pub fn probe_disk_free_mib(dir: &Path) -> Option<u64> {
     let check_path = if dir.exists() {
         dir
@@ -325,8 +338,9 @@ struct CoordState {
     ledger_dir: PathBuf,
     ledger: HiveLedger,
     lease_ttl_secs: u64,
-    /// Per-task active lease holder boot ID (`task_id -> (boot_hi, boot_lo)`).
-    lease_boots: BTreeMap<String, (u64, u64)>,
+    /// Per-task active lease holder identity kept strictly in RAM:
+    /// `task_id -> (host_hi, host_lo, boot_hi, boot_lo)`.
+    lease_holders: BTreeMap<String, (u64, u64, u64, u64)>,
     /// Per-task active verification lease expiry (`task_id -> expiry_unix`).
     verify_leases: BTreeMap<String, u64>,
     claims_served: u64,
@@ -430,6 +444,8 @@ fn handle_coord_connection(
                 }
             };
             let sku_key = j_str_opt(&parsed, "sku_key").unwrap_or_default();
+            let host_hi = j_u64_opt(&parsed, "host_hi").unwrap_or(0);
+            let host_lo = j_u64_opt(&parsed, "host_lo").unwrap_or(0);
             let boot_hi = j_u64_opt(&parsed, "boot_hi").unwrap_or(1);
             let boot_lo = j_u64_opt(&parsed, "boot_lo").unwrap_or(1);
             let trial_budget_secs = j_u64_opt(&parsed, "trial_budget_secs").unwrap_or(120);
@@ -438,23 +454,25 @@ fn handle_coord_connection(
             let mut st = state.lock().unwrap();
             let ttl = st.lease_ttl_secs;
 
-            // Step 1: Reclaim any expired or rebooted active leases (`hive_lease_reclaimable_1498_ir`)
+            // Step 1: Reclaim any expired or same-host rebooted active leases (`hive_lease_reclaimable_1498_ir`)
             let mut reclaimed_ids = Vec::new();
             let CoordState {
                 ref mut ledger,
-                ref mut lease_boots,
+                ref mut lease_holders,
                 ..
             } = *st;
             for t in &mut ledger.tasks {
                 if t.core.state == HiveTaskState::Leased {
-                    let (lb_hi, lb_lo) = lease_boots
+                    let (lh_hi, lh_lo, lb_hi, lb_lo) = lease_holders
                         .get(&t.task_id)
                         .copied()
-                        .unwrap_or((boot_hi, boot_lo));
+                        .unwrap_or((host_hi, host_lo, boot_hi, boot_lo));
+                    let same_host = lh_hi == host_hi && lh_lo == host_lo;
                     if is_lease_reclaimable(
                         t.core.state,
                         now,
                         t.core.lease_expiry_secs,
+                        same_host,
                         lb_hi,
                         lb_lo,
                         boot_hi,
@@ -468,7 +486,7 @@ fn handle_coord_connection(
                 }
             }
             for id in reclaimed_ids {
-                st.lease_boots.remove(&id);
+                st.lease_holders.remove(&id);
             }
 
             // Step 2: Check budget headroom before claiming
@@ -547,7 +565,8 @@ fn handle_coord_connection(
                 let lbl = t.label.clone();
                 let base = t.identity.baseline_knob.clone();
                 let cand = t.identity.candidate_knob.clone();
-                st.lease_boots.insert(tid.clone(), (boot_hi, boot_lo));
+                st.lease_holders
+                    .insert(tid.clone(), (host_hi, host_lo, boot_hi, boot_lo));
                 st.claims_served += 1;
                 if let Err(e) = st.ledger.save_atomic(&st.ledger_dir) {
                     write_http_json(
@@ -629,13 +648,13 @@ fn handle_coord_connection(
             // Clear verify/active leases for tasks that moved out of Leased/VerificationQueued
             let CoordState {
                 ref ledger,
-                ref mut lease_boots,
+                ref mut lease_holders,
                 ref mut verify_leases,
                 ..
             } = *st;
             for t in &ledger.tasks {
                 if t.core.state != HiveTaskState::Leased {
-                    lease_boots.remove(&t.task_id);
+                    lease_holders.remove(&t.task_id);
                 }
                 if t.core.state != HiveTaskState::VerificationQueued {
                     verify_leases.remove(&t.task_id);
@@ -741,7 +760,7 @@ pub fn cmd_serve_coord(args: &[String]) -> Result<(), String> {
         ledger_dir: ledger_dir.clone(),
         ledger,
         lease_ttl_secs,
-        lease_boots: BTreeMap::new(),
+        lease_holders: BTreeMap::new(),
         verify_leases: BTreeMap::new(),
         claims_served: 0,
         reports_merged: 0,
@@ -993,6 +1012,7 @@ pub fn cmd_worker(args: &[String]) -> Result<(), String> {
         bench_matrix::lock::acquire_unified(&host, chosen.index, &chosen.pci_bus_id, true)
             .map_err(|e| format!("fail-closed: GPU {} busy/contended ({e})", chosen.index))?;
 
+    let (host_hi, host_lo) = current_host_id_pair();
     let (boot_hi, boot_lo) = current_boot_id_pair();
     let min_gain_pct = (ledger.policy.min_gain_bps as f64) / 100.0;
     let max_reg_pct = (HIVE_DEFAULT_MAX_REGRESSION_BPS_1498_SSOT as f64) / 100.0;
@@ -1004,7 +1024,7 @@ pub fn cmd_worker(args: &[String]) -> Result<(), String> {
             break;
         }
         let claim_req = format!(
-            "{{\"sku_key\":\"{}\",\"boot_hi\":{boot_hi},\"boot_lo\":{boot_lo},\"trial_budget_secs\":{trial_budget_secs}}}",
+            "{{\"sku_key\":\"{}\",\"host_hi\":{host_hi},\"host_lo\":{host_lo},\"boot_hi\":{boot_hi},\"boot_lo\":{boot_lo},\"trial_budget_secs\":{trial_budget_secs}}}",
             json_escape(sku_key)
         );
         let (code, body) = http_post_json(&coord_url, "/v1/claim", &token, &claim_req)?;

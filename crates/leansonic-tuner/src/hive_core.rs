@@ -742,10 +742,14 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Lean-verified reboot-safe & expiry-only lease reclamation check (`PrivateHivePhase2_1498.lean`).
+/// `same_host` scopes `boot_id` reboot detection strictly to the host that holds the lease so
+/// multi-host workers with distinct `boot_id`s never reclaim each other's active leases.
+#[allow(clippy::too_many_arguments)]
 pub const fn is_lease_reclaimable(
     state: HiveTaskState,
     now_secs: u64,
     lease_expiry_secs: u64,
+    same_host: bool,
     lease_boot_hi: u64,
     lease_boot_lo: u64,
     host_boot_hi: u64,
@@ -755,6 +759,7 @@ pub const fn is_lease_reclaimable(
         state.code(),
         now_secs,
         lease_expiry_secs,
+        same_host,
         lease_boot_hi,
         lease_boot_lo,
         host_boot_hi,
@@ -921,6 +926,155 @@ pub fn plan_dory2_phase2_candidates(
         sol_bw_mbps: ceiling.sustained_bw_mbps,
         hypothesis: "Phase 2 decode positive control: enable CUDA Graph replay on K=4 solo decode to eliminate host launch overhead at 0-ULP.".into(),
     });
+    Ok(cands)
+}
+
+/// Phase 2 extended exact `0-ULP` 12-candidate schedule matrix across 8K/16K prefill chunks,
+/// WY-GDP, K=1/K=4 GDP CTA counts, 4K-context GQA3 Split-KV, and K=1/K=4 CUDA Graph replay.
+pub fn plan_dory2_phase2_extended_candidates(
+    sku: &BlackwellSkuProfile,
+) -> Result<Vec<PlannedHiveCandidate>, String> {
+    let mut cands = plan_dory2_phase2_candidates(sku)?;
+    let ceiling = lean_ssot_sol_ceiling_for_sku(sku).ok_or_else(|| {
+        format!(
+            "fail-closed: unknown GPU SKU `{}` not in Lean SSOT",
+            sku.name
+        )
+    })?;
+
+    let prefill_knob = |lbl: &str| CandidateKnob {
+        label: lbl.into(),
+        tile_m: 64,
+        tile_n: 128,
+        tile_k: 64,
+        stages: 2,
+        threads_per_cta: 256,
+        est_regs_per_thread: 64,
+        user_smem_bytes: 16384,
+        ctas_per_sm: 2,
+        cluster_ctas: 1,
+        min_required_l1_kib: 64,
+    };
+    let decode_knob = |lbl: &str| CandidateKnob {
+        label: lbl.into(),
+        tile_m: 16,
+        tile_n: 128,
+        tile_k: 64,
+        stages: 2,
+        threads_per_cta: 128,
+        est_regs_per_thread: 48,
+        user_smem_bytes: 2560,
+        ctas_per_sm: 2,
+        cluster_ctas: 1,
+        min_required_l1_kib: 64,
+    };
+
+    let extra_knobs = vec![
+        prefill_knob("dory2_prefill_chunk_2048_to_4096_p16k"),
+        prefill_knob("dory2_prefill_chunk_4096_to_3072_p16k"),
+        prefill_knob("dory2_prefill_wy_gdp_off_to_on_p8k"),
+        decode_knob("dory2_gdp_cta_192_to_96_k4_decode"),
+        decode_knob("dory2_gdp_cta_192_to_96_k1_decode"),
+        decode_knob("dory2_gqa3_splitkv_off_to_on_p4k"),
+        decode_knob("dory2_cuda_graph_k1_off_to_on"),
+    ];
+    let ranked = rank_valid_candidates(sku, extra_knobs.clone());
+    if ranked.len() != extra_knobs.len() {
+        return Err(format!(
+            "SM120 discrete-cliff pruner rejected {}/{} extended Dory2 candidates on `{}`",
+            extra_knobs.len() - ranked.len(),
+            extra_knobs.len(),
+            sku.name
+        ));
+    }
+    let score_for = |lbl: &str| -> f64 {
+        extra_knobs
+            .iter()
+            .find(|k| k.label == lbl)
+            .and_then(|k| evaluate_candidate(sku, k.clone()).ok())
+            .map(|e| e.composite_score)
+            .unwrap_or(0.0)
+    };
+
+    cands.extend([
+        PlannedHiveCandidate {
+            label: "dory2_prefill_chunk_2048_to_4096_p16k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=2048,wy_gdp=1,k=4,p=16384".into(),
+            candidate_knob: "prefill_chunk=4096,wy_gdp=1,k=4,p=16384".into(),
+            shape_key: "dory2_4b_q8_k4_p16384_prefill".into(),
+            tuner_score: score_for("dory2_prefill_chunk_2048_to_4096_p16k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "16K prefill chunk widening (2048 -> 4096) across SKUs to test whether longer prompts unlock chunk-4096 wins even on lower-TDP GPUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_prefill_chunk_4096_to_3072_p16k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=4096,wy_gdp=1,k=4,p=16384".into(),
+            candidate_knob: "prefill_chunk=3072,wy_gdp=1,k=4,p=16384".into(),
+            shape_key: "dory2_4b_q8_k4_p16384_prefill".into(),
+            tuner_score: score_for("dory2_prefill_chunk_4096_to_3072_p16k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Intermediate 3072-token prefill chunk on 16K prompts to test L2 working-set residency vs GEMM tile efficiency at 0-ULP.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_prefill_wy_gdp_off_to_on_p8k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=4096,wy_gdp=0,k=4,p=8192".into(),
+            candidate_knob: "prefill_chunk=4096,wy_gdp=1,k=4,p=8192".into(),
+            shape_key: "dory2_4b_q8_k4_p8192_prefill".into(),
+            tuner_score: score_for("dory2_prefill_wy_gdp_off_to_on_p8k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Quantify WY-GDP prefill exact speedup per Blackwell SKU on 8K prefill at chunk=4096.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_gdp_cta_192_to_96_k4_decode".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4,p=128,gen=256".into(),
+            candidate_knob: "gdp_cta=96,gqa3_splitkv=1,graph=1,k=4,p=128,gen=256".into(),
+            shape_key: "dory2_4b_q8_k4_p128_gen256_solo".into(),
+            tuner_score: score_for("dory2_gdp_cta_192_to_96_k4_decode"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Test whether lower-SM Blackwell SKUs (5060 Ti 36 SMs / 5070 Ti 70 SMs / PRO 4500 82 SMs) benefit from 96 vs 192 GDP CTAs on K=4 solo decode.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_gdp_cta_192_to_96_k1_decode".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=1,p=128,gen=256".into(),
+            candidate_knob: "gdp_cta=96,gqa3_splitkv=1,graph=1,k=1,p=128,gen=256".into(),
+            shape_key: "dory2_4b_q8_k1_p128_gen256_solo".into(),
+            tuner_score: score_for("dory2_gdp_cta_192_to_96_k1_decode"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Test 192 -> 96 GDP CTA schedule on K=1 solo decode across distinct Blackwell SM counts at 0-ULP.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_gqa3_splitkv_off_to_on_p4k".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=0,graph=1,k=4,p=4096,gen=128".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4,p=4096,gen=128".into(),
+            shape_key: "dory2_4b_q8_k4_p4096_gen128_solo".into(),
+            tuner_score: score_for("dory2_gqa3_splitkv_off_to_on_p4k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Measure GQA3 uint4 dynamic Split-KV exact gain on 4K-context K=4 decode across 4 Blackwell SKUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_cuda_graph_k1_off_to_on".into(),
+            family: HiveScheduleFamily::Dory2CudaGraph,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=0,k=1,p=128,gen=256".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=1,p=128,gen=256".into(),
+            shape_key: "dory2_4b_q8_k1_p128_gen256_solo".into(),
+            tuner_score: score_for("dory2_cuda_graph_k1_off_to_on"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Quantify CUDA Graph capture speedup on K=1 fast solo decode across all 4 Blackwell SKUs at 0-ULP.".into(),
+        },
+    ]);
     Ok(cands)
 }
 
@@ -1112,11 +1266,12 @@ mod tests {
 
     #[test]
     fn hive_phase2_lean_invariants_reclaim_merge_auth_publish_watchdog() {
-        // 1. Reboot-safe & expiry-only lease reclamation
+        // 1. Reboot-safe, host-scoped & expiry-only lease reclamation
         assert!(!is_lease_reclaimable(
             HiveTaskState::Leased,
             100,
             200,
+            true,
             0x11,
             0x22,
             0x11,
@@ -1126,24 +1281,50 @@ mod tests {
             HiveTaskState::Leased,
             200,
             200,
+            true,
             0x11,
             0x22,
             0x11,
             0x22
         ));
+        // Same-host reboot (`same_host = true`, distinct boot_id) reclaims immediately
         assert!(is_lease_reclaimable(
             HiveTaskState::Leased,
             100,
             200,
+            true,
             0x11,
             0x22,
             0x99,
             0x22
         ));
+        // Cross-host unexpired lease (`same_host = false`, distinct boot_id) is NEVER stolen!
+        assert!(!is_lease_reclaimable(
+            HiveTaskState::Leased,
+            100,
+            200,
+            false,
+            0x11,
+            0x22,
+            0x99,
+            0x88
+        ));
+        // Cross-host EXPIRED lease IS reclaimable
+        assert!(is_lease_reclaimable(
+            HiveTaskState::Leased,
+            200,
+            200,
+            false,
+            0x11,
+            0x22,
+            0x99,
+            0x88
+        ));
         assert!(!is_lease_reclaimable(
             HiveTaskState::Validated,
             999,
             1,
+            true,
             0,
             0,
             1,
@@ -1322,14 +1503,19 @@ mod tests {
             false, false, true, true, 1024, 2048, 120, 600
         ));
 
-        // 6. Phase 2 5-candidate planner passes SM120 cliff pruner on both Blackwell SKUs
+        // 6. Phase 2 5-candidate & extended 12-candidate planners pass SM120 cliff pruner on all 4 Blackwell SKUs
         for sku in [
             BlackwellSkuProfile::rtx_pro_5000_300w(),
             BlackwellSkuProfile::rtx_pro_4500_200w(),
+            BlackwellSkuProfile::rtx_5070_ti_300w(),
+            BlackwellSkuProfile::rtx_5060_ti_180w(),
         ] {
             let p2 = plan_dory2_phase2_candidates(&sku).unwrap();
             assert_eq!(p2.len(), 5);
             assert!(p2.iter().all(|c| c.family.is_eligible()));
+            let ext = plan_dory2_phase2_extended_candidates(&sku).unwrap();
+            assert_eq!(ext.len(), 12);
+            assert!(ext.iter().all(|c| c.family.is_eligible()));
         }
     }
 }
