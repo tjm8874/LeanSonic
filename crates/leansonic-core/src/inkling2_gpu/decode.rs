@@ -2117,6 +2117,56 @@ impl Inkling2GpuEngine {
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(u32, f64), String> {
+        let (tok_opt, ms) =
+            self.prefill_tokens_with_outer_remaining_1524(tokens, 0, false, false)?;
+        Ok((tok_opt.expect("outer_remaining=0 always emits token"), ms))
+    }
+
+    /// Issue `#1524`: Read-only host position query for sequence `seq` (`0` GPU sync, `+0 B` VRAM).
+    pub fn seq_host_pos_1524(&self, seq: usize) -> usize {
+        if seq == self.cur_seq {
+            self.host_pos
+        } else {
+            self.seq_pos.get(seq).copied().unwrap_or(0)
+        }
+    }
+
+    /// Issue `#1524`: Read-only DFlash-2 `(ctx_end, lo)` state for sequence `seq`.
+    pub fn seq_df2_ring_state_1524(&self, seq: usize) -> Option<(usize, usize)> {
+        self.dflash2.as_ref().and_then(|d| d.seq_ring_state(seq))
+    }
+
+    /// Issue `#1524`: Returns `true` iff DFlash-2 drafter is attached (DSpark excluded from B2).
+    pub fn has_dflash2_1524(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Issue `#1523`: Clears pending drafter selection state when candidate truncation before
+    /// `TOK_CONTENT_TEXT` leaves zero drafted tokens, excluding that round from acceptance learning.
+    pub fn clear_draft_sel_pending_1523(&mut self, seq: usize) {
+        if let Some(sel) = self.draft_sel.get_mut(seq) {
+            sel.pending = None;
+        }
+    }
+
+    /// Issue `#1524`: Multi-slot chunked prefill entrypoint accepting `outer_remaining`
+    /// (`prompt.len() - end`):
+    /// - Arm `B1` (`b1_enabled`): When `outer_remaining > 0`, runs `BatchHeadMode::None`
+    ///   (skips final RMSNorm + LM-head + 4 B DtoH + forbid-thinking resample), syncs stream
+    ///   for chunk-boundary error detection, clears `logits_dirty`, and returns `Ok((None, ms))`.
+    /// - Arm `B2` (`b2_enabled`): When `outer_remaining >= DF2_WINDOW (2048)`, passes
+    ///   `df2_keep_tail = 0` so out-of-window DFlash-2 tap/FC/KV projections are skipped while
+    ///   advancing `(ctx_end, lo)` identically.
+    ///
+    /// Serial prefill, single-token calls, `BasinKV`, and `BoundedKV` fall back to the
+    /// baseline `outer_remaining = 0` path (`#1524` scope).
+    pub fn prefill_tokens_with_outer_remaining_1524(
+        &mut self,
+        tokens: &[u32],
+        outer_remaining: usize,
+        b1_enabled: bool,
+        b2_enabled: bool,
+    ) -> Result<(Option<u32>, f64), String> {
         let _nvtx = crate::nvtx_range!("Inkling2::Prefill");
         assert!(!tokens.is_empty());
         if !crate::generated_low_ir::ink2_ctx_fits_1208_ir(
@@ -2156,14 +2206,21 @@ impl Inkling2GpuEngine {
                 self.host_pos += n_prefix;
             }
             let next_tok = self.forward_greedy_token(tokens[n_prefix])?;
-            return Ok((next_tok, t0.elapsed().as_secs_f64() * 1000.0));
+            return Ok((Some(next_tok), t0.elapsed().as_secs_f64() * 1000.0));
         }
 
-        // Fast Single-Token Shortcut when `tokens.len() == 1`
+        // Fast Single-Token Shortcut when `tokens.len() == 1` (`#1524`: single-row untouched)
         if crate::generated_low_ir::ink2_is_single_row_1208_ir(tokens.len() as u64) {
             let next_tok = self.forward_greedy_token(tokens[0])?;
-            return Ok((next_tok, t0.elapsed().as_secs_f64() * 1000.0));
+            return Ok((Some(next_tok), t0.elapsed().as_secs_f64() * 1000.0));
         }
+
+        // `#1524`: BasinKV and BoundedKV remain on baseline `outer_remaining = 0` semantics.
+        let use_b1 = b1_enabled && self.basin_kv.is_none() && self.bounded_kv.is_none();
+        let use_b2 = b2_enabled
+            && self.basin_kv.is_none()
+            && self.bounded_kv.is_none()
+            && self.dflash2.is_some();
 
         self.ensure_prefill_capacity(tokens.len())?;
         if let Some(memt) = self.memt.as_mut() {
@@ -2183,7 +2240,7 @@ impl Inkling2GpuEngine {
         }
 
         let mut offset = 0usize;
-        let mut next_tok = 0u32;
+        let mut next_tok_opt: Option<u32> = None;
         let eff_cap = self.prefill.capacity.min(self.max_prefill_chunk);
         while crate::generated_low_ir::ink2_df2_ctx_loop_active_1208_ir(
             offset as u64,
@@ -2204,14 +2261,19 @@ impl Inkling2GpuEngine {
                 rem.min(eff_limit)
             };
             let is_last = offset + chunk_len == tokens.len();
+            let emit_head = crate::generated_low_ir::ink2_prefill_emit_head_1524_ir(
+                is_last,
+                outer_remaining as u64,
+                use_b1,
+            );
 
-            if is_last && crate::generated_low_ir::ink2_is_single_row_1208_ir(chunk_len as u64) {
-                next_tok = self.forward_greedy_token(tokens[offset])?;
+            if emit_head && crate::generated_low_ir::ink2_is_single_row_1208_ir(chunk_len as u64) {
+                next_tok_opt = Some(self.forward_greedy_token(tokens[offset])?);
                 break;
             }
 
             let tok_ptr = self.d_prefill_tokens.ptr + ((self.host_pos) * 4) as u64;
-            let head_mode = if is_last {
+            let head_mode = if emit_head {
                 BatchHeadMode::LastOnly
             } else {
                 BatchHeadMode::None
@@ -2234,42 +2296,51 @@ impl Inkling2GpuEngine {
             )?;
             self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
             let rem_after = tokens.len() - (offset + chunk_len);
-            let df2_keep = crate::inkling2_dflash2::DF2_WINDOW
-                .saturating_sub(rem_after)
-                .min(chunk_len);
+            let df2_keep = crate::generated_low_ir::ink2_prefill_df2_keep_tail_1524_ir(
+                chunk_len as u64,
+                rem_after as u64,
+                outer_remaining as u64,
+                use_b2,
+            ) as usize;
             self.enqueue_drafter_context_tail(chunk_len, df2_keep)?;
             self.host_pos += chunk_len;
             offset += chunk_len;
 
             if is_last {
                 self.ctx.sync_compute()?;
-                let mut out_tok = 0i32;
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            (&mut out_tok as *mut i32).cast(),
-                            self.d_token_out.ptr,
-                            4,
-                        ),
-                        "DtoH(batch_token_out)",
-                    )?;
-                }
-                next_tok = out_tok as u32;
-                if self
-                    .seq_forbid_thinking
-                    .get(self.cur_seq)
-                    .copied()
-                    .unwrap_or(false)
-                    && next_tok == crate::tiktoken::TOK_CONTENT_THINKING
-                {
-                    next_tok = self.resample_forbid_thinking_row(None)?;
-                }
-                if self.basin_kv.is_some() {
-                    self.basin_kv_compact_for_decode()?;
+                if emit_head {
+                    let mut out_tok = 0i32;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                (&mut out_tok as *mut i32).cast(),
+                                self.d_token_out.ptr,
+                                4,
+                            ),
+                            "DtoH(batch_token_out)",
+                        )?;
+                    }
+                    let mut next_tok = out_tok as u32;
+                    if self
+                        .seq_forbid_thinking
+                        .get(self.cur_seq)
+                        .copied()
+                        .unwrap_or(false)
+                        && next_tok == crate::tiktoken::TOK_CONTENT_THINKING
+                    {
+                        next_tok = self.resample_forbid_thinking_row(None)?;
+                    }
+                    if self.basin_kv.is_some() {
+                        self.basin_kv_compact_for_decode()?;
+                    }
+                    next_tok_opt = Some(next_tok);
+                } else {
+                    // Intermediate outer chunk (`#1524` B1): never expose stale logits.
+                    self.logits_dirty.set(false);
                 }
             }
         }
 
-        Ok((next_tok, t0.elapsed().as_secs_f64() * 1000.0))
+        Ok((next_tok_opt, t0.elapsed().as_secs_f64() * 1000.0))
     }
 }

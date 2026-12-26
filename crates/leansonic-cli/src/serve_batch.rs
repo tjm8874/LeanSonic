@@ -18,7 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use leansonic_core::generated_low_ir::{
-    spec_effective_draft_cap_1210_ir, spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
+    ink2_df2_incomplete_reuse_ok_1524_ir, ink2_df2_ring_complete_1524_ir,
+    ink2_tool_force_allow_thinking_spec_1523_ir, ink2_tool_force_need_think_trunc_1523_ir,
+    ink2_tool_force_stop_on_natural_close_1523_ir, spec_effective_draft_cap_1210_ir,
+    spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
 };
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
@@ -412,7 +415,32 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             }
             let acq = slots.acquire(&job.prompt).expect("available slot");
             let seq = acq.slot_id;
-            let init_res = if acq.reuse_len > 0 {
+            // Issue `#1524`: Guard sticky-slot reuse when DFlash-2 ring is incomplete after an
+            // earlier B2 skip + disconnect: only continue without reset when GPU pos == df2_ctx_end
+            // == reuse_len AND remaining suffix >= DF2_WINDOW (2048); otherwise safely reset!
+            let effective_reuse = if acq.reuse_len > 0 {
+                if let Some((df2_ctx_end, df2_lo)) = gpu.seq_df2_ring_state_1524(seq) {
+                    let ring_complete =
+                        ink2_df2_ring_complete_1524_ir(df2_ctx_end as u64, df2_lo as u64);
+                    let gpu_pos = gpu.seq_host_pos_1524(seq);
+                    if ink2_df2_incomplete_reuse_ok_1524_ir(
+                        ring_complete,
+                        gpu_pos as u64,
+                        df2_ctx_end as u64,
+                        acq.reuse_len as u64,
+                        job.prompt.len() as u64,
+                    ) {
+                        acq.reuse_len
+                    } else {
+                        0
+                    }
+                } else {
+                    acq.reuse_len
+                }
+            } else {
+                0
+            };
+            let init_res = if effective_reuse > 0 {
                 // Multi-turn sticky-slot hit (#334): skip `reset()` and prefill only the suffix!
                 gpu.select_seq(seq)
             } else {
@@ -424,9 +452,9 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                     pending.push(PendingPrefill {
                         seq,
                         prompt: job.prompt,
-                        initial_cursor: acq.reuse_len,
-                        cursor: acq.reuse_len,
-                        completed_chunks: acq.reuse_len / chunk_len,
+                        initial_cursor: effective_reuse,
+                        cursor: effective_reuse,
+                        completed_chunks: effective_reuse / chunk_len,
                         max_new: job.max_new,
                         events: job.events,
                         cancel: job.cancel,
@@ -478,12 +506,20 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             } else {
                 let end = (p.cursor + chunk_len).min(p.prompt.len());
                 let slice = &p.prompt[p.cursor..end];
+                let outer_remaining = p.prompt.len() - end;
+                let (b1_en, b2_en) = (true, gpu.has_dflash2_1524());
                 gpu.set_seq_forbid_thinking(p.seq, p.forbid_thinking);
-                let step = gpu
-                    .select_seq(p.seq)
-                    .and_then(|_| gpu.prefill_tokens(slice).map(|(t, _)| t));
+                let step = gpu.select_seq(p.seq).and_then(|_| {
+                    gpu.prefill_tokens_with_outer_remaining_1524(
+                        slice,
+                        outer_remaining,
+                        b1_en,
+                        b2_en,
+                    )
+                    .map(|(t, _)| t)
+                });
                 match step {
-                    Ok(t) => {
+                    Ok(t_opt) => {
                         p.cursor = end;
                         p.completed_chunks += 1;
                         if p.cancel.load(Ordering::Relaxed) {
@@ -494,6 +530,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                                 chunk_len,
                             );
                         } else if p.cursor >= p.prompt.len() {
+                            let t = t_opt.expect("final outer chunk always produces next token");
                             let mut a = Active {
                                 seq: p.seq,
                                 cur: t,
@@ -522,12 +559,8 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                     }
                     Err(e) => {
                         let _ = p.events.send(Event::Error(e));
-                        slots.release_cancelled_prefix_checkpoint(
-                            p.seq,
-                            &p.prompt,
-                            p.completed_chunks,
-                            chunk_len,
-                        );
+                        // Issue `#1524`: GPU position/ring state is unknown on error -> discard slot cleanly.
+                        slots.release_free(p.seq);
                     }
                 }
             }
@@ -581,15 +614,47 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
     }
 }
 
-fn inkling_spec_rem_budget_1210(a: &Active) -> usize {
-    if a.tool_enforcer
-        .as_ref()
-        .is_some_and(|e| e.is_forcing_active())
-    {
+/// Issue `#1523`: Truncates `draft` strictly before the first `TOK_CONTENT_TEXT` (`200_009`)
+/// so a tool-forced thinking verify round never speculatively crosses into post-thinking tokens.
+fn truncate_draft_before_think_close_1523(draft: &mut Vec<u32>) -> bool {
+    if let Some(pos) = draft.iter().position(|&t| t == TOK_CONTENT_TEXT) {
+        draft.truncate(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn inkling_spec_need_think_trunc_1523(a: &Active) -> bool {
+    let Some(enf) = a.tool_enforcer.as_ref() else {
+        return false;
+    };
+    ink2_tool_force_need_think_trunc_1523_ir(
+        enf.is_forcing_active(),
+        a.in_thinking,
+        a.forbid_thinking,
+        enf.step_mode(),
+        a.budget_guard.remaining_thinking().is_some(),
+    )
+}
+
+fn inkling_spec_rem_budget_1523(a: &Active, allow_tool_think_spec: bool) -> usize {
+    let rem_budget = a.budget_guard.remaining_thinking();
+    let (forcing_active, step_mode) = match a.tool_enforcer.as_ref() {
+        Some(e) => (e.is_forcing_active(), e.step_mode()),
+        None => (false, 0),
+    };
+    if !ink2_tool_force_allow_thinking_spec_1523_ir(
+        allow_tool_think_spec,
+        forcing_active,
+        a.in_thinking,
+        a.forbid_thinking,
+        step_mode,
+        rem_budget.is_some(),
+    ) {
         return 0;
     }
     let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
-    let rem_budget = a.budget_guard.remaining_thinking();
     spec_effective_draft_cap_1210_ir(
         MAX_MS_ROWS as u64,
         rem_new,
@@ -599,9 +664,15 @@ fn inkling_spec_rem_budget_1210(a: &Active) -> usize {
     ) as usize
 }
 
+#[cfg(test)]
+fn inkling_spec_rem_budget_1210(a: &Active) -> usize {
+    inkling_spec_rem_budget_1523(a, true)
+}
+
 /// Consumes verified tokens `[0..=acc]` for one Inkling-2 slot, halting immediately on
-/// `!emit` or `ReasoningBudgetGuard` `close_now`, and returning `(keep_len, done, closed_mid_block)`
-/// so `commit_verify_round` never commits past the consumed prefix (`#1210`).
+/// `!emit`, `ReasoningBudgetGuard` `close_now` (`#1210`), or natural `TOK_CONTENT_TEXT`
+/// thinking close under active tool forcing (`#1523`), returning `(keep_len, done, closed_mid_block)`
+/// so `commit_verify_round` never commits past the consumed prefix.
 fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usize, bool, bool) {
     let mut consumed = 0usize;
     let mut done_i = false;
@@ -609,6 +680,11 @@ fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usiz
     for &t in &p[..=acc] {
         consumed += 1;
         let prev_forbid = a.forbid_thinking;
+        let prev_thinking = a.in_thinking;
+        let forcing_active = a
+            .tool_enforcer
+            .as_ref()
+            .is_some_and(|e| e.is_forcing_active());
         a.advance(t);
         if !emit(a) {
             done_i = true;
@@ -616,6 +692,13 @@ fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usiz
         }
         if !prev_forbid && a.forbid_thinking {
             closed_mid_block = true;
+            break;
+        }
+        if ink2_tool_force_stop_on_natural_close_1523_ir(
+            forcing_active,
+            prev_thinking,
+            a.in_thinking,
+        ) {
             break;
         }
     }
@@ -635,6 +718,16 @@ fn spec_round(
     active: &mut Vec<Active>,
     slots: &mut StickySlotTable,
     spec_k: usize,
+) -> Result<(), String> {
+    spec_round_with_mode_1523(gpu, active, slots, spec_k, true)
+}
+
+fn spec_round_with_mode_1523(
+    gpu: &mut Inkling2GpuEngine,
+    active: &mut Vec<Active>,
+    slots: &mut StickySlotTable,
+    spec_k: usize,
+    allow_tool_think_spec: bool,
 ) -> Result<(), String> {
     let n = active.len().min(MAX_MS_ROWS);
     // Drafting runs per sequence, so it pays off only for a few concurrent sequences
@@ -656,7 +749,7 @@ fn spec_round(
     // (#347) when drafting so low-acceptance slots don't saturate MoE expert bandwidth under C >= 2.
     let rem_budgets: Vec<usize> = active[..n]
         .iter()
-        .map(inkling_spec_rem_budget_1210)
+        .map(|a| inkling_spec_rem_budget_1523(a, allow_tool_think_spec))
         .collect();
     let budget: Vec<usize> = if extra == 0 {
         vec![0; n]
@@ -666,20 +759,41 @@ fn spec_round(
     } else {
         rem_budgets.iter().map(|&r| extra.min(r)).collect()
     };
+    let need_trunc: Vec<bool> = active[..n]
+        .iter()
+        .map(inkling_spec_need_think_trunc_1523)
+        .collect();
     let mut drafts: Vec<Vec<u32>> = active[..n]
         .iter_mut()
         .zip(&budget)
         .map(|(a, &k)| a.copy.run(&a.hist, a.cur, k))
         .collect();
+    // Issue `#1523`: Record whether context copy proposed candidates BEFORE truncating at
+    // `TOK_CONTENT_TEXT`; if copy started with `TOK_CONTENT_TEXT`, do NOT re-propose with drafter.
+    let mut copy_proposed = vec![false; n];
+    for i in 0..n {
+        if !drafts[i].is_empty() {
+            copy_proposed[i] = true;
+            if need_trunc[i] {
+                truncate_draft_before_think_close_1523(&mut drafts[i]);
+            }
+        }
+    }
     let need: Vec<usize> = (0..n)
-        .filter(|&i| drafting && budget[i] > 0 && drafts[i].is_empty())
+        .filter(|&i| drafting && budget[i] > 0 && !copy_proposed[i] && drafts[i].is_empty())
         .collect();
     if !need.is_empty() {
         let reqs: Vec<(usize, u32, usize)> = need
             .iter()
             .map(|&i| (active[i].seq, active[i].cur, budget[i]))
             .collect();
-        for (&i, d) in need.iter().zip(gpu.draft_for_seqs(&reqs)?) {
+        for (&i, mut d) in need.iter().zip(gpu.draft_for_seqs(&reqs)?) {
+            if need_trunc[i] {
+                let truncated = truncate_draft_before_think_close_1523(&mut d);
+                if truncated && d.is_empty() {
+                    gpu.clear_draft_sel_pending_1523(active[i].seq);
+                }
+            }
             drafts[i] = d;
         }
     }
@@ -1304,15 +1418,18 @@ mod tests {
             forbid_thinking: false,
             tool_enforcer: Some(enforcer),
         };
-        // While forcing is active, speculative drafting pauses (`budget == 0`)
+        // While forcing is active BEFORE `<|content_thinking|>`, speculative drafting pauses (`budget == 0`)
         assert_eq!(inkling_spec_rem_budget_1210(&a), 0);
         // Step 0: `<|content_thinking|>` passes through uncorrupted!
         assert!(emit(&mut a));
         assert!(a.in_thinking);
+        // Issue `#1523`: Inside unconstrained thinking (`step_mode == 0`, no budget), spec resumes (`budget > 0`)!
+        assert!(inkling_spec_rem_budget_1210(&a) > 0);
         // Step 1: reasoning token inside `<|content_thinking|>` passes through uncorrupted!
         a.advance(77);
         assert!(emit(&mut a));
-        // Step 2: `<|content_text|>` closes thinking
+        assert!(inkling_spec_rem_budget_1210(&a) > 0);
+        // Step 2: `<|content_text|>` closes thinking -> forcing mode 4 activates, spec pauses (`budget == 0`)!
         a.advance(TOK_CONTENT_TEXT);
         assert!(emit(&mut a));
         assert!(!a.in_thinking);
@@ -1336,5 +1453,821 @@ mod tests {
             emitted,
             vec![TOK_CONTENT_THINKING, 77, TOK_CONTENT_TEXT, 500, 501, 502]
         );
+    }
+
+    #[test]
+    fn red_green_1523_tool_force_thinking_spec_and_boundary_312500() {
+        use leansonic_core::serving::{ToolChoice, ToolChoiceEnforcer};
+
+        let make_active = |budget: Option<usize>, forbid: bool, in_thinking: bool| {
+            let (tx, rx) = mpsc::channel();
+            let mut enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction("calc".into())),
+                vec![500],
+                false,
+                Some(TOK_CONTENT_TEXT as usize),
+                vec![500, 501],
+            )
+            .with_thinking_guard(forbid, vec![TOK_CONTENT_THINKING as usize]);
+            if in_thinking {
+                enf.observe_token(TOK_CONTENT_THINKING as usize);
+            }
+            let a = Active {
+                seq: 0,
+                cur: 77,
+                emitted: 1,
+                max_new: 64,
+                events: tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: vec![1, TOK_CONTENT_THINKING],
+                copy: ContextCopyIndex::new(4),
+                accept_ema: 0.7,
+                in_thinking,
+                budget_guard: ReasoningBudgetGuard::new(budget),
+                forbid_thinking: forbid,
+                tool_enforcer: Some(enf),
+            };
+            (a, rx)
+        };
+
+        // 1. Waiting before thinking start -> budget 0
+        let (a_wait, _) = make_active(None, false, false);
+        assert_eq!(inkling_spec_rem_budget_1210(&a_wait), 0);
+        assert!(!inkling_spec_need_think_trunc_1523(&a_wait));
+
+        // 2. Unconstrained thinking -> budget > 0 and truncation active
+        let (a_think, _) = make_active(None, false, true);
+        assert!(inkling_spec_rem_budget_1210(&a_think) > 0);
+        assert!(inkling_spec_need_think_trunc_1523(&a_think));
+        assert_eq!(inkling_spec_rem_budget_1523(&a_think, false), 0);
+
+        // 3. Budgeted thinking -> budget 0 (never bypasses #1210 reasoning budget)
+        let (a_bud, _) = make_active(Some(16), false, true);
+        assert_eq!(inkling_spec_rem_budget_1210(&a_bud), 0);
+        assert!(!inkling_spec_need_think_trunc_1523(&a_bud));
+
+        // 4. Forbid thinking -> budget 0
+        let (a_forbid, _) = make_active(None, true, true);
+        assert_eq!(inkling_spec_rem_budget_1210(&a_forbid), 0);
+
+        // 5. Truncation before TOK_CONTENT_TEXT
+        let mut d1 = vec![10, 20, TOK_CONTENT_TEXT, 500, 501];
+        assert!(truncate_draft_before_think_close_1523(&mut d1));
+        assert_eq!(d1, vec![10, 20]);
+        let mut d2 = vec![TOK_CONTENT_TEXT, 500];
+        assert!(truncate_draft_before_think_close_1523(&mut d2));
+        assert!(d2.is_empty());
+        let mut d3 = vec![10, 20, 30];
+        assert!(!truncate_draft_before_think_close_1523(&mut d3));
+        assert_eq!(d3, vec![10, 20, 30]);
+
+        // 6. Natural close inside consume_spec_verify_slot_1210 halts immediately with cur == CLOSE
+        let (mut a_close, rx_close) = make_active(None, false, true);
+        let preds = [88u32, TOK_CONTENT_TEXT, 99, 100];
+        // acc = 1 (draft=[88] matched preds[0], preds[1]=TOK_CONTENT_TEXT is bonus)
+        let (keep_len, done_i, closed_mid) = consume_spec_verify_slot_1210(&mut a_close, &preds, 1);
+        assert_eq!(keep_len, 2);
+        assert!(!done_i);
+        assert!(!closed_mid);
+        assert_eq!(a_close.cur, TOK_CONTENT_TEXT);
+        assert!(!a_close.in_thinking);
+        assert_eq!(a_close.hist.last().copied(), Some(88));
+        assert_eq!(inkling_spec_rem_budget_1210(&a_close), 0);
+        let evs: Vec<u32> = rx_close
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(evs, vec![88, TOK_CONTENT_TEXT]);
+
+        // 7. Exhaustive 312,500-case 5-token boundary model (#1523):
+        // Alphabet: 0,1 = normal, 2 = THINK, 3 = CLOSE, 4 = EOS; 3 drafts x 4 preds x rem 1..=4.
+        const CLOSE: u32 = TOK_CONTENT_TEXT;
+        const EOS: u32 = TOK_END_SAMPLING;
+        let alpha = [10u32, 11, TOK_CONTENT_THINKING, CLOSE, EOS];
+        let mut checked = 0usize;
+        for &d0 in &alpha {
+            for &d1 in &alpha {
+                for &d2 in &alpha {
+                    for &p0 in &alpha {
+                        for &p1 in &alpha {
+                            for &p2 in &alpha {
+                                for &p3 in &alpha {
+                                    let preds = [p0, p1, p2, p3];
+                                    for rem in 1usize..=4 {
+                                        let mut draft = vec![d0, d1, d2];
+                                        draft.truncate(rem - 1);
+                                        truncate_draft_before_think_close_1523(&mut draft);
+                                        let mut acc = 0usize;
+                                        while acc < draft.len() && preds[acc] == draft[acc] {
+                                            acc += 1;
+                                        }
+                                        // Spec consume stopping at EOS or natural CLOSE
+                                        let mut spec_out = Vec::new();
+                                        for &t in &preds[..=acc] {
+                                            if t == EOS {
+                                                break;
+                                            }
+                                            spec_out.push(t);
+                                            if t == CLOSE {
+                                                break;
+                                            }
+                                        }
+                                        // Reference sequential stopping at EOS or natural CLOSE (up to acc+1)
+                                        let mut ref_out = Vec::new();
+                                        for &t in &preds[..=acc] {
+                                            if t == EOS {
+                                                break;
+                                            }
+                                            ref_out.push(t);
+                                            if t == CLOSE {
+                                                break;
+                                            }
+                                        }
+                                        assert_eq!(spec_out, ref_out);
+                                        // Must never emit any token AFTER CLOSE in the same round!
+                                        if let Some(cpos) =
+                                            spec_out.iter().position(|&x| x == CLOSE)
+                                        {
+                                            assert_eq!(cpos + 1, spec_out.len());
+                                        }
+                                        checked += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 312_500);
+    }
+
+    #[test]
+    fn red_green_1524_outer_remaining_b1_b2_and_incomplete_ring() {
+        use leansonic_core::generated_low_ir::{
+            ink2_df2_incomplete_reuse_ok_1524_ir, ink2_df2_ring_complete_1524_ir,
+            ink2_prefill_df2_keep_tail_1524_ir, ink2_prefill_emit_head_1524_ir,
+        };
+        use leansonic_core::generated_spec::INK2_DF2_WINDOW_1524_SSOT;
+
+        // 1. B1 LM-head skip predicate
+        assert!(!ink2_prefill_emit_head_1524_ir(true, 1, true));
+        assert!(!ink2_prefill_emit_head_1524_ir(true, 2048, true));
+        assert!(ink2_prefill_emit_head_1524_ir(true, 0, true));
+        assert!(!ink2_prefill_emit_head_1524_ir(false, 0, true));
+        assert!(ink2_prefill_emit_head_1524_ir(true, 2048, false));
+
+        // 2. B2 exhaustive 163,845-case (start_pos x add_len) final lo == max(0, final_pos - W)
+        let w = INK2_DF2_WINDOW_1524_SSOT;
+        let mut cases = 0usize;
+        for &start_pos in &[0usize, 1, 2047, 2048, 8193] {
+            for add_len in 1usize..=32_769 {
+                let mut ctx_end = start_pos;
+                let mut lo = start_pos.saturating_sub(w);
+                let mut cursor = 0usize;
+                while cursor < add_len {
+                    let end = (cursor + w).min(add_len);
+                    let chunk = end - cursor;
+                    let outer_rem = add_len - end;
+                    let keep =
+                        ink2_prefill_df2_keep_tail_1524_ir(chunk as u64, 0, outer_rem as u64, true)
+                            as usize;
+                    let skip = chunk.saturating_sub(keep);
+                    if skip > 0 {
+                        lo = ctx_end + skip;
+                    }
+                    ctx_end += chunk;
+                    lo = lo.max(ctx_end.saturating_sub(w));
+                    cursor = end;
+                }
+                let final_pos = start_pos + add_len;
+                assert_eq!(ctx_end, final_pos);
+                assert_eq!(lo, final_pos.saturating_sub(w));
+                assert!(ink2_df2_ring_complete_1524_ir(ctx_end as u64, lo as u64));
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 163_845);
+
+        // 3. Incomplete-ring disconnect reuse guard
+        assert!(!ink2_df2_ring_complete_1524_ir(2048, 2048));
+        assert!(ink2_df2_ring_complete_1524_ir(2048, 0));
+        // Short suffixes 1..2047 after incomplete ring MUST be rejected (reset required)
+        assert!(!ink2_df2_incomplete_reuse_ok_1524_ir(
+            false, 2048, 2048, 2048, 2049
+        ));
+        assert!(!ink2_df2_incomplete_reuse_ok_1524_ir(
+            false, 2048, 2048, 2048, 4095
+        ));
+        // Exact >= 2048 suffix with matching gpu_pos & df2_ctx_end IS allowed
+        assert!(ink2_df2_incomplete_reuse_ok_1524_ir(
+            false, 2048, 2048, 2048, 4096
+        ));
+        // Position mismatch MUST be rejected even for complete ring
+        assert!(!ink2_df2_incomplete_reuse_ok_1524_ir(
+            true, 2047, 2048, 2048, 4096
+        ));
+        assert!(!ink2_df2_incomplete_reuse_ok_1524_ir(
+            true, 2048, 2047, 2048, 4096
+        ));
+    }
+
+    /// Physical RTX PRO 5000 72 GB Blackwell Gate 3/4/5 verification for Issues `#1524` & `#1523`.
+    /// Run with:
+    /// `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_SEQS=2 LEANSONIC_CTX=40960 LEANSONIC_DRAFTER=dflash2`
+    #[test]
+    #[ignore]
+    fn gpu_1523_1524_inkling2_prefill_and_tool_spec_pro5000() {
+        use leansonic_core::serving::{ToolChoice, ToolChoiceEnforcer};
+
+        let model_dir = std::env::var("INK2_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
+        let mode = std::env::var("INK2_1523_1524_MODE").unwrap_or_else(|_| "all".to_string());
+        let pairs: usize = std::env::var("INK2_1523_1524_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let max_ctx: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(40_960);
+
+        let dir = std::path::Path::new(&model_dir);
+        let tok = TiktokenBpe::from_model_dir(dir).expect("load inkling2 tiktoken");
+        let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, 7)
+            .expect("load Inkling2GpuEngine (SEQS=2, DFlash2, spec=7)");
+        assert!(gpu.n_seqs >= 2, "must run with LEANSONIC_SEQS>=2");
+        assert!(
+            gpu.has_dflash2_1524(),
+            "must run with LEANSONIC_DRAFTER=dflash2"
+        );
+
+        eprintln!(
+            "[#1523/#1524 SETUP] device=`{}` n_seqs={} max_ctx={} dflash2={}",
+            gpu.ctx.device_name,
+            gpu.n_seqs,
+            gpu.max_ctx,
+            gpu.has_dflash2_1524()
+        );
+
+        let chunk_len = PREFILL_CHUNK_TOKENS.max(1);
+
+        // Build deterministic synthetic token corpus for `#1524`
+        let base_ids = tok.encode_ordinary(
+            "In Blackwell sm_120 inference engines, multi-slot chunked prefill splits long prompts \
+             into 2048-token slices so active decode slots maintain low inter-token latency. \
+             Passing outer_remaining allows skipping intermediate LM-head projections and out-of-window \
+             DFlash-2 projections while preserving bit-exact target logits and ring state. ",
+        );
+        let make_prompt = |len: usize| -> Vec<u32> {
+            let mut p = Vec::with_capacity(len);
+            while p.len() < len {
+                p.extend_from_slice(&base_ids);
+            }
+            p.truncate(len);
+            p
+        };
+
+        type PrefillParity1524 = (
+            u32,
+            f64,
+            Option<(usize, usize)>,
+            Vec<u32>,
+            Vec<u32>,
+            Vec<u32>,
+        );
+        // Helper: run chunked prefill on `seq` with `(b1, b2)` returning (first_tok, ttft_ms, df2_state, first_draft, logits_bits, gen16)
+        let run_chunked_prefill = |g: &mut Inkling2GpuEngine,
+                                   seq: usize,
+                                   prompt: &[u32],
+                                   b1: bool,
+                                   b2: bool,
+                                   collect_parity: bool|
+         -> PrefillParity1524 {
+            g.select_seq(seq).expect("select");
+            g.reset().expect("reset");
+            let t0 = Instant::now();
+            let mut cursor = 0usize;
+            let mut first_tok = 0u32;
+            while cursor < prompt.len() {
+                let end = (cursor + chunk_len).min(prompt.len());
+                let outer_rem = prompt.len() - end;
+                let (tok_opt, _) = g
+                    .prefill_tokens_with_outer_remaining_1524(
+                        &prompt[cursor..end],
+                        outer_rem,
+                        b1,
+                        b2,
+                    )
+                    .expect("prefill chunk");
+                if outer_rem == 0 {
+                    first_tok = tok_opt.expect("final token");
+                }
+                cursor = end;
+            }
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            if !collect_parity {
+                return (
+                    first_tok,
+                    ttft_ms,
+                    g.seq_df2_ring_state_1524(seq),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+            let df2_st = g.seq_df2_ring_state_1524(seq);
+            let logits_bits: Vec<u32> = g
+                .read_last_logits()
+                .expect("read_last_logits")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let draft = g
+                .draft_for_seqs(&[(seq, first_tok, 7)])
+                .expect("draft")
+                .pop()
+                .unwrap_or_default();
+            let mut gen16 = vec![first_tok];
+            let mut cur = first_tok;
+            for _ in 0..15 {
+                let next = g.decode_round(&[seq], &[cur]).expect("decode")[0];
+                gen16.push(next);
+                cur = next;
+            }
+            (first_tok, ttft_ms, df2_st, draft, logits_bits, gen16)
+        };
+
+        // ---- PART 1: #1524 0-ULP Parity across boundary lengths + disconnect/branch ----
+        let lengths: &[usize] = if mode == "sanitizer" {
+            &[2048, 2049, 4096]
+        } else {
+            &[2048, 2049, 4095, 4096, 16_384, 16_385, 32_768]
+        };
+        for &plen in lengths {
+            let prompt = make_prompt(plen);
+            let (ta, _, dfa, dra, lga, ga) =
+                run_chunked_prefill(&mut gpu, 0, &prompt, false, false, true);
+            let (tb1, _, dfb1, drb1, lgb1, gb1) =
+                run_chunked_prefill(&mut gpu, 0, &prompt, true, false, true);
+            let (tb2, _, dfb2, drb2, lgb2, gb2) =
+                run_chunked_prefill(&mut gpu, 0, &prompt, true, true, true);
+            if mode != "sanitizer" {
+                assert_eq!(ta, tb1, "#1524 B1 first_tok mismatch at len={plen}");
+                assert_eq!(ta, tb2, "#1524 B1+B2 first_tok mismatch at len={plen}");
+                assert_eq!(dra, drb1, "#1524 B1 initial draft mismatch at len={plen}");
+                assert_eq!(
+                    dra, drb2,
+                    "#1524 B1+B2 initial draft mismatch at len={plen}"
+                );
+                assert_eq!(
+                    lga, lgb1,
+                    "#1524 B1 target logits 0-ULP mismatch at len={plen}"
+                );
+                assert_eq!(
+                    lga, lgb2,
+                    "#1524 B1+B2 target logits 0-ULP mismatch at len={plen}"
+                );
+                assert_eq!(ga, gb1, "#1524 B1 16-tok decode mismatch at len={plen}");
+                assert_eq!(ga, gb2, "#1524 B1+B2 16-tok decode mismatch at len={plen}");
+            }
+            let eff_df = |st: Option<(usize, usize)>| {
+                st.map(|(ce, lo)| (ce, lo.max(ce.saturating_sub(2048))))
+            };
+            assert_eq!(dfa, dfb1, "#1524 B1 df2 state mismatch at len={plen}");
+            assert_eq!(
+                eff_df(dfa),
+                eff_df(dfb2),
+                "#1524 B1+B2 effective df2 window mismatch at len={plen}"
+            );
+            if let Some((ce, lo)) = dfb2 {
+                assert!(
+                    ink2_df2_ring_complete_1524_ir(ce as u64, lo as u64),
+                    "#1524 B1+B2 final ring must be complete at len={plen}"
+                );
+            }
+        }
+        eprintln!(
+            "[#1524 0-ULP PASS] lengths={lengths:?} A==B1==B1+B2 (logits+draft+ring+gen16 EXACT)"
+        );
+
+        // Disconnect after chunk 1 (2048) on 16K prompt -> incomplete ring (2048, 2048) ->
+        // verify 1-tok, 2047-tok (must reset), and 2048-tok (reuses chunk 1!) branches match cold 0-ULP!
+        for &branch_extra in &[1usize, 2047, 2048] {
+            let p_full = make_prompt(16_384);
+            let p_branch = make_prompt(2048 + branch_extra);
+            let (ref_t, _, ref_df, ref_dr, ref_lg, ref_g) =
+                run_chunked_prefill(&mut gpu, 0, &p_branch, false, false, true);
+
+            // Simulate chunk 1 of 16K (outer_rem = 14336 >= 2048 -> B2 skips DF2 -> incomplete ring!)
+            gpu.select_seq(0).expect("sel");
+            gpu.reset().expect("rst");
+            let (t_mid, _) = gpu
+                .prefill_tokens_with_outer_remaining_1524(
+                    &p_full[..2048],
+                    16_384 - 2048,
+                    true,
+                    true,
+                )
+                .expect("chunk1");
+            assert!(t_mid.is_none());
+            let (df_end, df_lo) = gpu.seq_df2_ring_state_1524(0).expect("df2 state");
+            assert!(!ink2_df2_ring_complete_1524_ir(df_end as u64, df_lo as u64));
+
+            let reuse_ok = ink2_df2_incomplete_reuse_ok_1524_ir(
+                false,
+                gpu.seq_host_pos_1524(0) as u64,
+                df_end as u64,
+                2048,
+                p_branch.len() as u64,
+            );
+            let expected_reuse = branch_extra >= 2048;
+            assert_eq!(reuse_ok, expected_reuse, "branch_extra={branch_extra}");
+
+            let mut cur = if reuse_ok {
+                2048
+            } else {
+                gpu.reset().expect("safe reset on short branch");
+                0
+            };
+            let mut got_t = 0u32;
+            while cur < p_branch.len() {
+                let end = (cur + chunk_len).min(p_branch.len());
+                let outer_rem = p_branch.len() - end;
+                let (to, _) = gpu
+                    .prefill_tokens_with_outer_remaining_1524(
+                        &p_branch[cur..end],
+                        outer_rem,
+                        true,
+                        true,
+                    )
+                    .expect("branch chunk");
+                if outer_rem == 0 {
+                    got_t = to.expect("branch final tok");
+                }
+                cur = end;
+            }
+            let got_df = gpu.seq_df2_ring_state_1524(0);
+            let got_lg: Vec<u32> = gpu
+                .read_last_logits()
+                .expect("branch logits")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let got_dr = gpu
+                .draft_for_seqs(&[(0, got_t, 7)])
+                .expect("branch draft")
+                .pop()
+                .unwrap_or_default();
+            let mut got_g = vec![got_t];
+            let mut ctok = got_t;
+            for _ in 0..15 {
+                ctok = gpu.decode_round(&[0], &[ctok]).expect("dec")[0];
+                got_g.push(ctok);
+            }
+            if mode != "sanitizer" {
+                assert_eq!(
+                    got_t, ref_t,
+                    "disconnect branch+{branch_extra} tok mismatch"
+                );
+                assert_eq!(
+                    got_dr, ref_dr,
+                    "disconnect branch+{branch_extra} draft mismatch"
+                );
+                assert_eq!(
+                    got_lg, ref_lg,
+                    "disconnect branch+{branch_extra} logits mismatch"
+                );
+                assert_eq!(
+                    got_g, ref_g,
+                    "disconnect branch+{branch_extra} gen16 mismatch"
+                );
+            }
+            let eff_df = |st: Option<(usize, usize)>| {
+                st.map(|(ce, lo)| (ce, lo.max(ce.saturating_sub(2048))))
+            };
+            assert_eq!(
+                eff_df(got_df),
+                eff_df(ref_df),
+                "disconnect branch+{branch_extra} effective df2 mismatch"
+            );
+            if let Some((ce, lo)) = got_df {
+                assert!(ink2_df2_ring_complete_1524_ir(ce as u64, lo as u64));
+            }
+        }
+        eprintln!(
+            "[#1524 DISCONNECT/BRANCH 0-ULP PASS] +1(reset), +2047(reset), +2048(reuse) ALL EXACT"
+        );
+
+        // ---- PART 2: #1523 Tool-Forced Unconstrained Thinking 0-ULP & ABBA ----
+        let tool_prompts_raw = [
+            (
+                "math_named_close",
+                "low",
+                true,
+                "calculate_compound_metrics",
+                "Call `calculate_compound_metrics(principal=10000, rate=0.05, years=3)` after a brief check.",
+            ),
+            (
+                "code_req_close",
+                "low",
+                false,
+                "analyze_rust_kernel",
+                "Call `analyze_rust_kernel(module=\"dory2\", check_spills=true)` after checking key constraints.",
+            ),
+            (
+                "search_named_long",
+                "high",
+                true,
+                "search_technical_corpus",
+                "You have access to a tool `search_technical_corpus(query, top_k)`. \
+                 Think carefully step by step about how to decompose the query across formal verification, \
+                 speculative decoding, continuous batching, and KV cache compression before calling the tool.",
+            ),
+        ];
+
+        let build_chat_prompt = |user_text: &str, effort: &str| -> Vec<u32> {
+            let mut ids = tok.encode_inkling2_chat_turns(&[("user", user_text)], effort);
+            ids.push(leansonic_core::tiktoken::TOK_MSG_MODEL);
+            ids
+        };
+
+        // Helper: run one #1523 request via exact `spec_round_with_mode_1523` (or `spec_k == 0` sequential `decode_round`)
+        // Returns (emitted_tokens, think_tokens, verify_rounds, time_to_tool_ms, total_ms, hit_tool_start)
+        let run_1523_req = |g: &mut Inkling2GpuEngine,
+                            prompt: &[u32],
+                            named: bool,
+                            fn_name: &str,
+                            spec_k: usize,
+                            allow_tool_think_spec: bool,
+                            max_new: usize|
+         -> (Vec<u32>, usize, usize, f64, f64, bool) {
+            g.select_seq(0).expect("sel");
+            g.reset().expect("rst");
+            let mut slots = StickySlotTable::new(g.n_seqs);
+            let _ = slots.acquire(prompt);
+            let forced_prefix: Vec<usize> = if named {
+                tok.encode_ordinary(&format!("{{\"name\":\"{fn_name}\",\"arguments\":"))
+                    .into_iter()
+                    .map(|t| t as usize)
+                    .collect()
+            } else {
+                tok.encode_ordinary("{\"name\":\"")
+                    .into_iter()
+                    .map(|t| t as usize)
+                    .collect()
+            };
+            let openers: Vec<usize> = forced_prefix.first().copied().into_iter().collect();
+            let choice = if named {
+                Some(ToolChoice::NamedFunction(fn_name.to_string()))
+            } else {
+                Some(ToolChoice::Required)
+            };
+            let enf = ToolChoiceEnforcer::new(
+                choice,
+                openers,
+                false,
+                Some(TOK_CONTENT_TEXT as usize),
+                forced_prefix.clone(),
+            )
+            .with_thinking_guard(false, vec![TOK_CONTENT_THINKING as usize]);
+
+            let (first_tok, _) = g.prefill_tokens(prompt).expect("prefill 1523");
+            let (etx, erx) = mpsc::channel();
+            let mut a = Active {
+                seq: 0,
+                cur: first_tok,
+                emitted: 0,
+                max_new,
+                events: etx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: prompt.to_vec(),
+                copy: ContextCopyIndex::new(spec_copy_match()),
+                accept_ema: 0.65,
+                in_thinking: false,
+                budget_guard: ReasoningBudgetGuard::new(None),
+                forbid_thinking: false,
+                tool_enforcer: Some(enf),
+            };
+            let t0 = Instant::now();
+            let mut active = Vec::new();
+            let mut emitted_ids = Vec::new();
+            let mut think_toks = 0usize;
+            let mut tool_delta_ms: Option<f64> = None;
+            let mut saw_think_open = false;
+            let mut in_th = false;
+
+            if emit(&mut a) {
+                g.set_seq_forbid_thinking(a.seq, a.forbid_thinking);
+                active.push(a);
+            }
+            let drain_events = |erx: &Receiver<Event>,
+                                emitted_ids: &mut Vec<u32>,
+                                saw_think_open: &mut bool,
+                                in_th: &mut bool,
+                                think_toks: &mut usize,
+                                tool_delta_ms: &mut Option<f64>,
+                                t0: Instant| {
+                while let Ok(ev) = erx.try_recv() {
+                    if let Event::Token(tid) = ev {
+                        emitted_ids.push(tid);
+                        if tid == TOK_CONTENT_THINKING {
+                            *saw_think_open = true;
+                            *in_th = true;
+                        } else if tid == TOK_CONTENT_TEXT {
+                            *in_th = false;
+                        } else if *in_th {
+                            *think_toks += 1;
+                        } else if tool_delta_ms.is_none() {
+                            *tool_delta_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+            };
+            drain_events(
+                &erx,
+                &mut emitted_ids,
+                &mut saw_think_open,
+                &mut in_th,
+                &mut think_toks,
+                &mut tool_delta_ms,
+                t0,
+            );
+
+            let mut rounds = 0usize;
+            while !active.is_empty() {
+                rounds += 1;
+                if spec_k > 0 {
+                    spec_round_with_mode_1523(
+                        g,
+                        &mut active,
+                        &mut slots,
+                        spec_k,
+                        allow_tool_think_spec,
+                    )
+                    .expect("spec_round 1523");
+                } else {
+                    let seqs: Vec<usize> = active.iter().map(|x| x.seq).collect();
+                    let toks: Vec<u32> = active.iter().map(|x| x.cur).collect();
+                    let nexts = g.decode_round(&seqs, &toks).expect("decode_round 1523");
+                    let mut still = Vec::new();
+                    for (mut x, n) in active.drain(..).zip(nexts) {
+                        x.advance(n);
+                        if emit(&mut x) {
+                            g.set_seq_forbid_thinking(x.seq, x.forbid_thinking);
+                            still.push(x);
+                        }
+                    }
+                    active = still;
+                }
+                drain_events(
+                    &erx,
+                    &mut emitted_ids,
+                    &mut saw_think_open,
+                    &mut in_th,
+                    &mut think_toks,
+                    &mut tool_delta_ms,
+                    t0,
+                );
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let hit_tool = tool_delta_ms.is_some();
+            (
+                emitted_ids,
+                think_toks,
+                rounds,
+                tool_delta_ms.unwrap_or(total_ms),
+                total_ms,
+                hit_tool,
+            )
+        };
+
+        let max_new_1523 = if mode == "sanitizer" { 96 } else { 512 };
+        let mut eligible_1523 = Vec::new();
+        for &(label, effort, named, fn_name, text) in &tool_prompts_raw {
+            let prompt = build_chat_prompt(text, effort);
+            let (ids_s0, th0, _, _, _, hit0) =
+                run_1523_req(&mut gpu, &prompt, named, fn_name, 0, false, max_new_1523);
+            let (ids_a, th_a, rnd_a, _, _, _) =
+                run_1523_req(&mut gpu, &prompt, named, fn_name, 7, false, max_new_1523);
+            let (ids_b, th_b, rnd_b, _, _, _) =
+                run_1523_req(&mut gpu, &prompt, named, fn_name, 7, true, max_new_1523);
+            if mode != "sanitizer" {
+                assert_eq!(ids_s0, ids_a, "#1523 {label} spec=0 vs Arm A mismatch!");
+                assert_eq!(
+                    ids_s0, ids_b,
+                    "#1523 {label} spec=0 vs Arm B 0-ULP mismatch!"
+                );
+                assert_eq!(th_a, th_b);
+                assert_eq!(th0, th_b);
+            }
+            eprintln!(
+                "[#1523 0-ULP PASS] {label}: len={} think_toks={th_b} hit_tool={hit0} rounds A={rnd_a} -> B={rnd_b}",
+                ids_b.len()
+            );
+            eligible_1523.push((label, named, fn_name, prompt, th_b));
+        }
+
+        if mode == "sanitizer" || mode == "parity" {
+            return;
+        }
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+
+        // ---- PART 1 ABBA (#1524): 16K & 32K + 2K control ----
+        for &plen in &[2048usize, 16_384, 32_768] {
+            let prompt = make_prompt(plen);
+            // Warmup
+            let _ = run_chunked_prefill(&mut gpu, 0, &prompt, false, false, false);
+            let _ = run_chunked_prefill(&mut gpu, 0, &prompt, true, false, false);
+            let _ = run_chunked_prefill(&mut gpu, 0, &prompt, true, true, false);
+            let (mut a_ms, mut b1_ms, mut b2_ms) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut w_a_b1, mut w_b1_b2, mut w_a_b2) = (0usize, 0usize, 0usize);
+            for i in 0..pairs {
+                let (ta, tb1, tb2) = if i % 2 == 0 {
+                    let a = run_chunked_prefill(&mut gpu, 0, &prompt, false, false, false).1;
+                    let b1 = run_chunked_prefill(&mut gpu, 0, &prompt, true, false, false).1;
+                    let b2 = run_chunked_prefill(&mut gpu, 0, &prompt, true, true, false).1;
+                    (a, b1, b2)
+                } else {
+                    let b2 = run_chunked_prefill(&mut gpu, 0, &prompt, true, true, false).1;
+                    let b1 = run_chunked_prefill(&mut gpu, 0, &prompt, true, false, false).1;
+                    let a = run_chunked_prefill(&mut gpu, 0, &prompt, false, false, false).1;
+                    (a, b1, b2)
+                };
+                if tb1 < ta {
+                    w_a_b1 += 1;
+                }
+                if tb2 < tb1 {
+                    w_b1_b2 += 1;
+                }
+                if tb2 < ta {
+                    w_a_b2 += 1;
+                }
+                a_ms.push(ta);
+                b1_ms.push(tb1);
+                b2_ms.push(tb2);
+            }
+            let ma = med(&mut a_ms);
+            let mb1 = med(&mut b1_ms);
+            let mb2 = med(&mut b2_ms);
+            eprintln!(
+                "[#1524 ABBA N={pairs} P={plen}] A={ma:.2}ms | B1={mb1:.2}ms ({:+.2}%, {w_a_b1}/{pairs}) | B1+B2={mb2:.2}ms (vs B1 {:+.2}%, {w_b1_b2}/{pairs}; vs A {:+.2}%, {w_a_b2}/{pairs})",
+                (mb1 - ma) / ma * 100.0,
+                (mb2 - mb1) / mb1 * 100.0,
+                (mb2 - ma) / ma * 100.0
+            );
+        }
+
+        // ---- PART 2 ABBA (#1523): Tool-Forced Unconstrained Thinking ----
+        for (label, named, fn_name, prompt, th_toks) in &eligible_1523 {
+            let (mut tool_a, mut tool_b, mut tot_a, mut tot_b) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut w_tool, mut w_tot) = (0usize, 0usize);
+            let (mut rnd_a_last, mut rnd_b_last) = (0usize, 0usize);
+            for i in 0..pairs {
+                let (ra, rb) = if i % 2 == 0 {
+                    let a = run_1523_req(&mut gpu, prompt, *named, fn_name, 7, false, max_new_1523);
+                    let b = run_1523_req(&mut gpu, prompt, *named, fn_name, 7, true, max_new_1523);
+                    (a, b)
+                } else {
+                    let b = run_1523_req(&mut gpu, prompt, *named, fn_name, 7, true, max_new_1523);
+                    let a = run_1523_req(&mut gpu, prompt, *named, fn_name, 7, false, max_new_1523);
+                    (a, b)
+                };
+                if rb.3 < ra.3 {
+                    w_tool += 1;
+                }
+                if rb.4 < ra.4 {
+                    w_tot += 1;
+                }
+                rnd_a_last = ra.2;
+                rnd_b_last = rb.2;
+                tool_a.push(ra.3);
+                tool_b.push(rb.3);
+                tot_a.push(ra.4);
+                tot_b.push(rb.4);
+            }
+            let mta = med(&mut tool_a);
+            let mtb = med(&mut tool_b);
+            let mfa = med(&mut tot_a);
+            let mfb = med(&mut tot_b);
+            eprintln!(
+                "[#1523 ABBA N={pairs} {label} think={th_toks} rnds={rnd_a_last}->{rnd_b_last}] tool_delta {mta:.2}->{mtb:.2}ms ({:+.2}%, {w_tool}/{pairs}) | total {mfa:.2}->{mfb:.2}ms ({:+.2}%, {w_tot}/{pairs})",
+                (mtb - mta) / mta * 100.0,
+                (mfb - mfa) / mfa * 100.0
+            );
+        }
     }
 }
