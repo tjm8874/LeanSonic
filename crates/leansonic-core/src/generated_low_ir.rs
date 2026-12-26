@@ -3873,6 +3873,22 @@ pub const fn ink2_tool_force_stop_on_natural_close_1523_ir(forcing_active: bool,
     ((forcing_active && was_in_thinking) && (!(now_in_thinking)))
 }
 
+/// Issue #1533 (arXiv:2610.41073): True iff finite normal BF16 weight exponent exp_w and update exponent exp_d guarantee |delta| < 0.5 * ULP_bf16(w) (weight-sticking deadzone).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bf16_exp_guaranteed_deadzone_1533_ir(exp_w: u64, exp_d: u64) -> bool {
+    ((((1u64) <= (exp_w)) && ((exp_w) <= (254u64))) && (((exp_d).saturating_add(8u64)) < (exp_w)))
+}
+
+/// Issue #1533 (arXiv:2610.41073): True iff finite normal FP8 E4M3 weight exponent exp_w and update exponent exp_d guarantee |delta| < 0.5 * ULP_e4m3(w).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fp8_e4m3_exp_guaranteed_deadzone_1533_ir(exp_w: u64, exp_d: u64) -> bool {
+    ((((1u64) <= (exp_w)) && ((exp_w) <= (15u64))) && (((exp_d).saturating_add(4u64)) < (exp_w)))
+}
+
 /// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
 #[inline]
 #[rustfmt::skip]

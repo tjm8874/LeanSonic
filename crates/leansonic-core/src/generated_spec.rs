@@ -1690,3 +1690,9 @@ pub const DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT: usize = 96;
 pub const INK2_DF2_WINDOW_1524_SSOT: usize = 2048;
 pub const INK2_TOK_CONTENT_THINKING_1523_SSOT: u32 = 200008;
 pub const INK2_TOK_CONTENT_TEXT_1523_SSOT: u32 = 200004;
+
+// Issue `#1533`: BF16 / FP8 E4M3 0.5-ULP Weight-Sticking Deadzone Constants
+pub const BF16_EXP_MAX_FINITE_1533_SSOT: usize = 254;
+pub const BF16_MANT_BITS_1533_SSOT: usize = 7;
+pub const FP8_E4M3_EXP_MAX_FINITE_1533_SSOT: usize = 15;
+pub const FP8_E4M3_MANT_BITS_1533_SSOT: usize = 3;

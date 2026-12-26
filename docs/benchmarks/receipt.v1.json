@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11260,
-  "module_count": 183,
+  "theorem_count": 11381,
+  "module_count": 184,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1261,7 +1261,11 @@
     "DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT",
     "INK2_DF2_WINDOW_1524_SSOT",
     "INK2_TOK_CONTENT_THINKING_1523_SSOT",
-    "INK2_TOK_CONTENT_TEXT_1523_SSOT"
+    "INK2_TOK_CONTENT_TEXT_1523_SSOT",
+    "BF16_EXP_MAX_FINITE_1533_SSOT",
+    "BF16_MANT_BITS_1533_SSOT",
+    "FP8_E4M3_EXP_MAX_FINITE_1533_SSOT",
+    "FP8_E4M3_MANT_BITS_1533_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
