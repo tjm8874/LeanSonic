@@ -479,6 +479,9 @@ extern "C" __global__ void dory2_q8_dp4a_gemm_b8_f32(
     );
 }
 
+// Issue `#1508`: Union-masked batched Q8_0 DP4A LM-head projection (`2 <= B <= 7`).
+// Each warp computes the OR-union of `allow_masks[b][row >> 5]` across all rows `b = 0..B-1`
+// BEFORE touching Q8 weights (`w_i8`, `w_scale_f16`). If the union bit for `row` is 0, the entire
 // ============================================================================
 // 3b. `#1446` Fused Multi-Projection DP4A Kernels (0 B extra VRAM, 100% 0-ULP)
 //     - GDP 6-proj: [9216, 1536, 512, 3072, 96, 288] -> CTA bounds [0,1152,1344,1408,1792,1804,1840]
@@ -4019,6 +4022,187 @@ extern "C" __global__ void dory2_argmax_masked_stage2_1024_1484(
         }
         if (lane == 0) {
             out_tok_id[0] = (rk == 0u) ? fallback_tok_id : ri;
+        }
+    }
+}
+
+// ============================================================================
+// 13b. Issue `#1508`: Fused 1,024-CTA Union-Masked Batched Q8_0 DP4A LM Head + Argmax
+// ============================================================================
+extern "C" __global__ void dory2_q8_dp4a_masked_batch_lmhead_argmax_stage1_1508(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const uint32_t* __restrict__ allow_masks,
+    uint32_t* __restrict__ out_keys,
+    int32_t* __restrict__ out_ids,
+    int B,
+    int K,
+    int mask_words
+) {
+    int cta = blockIdx.x;        // 0..1023
+    int warp = threadIdx.x >> 5; // 0..7
+    int lane = threadIdx.x & 31; // 0..31
+    int word_idx = cta + ((warp >> 1) << 10); // 0..4095
+    uint32_t eo = 0x55555555u << (warp & 1);
+
+    uint32_t mb[7];
+    uint32_t union_m = 0u;
+    #pragma unroll
+    for (int b = 0; b < 7; ++b) {
+        uint32_t m = (b < B) ? (allow_masks[(size_t)b * mask_words + word_idx] & eo) : 0u;
+        mb[b] = m;
+        union_m |= m;
+    }
+
+    uint32_t best_k[7];
+    int32_t best_i[7];
+    #pragma unroll
+    for (int b = 0; b < 7; ++b) {
+        best_k[b] = 0u;
+        best_i[b] = 0x7FFFFFFF;
+    }
+
+    int n_blks = K >> 5;
+    while (union_m != 0u) {
+        int bit = __ffs(union_m) - 1;
+        union_m &= (union_m - 1u);
+        int row = (word_idx << 5) + bit;
+        uint32_t bit_mask = 1u << bit;
+
+        const int4* w_row = reinterpret_cast<const int4*>(w_i8 + (size_t)row * K);
+        const uint16_t* ws_row = w_scale_f16 + (size_t)row * n_blks;
+
+        float sum[7];
+        #pragma unroll
+        for (int b = 0; b < 7; ++b) sum[b] = 0.0f;
+
+        for (int blk = lane; blk < n_blks; blk += 32) {
+            int4 w0 = w_row[blk * 2];
+            int4 w1 = w_row[blk * 2 + 1];
+            float ws = dory2_fp16_to_f32(ws_row[blk]);
+            #pragma unroll
+            for (int b = 0; b < 7; ++b) {
+                if ((mb[b] & bit_mask) != 0u) {
+                    const int4* x_vec = reinterpret_cast<const int4*>(x_i8 + (size_t)b * K);
+                    int4 x0 = x_vec[blk * 2];
+                    int4 x1 = x_vec[blk * 2 + 1];
+                    int acc = 0;
+                    acc = __dp4a(w0.x, x0.x, acc);
+                    acc = __dp4a(w0.y, x0.y, acc);
+                    acc = __dp4a(w0.z, x0.z, acc);
+                    acc = __dp4a(w0.w, x0.w, acc);
+                    acc = __dp4a(w1.x, x1.x, acc);
+                    acc = __dp4a(w1.y, x1.y, acc);
+                    acc = __dp4a(w1.z, x1.z, acc);
+                    acc = __dp4a(w1.w, x1.w, acc);
+                    sum[b] += (float)acc * (ws * x_scale[(size_t)b * n_blks + blk]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            if ((mb[b] & bit_mask) != 0u) {
+                float s = sum[b];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+                }
+                if (lane == 0) {
+                    uint32_t k = dory2_f32_to_order_key_1454(s);
+                    if (k > best_k[b] || (k == best_k[b] && k != 0u && row < best_i[b])) {
+                        best_k[b] = k;
+                        best_i[b] = row;
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ uint32_t sm_k[7][8];
+    __shared__ int32_t sm_i[7][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            sm_k[b][warp] = best_k[b];
+            sm_i[b][warp] = best_i[b];
+        }
+    }
+    __syncthreads();
+    if (warp < B) {
+        uint32_t bk = (lane < 8) ? sm_k[warp][lane] : 0u;
+        int32_t bi = (lane < 8) ? sm_i[warp][lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_keys[(size_t)warp * 1024 + cta] = bk;
+            out_ids[(size_t)warp * 1024 + cta] = bi;
+        }
+    }
+}
+
+extern "C" __global__ void dory2_argmax_masked_batch_stage2_1024_1508(
+    const uint32_t* __restrict__ in_keys,
+    const int32_t* __restrict__ in_ids,
+    int32_t* __restrict__ out_tok_ids,
+    int32_t fallback_tok_id
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x; // 0..255
+    const uint32_t* row_k = in_keys + (size_t)b * 1024;
+    const int32_t* row_i = in_ids + (size_t)b * 1024;
+    uint32_t bk = 0u;
+    int32_t bi = 0x7FFFFFFF;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        int idx = tid + (s << 8);
+        uint32_t k = row_k[idx];
+        int32_t id = row_i[idx];
+        if (k > bk || (k == bk && k != 0u && id < bi)) {
+            bk = k;
+            bi = id;
+        }
+    }
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+            bk = ok;
+            bi = oi;
+        }
+    }
+    __shared__ uint32_t sm_k[8];
+    __shared__ int32_t sm_i[8];
+    if (lane == 0) {
+        sm_k[warp] = bk;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t rk = (lane < 8) ? sm_k[lane] : 0u;
+        int32_t ri = (lane < 8) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t nk = __shfl_xor_sync(0xFFFFFFFFu, rk, off);
+            int32_t ni = __shfl_xor_sync(0xFFFFFFFFu, ri, off);
+            if (nk > rk || (nk == rk && nk != 0u && ni < ri)) {
+                rk = nk;
+                ri = ni;
+            }
+        }
+        if (lane == 0) {
+            out_tok_ids[b] = (rk == 0u) ? fallback_tok_id : ri;
         }
     }
 }

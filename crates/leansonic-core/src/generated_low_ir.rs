@@ -3721,6 +3721,30 @@ pub const fn dory2_state_only_stop_layer50_gdp_1497_ir(eff_mode: u64, layer_idx:
     (((eff_mode) == (2u64)) && ((layer_idx) == (50u64)))
 }
 
+/// Issue `#1508`: Eligibility gate for union-masked batched Q8_0 DP4A LM-head projection (`2 <= B <= 7`, Q8 weights, enabled).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_sparse_batch_lmhead_eligible_1508_ir(b: u64, is_q8: bool, enabled: bool) -> bool {
+    (((((2u64) <= (b)) && ((b) <= (7u64))) && is_q8) && enabled)
+}
+
+/// Issue `#1509`: Target-only Row-7 + raw unmasked `first_logits` save eligibility for `> 16,384`-token strict-JSON prompts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row7_json_save_eligible_1509_ir(prompt_len: u64, num_loops: u64, is_per_loop: bool, sync_draft: bool, need_first_logits: bool, has_fresh_logits: bool, use_fp8_prefill: bool, enabled: bool) -> bool {
+    (((((((((16384u64) < (prompt_len)) && ((num_loops) == (4u64))) && is_per_loop) && (!(sync_draft))) && need_first_logits) && has_fresh_logits) && (!(use_fp8_prefill))) && enabled)
+}
+
+/// Issue `#1509`: Target-only Row-7 + raw unmasked `first_logits` hit eligibility (mutually exclusive with `#1479` speculative Row-7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_row7_json_hit_eligible_1509_ir(has_entry: bool, enabled: bool, same_engine: bool, same_buf_gen: bool, same_loops: bool, same_kv_mode: bool, entry_has_draft: bool, req_sync_draft: bool, same_tokens: bool, kv_unmodified: bool, attn_covered: bool, need_first_logits: bool, entry_has_first_logits: bool) -> bool {
+    ((((((((((((has_entry && enabled) && same_engine) && same_buf_gen) && same_loops) && same_kv_mode) && (!(entry_has_draft))) && (!(req_sync_draft))) && same_tokens) && kv_unmodified) && attn_covered) && need_first_logits) && entry_has_first_logits)
+}
+
 /// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
 #[inline]
 #[rustfmt::skip]

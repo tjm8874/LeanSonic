@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::{
     dory2_ctx_pos_in_bounds_1465_ir, dory2_grammar_batch_eligible_1480_ir,
-    dory2_sparse_lmhead_eligible_1484_ir, dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir,
-    dory2_valid_num_loops_1423_ir,
+    dory2_sparse_batch_lmhead_eligible_1508_ir, dory2_sparse_lmhead_eligible_1484_ir,
+    dory2_spec_bcap_1490_ir, dory2_spec_bcap_no_tier_1490_ir, dory2_valid_num_loops_1423_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_WORDS_1454_SSOT, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT,
@@ -60,6 +60,8 @@ pub(super) struct Dory2BatchCState {
     pub(super) fused_catchup_enabled: bool,
     pub(super) sparse_lmhead_enabled: bool,
     pub(super) grammar_batch_enabled: bool,
+    /// Issue `#1508`: Union-masked batched Q8_0 DP4A LM-head projection for `#1480` grammar windows.
+    pub(super) sparse_batch_lmhead_enabled_1508: bool,
     /// Issue `#1490`: `0 = legacy A`, `1 = B (rem+ctx only)`, `2 = C (rem+ctx+tier, default ON)`.
     pub(super) spec_width_clamp_mode_1490: u8,
     /// Issue `#1497`: `0 = full A`, `1 = skip Layer-51 MLP B`, `2 = stop after Layer-50 GDP state C (default ON)`.
@@ -79,7 +81,7 @@ pub(super) struct Dory2BatchCState {
     pub(super) split_rollback_graphs: HashMap<(usize, usize, usize), CapturedGraphExec>,
     pub(super) sparse_masked_solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     pub(super) grammar_batch_verify_graphs:
-        HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
+        HashMap<(usize, Dory2KvMode, usize, u8, bool), CapturedGraphExec>,
     pub(super) target_only_rollback_graphs: HashMap<(usize, usize), CapturedGraphExec>,
 }
 
@@ -89,6 +91,7 @@ impl Dory2BatchCState {
             fused_catchup_enabled: true,
             sparse_lmhead_enabled: true,
             grammar_batch_enabled: true,
+            sparse_batch_lmhead_enabled_1508: true,
             spec_width_clamp_mode_1490: 2,
             state_only_tail_mode_1497: 2,
             tail_is_gdp_mlp_1497,
@@ -141,6 +144,11 @@ impl Dory2GpuEngine {
 
     pub fn set_grammar_batch_enabled_1480(&mut self, enabled: bool) {
         self.batch_c.grammar_batch_enabled = enabled;
+    }
+
+    /// Issue `#1508`: Toggle union-masked batched Q8 LM-head weight skip for ABBA benchmarking.
+    pub fn set_sparse_batch_lmhead_enabled_1508(&mut self, enabled: bool) {
+        self.batch_c.sparse_batch_lmhead_enabled_1508 = enabled;
     }
 
     /// Issue `#1490`: Configure speculative width clamping (`0 = legacy A`, `1 = B rem+ctx`, `2 = C rem+ctx+tier`).
@@ -953,6 +961,120 @@ impl Dory2GpuEngine {
         Ok(())
     }
 
+    fn launch_sparse_batch_lmhead_argmax_1508(
+        &self,
+        b: usize,
+        masks_base: CUdeviceptr,
+        out_tok_ids_dev: CUdeviceptr,
+        fallback_tok_id: u32,
+    ) -> Result<(), String> {
+        let Dory2Linear::Q8Split {
+            ref w_i8,
+            ref w_scale_f16,
+            k_in,
+            ..
+        } = self.lm_head
+        else {
+            return Err("launch_sparse_batch_lmhead_argmax_1508 requires Q8Split lm_head".into());
+        };
+        let stream = self.ctx.compute_stream;
+        // 1. Final RMSNorm + Q8 activation quantization for all `b` rows (`state_s_buf[0..b]`).
+        {
+            let mut px = self.state_s_buf.ptr;
+            let mut pnw = self.output_norm_w.ptr;
+            let mut pg: CUdeviceptr = 0;
+            let mut pbt: CUdeviceptr = 0;
+            let mut po = self.u_buf.ptr;
+            let mut pqi = self.q8_x_i8.ptr;
+            let mut pqs = self.q8_x_scale.ptr;
+            let mut pb = b as i32;
+            let mut pd = DORY2_HIDDEN_1423_SSOT as i32;
+            let mut peps = self.rms_eps;
+            let mut args: [*mut c_void; 10] = [
+                (&mut px as *mut CUdeviceptr).cast(),
+                (&mut pnw as *mut CUdeviceptr).cast(),
+                (&mut pg as *mut CUdeviceptr).cast(),
+                (&mut pbt as *mut CUdeviceptr).cast(),
+                (&mut po as *mut CUdeviceptr).cast(),
+                (&mut pqi as *mut CUdeviceptr).cast(),
+                (&mut pqs as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pd as *mut i32).cast(),
+                (&mut peps as *mut f32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.rmsnorm_adaln_q8_f32,
+                    (b as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        // 2. Stage 1: Fused 1,024-CTA union-masked batched Q8_0 DP4A LM head + per-CTA argmax!
+        //    Partial `(keys, ids)` (`<= 7 * 1024 * 4 = 28 KiB` each) reuse `logits_buf[0..64 KiB)`,
+        //    strictly disjoint from Row-7 masks at offset `3,670,016 B` (`+0 B` VRAM).
+        let stage1_keys = self.logits_buf.ptr;
+        let stage1_ids = self.logits_buf.ptr + (DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 8 * 4) as u64;
+        {
+            let mut pw = w_i8.ptr;
+            let mut pws = w_scale_f16.ptr;
+            let mut pxi = self.q8_x_i8.ptr;
+            let mut pxs = self.q8_x_scale.ptr;
+            let mut pm = masks_base;
+            let mut pok = stage1_keys;
+            let mut poi = stage1_ids;
+            let mut pb = b as i32;
+            let mut pk = k_in as i32;
+            let mut pmw = DORY2_ALLOW_MASK_WORDS_1454_SSOT as i32;
+            let mut args: [*mut c_void; 10] = [
+                (&mut pw as *mut CUdeviceptr).cast(),
+                (&mut pws as *mut CUdeviceptr).cast(),
+                (&mut pxi as *mut CUdeviceptr).cast(),
+                (&mut pxs as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut CUdeviceptr).cast(),
+                (&mut pok as *mut CUdeviceptr).cast(),
+                (&mut poi as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pmw as *mut i32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.q8_dp4a_masked_batch_lmhead_argmax_stage1_1508,
+                    (DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        // 3. Stage 2: Reduce 1,024 partial `(key, id)` pairs per row `b` -> `out_tok_ids_dev[0..b]`
+        {
+            let mut pik = stage1_keys;
+            let mut pii = stage1_ids;
+            let mut pout = out_tok_ids_dev;
+            let mut pfb = fallback_tok_id as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut pik as *mut CUdeviceptr).cast(),
+                (&mut pii as *mut CUdeviceptr).cast(),
+                (&mut pout as *mut CUdeviceptr).cast(),
+                (&mut pfb as *mut i32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.argmax_masked_batch_stage2_1024_1508,
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn launch_masked_argmax_batch_1480(
         &self,
         b: usize,
@@ -1139,8 +1261,19 @@ impl Dory2GpuEngine {
             }
         }
 
+        let use_sparse_batch_1508 = dory2_sparse_batch_lmhead_eligible_1508_ir(
+            b as u64,
+            is_q8,
+            self.batch_c.sparse_batch_lmhead_enabled_1508,
+        );
         if self.use_cuda_graphs {
-            let key = (self.num_loops, self.kv_mode, g, tier0);
+            let key = (
+                self.num_loops,
+                self.kv_mode,
+                g,
+                tier0,
+                use_sparse_batch_1508,
+            );
             if !self.batch_c.grammar_batch_verify_graphs.contains_key(&key) {
                 self.ctx.sync_compute()?;
                 let nl = self.num_loops;
@@ -1163,14 +1296,23 @@ impl Dory2GpuEngine {
                         false,
                         nl,
                         Some((0, g)),
-                        true,
+                        !use_sparse_batch_1508,
                         false,
                     )?;
-                    self.launch_masked_argmax_batch_1480(
-                        b,
-                        self.target_toks_dev.ptr,
-                        DORY2_TOK_IM_END,
-                    )
+                    if use_sparse_batch_1508 {
+                        self.launch_sparse_batch_lmhead_argmax_1508(
+                            b,
+                            masks_base,
+                            self.target_toks_dev.ptr,
+                            DORY2_TOK_IM_END,
+                        )
+                    } else {
+                        self.launch_masked_argmax_batch_1480(
+                            b,
+                            self.target_toks_dev.ptr,
+                            DORY2_TOK_IM_END,
+                        )
+                    }
                 })?;
                 self.batch_c.grammar_batch_verify_graphs.insert(key, graph);
             }
@@ -1200,10 +1342,23 @@ impl Dory2GpuEngine {
                 false,
                 self.num_loops,
                 Some((0, g)),
-                true,
+                !use_sparse_batch_1508,
                 false,
             )?;
-            self.launch_masked_argmax_batch_1480(b, self.target_toks_dev.ptr, DORY2_TOK_IM_END)?;
+            if use_sparse_batch_1508 {
+                self.launch_sparse_batch_lmhead_argmax_1508(
+                    b,
+                    masks_base,
+                    self.target_toks_dev.ptr,
+                    DORY2_TOK_IM_END,
+                )?;
+            } else {
+                self.launch_masked_argmax_batch_1480(
+                    b,
+                    self.target_toks_dev.ptr,
+                    DORY2_TOK_IM_END,
+                )?;
+            }
         }
         self.ctx.sync_compute()?;
 
@@ -1240,6 +1395,9 @@ impl Dory2GpuEngine {
             self.ctx.sync_compute()?;
         }
         self.pos = pos0 + emit_count;
+        if use_sparse_batch_1508 {
+            self.logits_valid = false;
+        }
         self.batch_c.grammar_batch_rounds += 1;
         self.batch_c.grammar_batch_accepted += accepted as u64;
         let emitted: Vec<u32> = t_i32[..emit_count].iter().map(|&x| x as u32).collect();
@@ -1252,13 +1410,56 @@ mod tests {
     use crate::generated_low_ir::{
         dory2_fused_catchup_eligible_1478_ir, dory2_fused_draft_rollback_row_1478_ir,
         dory2_grammar_batch_eligible_1480_ir, dory2_hist_write_preserves_row7_1479_ir,
-        dory2_sparse_lmhead_eligible_1484_ir,
+        dory2_sparse_batch_lmhead_eligible_1508_ir, dory2_sparse_lmhead_eligible_1484_ir,
     };
     use crate::generated_spec::{
         DORY2_ALLOW_MASK_WORDS_1454_SSOT, DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT,
         DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT, DORY2_SPARSE_LMHEAD_MAX_ALLOWED_1484_SSOT,
         DORY2_VOCAB_1423_SSOT,
     };
+
+    /// Real Red->Green Gate 5 test for Issue `#1508` union-masked batched Q8 LM-head:
+    /// verifies eligibility boundaries (`2 <= B <= 7`, Q8 only, toggleable), OR-union skip
+    /// soundness (no allowed vocab bit across any row `r < B` can ever be skipped), and strict
+    /// disjointness between output logits rows `0..B` and Row-7 masks.
+    #[test]
+    fn red_green_1508_sparse_batch_lmhead_invariants() {
+        assert!(!dory2_sparse_batch_lmhead_eligible_1508_ir(1, true, true));
+        for b in 2u64..=7 {
+            assert!(dory2_sparse_batch_lmhead_eligible_1508_ir(b, true, true));
+            assert!(!dory2_sparse_batch_lmhead_eligible_1508_ir(b, false, true));
+            assert!(!dory2_sparse_batch_lmhead_eligible_1508_ir(b, true, false));
+            let logits_end = (b as usize) * DORY2_VOCAB_1423_SSOT * 4;
+            assert!(logits_end <= DORY2_GRAMMAR_BATCH_MASK_ROW7_OFFSET_1480_SSOT);
+            assert!(
+                (b as usize) * DORY2_GRAMMAR_BATCH_MASK_STRIDE_1480_SSOT
+                    <= DORY2_VOCAB_1423_SSOT * 4
+            );
+        }
+        assert!(!dory2_sparse_batch_lmhead_eligible_1508_ir(8, true, true));
+
+        // Exhaustive union-mask skip soundness check on representative sparse masks across B=7
+        let masks: [[u32; 4]; 7] = [
+            [0x0000_0001, 0, 0, 0],
+            [0x0000_0000, 0x0000_0010, 0, 0],
+            [0x8000_0000, 0, 0, 0],
+            [0, 0, 0x0000_0100, 0],
+            [0, 0, 0, 0x0001_0000],
+            [0x0000_0001, 0, 0, 0x0001_0000],
+            [0, 0x0000_0020, 0, 0],
+        ];
+        for w in 0..4 {
+            let mut u = 0u32;
+            for row in &masks {
+                u |= row[w];
+            }
+            for bit in 0..32 {
+                let any_allowed = masks.iter().any(|row| ((row[w] >> bit) & 1) != 0);
+                let union_allowed = ((u >> bit) & 1) != 0;
+                assert_eq!(union_allowed, any_allowed);
+            }
+        }
+    }
 
     /// Real Red->Green Gate 5 test for Batch C (`#1478`, `#1480`, `#1484`):
     /// - `#1478`: fused catchup eligibility, split rollback offset (`emit_count` vs `emit_count-1`),

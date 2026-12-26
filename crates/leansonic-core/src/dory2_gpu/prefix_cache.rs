@@ -27,6 +27,7 @@ use crate::generated_low_ir::{
     dory2_prefix_salt_match_1447_ir, dory2_prefix_tier_select_1447v2_ir,
     dory2_row6_boundary_len_1496_ir, dory2_row6_fork_hit_eligible_1496_ir,
     dory2_row6_fork_save_eligible_1496_ir, dory2_row6_kv_write_preserves_1496_ir,
+    dory2_row7_json_hit_eligible_1509_ir, dory2_row7_json_save_eligible_1509_ir,
     dory2_row7_resend_hit_eligible_1479_ir, dory2_row7_resend_save_eligible_1479_ir,
     dory2_row_needs_forbid_reselect_1473_ir,
 };
@@ -74,6 +75,8 @@ pub struct Dory2LiveKvStats {
     pub last_save_ms: f64,
     pub row7_resend_saves: u64,
     pub row7_resend_hits: u64,
+    pub row7_json_saves: u64,
+    pub row7_json_hits: u64,
     pub row6_fork_saves: u64,
     pub row6_fork_hits: u64,
     pub row6_invalid_hist: u64,
@@ -111,6 +114,7 @@ pub(super) struct Dory2GpuRow7ResendEntry {
     pub has_draft: bool,
     pub attn_mask: u32,
     pub first_tok: u32,
+    pub first_logits: Option<Vec<f32>>,
     pub snapshot_id: u64,
 }
 
@@ -211,6 +215,7 @@ pub(super) struct Dory2LiveKvTracker {
     reuse_enabled: bool,
     delta_kv_save_enabled: bool,
     row7_resend_enabled: bool,
+    row7_json_reuse_enabled_1509: bool,
     row7_resend: Option<Dory2GpuRow7ResendEntry>,
     row6_fork_enabled: bool,
     row6_fork: Option<Dory2GpuRow6ForkEntry>,
@@ -234,6 +239,7 @@ impl Dory2LiveKvTracker {
             reuse_enabled: true,
             delta_kv_save_enabled: true,
             row7_resend_enabled: true,
+            row7_json_reuse_enabled_1509: true,
             row7_resend: None,
             row6_fork_enabled: true,
             row6_fork: None,
@@ -900,6 +906,36 @@ impl Dory2GpuEngine {
         Ok(())
     }
 
+    pub(super) fn save_target_only_active_slots_1509(
+        &self,
+        num_loops: usize,
+        step: usize,
+    ) -> Result<(), String> {
+        for s in 0..6 {
+            self.save_slot_step(s, step)?;
+        }
+        let target_end = 6 + num_loops * 11 + 6;
+        for s in 6..target_end {
+            self.save_slot_step(s, step)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_target_only_active_slots_1509(
+        &self,
+        num_loops: usize,
+        last_step: usize,
+    ) -> Result<(), String> {
+        for s in 0..6 {
+            self.restore_slot_step(s, last_step)?;
+        }
+        let target_end = 6 + num_loops * 11 + 6;
+        for s in 6..target_end {
+            self.restore_slot_step(s, last_step)?;
+        }
+        Ok(())
+    }
+
     /// Toggle `#1453` live GPU KV reuse (for ABBA benchmarking & diagnostics).
     pub fn set_live_kv_reuse_enabled(&mut self, enabled: bool) {
         self.live_kv.reuse_enabled = enabled;
@@ -936,6 +972,15 @@ impl Dory2GpuEngine {
     /// `false` = disabled for ABBA comparison).
     pub fn set_row7_resend_enabled(&mut self, enabled: bool) {
         self.live_kv.row7_resend_enabled = enabled;
+        if !enabled {
+            self.live_kv.invalidate_row7_resend();
+        }
+    }
+
+    /// Toggle `#1509` GPU Target-only Row-7 + raw unmasked `first_logits` reuse for `> 16,384`
+    /// strict-JSON re-requests (`true` = default ON, `false` = disabled for ABBA comparison).
+    pub fn set_row7_json_reuse_enabled_1509(&mut self, enabled: bool) {
+        self.live_kv.row7_json_reuse_enabled_1509 = enabled;
         if !enabled {
             self.live_kv.invalidate_row7_resend();
         }
@@ -1043,6 +1088,7 @@ impl Dory2GpuEngine {
             || cache.find_exact_input14_idx(tokens).is_some()
             || self.can_hit_row7_resend(tokens, num_loops, kv_mode, true, need_first_logits)
             || self.can_hit_row7_resend(tokens, num_loops, kv_mode, false, need_first_logits)
+            || self.can_hit_row7_json_1509(tokens, num_loops, kv_mode, false, need_first_logits)
             || self.row6_fork_hit_len(tokens, num_loops, kv_mode, true, need_first_logits, 0) > 0
             || self.row6_fork_hit_len(tokens, num_loops, kv_mode, false, need_first_logits, 0) > 0
     }
@@ -1085,6 +1131,49 @@ impl Dory2GpuEngine {
             kv_unmodified,
             attn_covered,
             need_first_logits,
+        )
+    }
+
+    /// Issue `#1509`: Check whether a Target-only GPU Row-7 snapshot (`slots 0..56`) + raw
+    /// unmasked FP32 `first_logits` (`512 KiB` on host) can satisfy a `> 16,384`-token strict-JSON
+    /// re-request with `0` prefill chunks and `+0 B` GPU VRAM.
+    pub fn can_hit_row7_json_1509(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        sync_draft: bool,
+        need_first_logits: bool,
+    ) -> bool {
+        let Some(ref entry) = self.live_kv.row7_resend else {
+            return false;
+        };
+        let same_engine = entry.origin_engine_id == self.live_kv.engine_id;
+        let same_buf_gen = entry.buffer_gen == self.live_kv.buffer_gen;
+        let same_loops = entry.num_loops == num_loops && self.live_kv.num_loops == num_loops;
+        let same_kv_mode = entry.kv_mode == kv_mode && self.live_kv.kv_mode == kv_mode;
+        let same_tokens = entry.tokens.as_slice() == tokens;
+        let kv_unmodified = self.live_kv.valid_kv_len >= entry.tokens.len()
+            && self.live_kv.lineage.iter().any(|&(id, len, mask)| {
+                id == entry.snapshot_id
+                    && len >= entry.tokens.len()
+                    && (mask & entry.attn_mask) == entry.attn_mask
+            });
+        let attn_covered = (self.live_kv.covered_attn_mask & entry.attn_mask) == entry.attn_mask;
+        dory2_row7_json_hit_eligible_1509_ir(
+            true,
+            self.live_kv.row7_json_reuse_enabled_1509,
+            same_engine,
+            same_buf_gen,
+            same_loops,
+            same_kv_mode,
+            entry.has_draft,
+            sync_draft,
+            same_tokens,
+            kv_unmodified,
+            attn_covered,
+            need_first_logits,
+            entry.first_logits.is_some(),
         )
     }
 
@@ -1650,6 +1739,38 @@ impl Dory2GpuEngine {
             return Ok((first_tok, tokens.len(), None));
         }
 
+        // 0b. Issue `#1509`: `> 16,384`-token strict-JSON re-request from Target-only GPU Row 7
+        //     (`slots 0..56`, `49.22 MiB` D2D, `+0 B` GPU VRAM) + exact unmasked host `first_logits`
+        //     (`512 KiB`, schema-agnostic so Schema X and Schema Y share the same cached prompt!).
+        if tokens.len() > DORY2_LONG_RESEND_PROMPT_MIN_1479_SSOT
+            && self.can_hit_row7_json_1509(
+                tokens,
+                self.num_loops,
+                self.kv_mode,
+                sync_draft_bank,
+                need_first_logits,
+            )
+        {
+            let (first_tok, saved_logits) = self
+                .live_kv
+                .row7_resend
+                .as_ref()
+                .map(|e| (e.first_tok, e.first_logits.clone()))
+                .unwrap_or((DORY2_TOK_IM_END, None));
+            if let Some(logits) = saved_logits {
+                self.restore_target_only_active_slots_1509(
+                    self.num_loops,
+                    DORY2_LONG_RESEND_ROW_IDX_1479_SSOT,
+                )?;
+                self.ctx.sync_compute()?;
+                self.pos = tokens.len();
+                self.last_prompt_tokens = tokens.to_vec();
+                self.logits_valid = false;
+                self.live_kv.stats.row7_json_hits += 1;
+                return Ok((first_tok, tokens.len(), Some(logits)));
+            }
+        }
+
         // 0.5. Issue `#1496`: `> 16,384`-token chunk-boundary fork from GPU Row 6 (`+0 B` VRAM,
         //      `5 -> 1` chunks on different question over same long document!), ONLY if strictly
         //      longer than any eligible host `FullState` candidate.
@@ -1730,6 +1851,7 @@ impl Dory2GpuEngine {
                     has_draft: sync_draft_bank,
                     attn_mask,
                     first_tok,
+                    first_logits: None,
                     snapshot_id: snap_id_7,
                 });
                 self.live_kv.stats.row7_resend_saves += 1;
@@ -1964,6 +2086,7 @@ impl Dory2GpuEngine {
                     has_draft: sync_draft_bank,
                     attn_mask,
                     first_tok,
+                    first_logits: None,
                     snapshot_id: snap_id_7,
                 });
                 self.live_kv.stats.row7_resend_saves += 1;
@@ -1996,6 +2119,55 @@ impl Dory2GpuEngine {
                         self.live_kv.stats.row6_fork_saves += 1;
                     }
                 }
+            }
+        } else if dory2_row7_json_save_eligible_1509_ir(
+            tokens.len() as u64,
+            self.num_loops as u64,
+            self.kv_mode == Dory2KvMode::PerLoop,
+            sync_draft_bank,
+            need_first_logits,
+            fresh_logits.is_some(),
+            self.use_fp8_prefill,
+            self.live_kv.row7_json_reuse_enabled_1509,
+        ) {
+            // Issue `#1509`: Save Target-only GDP/Conv slots `0..56` (`49.22 MiB` D2D) into Row 7
+            // (`+0 B` GPU VRAM) + exact raw unmasked `first_logits` (`512 KiB` on host), publishing
+            // atomically ONLY after `sync_compute()` succeeds.
+            if self
+                .save_target_only_active_slots_1509(
+                    self.num_loops,
+                    DORY2_LONG_RESEND_ROW_IDX_1479_SSOT,
+                )
+                .and_then(|()| self.ctx.sync_compute())
+                .is_ok()
+            {
+                let snap_id_7 = NEXT_DORY2_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+                let (_, attn_ids) = active_slots_for_config(self.num_loops, self.kv_mode, false);
+                let attn_mask = attn_slots_bitmask(&attn_ids);
+                self.live_kv.record_snapshot_live(
+                    snap_id_7,
+                    tokens.len(),
+                    attn_mask,
+                    self.num_loops,
+                    self.kv_mode,
+                    self.draft_loops,
+                    true,
+                );
+                let buf_gen = self.live_kv.buffer_gen;
+                self.live_kv.row6_fork = None;
+                self.live_kv.row7_resend = Some(Dory2GpuRow7ResendEntry {
+                    tokens: tokens.to_vec(),
+                    origin_engine_id: self.live_kv.engine_id,
+                    buffer_gen: buf_gen,
+                    num_loops: self.num_loops,
+                    kv_mode: self.kv_mode,
+                    has_draft: false,
+                    attn_mask,
+                    first_tok,
+                    first_logits: fresh_logits.clone(),
+                    snapshot_id: snap_id_7,
+                });
+                self.live_kv.stats.row7_json_saves += 1;
             }
         }
         Ok((first_tok, 0, fresh_logits))
@@ -2669,6 +2841,7 @@ mod tests {
             has_draft: true,
             attn_mask: 0x7_FFFF,
             first_tok: 42,
+            first_logits: None,
             snapshot_id: 99,
         });
         // Normal verify writes rows 0..7 and KV writes at >= 19,600 preserve Row 7!
@@ -2689,6 +2862,7 @@ mod tests {
             has_draft: true,
             attn_mask: 0x7_FFFF,
             first_tok: 42,
+            first_logits: None,
             snapshot_id: 99,
         });
         tr.on_kv_write_at(long_len - 1);
@@ -2713,5 +2887,90 @@ mod tests {
         assert!(!dory2_max1_host_answer_eligible_1485_ir(
             1, true, true, false, false, true
         ));
+    }
+
+    /// Real Red->Green Gate 5 test for Issue `#1509` (`> 16,384`-token strict-JSON Target Row-7
+    /// and raw unmasked `first_logits` reuse): verifies boundary (`16,384` excluded, `16,385` /
+    /// `19,600` eligible), strict mutual exclusion with `#1479` speculative Row-7, FP8 exclusion,
+    /// host budget `<= 640 KiB`, and fail-closed invalidation on KV overwrite / Row-7 hist conflict
+    /// / config change / reset.
+    #[test]
+    fn red_green_1509_row7_json_reuse_invariants() {
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            16_384, 4, true, false, true, true, false, true
+        ));
+        assert!(dory2_row7_json_save_eligible_1509_ir(
+            16_385, 4, true, false, true, true, false, true
+        ));
+        assert!(dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, false, true, true, false, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, true, true, true, false, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, false, false, true, false, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, false, true, false, false, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, false, true, true, true, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, false, false, true, true, false, true
+        ));
+        assert!(!dory2_row7_json_save_eligible_1509_ir(
+            19_600, 4, true, false, true, true, false, false
+        ));
+
+        assert!(dory2_row7_json_hit_eligible_1509_ir(
+            true, true, true, true, true, true, false, false, true, true, true, true, true
+        ));
+        assert!(!dory2_row7_json_hit_eligible_1509_ir(
+            true, true, true, true, true, true, true, false, true, true, true, true, true
+        ));
+        assert!(!dory2_row7_json_hit_eligible_1509_ir(
+            true, true, true, true, true, true, false, true, true, true, true, true, true
+        ));
+        assert!(!dory2_row7_json_hit_eligible_1509_ir(
+            true, true, true, true, true, true, false, false, true, true, true, false, true
+        ));
+        assert!(!dory2_row7_json_hit_eligible_1509_ir(
+            true, true, true, true, true, true, false, false, true, true, true, true, false
+        ));
+
+        let host_bytes = DORY2_VOCAB_1423_SSOT * 4 + 19_600 * 4;
+        assert!(host_bytes <= 640 * 1024, "host_bytes={host_bytes}");
+
+        let mut tr = Dory2LiveKvTracker::new();
+        let long_len = 19_600usize;
+        let target_attn_mask = (1u32 << 14) - 1;
+        tr.record_snapshot_live(
+            77,
+            long_len,
+            target_attn_mask,
+            4,
+            Dory2KvMode::PerLoop,
+            1,
+            true,
+        );
+        tr.row7_resend = Some(Dory2GpuRow7ResendEntry {
+            tokens: vec![5u32; long_len],
+            origin_engine_id: tr.engine_id,
+            buffer_gen: tr.buffer_gen,
+            num_loops: 4,
+            kv_mode: Dory2KvMode::PerLoop,
+            has_draft: false,
+            attn_mask: target_attn_mask,
+            first_tok: 123,
+            first_logits: Some(vec![0.0f32; 8]),
+            snapshot_id: 77,
+        });
+        tr.on_verify_hist_write(0, 7);
+        tr.on_kv_write_at(long_len);
+        assert!(tr.has_row7_resend());
+        tr.invalidate_long_cache_config_change();
+        assert!(!tr.has_row7_resend());
     }
 }

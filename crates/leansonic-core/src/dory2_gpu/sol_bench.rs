@@ -6082,4 +6082,857 @@ mod tests {
             vram_after_warm.abs_diff(vram_end)
         );
     }
+
+    /// Dual-Blackwell verification, 4-tool Compute Sanitizer, & `N=12` ABBA benchmark for:
+    /// - **Issue `#1508`**: Union-masked sparse batched Q8_0 DP4A LM head for `#1480` grammar windows
+    /// - **Issue `#1509`**: `> 16,384`-token strict-JSON Target-only Row-7 + raw unmasked `first_logits`
+    ///
+    /// Set `DORY2_1508_1509_MODE=sanitizer` for fast 4-tool Compute Sanitizer coverage, or
+    /// `DORY2_1508_1509_MODE=full` (default) for full `0-ULP` + `N=12` ABBA on Dual Blackwell.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1508/#1509)"]
+    fn gpu_1508_1509_dual_blackwell_verify_and_abba() {
+        use crate::dory2_gpu::prefix_cache::{masked_argmax_dory2_cpu_1454, Dory2PrefixCache};
+        use crate::dory2_gpu::DORY2_TOK_IM_END;
+        use crate::generated_spec::DORY2_VOCAB_1423_SSOT;
+        use crate::grammar::{CompiledGrammar, ResponseFormat, SharedGrammarVocab};
+        use std::sync::Arc;
+
+        let path = std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF");
+        let run_mode =
+            std::env::var("DORY2_1508_1509_MODE").unwrap_or_else(|_| "full".to_string());
+        let n_pairs: usize = std::env::var("DORY2_1508_1509_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let med_fn = |xs: &mut Vec<f64>| -> f64 {
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let m = xs.len();
+            if m % 2 == 1 {
+                xs[m / 2]
+            } else {
+                0.5 * (xs[m / 2 - 1] + xs[m / 2])
+            }
+        };
+
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&path), 24576)
+            .expect("load Dory2GpuEngine");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_use_fp8_prefill(false);
+        eng.set_gpu_masked_argmax_enabled(true);
+        eng.set_sparse_lmhead_enabled_1484(true);
+        eng.set_grammar_batch_enabled_1480(true);
+        let dev = eng.ctx.device_name.clone();
+        let (vram_init, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[#1508/#1509 START] ({dev}) mode={run_mode} N={n_pairs} free_vram={:.2} GiB",
+            vram_init as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+
+        let vocab_bytes: Vec<Vec<u8>> = (0..DORY2_VOCAB_1423_SSOT as u32)
+            .map(|tid| eng.tokenizer().decode(&[tid]).into_bytes())
+            .collect();
+        let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+
+        let schema_records = r#"{
+            "type": "object",
+            "properties": {
+                "records": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "weather_station": {"type": "string", "enum": ["tokyo", "osaka", "kyoto", "sapporo", "fukuoka", "nagoya"]},
+                            "temperature_celsius": {"type": "integer"},
+                            "observation_status": {"type": "string", "enum": ["clear", "cloudy", "rain", "snow", "windy"]}
+                        },
+                        "required": ["weather_station", "temperature_celsius", "observation_status"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["records"],
+            "additionalProperties": false
+        }"#;
+        let schema_city = r#"{
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "temp_c": {"type": "integer"},
+                "condition": {"type": "string", "enum": ["sunny", "cloudy", "rainy"]}
+            },
+            "required": ["city", "temp_c", "condition"],
+            "additionalProperties": false
+        }"#;
+        // Distinct-first-token schemas for `#1509` X -> Y -> Y -> X (`{` vs `[`!):
+        let schema_x_obj = r#"{
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["approved", "rejected", "pending"]},
+                "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+                "score": {"type": "integer"}
+            },
+            "required": ["verdict", "risk_level", "score"],
+            "additionalProperties": false
+        }"#;
+        let schema_y_arr = r#"{
+            "type": "array",
+            "items": {"type": "string", "enum": ["alpha", "beta", "gamma", "delta"]}
+        }"#;
+
+        let make_grammar = |schema_json: &str| -> CompiledGrammar {
+            let rf = ResponseFormat::JsonSchema {
+                name: "bench1508_1509".to_string(),
+                schema: crate::grammar::JsonSchema::from_json_str(schema_json)
+                    .expect("parse schema"),
+            };
+            CompiledGrammar::from_response_format_shared(
+                &rf,
+                &shared_vocab,
+                DORY2_STOP_TOKENS.to_vec(),
+                256,
+            )
+            .expect("compile grammar")
+        };
+
+        let run_grammar_1508 = |e: &mut Dory2GpuEngine,
+                                prompt_ids: &[u32],
+                                schema_json: &str,
+                                max_new: usize,
+                                use_1508: bool,
+                                graph_on: bool|
+         -> (Vec<u32>, f64, f64) {
+            let mut cg = make_grammar(schema_json);
+            e.set_use_cuda_graphs(graph_on);
+            e.set_gpu_masked_argmax_enabled(true);
+            e.set_sparse_lmhead_enabled_1484(true);
+            e.set_grammar_batch_enabled_1480(true);
+            e.set_sparse_batch_lmhead_enabled_1508(use_1508);
+
+            let t_all = std::time::Instant::now();
+            let _ft = e.prefill_tokens(prompt_ids, false).unwrap();
+            let logits = e.read_last_logits().unwrap();
+            let mut cur =
+                masked_argmax_dory2_cpu_1454(&logits, cg.allow_bitset(), DORY2_TOK_IM_END);
+            let t_dec = std::time::Instant::now();
+            let mut gen = Vec::with_capacity(max_new);
+            while gen.len() < max_new {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                assert!(cg.advance_token(cur), "#1508 grammar rejected {cur}");
+                gen.push(cur);
+                if gen.len() >= max_new {
+                    break;
+                }
+                let rem = max_new - gen.len();
+                let (drafts, masks) = Dory2GpuEngine::propose_grammar_draft_window_1480(
+                    &cg,
+                    rem.saturating_sub(1),
+                    false,
+                );
+                if drafts.len() >= 2 {
+                    if let Some(emitted) = e
+                        .verify_grammar_batch_1480(cur, &drafts, &masks, rem)
+                        .unwrap()
+                    {
+                        let last = emitted.len() - 1;
+                        let mut stop_hit = false;
+                        for &tok in &emitted[..last] {
+                            if DORY2_STOP_TOKENS.contains(&tok) {
+                                stop_hit = true;
+                                break;
+                            }
+                            assert!(cg.advance_token(tok));
+                            gen.push(tok);
+                        }
+                        if stop_hit || gen.len() >= max_new {
+                            break;
+                        }
+                        cur = emitted[last];
+                        continue;
+                    }
+                }
+                cur = e
+                    .forward_token_sparse_masked_1484(cur, cg.allow_bitset())
+                    .unwrap();
+            }
+            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            let e2e_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+            (gen, dec_ms, e2e_ms)
+        };
+
+        // Long strict-JSON prompt (`P = 16,385` for sanitizer, `19,600` for full parity + ABBA)
+        let long_p = if run_mode == "sanitizer" {
+            16_385usize
+        } else {
+            19_600usize
+        };
+        let mut long_prompt = Vec::with_capacity(long_p);
+        let seed_str = eng.tokenizer().format_chat_turns(
+            &[crate::serving::ChatTurnRef {
+                role: "user",
+                content: "Audit the following quarterly telemetry report carefully and output strict JSON matching the requested schema. ",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &[],
+            None,
+            false,
+        );
+        let seed_toks = eng.tokenizer().encode(&seed_str);
+        let body_toks = eng.tokenizer().encode(
+            "Segment telemetry: throughput nominal, latency steady, thermal headroom 22C, CRC valid. ",
+        );
+        long_prompt.extend_from_slice(&seed_toks);
+        while long_prompt.len() < long_p {
+            let rem = long_p - long_prompt.len();
+            let take = rem.min(body_toks.len());
+            long_prompt.extend_from_slice(&body_toks[..take]);
+        }
+        assert_eq!(long_prompt.len(), long_p);
+
+        let p_rec_str = eng.tokenizer().format_chat_turns(
+            &[crate::serving::ChatTurnRef {
+                role: "user",
+                content: "Generate 8 weather records in JSON following the schema.",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &[],
+            None,
+            false,
+        );
+        let p_rec = eng.tokenizer().encode(&p_rec_str);
+        let p_city_str = eng.tokenizer().format_chat_turns(
+            &[crate::serving::ChatTurnRef {
+                role: "user",
+                content: "Give the current weather for Tokyo in JSON.",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &[],
+            None,
+            false,
+        );
+        let p_city = eng.tokenizer().encode(&p_city_str);
+
+        let run_1509_item = |e: &mut Dory2GpuEngine,
+                             cache: &mut Dory2PrefixCache,
+                             prompt_ids: &[u32],
+                             schema_json: &str,
+                             max_new: usize,
+                             use_1509: bool,
+                             graph_on: bool|
+         -> (Vec<u32>, Vec<u32>, usize, f64, f64) {
+            let mut cg = make_grammar(schema_json);
+            e.set_use_cuda_graphs(graph_on);
+            e.set_gpu_masked_argmax_enabled(true);
+            e.set_sparse_lmhead_enabled_1484(true);
+            e.set_grammar_batch_enabled_1480(true);
+            e.set_sparse_batch_lmhead_enabled_1508(true);
+            e.set_row7_json_reuse_enabled_1509(use_1509);
+
+            let t0 = std::time::Instant::now();
+            let (_ft, cached_len, first_logits_opt) = e
+                .prefill_with_prefix_cache_for_grammar(prompt_ids, false, true, cache)
+                .unwrap();
+            let logits = first_logits_opt.expect("#1509 MUST return exact unmasked first_logits");
+            let first_logits_bits: Vec<u32> = logits.iter().map(|x| x.to_bits()).collect();
+            let mut cur =
+                masked_argmax_dory2_cpu_1454(&logits, cg.allow_bitset(), DORY2_TOK_IM_END);
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut gen = Vec::with_capacity(max_new);
+            while gen.len() < max_new {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                assert!(cg.advance_token(cur), "#1509 grammar rejected {cur}");
+                gen.push(cur);
+                if gen.len() >= max_new {
+                    break;
+                }
+                let rem = max_new - gen.len();
+                let (drafts, masks) = Dory2GpuEngine::propose_grammar_draft_window_1480(
+                    &cg,
+                    rem.saturating_sub(1),
+                    false,
+                );
+                if drafts.len() >= 2 {
+                    if let Some(emitted) = e
+                        .verify_grammar_batch_1480(cur, &drafts, &masks, rem)
+                        .unwrap()
+                    {
+                        let last = emitted.len() - 1;
+                        let mut stop_hit = false;
+                        for &tok in &emitted[..last] {
+                            if DORY2_STOP_TOKENS.contains(&tok) {
+                                stop_hit = true;
+                                break;
+                            }
+                            assert!(cg.advance_token(tok));
+                            gen.push(tok);
+                        }
+                        if stop_hit || gen.len() >= max_new {
+                            break;
+                        }
+                        cur = emitted[last];
+                        continue;
+                    }
+                }
+                cur = e
+                    .forward_token_sparse_masked_1484(cur, cg.allow_bitset())
+                    .unwrap();
+            }
+            let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            (gen, first_logits_bits, cached_len, ttft_ms, e2e_ms)
+        };
+
+        if run_mode == "sanitizer" || run_mode == "sanitizer_1508" {
+            // Fast 4-tool Compute Sanitizer coverage for `#1508` (and `#1509` when mode == "sanitizer")
+            let s_rec = if run_mode == "sanitizer_1508" { 16 } else { 32 };
+            let s_city = if run_mode == "sanitizer_1508" { 12 } else { 24 };
+            for graph_on in [false, true] {
+                let (r_off, _, _) =
+                    run_grammar_1508(&mut eng, &p_rec, schema_records, s_rec, false, graph_on);
+                let (r_on, _, _) =
+                    run_grammar_1508(&mut eng, &p_rec, schema_records, s_rec, true, graph_on);
+                assert_eq!(r_off, r_on, "#1508 sanitizer enum_records 0-ULP graph={graph_on}");
+                let (c_off, _, _) =
+                    run_grammar_1508(&mut eng, &p_city, schema_city, s_city, false, graph_on);
+                let (c_on, _, _) =
+                    run_grammar_1508(&mut eng, &p_city, schema_city, s_city, true, graph_on);
+                assert_eq!(c_off, c_on, "#1508 sanitizer city_weather 0-ULP graph={graph_on}");
+            }
+            if run_mode == "sanitizer_1508" {
+                eprintln!("[#1508 SANITIZER_1508 PASS] ({dev}) enum_records + city_weather Graph ON & OFF 0-ULP");
+                return;
+            }
+            let mut cache = Dory2PrefixCache::new(1024 * 1024 * 1024);
+            eng.invalidate_row7_resend();
+            eng.reset_live_kv_stats();
+            let (tx1, lx1, c1, _, _) =
+                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_x_obj, 16, true, true);
+            let (ty1, ly1, c2, _, _) =
+                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_y_arr, 16, true, true);
+            let (tx2, lx2, c3, _, _) =
+                run_1509_item(&mut eng, &mut cache, &long_prompt, schema_x_obj, 16, true, false);
+            assert_eq!(c1, 0);
+            assert_eq!(c2, long_p);
+            assert_eq!(c3, long_p);
+            assert_eq!(lx1, ly1, "#1509 raw first_logits MUST be 0-ULP identical across schemas");
+            assert_eq!(lx1, lx2);
+            assert_ne!(tx1[0], ty1[0], "#1509 X vs Y MUST select distinct first token IDs!");
+            assert_eq!(tx1, tx2, "#1509 X resend MUST be 0-ULP identical!");
+            let st = eng.live_kv_stats();
+            assert_eq!(st.row7_json_saves, 1);
+            assert_eq!(st.row7_json_hits, 2);
+            eprintln!(
+                "[#1508/#1509 SANITIZER PASS] ({dev}) P={long_p} r7_json_saves={} r7_json_hits={} x0={} y0={} 0-ULP",
+                st.row7_json_saves, st.row7_json_hits, tx1[0], ty1[0]
+            );
+            return;
+        }
+
+        // ====================================================================
+        // PART 1: Issue `#1508` 0-ULP Parity (Graph ON & OFF) + N=12 ABBA
+        // ====================================================================
+        for graph_on in [false, true] {
+            for (label, prompt, schema, max_new) in [
+                ("enum_records", p_rec.as_slice(), schema_records, 256usize),
+                ("city_weather", p_city.as_slice(), schema_city, 64usize),
+            ] {
+                let (t_off, _, _) =
+                    run_grammar_1508(&mut eng, prompt, schema, max_new, false, graph_on);
+                let (t_on, _, _) =
+                    run_grammar_1508(&mut eng, prompt, schema, max_new, true, graph_on);
+                assert_eq!(
+                    t_off, t_on,
+                    "#1508 {label} graph={graph_on} MUST be 0-ULP identical to dense #1480!"
+                );
+            }
+        }
+        eprintln!("[#1508 0-ULP PARITY PASS] ({dev}) enum_records + city_weather Graph ON & OFF");
+
+        let _ = run_grammar_1508(&mut eng, p_rec.as_slice(), schema_records, 256, false, true);
+        let _ = run_grammar_1508(&mut eng, p_rec.as_slice(), schema_records, 256, true, true);
+        let _ = run_grammar_1508(&mut eng, p_city.as_slice(), schema_city, 64, false, true);
+        let _ = run_grammar_1508(&mut eng, p_city.as_slice(), schema_city, 64, true, true);
+        let (vram_before_1508, _) = eng.ctx.mem_info().unwrap();
+        for (label, prompt, schema, max_new) in [
+            ("enum_records", p_rec.as_slice(), schema_records, 256usize),
+            ("city_weather", p_city.as_slice(), schema_city, 64usize),
+        ] {
+            // Warm both arms
+            let _ = run_grammar_1508(&mut eng, prompt, schema, max_new, false, true);
+            let _ = run_grammar_1508(&mut eng, prompt, schema, max_new, true, true);
+            let mut dec_a = Vec::with_capacity(n_pairs);
+            let mut dec_b = Vec::with_capacity(n_pairs);
+            let mut e2e_a = Vec::with_capacity(n_pairs);
+            let mut e2e_b = Vec::with_capacity(n_pairs);
+            let mut wins_dec = 0usize;
+            let mut wins_e2e = 0usize;
+            let mut toks_len = 0usize;
+            for r in 0..n_pairs {
+                let (ra, rb) = if r % 2 == 0 {
+                    let a = run_grammar_1508(&mut eng, prompt, schema, max_new, false, true);
+                    let b = run_grammar_1508(&mut eng, prompt, schema, max_new, true, true);
+                    (a, b)
+                } else {
+                    let b = run_grammar_1508(&mut eng, prompt, schema, max_new, true, true);
+                    let a = run_grammar_1508(&mut eng, prompt, schema, max_new, false, true);
+                    (a, b)
+                };
+                assert_eq!(ra.0, rb.0, "#1508 ABBA 0-ULP mismatch on {label}");
+                toks_len = ra.0.len();
+                let tps_a = toks_len as f64 / (ra.1 / 1000.0);
+                let tps_b = toks_len as f64 / (rb.1 / 1000.0);
+                if tps_b > tps_a {
+                    wins_dec += 1;
+                }
+                if rb.2 < ra.2 {
+                    wins_e2e += 1;
+                }
+                dec_a.push(tps_a);
+                dec_b.push(tps_b);
+                e2e_a.push(ra.2);
+                e2e_b.push(rb.2);
+            }
+            let m_da = med_fn(&mut dec_a);
+            let m_db = med_fn(&mut dec_b);
+            let m_ea = med_fn(&mut e2e_a);
+            let m_eb = med_fn(&mut e2e_b);
+            eprintln!(
+                "[#1508 ABBA {label} N={n_pairs}] ({dev}) toks={toks_len} decode: {m_da:.2} -> {m_db:.2} tok/s ({:+.2}%, {wins_dec}/{n_pairs} wins) | e2e: {m_ea:.2} -> {m_eb:.2} ms ({:+.2}%, {wins_e2e}/{n_pairs} wins)",
+                (m_db - m_da) / m_da * 100.0,
+                (m_ea - m_eb) / m_ea * 100.0
+            );
+        }
+        // Dense control (no grammar) ABBA regression check
+        let run_dense_ctrl = |e: &mut Dory2GpuEngine, use_1508: bool| -> f64 {
+            e.set_use_cuda_graphs(true);
+            e.set_sparse_batch_lmhead_enabled_1508(use_1508);
+            let t0 = std::time::Instant::now();
+            let mut cur = e.prefill_tokens(&p_city, false).unwrap();
+            for _ in 0..63 {
+                cur = e.forward_token(cur).unwrap();
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+            }
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let _ = run_dense_ctrl(&mut eng, false);
+        let _ = run_dense_ctrl(&mut eng, true);
+        let (vram_before_ctrl, _) = eng.ctx.mem_info().unwrap();
+        let mut ctrl_a = Vec::with_capacity(n_pairs);
+        let mut ctrl_b = Vec::with_capacity(n_pairs);
+        for r in 0..n_pairs {
+            if r % 2 == 0 {
+                ctrl_a.push(run_dense_ctrl(&mut eng, false));
+                ctrl_b.push(run_dense_ctrl(&mut eng, true));
+            } else {
+                ctrl_b.push(run_dense_ctrl(&mut eng, true));
+                ctrl_a.push(run_dense_ctrl(&mut eng, false));
+            }
+        }
+        let m_ca = med_fn(&mut ctrl_a);
+        let m_cb = med_fn(&mut ctrl_b);
+        let (vram_after_1508, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[#1508 DENSE CTRL N={n_pairs}] ({dev}) e2e: {m_ca:.2} -> {m_cb:.2} ms ({:+.2}%) | steady_vram_delta={} B (pre_ctrl_delta={} B)",
+            (m_ca - m_cb) / m_ca * 100.0,
+            vram_before_ctrl.abs_diff(vram_after_1508),
+            vram_before_1508.abs_diff(vram_after_1508)
+        );
+
+        // ====================================================================
+        // PART 2: Issue `#1509` X -> Y -> Y -> X 0-ULP Parity + N=12 ABBA
+        // ====================================================================
+        for graph_on in [false, true] {
+            let mut cache_off = Dory2PrefixCache::new(1024 * 1024 * 1024);
+            eng.invalidate_row7_resend();
+            let ref_x = run_1509_item(&mut eng, &mut cache_off, &long_prompt, schema_x_obj, 32, false, graph_on);
+            let ref_y = run_1509_item(&mut eng, &mut cache_off, &long_prompt, schema_y_arr, 32, false, graph_on);
+            assert_ne!(ref_x.0[0], ref_y.0[0], "#1509 X vs Y first token MUST differ!");
+
+            // Also capture exact next-step dense logits after stepping first token of Y (Arm A)
+            eng.invalidate_row7_resend();
+            eng.set_row7_json_reuse_enabled_1509(false);
+            let _ = eng.prefill_with_prefix_cache_for_grammar(&long_prompt, false, true, &mut cache_off).unwrap();
+            let _ = eng.forward_token(ref_y.0[0]).unwrap();
+            let next_logits_ref: Vec<u32> = eng.read_last_logits().unwrap().iter().map(|x| x.to_bits()).collect();
+
+            // Arm B: X -> Y -> Y -> X on same 19,600-token prompt
+            let mut cache_on = Dory2PrefixCache::new(1024 * 1024 * 1024);
+            eng.invalidate_row7_resend();
+            eng.reset_live_kv_stats();
+            let b_x1 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_x_obj, 32, true, graph_on);
+            let b_y1 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_y_arr, 32, true, graph_on);
+            let b_y2 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_y_arr, 32, true, graph_on);
+            let b_x2 = run_1509_item(&mut eng, &mut cache_on, &long_prompt, schema_x_obj, 32, true, graph_on);
+            assert_eq!(b_x1.0, ref_x.0, "#1509 X1 toks mismatch graph={graph_on}");
+            assert_eq!(b_y1.0, ref_y.0, "#1509 Y1 toks mismatch graph={graph_on}");
+            assert_eq!(b_y2.0, ref_y.0, "#1509 Y2 toks mismatch graph={graph_on}");
+            assert_eq!(b_x2.0, ref_x.0, "#1509 X2 toks mismatch graph={graph_on}");
+            assert_eq!(b_y1.1, ref_y.1, "#1509 Y1 raw first_logits 0-ULP mismatch");
+            assert_eq!(b_x2.1, ref_x.1, "#1509 X2 raw first_logits 0-ULP mismatch");
+            assert_eq!(b_x1.2, 0);
+            assert_eq!(b_y1.2, long_p);
+            assert_eq!(b_y2.2, long_p);
+            assert_eq!(b_x2.2, long_p);
+            let st = eng.live_kv_stats();
+            assert_eq!(st.row7_json_saves, 1);
+            assert_eq!(st.row7_json_hits, 3);
+            // Verify next-step dense logits after Row-7 JSON restore match Arm A bit-for-bit!
+            let (_ft, clen, _fl) = eng
+                .prefill_with_prefix_cache_for_grammar(&long_prompt, false, true, &mut cache_on)
+                .unwrap();
+            assert_eq!(clen, long_p);
+            let _ = eng.forward_token(ref_y.0[0]).unwrap();
+            let next_logits_b: Vec<u32> = eng.read_last_logits().unwrap().iter().map(|x| x.to_bits()).collect();
+            assert_eq!(next_logits_ref, next_logits_b, "#1509 next-step dense logits 0-ULP mismatch graph={graph_on}");
+            // Mutual exclusion: `#1479` spec request MUST NOT hit `#1509` JSON Row-7!
+            assert!(!eng.can_hit_row7_resend(&long_prompt, 4, Dory2KvMode::PerLoop, true, false));
+            assert!(eng.can_hit_row7_json_1509(&long_prompt, 4, Dory2KvMode::PerLoop, false, true));
+        }
+        eprintln!("[#1509 X->Y->Y->X 0-ULP PARITY PASS] ({dev}) P={long_p} raw_first_logits + next_step_dense_logits + 4-item toks Graph ON & OFF");
+
+        // N=12 ABBA: 4-item sequence X -> Y -> Y -> X (`use_1509 = false` vs `true`)
+        let run_1509_seq = |e: &mut Dory2GpuEngine, use_1509: bool| -> (f64, f64, f64) {
+            let mut cache = Dory2PrefixCache::new(1024 * 1024 * 1024);
+            e.invalidate_row7_resend();
+            let r1 = run_1509_item(e, &mut cache, &long_prompt, schema_x_obj, 32, use_1509, true);
+            let r2 = run_1509_item(e, &mut cache, &long_prompt, schema_y_arr, 32, use_1509, true);
+            let r3 = run_1509_item(e, &mut cache, &long_prompt, schema_y_arr, 32, use_1509, true);
+            let r4 = run_1509_item(e, &mut cache, &long_prompt, schema_x_obj, 32, use_1509, true);
+            let cold_ms = r1.4;
+            let resend_ttft_med = {
+                let mut v = vec![r2.3, r3.3, r4.3];
+                med_fn(&mut v)
+            };
+            let total_e2e = r1.4 + r2.4 + r3.4 + r4.4;
+            (cold_ms, resend_ttft_med, total_e2e)
+        };
+        let (vram_before_1509, _) = eng.ctx.mem_info().unwrap();
+        let _ = run_1509_seq(&mut eng, false);
+        let _ = run_1509_seq(&mut eng, true);
+        let mut cold_a = Vec::with_capacity(n_pairs);
+        let mut cold_b = Vec::with_capacity(n_pairs);
+        let mut rttft_a = Vec::with_capacity(n_pairs);
+        let mut rttft_b = Vec::with_capacity(n_pairs);
+        let mut seq_a = Vec::with_capacity(n_pairs);
+        let mut seq_b = Vec::with_capacity(n_pairs);
+        let mut wins_ttft = 0usize;
+        let mut wins_seq = 0usize;
+        for r in 0..n_pairs {
+            let (ra, rb) = if r % 2 == 0 {
+                let a = run_1509_seq(&mut eng, false);
+                let b = run_1509_seq(&mut eng, true);
+                (a, b)
+            } else {
+                let b = run_1509_seq(&mut eng, true);
+                let a = run_1509_seq(&mut eng, false);
+                (a, b)
+            };
+            if rb.1 < ra.1 {
+                wins_ttft += 1;
+            }
+            if rb.2 < ra.2 {
+                wins_seq += 1;
+            }
+            cold_a.push(ra.0);
+            cold_b.push(rb.0);
+            rttft_a.push(ra.1);
+            rttft_b.push(rb.1);
+            seq_a.push(ra.2);
+            seq_b.push(rb.2);
+        }
+        let m_cold_a = med_fn(&mut cold_a);
+        let m_cold_b = med_fn(&mut cold_b);
+        let m_rt_a = med_fn(&mut rttft_a);
+        let m_rt_b = med_fn(&mut rttft_b);
+        let m_seq_a = med_fn(&mut seq_a);
+        let m_seq_b = med_fn(&mut seq_b);
+        let (vram_after_1509, _) = eng.ctx.mem_info().unwrap();
+        eprintln!(
+            "[#1509 ABBA P={long_p} X->Y->Y->X N={n_pairs}] ({dev}) resend_ttft: {m_rt_a:.2} -> {m_rt_b:.2} ms ({:+.2}%, {wins_ttft}/{n_pairs} wins) | 4-item_e2e: {m_seq_a:.2} -> {m_seq_b:.2} ms ({:+.2}%, {wins_seq}/{n_pairs} wins) | cold_1st: {m_cold_a:.2} -> {m_cold_b:.2} ms ({:+.2}%) | vram_delta={} B",
+            (m_rt_a - m_rt_b) / m_rt_a * 100.0,
+            (m_seq_a - m_seq_b) / m_seq_a * 100.0,
+            (m_cold_a - m_cold_b) / m_cold_a * 100.0,
+            vram_before_1509.abs_diff(vram_after_1509)
+        );
+    }
+
+    /// Exact-size 4-tool Compute Sanitizer probe (`memcheck --padding 65536`, `racecheck`,
+    /// `initcheck`, `synccheck`) directly exercising BOTH new `#1508` CUDA kernels
+    /// (`dory2_q8_dp4a_masked_batch_lmhead_argmax_stage1_1508` +
+    /// `dory2_argmax_masked_batch_stage2_1024_1508`) across `B = 2, 4, 7` with exact `0-ULP`
+    /// parity check against dense `dory2_q8_dp4a_gemm_b8_f32` + `#1480` 2-stage masked argmax!
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU for 4-tool compute-sanitizer (#1508)"]
+    fn dory2_1508_sparse_batch_sanitizer_probe() {
+        use crate::cuda_ffi::{CUdeviceptr, CudaContextHandle, DeviceBuf};
+        use crate::dory2_gpu::kernels::Dory2KernelFns;
+        use crate::dory2_gpu::DORY2_TOK_IM_END;
+        use crate::generated_spec::{
+            DORY2_ALLOW_MASK_BYTES_1454_SSOT, DORY2_ALLOW_MASK_WORDS_1454_SSOT,
+            DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT, DORY2_HIDDEN_1423_SSOT,
+            DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT, DORY2_VOCAB_1423_SSOT,
+        };
+        use core::ffi::c_void;
+
+        let ctx = CudaContextHandle::init(0).expect("cuda ctx");
+        let fns = Dory2KernelFns::compile(&ctx).expect("compile dory2 kernels");
+        let n = DORY2_VOCAB_1423_SSOT;
+        let k = DORY2_HIDDEN_1423_SSOT;
+        let n_blks = k / 32;
+        let max_b = 7usize;
+
+        // Exact-size device buffers (zero over-allocation so memcheck --padding 65536 catches any 1-byte OOB!)
+        let d_w_i8 = DeviceBuf::alloc_zeroed(&ctx, n * k).unwrap();
+        let d_w_sc = DeviceBuf::alloc_zeroed(&ctx, n * n_blks * 2).unwrap();
+        let d_x_i8 = DeviceBuf::alloc_zeroed(&ctx, max_b * k).unwrap();
+        let d_x_sc = DeviceBuf::alloc_zeroed(&ctx, max_b * n_blks * 4).unwrap();
+        let d_masks = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ALLOW_MASK_BYTES_1454_SSOT).unwrap();
+        let d_keys = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
+        let d_ids = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT * 4).unwrap();
+        let d_out = DeviceBuf::alloc_zeroed(&ctx, max_b * 4).unwrap();
+        // Dense reference buffers for exact 0-ULP comparison
+        let d_logits = DeviceBuf::alloc_zeroed(&ctx, max_b * n * 4).unwrap();
+        let d_rkeys = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
+        let d_rids = DeviceBuf::alloc_zeroed(&ctx, max_b * DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
+        let d_rout = DeviceBuf::alloc_zeroed(&ctx, max_b * 4).unwrap();
+
+        // Populate deterministic non-zero Q8 weights/scales/activations on a spread of rows + masks
+        let mut h_w = vec![0i8; n * k];
+        let mut h_ws = vec![0x3C00u16; n * n_blks]; // FP16 1.0
+        for row in [0usize, 1, 7, 31, 32, 1023, 4096, 65535, 65536, 131071] {
+            for j in 0..k {
+                h_w[row * k + j] = (((row * 7 + j * 13) % 29) as i8) - 14;
+            }
+            for blk in 0..n_blks {
+                h_ws[row * n_blks + blk] = 0x3800 + ((row + blk) % 8) as u16 * 0x0100;
+            }
+        }
+        let w_bytes: &[u8] = unsafe { core::slice::from_raw_parts(h_w.as_ptr().cast(), h_w.len()) };
+        let ws_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_ws.as_ptr().cast(), h_ws.len() * 2) };
+        d_w_i8.copy_from_host_bytes_fenced(w_bytes).unwrap();
+        d_w_sc.copy_from_host_bytes_fenced(ws_bytes).unwrap();
+
+        let mut h_x = vec![0i8; max_b * k];
+        let mut h_xs = vec![0.05f32; max_b * n_blks];
+        for b in 0..max_b {
+            for j in 0..k {
+                h_x[b * k + j] = (((b * 17 + j * 5) % 23) as i8) - 11;
+            }
+            for blk in 0..n_blks {
+                h_xs[b * n_blks + blk] = 0.02 + 0.005 * ((b + blk) % 7) as f32;
+            }
+        }
+        let x_bytes: &[u8] = unsafe { core::slice::from_raw_parts(h_x.as_ptr().cast(), h_x.len()) };
+        let xs_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_xs.as_ptr().cast(), h_xs.len() * 4) };
+        d_x_i8.copy_from_host_bytes_fenced(x_bytes).unwrap();
+        d_x_sc.copy_from_host_bytes_fenced(xs_bytes).unwrap();
+
+        let mut h_masks = vec![0u32; max_b * DORY2_ALLOW_MASK_WORDS_1454_SSOT];
+        let row_sets: [&[usize]; 7] = [
+            &[0, 31, 4096, 131071],
+            &[1, 32, 65535],
+            &[7, 1023, 65536],
+            &[], // Empty mask -> must return fallback_tok_id (`DORY2_TOK_IM_END`)!
+            &[0, 1, 7, 31, 32, 1023, 4096, 65535, 65536, 131071],
+            &[4096, 65536],
+            &[131071],
+        ];
+        for (b, rows) in row_sets.iter().enumerate() {
+            for &r in *rows {
+                h_masks[b * DORY2_ALLOW_MASK_WORDS_1454_SSOT + (r >> 5)] |= 1u32 << (r & 31);
+            }
+        }
+        let m_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_masks.as_ptr().cast(), h_masks.len() * 4) };
+        d_masks.copy_from_host_bytes_fenced(m_bytes).unwrap();
+
+        for b in [2usize, 4, 7] {
+            // 1. Run fused `#1508` Stage 1 + Stage 2
+            let mut pw = d_w_i8.ptr;
+            let mut pws = d_w_sc.ptr;
+            let mut pxi = d_x_i8.ptr;
+            let mut pxs = d_x_sc.ptr;
+            let mut pm = d_masks.ptr;
+            let mut pok = d_keys.ptr;
+            let mut poi = d_ids.ptr;
+            let mut pb = b as i32;
+            let mut pk = k as i32;
+            let mut pmw = DORY2_ALLOW_MASK_WORDS_1454_SSOT as i32;
+            let mut args1: [*mut c_void; 10] = [
+                (&mut pw as *mut CUdeviceptr).cast(),
+                (&mut pws as *mut CUdeviceptr).cast(),
+                (&mut pxi as *mut CUdeviceptr).cast(),
+                (&mut pxs as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut CUdeviceptr).cast(),
+                (&mut pok as *mut CUdeviceptr).cast(),
+                (&mut poi as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pmw as *mut i32).cast(),
+            ];
+            unsafe {
+                crate::cuda_ffi::check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.q8_dp4a_masked_batch_lmhead_argmax_stage1_1508,
+                        DORY2_SPARSE_LMHEAD_CTAS_1484_SSOT as u32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args1.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "1508 stage1",
+                )
+                .unwrap();
+            }
+            let mut pout = d_out.ptr;
+            let mut pfb = DORY2_TOK_IM_END as i32;
+            let mut args2: [*mut c_void; 4] = [
+                (&mut pok as *mut CUdeviceptr).cast(),
+                (&mut poi as *mut CUdeviceptr).cast(),
+                (&mut pout as *mut CUdeviceptr).cast(),
+                (&mut pfb as *mut i32).cast(),
+            ];
+            unsafe {
+                crate::cuda_ffi::check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_masked_batch_stage2_1024_1508,
+                        b as u32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args2.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "1508 stage2",
+                )
+                .unwrap();
+            }
+
+            // 2. Run dense reference `#1480` GEMM + Stage 1 + Stage 2
+            let mut pg: CUdeviceptr = 0;
+            let mut pl = d_logits.ptr;
+            let mut pn = n as i32;
+            let mut pam = 0i32;
+            let mut rargs0: [*mut c_void; 10] = [
+                (&mut pw as *mut CUdeviceptr).cast(),
+                (&mut pws as *mut CUdeviceptr).cast(),
+                (&mut pxi as *mut CUdeviceptr).cast(),
+                (&mut pxs as *mut CUdeviceptr).cast(),
+                (&mut pg as *mut CUdeviceptr).cast(),
+                (&mut pl as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pn as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pam as *mut i32).cast(),
+            ];
+            unsafe {
+                crate::cuda_ffi::check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.q8_dp4a_gemm_b8_f32,
+                        (n as u32).div_ceil(8),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        rargs0.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref dense gemm",
+                )
+                .unwrap();
+            }
+            let mut prk = d_rkeys.ptr;
+            let mut pri = d_rids.ptr;
+            let mut rargs1: [*mut c_void; 6] = [
+                (&mut pl as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut CUdeviceptr).cast(),
+                (&mut prk as *mut CUdeviceptr).cast(),
+                (&mut pri as *mut CUdeviceptr).cast(),
+                (&mut pn as *mut i32).cast(),
+                (&mut pmw as *mut i32).cast(),
+            ];
+            unsafe {
+                crate::cuda_ffi::check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_masked_batch_stage1_1480,
+                        DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT as u32,
+                        b as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        rargs1.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref stage1",
+                )
+                .unwrap();
+            }
+            let mut prout = d_rout.ptr;
+            let mut rargs2: [*mut c_void; 4] = [
+                (&mut prk as *mut CUdeviceptr).cast(),
+                (&mut pri as *mut CUdeviceptr).cast(),
+                (&mut prout as *mut CUdeviceptr).cast(),
+                (&mut pfb as *mut i32).cast(),
+            ];
+            unsafe {
+                crate::cuda_ffi::check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_masked_batch_stage2_1480,
+                        b as u32,
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        rargs2.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref stage2",
+                )
+                .unwrap();
+            }
+            ctx.sync_compute().unwrap();
+
+            let mut out_1508 = vec![0i32; b];
+            let mut out_ref = vec![0i32; b];
+            let o1_b = unsafe { core::slice::from_raw_parts_mut(out_1508.as_mut_ptr().cast(), b * 4) };
+            let or_b = unsafe { core::slice::from_raw_parts_mut(out_ref.as_mut_ptr().cast(), b * 4) };
+            d_out.copy_to_host_bytes(o1_b).unwrap();
+            d_rout.copy_to_host_bytes(or_b).unwrap();
+            assert_eq!(out_1508, out_ref, "#1508 sanitizer probe B={b} 0-ULP mismatch!");
+            if b >= 4 {
+                assert_eq!(out_1508[3], DORY2_TOK_IM_END as i32, "empty mask must hit fallback");
+            }
+        }
+        eprintln!("[#1508 EXACT-SIZE SANITIZER PROBE PASS] B={{2,4,7}} 0-ULP + empty-mask fallback");
+    }
 }
