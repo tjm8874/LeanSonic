@@ -78,12 +78,9 @@ pub use swa_checkpoints::{
 
 #[inline]
 pub fn cuda_mg_src() -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    include_str!("../../../../kernels/muse_glimmer_sm120.cu")
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(include_str!(
+        "../../../../kernels/muse_glimmer_sm120.cu"
+    ))
 }
 
 pub const MG_D: usize = MG_D_SSOT;

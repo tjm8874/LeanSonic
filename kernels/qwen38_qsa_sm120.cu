@@ -9,6 +9,7 @@
 
 #ifndef __CUDACC_RTC__
 #include "include/leansonic_verified.cuh"
+#include "include/common/argmax_rank_key.cuh"
 #endif
 
 namespace q38_qsa {
@@ -74,12 +75,8 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// Order-preserving float -> uint32_t bijection (flushing -0.0f to +0.0f).
-__device__ __forceinline__ uint32_t float_to_ord_u32(float f) {
-    float clean = (f == 0.0f) ? 0.0f : f;
-    uint32_t u = __float_as_uint(clean);
-    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
-}
+// Order-preserving float -> uint32_t bijection (flushing -0.0f to +0.0f) via shared SSOT.
+using leansonic::common::float_to_ord_u32;
 
 // Quantize 256-dim head (`tid in 0..255`, `Block 256`) into Group-32 Affine UINT8
 // (`64` x `uint32_t` = `256` bytes) + `8` x `uint32_t` packed `(scale_f16, min_f16)` (`32` bytes).

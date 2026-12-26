@@ -20,6 +20,7 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "include/leansonic_verified.cuh"
+#include "include/common/argmax_rank_key.cuh"
 
 namespace {
 
@@ -1548,16 +1549,9 @@ extern "C" __global__ void nc_grammar_masked_argmax_stage1(
         if (idx < V) {
             const uint32_t w = allow_words[static_cast<uint32_t>(idx) >> 5];
             if ((w & (1u << (static_cast<uint32_t>(idx) & 31u))) != 0u) {
-                uint32_t u = logits_bits[idx];
-                if (u == 0x80000000u) u = 0u;
-                const uint32_t mag = u & 0x7FFFFFFFu;
-                if (mag <= 0x7F800000u && u != 0xFF800000u) {
-                    const uint32_t rank = (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
-                    const uint64_t key =
-                        (static_cast<uint64_t>(rank) << 32) |
-                        static_cast<uint64_t>(~static_cast<uint32_t>(idx));
-                    if (key > best) best = key;
-                }
+                const uint64_t key = leansonic::common::pack_masked_rank_key_from_bits_u64(
+                    logits_bits[idx], static_cast<uint32_t>(idx));
+                if (key > best) best = key;
             }
         }
     }
@@ -3322,12 +3316,7 @@ struct NcSparseTileArg1422 {
 // - non-negative (incl. `+0.0`, subnormals, `+Inf`) -> `rank = u | 0x80000000`
 // - lower 32 bits store `~row_id` so exact ties deterministically prefer the smaller vocab ID.
 __device__ __forceinline__ uint64_t nc_grammar_f32_to_u64_key_1422(float val, uint32_t row_id) {
-    uint32_t u = __float_as_uint(val);
-    if (u == 0x80000000u) u = 0u;
-    const uint32_t mag = u & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u || u == 0xFF800000u) return 0ULL;
-    const uint32_t rank = (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
-    return (static_cast<uint64_t>(rank) << 32) | static_cast<uint64_t>(~row_id);
+    return leansonic::common::pack_masked_rank_key_u64(val, row_id);
 }
 
 // Issue #1422: Single-kernel fused sparse-tile NVFP4 2-row GEMV + FTZ-immune `u64` rank-key argmax.
@@ -3983,16 +3972,11 @@ extern "C" __global__ void nc_moe_w2_reduce_rmsnorm_768_hybrid_batch(
 // ============================================================================
 
 __device__ __forceinline__ float nc_warp_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-    }
-    return v;
+    return leansonic::common::warp_max(v);
 }
 
 __device__ __forceinline__ uint32_t nc_float_to_sortable_u32(float f) {
-    uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return leansonic::common::float_to_sortable_u32_raw(f);
 }
 
 // Store K[256], V[256], and LayerNorm'd idx_k[128] into per-token symmetric INT8 caches

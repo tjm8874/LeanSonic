@@ -22,6 +22,8 @@
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
 #include "include/leansonic_verified.cuh"
+#include "include/common/rope_dekker.cuh"
+#include "include/common/argmax_rank_key.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -112,39 +114,9 @@ __device__ __forceinline__ float ptx_softplus(float x) {
     return (x > 20.0f) ? x : ptx_ln(1.0f + ptx_exp(x));
 }
 
-__device__ __forceinline__ void ptx_sincos_rope(int pos, float inv_freq, float* s_out, float* c_out) {
-    const float pf = static_cast<float>(pos);
-    const float prod_hi = pf * inv_freq;
-    const float prod_lo = fmaf(pf, inv_freq, -prod_hi);
-    const float turns = floorf(prod_hi * 0.15915494309189535f + 0.5f);
-    float r = fmaf(-turns, 6.2831854820251465f, prod_hi);
-    r = fmaf(-turns, -1.7484555314695172e-7f, r);
-    r += prod_lo;
-    float sv, cv;
-    asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
-    asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
-    *s_out = sv;
-    *c_out = cv;
-}
-
-__device__ __forceinline__ void ptx_sincos_reduced(float angle, float* s_out, float* c_out) {
-    float turns = floorf(angle * 0.15915494309189535f + 0.5f);
-    float r = fmaf(-turns, 6.2831854820251465f, angle);
-    r = fmaf(-turns, -1.7484555314695172e-7f, r);
-    float sv, cv;
-    asm("sin.approx.ftz.f32 %0, %1;\n" : "=f"(sv) : "f"(r));
-    asm("cos.approx.ftz.f32 %0, %1;\n" : "=f"(cv) : "f"(r));
-    *s_out = sv;
-    *c_out = cv;
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
-    }
-    return v;
-}
+using leansonic::common::ptx_sincos_rope;
+using leansonic::common::ptx_sincos_reduced;
+using leansonic::common::warp_sum;
 
 __device__ __forceinline__ float load_bf16_from_u32_array(const uint32_t* __restrict__ p_u32, int idx) {
     uint32_t pair = p_u32[idx >> 1];

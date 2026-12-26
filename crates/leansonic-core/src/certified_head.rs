@@ -104,10 +104,11 @@ impl CertHeadPolicy {
     }
 }
 
-/// Inlines `include/certified_head_sm120.cuh` for runtime NVRTC compilation (`common`, `#499`).
+/// Inlines `include/certified_head_sm120.cuh` and `kernels/include/common/*` for runtime NVRTC (`#499`, `#1527`).
 pub fn inline_cuda(source: &str) -> String {
     let body = CERT_HEAD_CUDA_SRC.replace("#pragma once", "");
-    source.replace("#include \"include/certified_head_sm120.cuh\"", &body)
+    let replaced = source.replace("#include \"include/certified_head_sm120.cuh\"", &body);
+    crate::common_cuda::inline_common_cuda(&replaced)
 }
 
 /// Computes exact IEEE-754 power-of-two channel equilibration factors `(d_j, d_j^{-1})`

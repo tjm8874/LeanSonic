@@ -1384,34 +1384,11 @@ __device__ __forceinline__ float warp_sum_ru(float v) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t float_to_ord_u32(float f) {
-    uint32_t u = __float_as_uint(f);
-    if ((u & 0x7FFFFFFFu) == 0u) u = 0u;
-    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
-}
-
-__device__ __forceinline__ float ord_u32_to_float(uint32_t ord) {
-    const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (~ord);
-    return __uint_as_float(u);
-}
-
-__device__ __forceinline__ uint64_t pack_lex_key(float score, int32_t id) {
-    if (!(score == score)) return 0ULL;
-    const uint64_t hi = static_cast<uint64_t>(float_to_ord_u32(score));
-    const uint64_t lo = static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(id));
-    return (hi << 32) | lo;
-}
-
-__device__ __forceinline__ int32_t unpack_lex_id(uint64_t key) {
-    if (key == 0ULL) return 0;
-    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFULL));
-}
-
-__device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int mask) {
-    const uint32_t lo = __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v & 0xFFFFFFFFULL), mask);
-    const uint32_t hi = __shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(v >> 32), mask);
-    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-}
+using leansonic::common::float_to_ord_u32;
+using leansonic::common::ord_u32_to_float;
+using leansonic::common::pack_lex_key;
+using leansonic::common::unpack_lex_id;
+using leansonic::common::shfl_xor_u64;
 
 template <typename T>
 __device__ __forceinline__ const T* pdl_in(const T* p) {

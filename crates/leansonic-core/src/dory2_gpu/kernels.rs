@@ -9,12 +9,7 @@ use crate::cuda_ffi::{
 /// Returns `kernels/dory2_sm120.cu` with `kernels/include/leansonic_verified.cuh` inlined
 /// after NVRTC integer typedefs so both `nvcc` and `libnvrtc` consume the Lean 4 SSOT header (`#1465`).
 pub fn inline_dory2_cuda() -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    include_str!("../../../../kernels/dory2_sm120.cu")
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(include_str!("../../../../kernels/dory2_sm120.cu"))
 }
 
 pub(super) struct Dory2KernelFns {

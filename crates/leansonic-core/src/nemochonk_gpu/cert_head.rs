@@ -36,12 +36,7 @@ const NC_CERT_HEAD_CUDA_SRC: &str =
 
 #[inline]
 pub fn nc_cert_head_cuda_src_nvrtc() -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    NC_CERT_HEAD_CUDA_SRC
-        .replace("#include \"leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(NC_CERT_HEAD_CUDA_SRC)
 }
 
 const NC_CH_VOCAB: usize = NC_CERT_HEAD_VOCAB_1388_SSOT;

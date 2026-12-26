@@ -156,12 +156,7 @@ pub const Q4_DF2_KERNEL_SRC: &str = include_str!("../../../kernels/qwen4_dflash2
 
 #[inline]
 pub fn q4_df2_kernel_src_nvrtc() -> String {
-    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    Q4_DF2_KERNEL_SRC
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(Q4_DF2_KERNEL_SRC)
 }
 pub(crate) type Df2DraftOut = (
     Vec<u32>,

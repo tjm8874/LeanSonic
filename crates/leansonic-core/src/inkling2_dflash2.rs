@@ -56,12 +56,7 @@ pub const DF2_KERNEL_SRC: &str = include_str!("../../../kernels/inkling2_dflash2
 /// Returns `inkling2_dflash2_sm120.cu` with `leansonic_verified.cuh` inlined after NVRTC typedefs (`#1520`).
 #[inline]
 pub fn ink2_df2_kernel_src_nvrtc() -> String {
-    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
-    DF2_KERNEL_SRC
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified)
+    crate::common_cuda::inline_common_cuda(DF2_KERNEL_SRC)
 }
 
 /// Entry points of [`DF2_KERNEL_SRC`], in [`Df2ModuleFns`] field order.
