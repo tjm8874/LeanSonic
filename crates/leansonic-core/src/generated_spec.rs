@@ -1671,3 +1671,9 @@ pub const Q38_GDN_CHUNK_64_1481_SSOT: usize = 64;
 pub const Q38_GDN_STATE_ELEMS_1481_SSOT: usize = 16384;
 pub const Q38_GDN_TOTAL_V_DIM_1481_SSOT: usize = 6144;
 pub const Q38_GDN_ZBA_FLOATS_1481_SSOT: usize = 6240;
+
+// Issues `#1518` & `#1519`: Dory2 WY-Workspace Width-7 Suffix History & P>16384 Short Suffix Scan
+pub const DORY2_WY_HIST_ROWS_1518_SSOT: usize = 7;
+pub const DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT: usize = 470937600;
+pub const DORY2_WY_HIST_ALIGN_1518_SSOT: usize = 256;
+pub const DORY2_SHORT_SUFFIX_CAP_1519_SSOT: usize = 16;

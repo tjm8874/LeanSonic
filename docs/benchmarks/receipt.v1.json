@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11155,
-  "module_count": 180,
+  "theorem_count": 11203,
+  "module_count": 181,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1248,7 +1248,11 @@
     "Q38_GDN_CHUNK_64_1481_SSOT",
     "Q38_GDN_STATE_ELEMS_1481_SSOT",
     "Q38_GDN_TOTAL_V_DIM_1481_SSOT",
-    "Q38_GDN_ZBA_FLOATS_1481_SSOT"
+    "Q38_GDN_ZBA_FLOATS_1481_SSOT",
+    "DORY2_WY_HIST_ROWS_1518_SSOT",
+    "DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT",
+    "DORY2_WY_HIST_ALIGN_1518_SSOT",
+    "DORY2_SHORT_SUFFIX_CAP_1519_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

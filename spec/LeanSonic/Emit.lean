@@ -79,6 +79,7 @@ import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
 import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
+import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
@@ -1935,6 +1936,16 @@ private def emitRustSpecPart3 : List String :=
     , "pub const Q38_GDN_ZBA_FLOATS_1481_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit22_1481.q38GdnZbaFloats1481 ++ ";"
     , ""
+    , "// Issues `#1518` & `#1519`: Dory2 WY-Workspace Width-7 Suffix History & P>16384 Short Suffix Scan"
+    , "pub const DORY2_WY_HIST_ROWS_1518_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistRows1518 ++ ";"
+    , "pub const DORY2_WY_HIST_REQUIRED_BYTES_1518_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistRequiredBytes1518 ++ ";"
+    , "pub const DORY2_WY_HIST_ALIGN_1518_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistAlign1518 ++ ";"
+    , "pub const DORY2_SHORT_SUFFIX_CAP_1519_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2ShortSuffixCap1519 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3157,6 +3168,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
         LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
         LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509.dory2SparseBatchAndRow7Json1508_1509Fns ++
+        LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistAndShortSuffix1518_1519Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++

@@ -53,6 +53,12 @@ pub struct Dory2SpecStats {
     pub rollback_count: usize,
     pub catchup_count: usize,
     pub width_hist: [usize; 8],
+    /// Issue `#1518`: Number of `g=7` Suffix verify rounds routed into idle `wy_gdp_ws`.
+    pub wy_hist_rounds_1518: usize,
+    /// Issue `#1519`: Cumulative host CPU time (ms) spent in Suffix index build/push/query/drop.
+    pub suffix_cpu_ms: f64,
+    /// Issue `#1519`: Number of 2-slice reverse top-16 Suffix queries executed (0-alloc path).
+    pub short_suffix_queries_1519: usize,
 }
 
 /// Graph caches & feature toggles for Batch C (`#1478`, `#1480`, `#1484`), `#1490`/`#1491`, and `#1497`.
@@ -62,6 +68,10 @@ pub(super) struct Dory2BatchCState {
     pub(super) grammar_batch_enabled: bool,
     /// Issue `#1508`: Union-masked batched Q8_0 DP4A LM-head projection for `#1480` grammar windows.
     pub(super) sparse_batch_lmhead_enabled_1508: bool,
+    /// Issue `#1518`: Route `g=7` Suffix verify history into idle `wy_gdp_ws` to preserve Row-6 fork.
+    pub(super) wy_hist_1518_enabled: bool,
+    /// Issue `#1519`: 2-slice reverse top-16 Suffix scan for `P > 16,384` & `max_tokens 4..8`.
+    pub(super) short_suffix_1519_enabled: bool,
     /// Issue `#1490`: `0 = legacy A`, `1 = B (rem+ctx only)`, `2 = C (rem+ctx+tier, default ON)`.
     pub(super) spec_width_clamp_mode_1490: u8,
     /// Issue `#1497`: `0 = full A`, `1 = skip Layer-51 MLP B`, `2 = stop after Layer-50 GDP state C (default ON)`.
@@ -92,6 +102,8 @@ impl Dory2BatchCState {
             sparse_lmhead_enabled: true,
             grammar_batch_enabled: true,
             sparse_batch_lmhead_enabled_1508: true,
+            wy_hist_1518_enabled: true,
+            short_suffix_1519_enabled: true,
             spec_width_clamp_mode_1490: 2,
             state_only_tail_mode_1497: 2,
             tail_is_gdp_mlp_1497,
@@ -193,6 +205,28 @@ impl Dory2GpuEngine {
     pub fn reset_state_only_skip_counts_1497(&mut self) {
         self.batch_c.skipped_gdp50_oproj_calls_1497.set(0);
         self.batch_c.skipped_mlp51_calls_1497.set(0);
+    }
+
+    /// Issue `#1518`: Toggle routing width-7 Suffix verify history into idle `wy_gdp_ws`
+    /// (preserving GPU Row-6 fork checkpoint; default ON).
+    pub fn set_wy_hist_enabled_1518(&mut self, enabled: bool) {
+        self.batch_c.wy_hist_1518_enabled = enabled;
+    }
+
+    /// Issue `#1518`: Query whether width-7 Suffix WY-workspace history routing is enabled.
+    pub fn wy_hist_enabled_1518(&self) -> bool {
+        self.batch_c.wy_hist_1518_enabled
+    }
+
+    /// Issue `#1519`: Toggle 2-slice reverse top-16 Suffix scan for `P > 16,384` & `max_new 4..8`
+    /// (default ON).
+    pub fn set_short_suffix_enabled_1519(&mut self, enabled: bool) {
+        self.batch_c.short_suffix_1519_enabled = enabled;
+    }
+
+    /// Issue `#1519`: Query whether short-generation 2-slice reverse Suffix scan is enabled.
+    pub fn short_suffix_enabled_1519(&self) -> bool {
+        self.batch_c.short_suffix_1519_enabled
     }
 
     pub fn set_evict_first_mode(&mut self, one_pass_weights: bool, streaming_kv: bool) {

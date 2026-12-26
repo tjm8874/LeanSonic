@@ -29,7 +29,8 @@ use crate::generated_low_ir::{
     dory2_row6_fork_save_eligible_1496_ir, dory2_row6_kv_write_preserves_1496_ir,
     dory2_row7_json_hit_eligible_1509_ir, dory2_row7_json_save_eligible_1509_ir,
     dory2_row7_resend_hit_eligible_1479_ir, dory2_row7_resend_save_eligible_1479_ir,
-    dory2_row_needs_forbid_reselect_1473_ir,
+    dory2_row_needs_forbid_reselect_1473_ir, dory2_wy_hist_conv_off_1518_ir,
+    dory2_wy_hist_gdp_off_1518_ir,
 };
 use crate::generated_spec::{
     DORY2_ALLOW_MASK_BYTES_1454_SSOT, DORY2_ALLOW_MASK_WORDS_1454_SSOT,
@@ -846,12 +847,32 @@ impl Dory2GpuEngine {
     }
 
     pub(super) fn restore_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
+        self.restore_slot_step_ex(slot, step, false)
+    }
+
+    pub(super) fn restore_slot_step_ex(
+        &self,
+        slot: usize,
+        step: usize,
+        use_wy_hist: bool,
+    ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
+        let (gdp_src, conv_src) = if use_wy_hist {
+            (
+                self.wy_gdp_ws.ptr + dory2_wy_hist_gdp_off_1518_ir(slot as u64, step as u64),
+                self.wy_gdp_ws.ptr + dory2_wy_hist_conv_off_1518_ir(slot as u64, step as u64),
+            )
+        } else {
+            (
+                self.verify_gdp_hist[slot].ptr + (step * DORY2_GDP_SLOT_BYTES) as u64,
+                self.verify_conv_hist[slot].ptr + (step * DORY2_CONV_SLOT_BYTES) as u64,
+            )
+        };
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
                     self.gdp_state[slot].ptr,
-                    self.verify_gdp_hist[slot].ptr + (step * DORY2_GDP_SLOT_BYTES) as u64,
+                    gdp_src,
                     DORY2_GDP_SLOT_BYTES,
                     stream,
                 ),
@@ -860,7 +881,7 @@ impl Dory2GpuEngine {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
                     self.conv_state[slot].ptr,
-                    self.verify_conv_hist[slot].ptr + (step * DORY2_CONV_SLOT_BYTES) as u64,
+                    conv_src,
                     DORY2_CONV_SLOT_BYTES,
                     stream,
                 ),
@@ -893,15 +914,24 @@ impl Dory2GpuEngine {
         num_loops: usize,
         last_step: usize,
     ) -> Result<(), String> {
+        self.restore_all_active_slots_ex(num_loops, last_step, false)
+    }
+
+    pub(super) fn restore_all_active_slots_ex(
+        &self,
+        num_loops: usize,
+        last_step: usize,
+        use_wy_hist: bool,
+    ) -> Result<(), String> {
         for s in 0..6 {
-            self.restore_slot_step(s, last_step)?;
+            self.restore_slot_step_ex(s, last_step, use_wy_hist)?;
         }
         let target_end = 6 + num_loops * 11 + 6;
         for s in 6..target_end {
-            self.restore_slot_step(s, last_step)?;
+            self.restore_slot_step_ex(s, last_step, use_wy_hist)?;
         }
         for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
-            self.restore_slot_step(s, last_step)?;
+            self.restore_slot_step_ex(s, last_step, use_wy_hist)?;
         }
         Ok(())
     }
