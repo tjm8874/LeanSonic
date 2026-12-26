@@ -9,6 +9,7 @@ mod canary;
 mod eval_kld;
 mod eval_memt;
 mod hive;
+mod hive_phase2;
 mod multiseq;
 mod serve_batch;
 mod serve_dory2;

@@ -120,3 +120,7 @@ Decode, verification and short prefill share 140 Q6 attention planes. Long prefi
 ### `ExpPack` Lossless BF16 KV Compression & Multi-Session `PromptParkPool` (`#1425`)
 
 - `LEANSONIC_EXPPACK_KV` (default `1` / ON; set `0` or `false` to store uncompressed BF16 KV): enables `0-ULP` lossless `rotl16(x, 1)` exponent-plane separation + 10-bit canonical Huffman compression (`ExpPack`) for Host-RAM multi-session `PromptParkPool` snapshots in `Muse-Glimmer-1.5` and `Mistral-5-Nano (NemoChonk)`.
+
+- `LEANSONIC_HIVE_TOKEN` (default unset; mandatory for `leansonic hive serve-coord` / `worker` / `sync`): shared bearer secret verified in constant time by Lean 4 `hive_auth_role_admit_1498_ir` for loopback private coordinator authentication (`Issue #1498` Phase 2).
+- `LEANSONIC_HIVE_PUBLISH_OPT_IN` (default unset / `0`; set `1` together with `--execute`): explicit owner opt-in required by the isolated `leansonic hive publish` Issue publisher (`hive_publish_admit_1498_ir`, dry-run by default; never read by GPU workers).
+- `LEANSONIC_HIVE_BOOT_ID` (optional fallback on non-Linux hosts without `/proc/sys/kernel/random/boot_id`): boot-session identifier hashed for Lean 4 reboot-safe lease reclamation (`hive_lease_reclaimable_1498_ir`).

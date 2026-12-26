@@ -82,3 +82,9 @@ leansonic dump-config --config leansonic.json
 Blackwell `sm_120+` GPU（例: RTX PRO 4500 / RTX PRO 5000）でQwen4-35B-A3Bを読み込む前に、`LEANSONIC_Q4_ADAPTIVE_Q6` を `1` に設定します。PresetB-Q6Q8、INT8またはNVFP4 KV、単一スロットを使い、モデル全体をGPUに常駐させます。prefillのW8とFP8は有効のままにしてください。条件が合わない場合は読み込み時やスロットの初期化時にエラーになります。従来の構成に戻すには、環境変数を解除してモデルを読み込み直します。
 
 通常デコード、投機候補の検証、短いprefillで140個のQ6行列を共用し、長いprefillには引き続きFP8を使います。greedy生成で `--spec auto`、DFlash2、内蔵MTP、標準設定のWeaver Treeを使うと、直近のGPU処理時間と採択実績に応じてMTPの呼び出しと検証幅が変わります。生成する各トークンは従来どおり本体モデルが決定します。同じ入力でも処理時間によって検証回数が変動します。
+
+
+### LeanSonic Private Hive Phase 2 環境変数（`#1498`）
+- `LEANSONIC_HIVE_TOKEN`（既定未設定・`hive serve-coord` / `worker` / `sync` で必須）：ループバック限定コーディネータ認証用の共有 Bearer トークン（定数時間比較＋Lean 4 `hive_auth_role_admit_1498_ir`）。
+- `LEANSONIC_HIVE_PUBLISH_OPT_IN`（既定未設定/`0`・`--execute` と併用して `1` を明示設定）：分離された `leansonic hive publish` の実 GitHub 起票オプトイン（既定はドライラン、GPU ワーカーからは使用不可）。
+- `LEANSONIC_HIVE_BOOT_ID`（`/proc/sys/kernel/random/boot_id` が無い非 Linux 環境用の任意フォールバック）：再起動安全リース回収（`hive_lease_reclaimable_1498_ir`）に用いるブート識別子。

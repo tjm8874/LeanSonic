@@ -3729,6 +3729,46 @@ pub const fn hive_can_promote_1498_ir(state: u64, live_epoch: u64, msg_epoch: u6
     (((state) == (4u64)) && (((0u64) < (live_epoch)) && (((live_epoch) == (msg_epoch)) && ((!(already_promoted)) && (evidence_ok && (target_digest_match && daily_cap_remaining))))))
 }
 
+/// Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or host rebooted (`boot_id` changed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_lease_reclaimable_1498_ir(state: u64, now_secs: u64, lease_expiry_secs: u64, lease_boot_hi: u64, lease_boot_lo: u64, host_boot_hi: u64, host_boot_lo: u64) -> bool {
+    (((state) == (1u64)) && ((((lease_expiry_secs) <= (now_secs)) || ((lease_boot_hi) != (host_boot_hi))) || ((lease_boot_lo) != (host_boot_lo))))
+}
+
+/// Issue `#1498` Phase 2: Idempotent monotonic coordinator ledger merge predicate (never regresses terminal states or cross-target merges).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_merge_take_incoming_1498_ir(target_match: bool, loc_state: u64, loc_epoch: u64, loc_promoted: bool, inc_state: u64, inc_epoch: u64, inc_promoted: bool) -> bool {
+    (target_match && (((((loc_state) == (4u64)) || ((loc_state) == (5u64))) && ((((inc_state) == (loc_state)) && (!(loc_promoted))) && inc_promoted)) || ((!((((loc_state) == (4u64)) || ((loc_state) == (5u64))))) && (((((inc_state) == (4u64)) || ((inc_state) == (5u64))) && (((0u64) < (inc_epoch)) && ((loc_epoch) <= (inc_epoch)))) || ((!((((inc_state) == (4u64)) || ((inc_state) == (5u64))))) && (((loc_epoch) < (inc_epoch)) || (((loc_epoch) == (inc_epoch)) && ((loc_state) < (inc_state)))))))))
+}
+
+/// Issue `#1498` Phase 2: Bearer-token & caller-role isolation gate (GPU worker cannot authorize publisher writes).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_auth_role_admit_1498_ir(token_match: bool, caller_role: u64, required_role: u64) -> bool {
+    (token_match && ((caller_role) == (required_role)))
+}
+
+/// Issue `#1498` Phase 2: Isolated opt-in Issue publisher dedup & daily-cap gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_publish_admit_1498_ir(opt_in_enabled: bool, caller_role: u64, state: u64, already_promoted: bool, existing_issue_found: bool, hygiene_clean: bool, daily_published: u64, daily_cap: u64) -> bool {
+    ((((((opt_in_enabled && ((caller_role) == (1u64))) && ((state) == (4u64))) && (!(already_promoted))) && (!(existing_issue_found))) && hygiene_clean) && ((daily_published) < (daily_cap)))
+}
+
+/// Issue `#1498` Phase 2: 24/7 opportunistic watchdog fail-closed cycle admission guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_watchdog_admit_1498_ir(stop_sentinel: bool, foreground_active: bool, telemetry_ok: bool, cooldown_elapsed: bool, disk_free_mib: u64, min_disk_mib: u64, trial_budget_secs: u64, remaining_budget_secs: u64) -> bool {
+    (((((((!(stop_sentinel)) && (!(foreground_active))) && telemetry_ok) && cooldown_elapsed) && ((min_disk_mib) <= (disk_free_mib))) && ((0u64) < (trial_budget_secs))) && ((trial_budget_secs) <= (remaining_budget_secs)))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

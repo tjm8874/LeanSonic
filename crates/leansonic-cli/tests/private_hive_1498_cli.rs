@@ -294,3 +294,488 @@ fn e2e_hive_abba_receipt_compatible_with_ci_abba_stat_gate() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn raw_http_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let auth_hdr = match bearer {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = stream.read_to_string(&mut out);
+    let (hdrs, resp_body) = out.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let code = hdrs
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, resp_body.to_string())
+}
+
+#[test]
+fn e2e_hive_phase2_coordinator_auth_dedup_claims_reboot_reclaim_and_offline_sync() {
+    let dir = fresh_tmp_dir("p2_coord");
+    let coord_ledger = dir.join("coord_ledger");
+    let worker_ledger = dir.join("worker_ledger");
+
+    // 1. Plan 5 Phase 2 candidates for `pro5000`
+    let plan = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "plan",
+            "--phase2",
+            "--sku",
+            "pro5000",
+            "--ledger",
+            coord_ledger.to_str().unwrap(),
+        ])
+        .output()
+        .expect("plan phase2");
+    assert!(
+        plan.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_out = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan_out.contains("inserted=5"), "got: {plan_out}");
+
+    // Seed a copy for offline worker sync test
+    fs::create_dir_all(&worker_ledger).unwrap();
+    fs::copy(
+        coord_ledger.join("ledger.json"),
+        worker_ledger.join("ledger.json"),
+    )
+    .unwrap();
+    fs::copy(
+        coord_ledger.join("ledger.json.sha256"),
+        worker_ledger.join("ledger.json.sha256"),
+    )
+    .unwrap();
+
+    // 2. Launch authenticated coordinator on loopback
+    let port = free_loopback_port();
+    let token = "test-hive-secret-1498";
+    let mut coord = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "serve-coord",
+            "--ledger",
+            coord_ledger.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--token-env",
+            "HIVE_TEST_BEARER_TOK",
+            "--lease-ttl-secs",
+            "300",
+        ])
+        .env("HIVE_TEST_BEARER_TOK", token)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn serve-coord");
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "coordinator failed to bind on port {port}");
+
+    // 3. Unauthenticated & wrong-token requests MUST fail closed (401)
+    let (c_noauth, _) = raw_http_req(port, "GET", "/v1/health", None, "");
+    assert_eq!(c_noauth, 401);
+    let (c_bad, _) = raw_http_req(port, "POST", "/v1/claim", Some("wrong-token"), "{}");
+    assert_eq!(c_bad, 401);
+
+    // 4. Two consecutive claims from same boot get DISJOINT tasks (0 duplicate claims!)
+    let claim_body_a = r#"{"sku_key":"rtx_pro_5000_72gb_cc120","boot_hi":100,"boot_lo":200,"trial_budget_secs":60}"#;
+    let (c1, b1) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_body_a);
+    let (c2, b2) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_body_a);
+    assert_eq!(c1, 200);
+    assert_eq!(c2, 200);
+    assert!(b1.contains("\"claimed\":true"), "b1={b1}");
+    assert!(b2.contains("\"claimed\":true"), "b2={b2}");
+    let id1 = b1
+        .split("\"task_id\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let id2 = b2
+        .split("\"task_id\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_ne!(id1, id2, "coordinator must never double-lease same task");
+
+    // 5. Claim from a NEW boot_id (simulating reboot!) reclaims task 1 and bumps epoch 1 -> 2
+    let claim_body_reboot = r#"{"sku_key":"rtx_pro_5000_72gb_cc120","boot_hi":999,"boot_lo":888,"trial_budget_secs":60}"#;
+    let (c3, b3) = raw_http_req(port, "POST", "/v1/claim", Some(token), claim_body_reboot);
+    assert_eq!(c3, 200);
+    assert!(b3.contains("\"claimed\":true"), "b3={b3}");
+    assert!(
+        b3.contains(&format!("\"task_id\":\"{id1}\"")),
+        "expected reboot reclaim of id1={id1}, got b3={b3}"
+    );
+    assert!(
+        b3.contains("\"epoch\":2"),
+        "expected epoch=2 after reboot reclaim, got b3={b3}"
+    );
+
+    // 6. Heartbeat rejects stale epoch 1 (409) and accepts live epoch 2 (200)
+    let (hb_stale, _) = raw_http_req(
+        port,
+        "POST",
+        "/v1/heartbeat",
+        Some(token),
+        &format!("{{\"task_id\":\"{id1}\",\"epoch\":1}}"),
+    );
+    assert_eq!(hb_stale, 409);
+    let (hb_ok, _) = raw_http_req(
+        port,
+        "POST",
+        "/v1/heartbeat",
+        Some(token),
+        &format!("{{\"task_id\":\"{id1}\",\"epoch\":2}}"),
+    );
+    assert_eq!(hb_ok, 200);
+
+    // 7. Offline `hive sync` merges idempotently without duplicating tasks
+    let sync1 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "sync",
+            "--coord",
+            &format!("http://127.0.0.1:{port}"),
+            "--token-env",
+            "HIVE_TEST_BEARER_TOK",
+            "--ledger",
+            worker_ledger.to_str().unwrap(),
+        ])
+        .env("HIVE_TEST_BEARER_TOK", token)
+        .output()
+        .expect("run hive sync");
+    assert!(
+        sync1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let s1_out = String::from_utf8_lossy(&sync1.stdout);
+    assert!(s1_out.contains("total_tasks=5"), "s1={s1_out}");
+
+    let sync2 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "sync",
+            "--coord",
+            &format!("http://127.0.0.1:{port}"),
+            "--token-env",
+            "HIVE_TEST_BEARER_TOK",
+            "--ledger",
+            worker_ledger.to_str().unwrap(),
+        ])
+        .env("HIVE_TEST_BEARER_TOK", token)
+        .output()
+        .expect("run second hive sync");
+    assert!(sync2.status.success());
+    let s2_out = String::from_utf8_lossy(&sync2.stdout);
+    assert!(s2_out.contains("updated=0, inserted=0"), "s2={s2_out}");
+
+    // 8. Graceful shutdown
+    let (c_shut, _) = raw_http_req(port, "POST", "/v1/shutdown", Some(token), "{}");
+    assert_eq!(c_shut, 200);
+    let status = coord.wait().expect("wait coord");
+    assert!(status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_hive_phase2_watchdog_foreground_probe_and_stop_sentinel() {
+    use std::io::{Read, Write};
+    let dir = fresh_tmp_dir("p2_watch");
+    let ledger = dir.join("ledger");
+
+    let plan = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "plan",
+            "--sku",
+            "pro5000",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+
+    // 1. Mock busy foreground server (`"busy":true`) -> watchdog must skip every cycle!
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fg_port = listener.local_addr().unwrap().port();
+    let fg_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = "{\"ok\":true,\"busy\":true}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let watch_fg = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "watch",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0",
+            "--fg-probe-url",
+            &format!("http://127.0.0.1:{fg_port}/health"),
+            "--max-cycles",
+            "2",
+            "--interval-secs",
+            "0",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hive watch fg");
+    let _ = fg_thread.join();
+    assert!(
+        watch_fg.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&watch_fg.stderr)
+    );
+    let w_out = String::from_utf8_lossy(&watch_fg.stdout);
+    assert!(w_out.contains("admitted=0"), "got: {w_out}");
+    assert!(w_out.contains("skipped_fg=2"), "got: {w_out}");
+    let receipt = fs::read_to_string(ledger.join("watch_receipt.json")).unwrap();
+    assert!(
+        receipt.contains("\"skipped_foreground\": 2"),
+        "receipt={receipt}"
+    );
+
+    // 2. Write STOP sentinel -> watchdog exits immediately with `stop_sentinel_detected`
+    let stop = Command::new(leansonic_bin())
+        .args(["hive", "stop", "--ledger", ledger.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+
+    let watch_stop = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "watch",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0",
+            "--max-cycles",
+            "5",
+            "--interval-secs",
+            "0",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hive watch stop");
+    assert!(watch_stop.status.success());
+    let ws_out = String::from_utf8_lossy(&watch_stop.stdout);
+    assert!(ws_out.contains("skipped_stop=1"), "got: {ws_out}");
+    assert!(
+        ws_out.contains("reason=stop_sentinel_detected"),
+        "got: {ws_out}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_hive_phase2_isolated_publisher_opt_in_mock_gh_and_dedup() {
+    let dir = fresh_tmp_dir("p2_publish");
+    let ledger = dir.join("ledger");
+    let out_dir = dir.join("published");
+    let mock_gh = dir.join("mock_gh");
+
+    let plan = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "plan",
+            "--sku",
+            "pro5000",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+
+    // Promote first task in sealed ledger to `validated` with real verify_receipt (re-sealing SHA-256)
+    let raw = fs::read_to_string(ledger.join("ledger.json")).unwrap();
+    let tid = raw
+        .split("\"task_id\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let verify_json = format!(
+        "{{\"phase\": \"held_out_verify\", \"epoch\": 1, \"target_id\": \"{tid}\", \"exact_0ulp\": true, \"output_sha256_a\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"output_sha256_b\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dispatch_proof\": \"dory2_probe:test\", \"foreground_ok\": true, \"foreground_p95_delta_pct\": 0.0000, \"vram_used_mib\": 2, \"gpu_secs\": 60, \"rounds\": [{{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}, {{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}, {{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}, {{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}, {{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}, {{\"a1_ms\": 100.0, \"b1_ms\": 96.0, \"b2_ms\": 96.0, \"a2_ms\": 100.0}}], \"mean_speedup_pct\": 4.0000, \"ci95_lo_pct\": 3.8000, \"ci95_hi_pct\": 4.2000, \"wins\": 6, \"gate4_passed\": true, \"recorded_unix\": 1000}}"
+    );
+    let updated = raw
+        .replacen("\"state\": \"queued\"", "\"state\": \"validated\"", 1)
+        .replacen("\"epoch\": 0", "\"epoch\": 1", 1)
+        .replacen(
+            "\"verify_receipt\": null",
+            &format!("\"verify_receipt\": {verify_json}"),
+            1,
+        );
+    let seal = leansonic_core::sha256::sha256_hex(updated.as_bytes());
+    fs::write(ledger.join("ledger.json"), &updated).unwrap();
+    fs::write(ledger.join("ledger.json.sha256"), format!("{seal}\n")).unwrap();
+
+    // 1. Live `--execute` WITHOUT opt-in env or mock-gh-dir MUST fail closed
+    let no_optin = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "publish",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--execute",
+        ])
+        .env_remove("LEANSONIC_HIVE_PUBLISH_OPT_IN")
+        .output()
+        .unwrap();
+    assert!(!no_optin.status.success());
+    assert!(String::from_utf8_lossy(&no_optin.stderr).contains("LEANSONIC_HIVE_PUBLISH_OPT_IN=1"));
+
+    // 2. Default dry-run previews without creating any mock issue
+    let dry = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "publish",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mock-gh-dir",
+            mock_gh.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("WOULD create Issue"), "dry={dry_out}");
+    assert!(dry_out.contains("published=0"), "dry={dry_out}");
+
+    // 3. First opt-in mock execute creates EXACTLY 1 mock Issue JSON
+    let pub1 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "publish",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mock-gh-dir",
+            mock_gh.to_str().unwrap(),
+            "--execute",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pub1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&pub1.stderr)
+    );
+    let pub1_out = String::from_utf8_lossy(&pub1.stdout);
+    assert!(pub1_out.contains("published=1"), "pub1={pub1_out}");
+    assert_eq!(fs::read_dir(&mock_gh).unwrap().count(), 1);
+
+    // 4. Retry MUST NOT double-file (skipped_existing=1, published=0)
+    let pub2 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "publish",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mock-gh-dir",
+            mock_gh.to_str().unwrap(),
+            "--execute",
+        ])
+        .output()
+        .unwrap();
+    assert!(pub2.status.success());
+    let pub2_out = String::from_utf8_lossy(&pub2.stdout);
+    assert!(pub2_out.contains("published=0"), "pub2={pub2_out}");
+    assert!(pub2_out.contains("skipped_existing=1"), "pub2={pub2_out}");
+    assert_eq!(fs::read_dir(&mock_gh).unwrap().count(), 1);
+
+    // 5. Simulate crash before ledger save (`promoted=false` restored): existing-Issue digest check STILL prevents double-filing!
+    fs::write(ledger.join("ledger.json"), &updated).unwrap();
+    fs::write(ledger.join("ledger.json.sha256"), format!("{seal}\n")).unwrap();
+    let pub3 = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "publish",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mock-gh-dir",
+            mock_gh.to_str().unwrap(),
+            "--execute",
+        ])
+        .output()
+        .unwrap();
+    assert!(pub3.status.success());
+    let pub3_out = String::from_utf8_lossy(&pub3.stdout);
+    assert!(pub3_out.contains("published=0"), "pub3={pub3_out}");
+    assert!(pub3_out.contains("skipped_existing=1"), "pub3={pub3_out}");
+    assert_eq!(fs::read_dir(&mock_gh).unwrap().count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

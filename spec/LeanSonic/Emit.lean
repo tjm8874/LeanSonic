@@ -77,6 +77,7 @@ import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
 import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
 import LeanSonic.Proofs.PrivateHive1498
+import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -1834,6 +1835,20 @@ def emitRustSpec : String :=
       ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMaxRetries1498 ++ ";"
     , "pub const HIVE_DEFAULT_DAILY_ISSUE_CAP_1498_SSOT: u64 = "
       ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultDailyIssueCap1498 ++ ";"
+    , "pub const HIVE_ROLE_WORKER_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveRoleWorker1498 ++ ";"
+    , "pub const HIVE_ROLE_PUBLISHER_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveRolePublisher1498 ++ ";"
+    , "pub const HIVE_ROLE_COORDINATOR_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveRoleCoordinator1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MIN_DISK_FREE_MIB_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultMinDiskFreeMiB1498 ++ ";"
+    , "pub const HIVE_DEFAULT_LEASE_TTL_SECS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultLeaseTtlSecs1498 ++ ";"
+    , "pub const HIVE_DEFAULT_HEARTBEAT_SECS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultHeartbeatSecs1498 ++ ";"
+    , "pub const HIVE_MAX_MULTI_MODEL_FAMILY_CODE_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveMaxMultiModelFamilyCode1498 ++ ";"
     , ""
     , "// Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)"
     , "pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = "
@@ -2927,6 +2942,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
         LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
+        LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.SelfSsotAudit22_1481.selfSsotAudit22Fns1481 ++
