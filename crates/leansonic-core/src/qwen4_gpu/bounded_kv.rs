@@ -164,7 +164,7 @@ impl Q4BoundedKvRuntime {
         for b in &self.slot_bias {
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemsetD8_v2)(b.ptr, 0, b.byte_len),
+                    (ctx.api.cuMemsetD8Async)(b.ptr, 0, b.byte_len, ctx.compute_stream),
                     "zero q4 bkv slot_bias",
                 )?;
             }

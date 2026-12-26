@@ -807,11 +807,21 @@ impl Qwen4LoopAdapterGpu {
                         ssm_state,
                     } => unsafe {
                         check_cu(
-                            (ctx.api.cuMemsetD8_v2)(conv_state.ptr, 0, conv_state.byte_len),
+                            (ctx.api.cuMemsetD8Async)(
+                                conv_state.ptr,
+                                0,
+                                conv_state.byte_len,
+                                ctx.compute_stream,
+                            ),
                             "zero loop gdn conv",
                         )?;
                         check_cu(
-                            (ctx.api.cuMemsetD8_v2)(ssm_state.ptr, 0, ssm_state.byte_len),
+                            (ctx.api.cuMemsetD8Async)(
+                                ssm_state.ptr,
+                                0,
+                                ssm_state.byte_len,
+                                ctx.compute_stream,
+                            ),
                             "zero loop gdn ssm",
                         )?;
                     },
@@ -821,13 +831,23 @@ impl Qwen4LoopAdapterGpu {
                         ..
                     } => unsafe {
                         check_cu(
-                            (ctx.api.cuMemsetD8_v2)(idx_raw_k_ring.ptr, 0, idx_raw_k_ring.byte_len),
+                            (ctx.api.cuMemsetD8Async)(
+                                idx_raw_k_ring.ptr,
+                                0,
+                                idx_raw_k_ring.byte_len,
+                                ctx.compute_stream,
+                            ),
                             "zero loop qsa idx_raw_k_ring",
                         )?;
                         let cb = clear_blks.min(idx_block_k.byte_len);
                         if q4_loop_clear_blocks_active_1259_ir(cb as u64) {
                             check_cu(
-                                (ctx.api.cuMemsetD8_v2)(idx_block_k.ptr, 0, cb),
+                                (ctx.api.cuMemsetD8Async)(
+                                    idx_block_k.ptr,
+                                    0,
+                                    cb,
+                                    ctx.compute_stream,
+                                ),
                                 "zero loop qsa idx_block_k",
                             )?;
                         }

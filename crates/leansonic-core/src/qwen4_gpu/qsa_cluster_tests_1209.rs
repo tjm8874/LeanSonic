@@ -187,7 +187,9 @@ fn probe_qsa_cluster_top512_1209() {
         let k = n_blocks.min(512);
         for (cl_n, f) in [(2u32, f2), (4u32, f4), (8u32, f8)] {
             check_cu(
-                unsafe { (ctx.api.cuMemsetD8_v2)(d_got.ptr, 0xFF, 512 * 4 * 2) },
+                unsafe {
+                    (ctx.api.cuMemsetD8Async)(d_got.ptr, 0xFF, 512 * 4 * 2, ctx.compute_stream)
+                },
                 "memset",
             )
             .unwrap();
@@ -321,7 +323,7 @@ fn probe_qsa_cluster_top512_1209() {
         )
         .unwrap();
         check_cu(
-            unsafe { (ctx.api.cuMemsetD8_v2)(d_got.ptr, 0xFF, 512 * 8) },
+            unsafe { (ctx.api.cuMemsetD8Async)(d_got.ptr, 0xFF, 512 * 8, ctx.compute_stream) },
             "memset",
         )
         .unwrap();

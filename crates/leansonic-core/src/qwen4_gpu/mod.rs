@@ -1514,18 +1514,13 @@ impl Qwen4GpuEngine {
         // For idle extra slots (`active_slot != 0`), also release private RW granules so unused
         // multi-slot physical VRAM returns immediately to the GPU (critical on 16 GB cards).
         self.reset_vmm_kv_on_active_slot(self.active_slot != 0)?;
+        let stream = self.ctx.compute_stream;
+        let zero = |ptr: CUdeviceptr, len: usize, tag: &str| -> Result<(), String> {
+            unsafe { check_cu((self.ctx.api.cuMemsetD8Async)(ptr, 0, len, stream), tag) }
+        };
         for layer in &mut self.layers {
             if let Some(ple) = &mut layer.ple {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(
-                            ple.conv_hist4.ptr,
-                            0,
-                            ple.conv_hist4.byte_len,
-                        ),
-                        "zero ple",
-                    )?;
-                }
+                zero(ple.conv_hist4.ptr, ple.conv_hist4.byte_len, "zero ple")?;
             }
             if let AttnLayerGpu::Gdn {
                 conv_state,
@@ -1533,18 +1528,8 @@ impl Qwen4GpuEngine {
                 ..
             } = &mut layer.attn
             {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(conv_state.ptr, 0, conv_state.byte_len),
-                        "zero conv",
-                    )?;
-                }
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(ssm_state.ptr, 0, ssm_state.byte_len),
-                        "zero ssm",
-                    )?;
-                }
+                zero(conv_state.ptr, conv_state.byte_len, "zero conv")?;
+                zero(ssm_state.ptr, ssm_state.byte_len, "zero ssm")?;
             } else if let AttnLayerGpu::Qsa {
                 idx_raw_k_ring,
                 idx_block_k,
@@ -1553,16 +1538,11 @@ impl Qwen4GpuEngine {
             {
                 let clear_blks = ((prev_pos >> 2) + 8) * 128 * 2;
                 let clear_blk_bytes = clear_blks.min(idx_block_k.byte_len);
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(
-                            idx_raw_k_ring.ptr,
-                            0,
-                            idx_raw_k_ring.byte_len,
-                        ),
-                        "zero idx_raw_k_ring",
-                    )?;
-                }
+                zero(
+                    idx_raw_k_ring.ptr,
+                    idx_raw_k_ring.byte_len,
+                    "zero idx_raw_k_ring",
+                )?;
                 if clear_blk_bytes > 0 {
                     idx_block_k.zero_rw_range(0, clear_blk_bytes)?;
                 }
@@ -1576,16 +1556,7 @@ impl Qwen4GpuEngine {
             mtp.pending_toks.clear();
             mtp.ema_acc = 2.1;
             if let Some(ple) = &mut mtp.layer0.ple {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(
-                            ple.conv_hist4.ptr,
-                            0,
-                            ple.conv_hist4.byte_len,
-                        ),
-                        "zero mtp ple",
-                    )?;
-                }
+                zero(ple.conv_hist4.ptr, ple.conv_hist4.byte_len, "zero mtp ple")?;
             }
             if let AttnLayerGpu::Qsa {
                 k_cache,
@@ -1610,55 +1581,29 @@ impl Qwen4GpuEngine {
                 };
                 let clear_kv_bytes = (clear_rows * row_bytes).min(k_cache.byte_len);
                 let clear_blk_bytes = (((prev_pos >> 2) + 8) * 128 * 2).min(idx_block_k.byte_len);
-                unsafe {
-                    if clear_kv_bytes > 0 {
-                        check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(k_cache.ptr, 0, clear_kv_bytes),
-                            "zero mtp k_cache",
-                        )?;
-                        check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(v_cache.ptr, 0, clear_kv_bytes),
-                            "zero mtp v_cache",
-                        )?;
+                if clear_kv_bytes > 0 {
+                    zero(k_cache.ptr, clear_kv_bytes, "zero mtp k_cache")?;
+                    zero(v_cache.ptr, clear_kv_bytes, "zero mtp v_cache")?;
+                }
+                if let (Some(ks), Some(vs)) = (k_scales.as_ref(), v_scales.as_ref()) {
+                    let clear_sc = (clear_rows * scale_row_bytes).min(ks.byte_len);
+                    if clear_sc > 0 {
+                        zero(ks.ptr, clear_sc, "zero mtp k_scales")?;
+                        zero(vs.ptr, clear_sc, "zero mtp v_scales")?;
                     }
-                    if let (Some(ks), Some(vs)) = (k_scales.as_ref(), v_scales.as_ref()) {
-                        let clear_sc = (clear_rows * scale_row_bytes).min(ks.byte_len);
-                        if clear_sc > 0 {
-                            check_cu(
-                                (self.ctx.api.cuMemsetD8_v2)(ks.ptr, 0, clear_sc),
-                                "zero mtp k_scales",
-                            )?;
-                            check_cu(
-                                (self.ctx.api.cuMemsetD8_v2)(vs.ptr, 0, clear_sc),
-                                "zero mtp v_scales",
-                            )?;
-                        }
-                    }
-                    check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(
-                            idx_raw_k_ring.ptr,
-                            0,
-                            idx_raw_k_ring.byte_len,
-                        ),
-                        "zero mtp idx_raw_k_ring",
-                    )?;
-                    if clear_blk_bytes > 0 {
-                        check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(idx_block_k.ptr, 0, clear_blk_bytes),
-                            "zero mtp idx_block_k",
-                        )?;
-                    }
+                }
+                zero(
+                    idx_raw_k_ring.ptr,
+                    idx_raw_k_ring.byte_len,
+                    "zero mtp idx_raw_k_ring",
+                )?;
+                if clear_blk_bytes > 0 {
+                    zero(idx_block_k.ptr, clear_blk_bytes, "zero mtp idx_block_k")?;
                 }
             }
         }
         if let Some(loop_ad) = &mut self.loop_adapter {
             loop_ad.reset(&self.ctx, prev_pos)?;
-        }
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                "cuStreamSynchronize(default_reset)",
-            )?;
         }
         self.ctx.sync_compute()
     }

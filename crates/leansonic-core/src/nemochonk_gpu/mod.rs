@@ -2786,12 +2786,13 @@ impl NemoChonkGpuEngine {
                     )?;
                 } else {
                     check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(buf.ptr, 0, buf.byte_len),
-                        "cuMemsetD8_v2(gdp_state)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                        "cuStreamSynchronize(gdp_state)",
+                        (self.ctx.api.cuMemsetD8Async)(
+                            buf.ptr,
+                            0,
+                            buf.byte_len,
+                            self.ctx.compute_stream,
+                        ),
+                        "cuMemsetD8Async(gdp_state)",
                     )?;
                 }
             }

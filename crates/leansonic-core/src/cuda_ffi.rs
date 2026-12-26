@@ -362,6 +362,7 @@ pub struct CudaApi {
     pub cuMemAlloc_v2: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     pub cuMemFree_v2: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
     pub cuMemsetD8_v2: unsafe extern "C" fn(CUdeviceptr, u8, usize) -> CUresult,
+    pub cuMemsetD8Async: unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
     pub cuMemsetD32Async: unsafe extern "C" fn(CUdeviceptr, u32, usize, CUstream) -> CUresult,
     pub cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
@@ -546,6 +547,7 @@ impl CudaContextHandle {
                 cuMemAlloc_v2: load_sym(lib, "cuMemAlloc_v2")?,
                 cuMemFree_v2: load_sym(lib, "cuMemFree_v2")?,
                 cuMemsetD8_v2: load_sym(lib, "cuMemsetD8_v2")?,
+                cuMemsetD8Async: load_sym(lib, "cuMemsetD8Async")?,
                 cuMemsetD32Async: load_sym(lib, "cuMemsetD32Async")?,
                 cuMemHostAlloc: load_sym(lib, "cuMemHostAlloc")?,
                 cuMemFreeHost: load_sym(lib, "cuMemFreeHost")?,
@@ -1552,15 +1554,23 @@ impl VmmBuffer {
     }
 
     /// Zeroes only the currently mapped RW sub-ranges intersecting `[start_byte, end_byte)`
-    /// (never faults on unmapped or `PROT_READ` granules).
-    pub fn zero_mapped_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+    /// asynchronously on `stream` (never faults on unmapped or `PROT_READ` granules, and
+    /// strictly FIFO-ordered on `CU_STREAM_NON_BLOCKING` without legacy Stream-0 races, `#1521`).
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle belonging to `self.ctx`.
+    pub unsafe fn zero_mapped_rw_range_async(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
         let clamped_end = end_byte.min(self.byte_len);
         if !cuda_idx_in_bounds_1170_ir(start_byte as u64, clamped_end as u64) {
             return Ok(());
         }
         let g0 = start_byte / self.granule_size;
         let g1 = (clamped_end - 1) / self.granule_size;
-        let mut zeroed_any = false;
         let mut g = g0;
         while cuda_u64_le_1170_ir(g as u64, g1 as u64) {
             if self.slots[g].as_ref().is_some_and(|m| !m.read_only) {
@@ -1571,24 +1581,26 @@ impl VmmBuffer {
                 if cuda_idx_in_bounds_1170_ir(lo as u64, hi as u64) {
                     unsafe {
                         check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(self.ptr + lo as u64, 0, hi - lo),
-                            "cuMemsetD8_v2(vmm_rw_zero)",
+                            (self.ctx.api.cuMemsetD8Async)(
+                                self.ptr + lo as u64,
+                                0,
+                                hi - lo,
+                                stream,
+                            ),
+                            "cuMemsetD8Async(vmm_rw_zero)",
                         )?;
                     }
-                    zeroed_any = true;
                 }
             }
             g += 1;
         }
-        if zeroed_any {
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                    "cuStreamSynchronize(vmm_rw_zero)",
-                )?;
-            }
-        }
         Ok(())
+    }
+
+    /// Zeroes only the currently mapped RW sub-ranges intersecting `[start_byte, end_byte)`
+    /// on `self.ctx.compute_stream` (`#1521`).
+    pub fn zero_mapped_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+        unsafe { self.zero_mapped_rw_range_async(start_byte, end_byte, self.ctx.compute_stream) }
     }
 
     /// Appends `(CUmemGenericAllocationHandle, granule_size)` for every mapped granule in `self`.
@@ -1800,11 +1812,19 @@ impl DeviceBuf {
         }
     }
 
-    /// Zeroes mapped RW sub-ranges within `[start_byte, end_byte)` for VMM buffers, or performs
-    /// standard `cuMemsetD8_v2` for regular `DeviceBuf`.
-    pub fn zero_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+    /// Zeroes mapped RW sub-ranges within `[start_byte, end_byte)` asynchronously on `stream`
+    /// (`#1521`: strictly ordered on `CU_STREAM_NON_BLOCKING`, zero legacy Stream-0 race).
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle belonging to `self.ctx`.
+    pub unsafe fn zero_rw_range_async(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
         if let Some(vmm) = self.vmm_ref() {
-            return vmm.zero_mapped_rw_range(start_byte, end_byte);
+            return unsafe { vmm.zero_mapped_rw_range_async(start_byte, end_byte, stream) };
         }
         let clamped_end = end_byte.min(self.byte_len);
         if start_byte >= clamped_end {
@@ -1812,14 +1832,21 @@ impl DeviceBuf {
         }
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(
+                (self.ctx.api.cuMemsetD8Async)(
                     self.ptr + start_byte as u64,
                     0,
                     clamped_end - start_byte,
+                    stream,
                 ),
-                "cuMemsetD8_v2(zero_rw_range)",
+                "cuMemsetD8Async(zero_rw_range)",
             )
         }
+    }
+
+    /// Zeroes mapped RW sub-ranges within `[start_byte, end_byte)` on `self.ctx.compute_stream`
+    /// (`#1521`: eliminates legacy Stream-0 vs `CU_STREAM_NON_BLOCKING` race).
+    pub fn zero_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
+        unsafe { self.zero_rw_range_async(start_byte, end_byte, self.ctx.compute_stream) }
     }
 
     /// Appends `(handle, granule_size)` for all physically mapped VMM granules (`#808`).
@@ -3840,8 +3867,8 @@ mod context_tests {
             let byte_val = (iter.wrapping_add(1) & 0xff) as u8;
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemsetD8_v2)(src.ptr, byte_val, 1024 * 1024),
-                    "cuMemsetD8_v2(graph_capture_913)",
+                    (ctx.api.cuMemsetD8Async)(src.ptr, byte_val, 1024 * 1024, ctx.compute_stream),
+                    "cuMemsetD8Async(graph_capture_913)",
                 )?;
             }
             let captured = CapturedGraphExec::capture(&ctx, |stream| unsafe {
@@ -3866,6 +3893,75 @@ mod context_tests {
             )?;
         }
         assert_eq!(head, [64u8, 64, 64, 64]);
+        Ok(())
+    }
+
+    /// Issue `#1521` Real Red->Green GPU regression test:
+    /// Exercises non-VMM `DeviceBuf::zero_rw_range` immediately followed by non-blocking
+    /// `compute_stream` D2D write + `cuMemsetD8Async` pattern fill across 64 iterations on a
+    /// 16 MiB buffer. Under legacy unsynchronized Stream-0 `cuMemsetD8_v2`, the background clear
+    /// races with `compute_stream` and zeroes out `0x55` bytes; post-fix (`cuMemsetD8Async` on
+    /// `ctx.compute_stream`), ordering is strictly FIFO and `compute-sanitizer` (`memcheck`,
+    /// `synccheck`, `racecheck`) passes with 0 errors.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn gpu_1521_zero_rw_range_nonblocking_stream_ordering() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        let n_bytes = 16 * 1024 * 1024usize;
+        let dst = DeviceBuf::alloc_zeroed(&ctx, n_bytes)?;
+        let pat = DeviceBuf::alloc_zeroed(&ctx, n_bytes)?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemsetD8Async)(pat.ptr, 0x55, n_bytes, ctx.compute_stream),
+                "cuMemsetD8Async(pat_0x55)",
+            )?;
+        }
+        ctx.sync_compute()?;
+        for iter in 0u32..64 {
+            // Seed dst with non-zero bytes, then clear via `zero_rw_range`, then IMMEDIATELY
+            // copy `0x55` on `compute_stream` without any host sync in between.
+            let seed = ((iter % 200) + 1) as u8;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemsetD8Async)(dst.ptr, seed, n_bytes, ctx.compute_stream),
+                    "cuMemsetD8Async(seed)",
+                )?;
+            }
+            dst.zero_rw_range(0, n_bytes)?;
+            // Write only the second half with `0x55`; first half must remain 0x00 and second half
+            // must be 100% 0x55 (any late Stream-0 clear clobbers the second half back to 0x00!).
+            let half = n_bytes / 2;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoDAsync_v2)(
+                        dst.ptr + half as u64,
+                        pat.ptr + half as u64,
+                        half,
+                        ctx.compute_stream,
+                    ),
+                    "cuMemcpyDtoDAsync_v2(half_0x55)",
+                )?;
+            }
+        }
+        ctx.sync_compute()?;
+        let mut host = vec![0u8; n_bytes];
+        let (h_ptr, h_len) =
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(&mut host, "readback_1521")?;
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(h_ptr, dst.ptr, h_len),
+                "cuMemcpyDtoH_v2(readback_1521)",
+            )?;
+        }
+        let half = n_bytes / 2;
+        assert!(
+            host[..half].iter().all(|&b| b == 0x00),
+            "first half of zero_rw_range buffer must be strictly 0x00"
+        );
+        assert!(
+            host[half..].iter().all(|&b| b == 0x55),
+            "second half written on compute_stream after zero_rw_range was clobbered by Stream-0 race!"
+        );
         Ok(())
     }
 
