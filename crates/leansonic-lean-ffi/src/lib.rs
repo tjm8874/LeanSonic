@@ -1347,7 +1347,11 @@ mod tests {
             let mut ptr: CUdeviceptr = 0;
             unsafe {
                 check_cu((ctx.api.cuMemAlloc_v2)(&mut ptr, bytes), "cuMemAlloc").unwrap();
-                check_cu((ctx.api.cuMemsetD8_v2)(ptr, 0, bytes), "cuMemset").unwrap();
+                check_cu(
+                    (ctx.api.cuMemsetD8Async)(ptr, 0, bytes, ctx.compute_stream),
+                    "cuMemsetAsync",
+                )
+                .unwrap();
             }
             ptr
         };

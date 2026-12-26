@@ -1039,11 +1039,21 @@ impl Qwen38LoopAdapterGpu {
         for g in self.pass1_gdn.iter().flatten() {
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemsetD8_v2)(g.conv_hist3.ptr, 0, g.conv_hist3.byte_len),
+                    (ctx.api.cuMemsetD8Async)(
+                        g.conv_hist3.ptr,
+                        0,
+                        g.conv_hist3.byte_len,
+                        ctx.compute_stream,
+                    ),
                     "reset pass1 gdn.conv_hist3",
                 )?;
                 check_cu(
-                    (ctx.api.cuMemsetD8_v2)(g.state_f32.ptr, 0, g.state_f32.byte_len),
+                    (ctx.api.cuMemsetD8Async)(
+                        g.state_f32.ptr,
+                        0,
+                        g.state_f32.byte_len,
+                        ctx.compute_stream,
+                    ),
                     "reset pass1 gdn.state_f32",
                 )?;
             }

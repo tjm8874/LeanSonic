@@ -1631,19 +1631,30 @@ impl Qwen38GpuEngine {
         if let Some(ref bkv) = self.basin_kv {
             bkv.borrow_mut().reset();
         }
+        let stream = self.ctx.compute_stream;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(self.d_pos.ptr, 0, self.d_pos.byte_len),
+                (self.ctx.api.cuMemsetD8Async)(self.d_pos.ptr, 0, self.d_pos.byte_len, stream),
                 "zero(d_pos)",
             )?;
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(self.d_global_pos.ptr, 0, self.d_global_pos.byte_len),
+                (self.ctx.api.cuMemsetD8Async)(
+                    self.d_global_pos.ptr,
+                    0,
+                    self.d_global_pos.byte_len,
+                    stream,
+                ),
                 "zero(d_global_pos)",
             )?;
             for l in &self.layers {
                 if let Some(ple) = &l.ple {
                     check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(ple.hist9.ptr, 0, ple.hist9.byte_len),
+                        (self.ctx.api.cuMemsetD8Async)(
+                            ple.hist9.ptr,
+                            0,
+                            ple.hist9.byte_len,
+                            stream,
+                        ),
                         "zero(ple.hist9)",
                     )?;
                 }
@@ -1654,11 +1665,21 @@ impl Qwen38GpuEngine {
                 } = &l.attn
                 {
                     check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(conv_hist3.ptr, 0, conv_hist3.byte_len),
+                        (self.ctx.api.cuMemsetD8Async)(
+                            conv_hist3.ptr,
+                            0,
+                            conv_hist3.byte_len,
+                            stream,
+                        ),
                         "zero(gdn.conv_hist3)",
                     )?;
                     check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(state_f32.ptr, 0, state_f32.byte_len),
+                        (self.ctx.api.cuMemsetD8Async)(
+                            state_f32.ptr,
+                            0,
+                            state_f32.byte_len,
+                            stream,
+                        ),
                         "zero(gdn.state_f32)",
                     )?;
                 } else if prev_pos > 0 {
@@ -1672,11 +1693,16 @@ impl Qwen38GpuEngine {
                         let b_bytes =
                             (((prev_pos + 16) / 4 + 4) * 128 * 4).min(idx_block_k_cache.byte_len);
                         check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(idx_raw_k_cache.ptr, 0, r_bytes),
+                            (self.ctx.api.cuMemsetD8Async)(idx_raw_k_cache.ptr, 0, r_bytes, stream),
                             "zero(qsa.idx_raw_k)",
                         )?;
                         check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(idx_block_k_cache.ptr, 0, b_bytes),
+                            (self.ctx.api.cuMemsetD8Async)(
+                                idx_block_k_cache.ptr,
+                                0,
+                                b_bytes,
+                                stream,
+                            ),
                             "zero(qsa.idx_block_k)",
                         )?;
                     }
@@ -1692,24 +1718,28 @@ impl Qwen38GpuEngine {
                         let b_bytes = (((prev_pos + 16) / 4 + 4) * 128 * 4)
                             .min(p1q.idx_block_k_cache.byte_len);
                         check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(p1q.idx_raw_k_cache.ptr, 0, r_bytes),
+                            (self.ctx.api.cuMemsetD8Async)(
+                                p1q.idx_raw_k_cache.ptr,
+                                0,
+                                r_bytes,
+                                stream,
+                            ),
                             "zero(pass1_qsa.idx_raw_k)",
                         )?;
                         check_cu(
-                            (self.ctx.api.cuMemsetD8_v2)(p1q.idx_block_k_cache.ptr, 0, b_bytes),
+                            (self.ctx.api.cuMemsetD8Async)(
+                                p1q.idx_block_k_cache.ptr,
+                                0,
+                                b_bytes,
+                                stream,
+                            ),
                             "zero(pass1_qsa.idx_block_k)",
                         )?;
                     }
                 }
             }
         }
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                "sync(reset memset)",
-            )?;
-        }
-        Ok(())
+        self.ctx.sync_compute()
     }
 
     #[inline]

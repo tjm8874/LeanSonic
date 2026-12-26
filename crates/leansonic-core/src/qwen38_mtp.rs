@@ -1338,13 +1338,21 @@ impl Qwen38MtpDrafter {
                 (self.idx_block_k.byte_len / (128 * 4)) as u64,
             ) as usize;
             unsafe {
-                let rc1 = (self.ctx.api.cuMemsetD8_v2)(self.idx_raw_k.ptr, 0, clear_rows * 128 * 4);
-                let rc2 =
-                    (self.ctx.api.cuMemsetD8_v2)(self.idx_block_k.ptr, 0, clear_blocks * 128 * 4);
-                let rc3 = (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut());
-                if rc1 != 0 || rc2 != 0 || rc3 != 0 {
-                    eprintln!("[qwen38_mtp] reset CUDA error (raw={rc1}, block={rc2}, sync={rc3})");
-                    debug_assert!(rc1 == 0 && rc2 == 0 && rc3 == 0);
+                let rc1 = (self.ctx.api.cuMemsetD8Async)(
+                    self.idx_raw_k.ptr,
+                    0,
+                    clear_rows * 128 * 4,
+                    self.ctx.compute_stream,
+                );
+                let rc2 = (self.ctx.api.cuMemsetD8Async)(
+                    self.idx_block_k.ptr,
+                    0,
+                    clear_blocks * 128 * 4,
+                    self.ctx.compute_stream,
+                );
+                if rc1 != 0 || rc2 != 0 {
+                    eprintln!("[qwen38_mtp] reset CUDA error (raw={rc1}, block={rc2})");
+                    debug_assert!(rc1 == 0 && rc2 == 0);
                 }
             }
         }

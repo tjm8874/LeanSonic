@@ -728,35 +728,34 @@ impl Inkling2GpuEngine {
         if let Some(slot) = self.seq_forbid_thinking.get_mut(self.cur_seq) {
             *slot = false;
         }
+        let stream = self.ctx.compute_stream;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(self.d_pos.ptr, 0, 4),
+                (self.ctx.api.cuMemsetD8Async)(self.d_pos.ptr, 0, 4, stream),
                 "zero pos",
             )?;
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(self.d_global_pos.ptr, 0, 4),
+                (self.ctx.api.cuMemsetD8Async)(self.d_global_pos.ptr, 0, 4, stream),
                 "zero global_pos",
             )?;
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(
+                (self.ctx.api.cuMemsetD8Async)(
                     self.d_sync_counters.ptr,
                     0,
                     self.d_sync_counters.byte_len,
+                    stream,
                 ),
                 "zero sync counters",
             )?;
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(
+                (self.ctx.api.cuMemsetD8Async)(
                     self.conv_history.ptr
                         + (self.cur_seq * self.conv_history.byte_len / self.n_seqs) as u64,
                     0,
                     self.conv_history.byte_len / self.n_seqs,
+                    stream,
                 ),
                 "zero convolution histories",
-            )?;
-            check_cu(
-                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                "sync default stream",
             )?;
         }
         self.ctx.sync_compute()

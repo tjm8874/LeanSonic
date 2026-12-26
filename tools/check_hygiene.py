@@ -821,6 +821,52 @@ def check_release_docs_sync(
     return errors
 
 
+RE_CUDA_LEGACY_MEMSET_CALL = re.compile(r"\.\s*cuMemsetD8_v2\s*\)\s*\(")
+RE_CUDA_LEGACY_SYNC_CALL = re.compile(
+    r"\.\s*cuStreamSynchronize\s*\)\s*\(\s*(?:core::ptr::null_mut|std::ptr::null_mut)\s*\(\s*\)\s*\)"
+)
+
+
+def check_cuda_legacy_memset_sync_1521(root: pathlib.Path) -> list[str]:
+    """Gate 2 static ratchet (#1521): forbid unsynchronized legacy Stream-0 `cuMemsetD8_v2` calls
+    across `crates/**/*.rs`. Because `compute_stream` and `h2d_stream` are `CU_STREAM_NON_BLOCKING`,
+    any `cuMemsetD8_v2` call MUST either be replaced by `cuMemsetD8Async(..., stream)` OR be
+    followed within the same function block (<= 15 lines, before `Ok(())` or function return `}`)
+    by an explicit `cuStreamSynchronize(core::ptr::null_mut())`."""
+    errors: list[str] = []
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return errors
+    for rs_path in sorted(crates_dir.rglob("*.rs")):
+        rel = rs_path.relative_to(root).as_posix()
+        lines = rs_path.read_text(encoding="utf-8").splitlines()
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if stripped.startswith("//"):
+                continue
+            if not RE_CUDA_LEGACY_MEMSET_CALL.search(raw_line):
+                continue
+            # Require an explicit legacy-stream sync in the immediate continuation window
+            # (within 15 lines, not crossing a return `Ok(())` or top-level function boundary).
+            window_lines: list[str] = []
+            for j in range(idx + 1, min(len(lines), idx + 18)):
+                wline = lines[j]
+                ws = wline.strip()
+                if ws.startswith("pub fn ") or ws.startswith("fn ") or ws.startswith("pub(super) fn ") or ws.startswith("pub(crate) fn "):
+                    break
+                window_lines.append(wline)
+                if ws == "Ok(())":
+                    break
+            window_text = "\n".join(window_lines)
+            if not RE_CUDA_LEGACY_SYNC_CALL.search(window_text):
+                errors.append(
+                    f"{rel}:{idx + 1}: unsynchronized legacy-stream `cuMemsetD8_v2` call "
+                    "(use `cuMemsetD8Async(..., ctx.compute_stream)` or immediate "
+                    "`cuStreamSynchronize(core::ptr::null_mut())`, #1521)"
+                )
+    return errors
+
+
 def run_self_test() -> int:
     # Positive case: clean markdown / code must pass with 0 errors.
     clean_md = (
@@ -1001,9 +1047,39 @@ def run_self_test() -> int:
             == []
         ), "indexed #1476 receipt must pass"
 
+        # Plant 9 (#1521): unsynchronized legacy-stream `cuMemsetD8_v2` must fail closed
+        cdir = troot / "crates" / "demo" / "src"
+        cdir.mkdir(parents=True, exist_ok=True)
+        bad_rs = cdir / "bad_memset.rs"
+        bad_rs.write_text(
+            "fn zero(ctx: &Ctx) -> Result<(), String> {\n"
+            "    unsafe { check_cu((ctx.api.cuMemsetD8_v2)(ptr, 0, 24), \"z\")?; }\n"
+            "    Ok(())\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        errs_1521 = check_cuda_legacy_memset_sync_1521(troot)
+        assert any("unsynchronized legacy-stream `cuMemsetD8_v2`" in e for e in errs_1521), errs_1521
+        # Migrating to `cuMemsetD8Async` or explicit `cuStreamSynchronize(core::ptr::null_mut())` passes
+        bad_rs.write_text(
+            "fn zero_async(ctx: &Ctx) -> Result<(), String> {\n"
+            "    unsafe { check_cu((ctx.api.cuMemsetD8Async)(ptr, 0, 24, ctx.compute_stream), \"z\")?; }\n"
+            "    Ok(())\n"
+            "}\n"
+            "fn alloc_zeroed(ctx: &Ctx) -> Result<(), String> {\n"
+            "    unsafe {\n"
+            "        check_cu((ctx.api.cuMemsetD8_v2)(ptr, 0, 24), \"z\")?;\n"
+            "        check_cu((ctx.api.cuStreamSynchronize)(core::ptr::null_mut()), \"sync\")?;\n"
+            "    }\n"
+            "    Ok(())\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        assert check_cuda_legacy_memset_sync_1521(troot) == [], "clean #1521 memset must pass"
+
     print(
         f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
-        "9 release/headline/faithfulness/receipt-index sync cases verified."
+        "10 release/headline/faithfulness/receipt-index/cuda-stream-memset sync cases verified."
     )
     return 0
 
@@ -1056,6 +1132,7 @@ def main() -> int:
         all_errors.extend(
             check_release_docs_sync(root, expected_lean_theorems=args.expected_lean_theorems)
         )
+    all_errors.extend(check_cuda_legacy_memset_sync_1521(root))
 
     if all_errors:
         print(f"[FAIL] Hygiene gate found {len(all_errors)} violation(s):", file=sys.stderr)

@@ -1031,4 +1031,70 @@ theorem mutation_partial_or_zero_membermask_rejected_1281 :
     warpPrimDrfSafe ⟨.mmaSync, 0x0000FFFF, false, 0x0000FFFF⟩ = false := by
   decide
 
+-- ============================================================================
+-- 12. Issue `#1521`: Non-Blocking Stream vs Legacy Stream-0 Memset Ordering
+--     Clean-room self-audit inspired by `Niko1221/Strata#11780` (MIT License).
+-- ============================================================================
+
+/-- CUDA execution stream class in LeanSonic (`CU_STREAM_NON_BLOCKING` does NOT
+    implicitly synchronize with legacy default Stream 0). -/
+inductive CudaStreamKind1521 where
+  | legacyDefaultStream0
+  | nonBlockingComputeStream
+  | nonBlockingH2dStream
+  deriving Repr, DecidableEq
+
+/-- Device-memory zeroing operation issued before a consumer kernel or DMA. -/
+inductive CudaMemsetOp1521 where
+  | asyncOnComputeStream
+  | asyncOnH2dStream
+  | legacyStream0Unsynced
+  | legacyStream0WithExplicitSync
+  deriving Repr, DecidableEq
+
+/-- `NonBlockingStreamMemsetInvariant` (`#1521`):
+    A device-memory zeroing operation is happens-before ordered prior to a consumer
+    on `consumerStream` iff:
+    1. It executes asynchronously on the **same** stream (FIFO stream order), OR
+    2. It executes on legacy Stream 0 AND is immediately followed by an explicit
+       `cuStreamSynchronize(null)` before returning to the caller, OR
+    3. Both producer and consumer are on legacy Stream 0.
+    In particular, an unsynchronized `cuMemsetD8_v2` on Stream 0 is NEVER ordered
+    with a `CU_STREAM_NON_BLOCKING` consumer (`compute_stream` or `h2d_stream`). -/
+def nonBlockingStreamMemsetSafe1521
+    (consumerStream : CudaStreamKind1521)
+    (op : CudaMemsetOp1521) : Bool :=
+  match consumerStream, op with
+  | .nonBlockingComputeStream, .asyncOnComputeStream => true
+  | .nonBlockingH2dStream, .asyncOnH2dStream => true
+  | _, .legacyStream0WithExplicitSync => true
+  | .legacyDefaultStream0, .legacyStream0Unsynced => true
+  | _, _ => false
+
+/-- **Theorem (`non_blocking_memset_async_compute_safe_1521`, Issue #1521)**:
+    `cuMemsetD8Async` / `cuMemsetD32Async` issued on `compute_stream` unconditionally
+    satisfies `NonBlockingStreamMemsetInvariant` for any subsequent `compute_stream` consumer
+    without requiring a Stream-0 stall. -/
+theorem non_blocking_memset_async_compute_safe_1521 :
+    nonBlockingStreamMemsetSafe1521 .nonBlockingComputeStream .asyncOnComputeStream = true := by
+  decide
+
+/-- **Theorem (`non_blocking_memset_legacy_synced_safe_1521`, Issue #1521)**:
+    Legacy `cuMemsetD8_v2` immediately followed by explicit `cuStreamSynchronize(null)`
+    satisfies `NonBlockingStreamMemsetInvariant` for every consumer stream class (e.g.
+    `DeviceBuf::alloc_zeroed` and newly mapped VMM granules). -/
+theorem non_blocking_memset_legacy_synced_safe_1521 (consumer : CudaStreamKind1521) :
+    nonBlockingStreamMemsetSafe1521 consumer .legacyStream0WithExplicitSync = true := by
+  cases consumer <;> decide
+
+/-- **Mutation Theorem (`mutation_legacy_unsynced_memset_race_rejected_1521`, Issue #1521)**:
+    Planted Stream-0 race: issuing `cuMemsetD8_v2` without `cuStreamSynchronize(null)` prior
+    to a `CU_STREAM_NON_BLOCKING` consumer (`compute_stream` or `h2d_stream`) strictly
+    violates `NonBlockingStreamMemsetInvariant`. -/
+theorem mutation_legacy_unsynced_memset_race_rejected_1521 :
+    nonBlockingStreamMemsetSafe1521 .nonBlockingComputeStream .legacyStream0Unsynced = false ∧
+    nonBlockingStreamMemsetSafe1521 .nonBlockingH2dStream .legacyStream0Unsynced = false ∧
+    nonBlockingStreamMemsetSafe1521 .nonBlockingComputeStream .asyncOnH2dStream = false := by
+  decide
+
 end LeanSonic.Proofs.PtxKernelSafety

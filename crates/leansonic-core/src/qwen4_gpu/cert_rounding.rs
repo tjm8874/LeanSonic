@@ -662,13 +662,18 @@ impl Qwen4GpuEngine {
         }
     }
 
-    /// Resets the GPU `[recomputed, undecided_ties, total]` counters for `--certified-rounding`.
+    /// Resets the GPU `[recomputed, undecided_ties, total]` counters for `--certified-rounding`
+    /// on `compute_stream` (`#1521`: eliminates legacy Stream-0 race with subsequent `lm_head`).
     pub fn reset_cert_rounding_stats(&self) -> Result<(), String> {
-        self.ctx.sync_compute()?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(self.d_cert_round_stats.ptr, 0, 24),
-                "cuMemsetD8_v2(cert_round_stats)",
+                (self.ctx.api.cuMemsetD8Async)(
+                    self.d_cert_round_stats.ptr,
+                    0,
+                    24,
+                    self.ctx.compute_stream,
+                ),
+                "cuMemsetD8Async(cert_round_stats)",
             )?;
         }
         Ok(())
@@ -1220,7 +1225,11 @@ mod tests {
                 "DtoH(out1)",
             )
             .unwrap();
-            check_cu((ctx.api.cuMemsetD8_v2)(d_stats.ptr, 0, 24), "zero(stats)").unwrap();
+            check_cu(
+                (ctx.api.cuMemsetD8Async)(d_stats.ptr, 0, 24, ctx.compute_stream),
+                "zero(stats)",
+            )
+            .unwrap();
         }
         launch_bf16(d_xm.ptr, d_outm.ptr, m_batch as u32);
         ctx.sync_compute().unwrap();
@@ -1308,7 +1317,11 @@ mod tests {
                 "HtoD(sq)",
             )
             .unwrap();
-            check_cu((ctx.api.cuMemsetD8_v2)(d_stats.ptr, 0, 24), "zero(stats)").unwrap();
+            check_cu(
+                (ctx.api.cuMemsetD8Async)(d_stats.ptr, 0, 24, ctx.compute_stream),
+                "zero(stats)",
+            )
+            .unwrap();
         }
         let launch_q8 = |x_ptr: CUdeviceptr, out_ptr: CUdeviceptr, m: u32| {
             let mut wp = d_wq.ptr;
