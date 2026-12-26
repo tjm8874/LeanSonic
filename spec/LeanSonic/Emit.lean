@@ -81,6 +81,7 @@ import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
+import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
@@ -1961,6 +1962,14 @@ private def emitRustSpecPart3 : List String :=
     , "pub const DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT: usize = "
       ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.dory2NamedBatchXScaleStride1514 ++ ";"
     , ""
+    , "// Issues `#1523` & `#1524`: Inkling-2 Multi-Slot Prefill & Tool-Forced Thinking Spec"
+    , "pub const INK2_DF2_WINDOW_1524_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.ink2Df2Window1524 ++ ";"
+    , "pub const INK2_TOK_CONTENT_THINKING_1523_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.ink2TokContentThinking1523 ++ ";"
+    , "pub const INK2_TOK_CONTENT_TEXT_1523_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.ink2TokContentText1523 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3185,6 +3194,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509.dory2SparseBatchAndRow7Json1508_1509Fns ++
         LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistAndShortSuffix1518_1519Fns ++
         LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.toolChoiceFastPaths1513_1514Fns ++
+        LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.inkling2BatchPrefillAndToolSpec1523_1524Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++

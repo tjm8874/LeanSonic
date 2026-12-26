@@ -1685,3 +1685,8 @@ pub const DORY2_NAMED_BATCH_MIN_B_1514_SSOT: usize = 3;
 pub const DORY2_NAMED_BATCH_MAX_B_1514_SSOT: usize = 7;
 pub const DORY2_NAMED_BATCH_XI8_STRIDE_1514_SSOT: usize = 3072;
 pub const DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT: usize = 96;
+
+// Issues `#1523` & `#1524`: Inkling-2 Multi-Slot Prefill & Tool-Forced Thinking Spec
+pub const INK2_DF2_WINDOW_1524_SSOT: usize = 2048;
+pub const INK2_TOK_CONTENT_THINKING_1523_SSOT: u32 = 200008;
+pub const INK2_TOK_CONTENT_TEXT_1523_SSOT: u32 = 200004;

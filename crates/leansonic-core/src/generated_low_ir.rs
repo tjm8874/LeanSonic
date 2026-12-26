@@ -3817,6 +3817,62 @@ pub const fn dory2_named_tool_batch_eligible_1514_ir(enabled: bool, step_mode: u
     (((((((((enabled && ((step_mode) == (4u64))) && ((3u64) <= (batch_b))) && ((batch_b) <= (7u64))) && ((num_loops) == (4u64))) && spec_enabled) && all_ids_valid) && is_q8) && (((pos0).saturating_add(batch_b)) < (max_ctx))) && ((tier0) == (tier_end)))
 }
 
+/// Issue #1524 Arm B1: Emit LM head + D2H only on the final inner chunk when outer_remaining == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_prefill_emit_head_1524_ir(is_last_inner: bool, outer_rem: u64, b1_enabled: bool) -> bool {
+    (is_last_inner && ((!(b1_enabled)) || ((outer_rem) == (0u64))))
+}
+
+/// Issue #1524 Arm B2: Return 0 DFlash-2 projection rows when outer_remaining >= DF2_WINDOW (2048); otherwise preserve exact window tail.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_prefill_df2_keep_tail_1524_ir(chunk_len: u64, inner_rem_after: u64, outer_rem: u64, b2_enabled: bool) -> u64 {
+    (if (b2_enabled && ((2048u64) <= (outer_rem))) { 0u64 } else { ({ let _a = chunk_len; let _b = (2048u64).saturating_sub(inner_rem_after); if _a <= _b { _a } else { _b } }) })
+}
+
+/// Issue #1524: Returns true iff a sequence DFlash-2 ring covers the full [max(0, ctx_end - 2048), ctx_end) window.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_ring_complete_1524_ir(ctx_end: u64, lo: u64) -> bool {
+    (((lo) <= (ctx_end)) && ((lo) <= ((ctx_end).saturating_sub(2048u64))))
+}
+
+/// Issue #1524: Fail-closed prefix reuse guard allowing incomplete DFlash-2 ring continuation only when pos == df2_ctx_end == reuse_len and suffix >= 2048.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_incomplete_reuse_ok_1524_ir(ring_complete: bool, gpu_pos: u64, df2_ctx_end: u64, reuse_len: u64, prompt_len: u64) -> bool {
+    ((((((0u64) < (reuse_len)) && ((reuse_len) < (prompt_len))) && ((gpu_pos) == (reuse_len))) && ((df2_ctx_end) == (reuse_len))) && (ring_complete || ((2048u64) <= ((prompt_len).saturating_sub(reuse_len)))))
+}
+
+/// Issue #1523: Allow Inkling-2 multi-slot speculative drafting while tool_enforcer is active ONLY during unconstrained thinking (in_thinking && !forbid_thinking && step_mode == 0 && no budget).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_tool_force_allow_thinking_spec_1523_ir(spec_enabled: bool, forcing_active: bool, in_thinking: bool, forbid_thinking: bool, step_mode: u64, has_thinking_budget: bool) -> bool {
+    ((!(forcing_active)) || ((((spec_enabled && in_thinking) && (!(forbid_thinking))) && ((step_mode) == (0u64))) && (!(has_thinking_budget))))
+}
+
+/// Issue #1523: Returns true iff candidate drafts must be truncated strictly before TOK_CONTENT_TEXT (200004).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_tool_force_need_think_trunc_1523_ir(forcing_active: bool, in_thinking: bool, forbid_thinking: bool, step_mode: u64, has_thinking_budget: bool) -> bool {
+    ((((forcing_active && in_thinking) && (!(forbid_thinking))) && ((step_mode) == (0u64))) && (!(has_thinking_budget)))
+}
+
+/// Issue #1523: Halt verify-slot consumption immediately when natural TOK_CONTENT_TEXT closes thinking under active tool forcing.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_tool_force_stop_on_natural_close_1523_ir(forcing_active: bool, was_in_thinking: bool, now_in_thinking: bool) -> bool {
+    ((forcing_active && was_in_thinking) && (!(now_in_thinking)))
+}
+
 /// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
 #[inline]
 #[rustfmt::skip]

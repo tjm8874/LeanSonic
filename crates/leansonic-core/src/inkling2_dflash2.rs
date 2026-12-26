@@ -760,6 +760,24 @@ impl Dflash2DrafterGpu {
         self.lo = 0;
     }
 
+    /// Issue `#1524`: Returns `(ctx_end, lo)` for sequence `seq` (reading live fields when
+    /// `seq == self.cur`, otherwise `self.seq_state[seq]`).
+    pub fn seq_ring_state(&self, seq: usize) -> Option<(usize, usize)> {
+        if seq == self.cur {
+            Some((self.ctx_end, self.lo))
+        } else {
+            self.seq_state.get(seq).copied()
+        }
+    }
+
+    /// Issue `#1524`: Returns `true` iff sequence `seq`'s DFlash-2 ring covers the complete
+    /// `[max(0, ctx_end - DF2_WINDOW), ctx_end)` window (no skipped tail rows).
+    pub fn seq_ring_complete(&self, seq: usize) -> bool {
+        self.seq_ring_state(seq).is_some_and(|(ctx_end, lo)| {
+            crate::generated_low_ir::ink2_df2_ring_complete_1524_ir(ctx_end as u64, lo as u64)
+        })
+    }
+
     fn launch(
         &self,
         stream: CUstream,
