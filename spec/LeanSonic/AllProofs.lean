@@ -122,6 +122,7 @@ import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
+import LeanSonic.Proofs.MuseGlimmerSwaRetainAndExact1535_1536
 import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.SelfSsotAudit20_1442
