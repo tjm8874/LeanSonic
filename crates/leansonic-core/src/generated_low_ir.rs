@@ -3489,6 +3489,14 @@ pub const fn serving_tool_call_name_allowed_1483_ir(tools_active: bool, is_decla
     (tools_active && is_declared)
 }
 
+/// Issue `#1503`: Device-aware prompt-park routing (integrated GPU `.auto` bypasses `.ramImage` to `.streamDisk`/`.drop`; discrete GPU preserves exact parity). Returns `0=RamImage`, `1=StreamDisk`, `2=Drop`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn decide_prompt_park_route_1503_ir(mode_code: u64, fit_code: u64, has_disk: bool, is_integrated: bool) -> u64 {
+    (if ((mode_code) == (2u64)) { (if ((fit_code) == (2u64)) { 2u64 } else { 0u64 }) } else { (if ((mode_code) == (1u64)) { (if has_disk { 1u64 } else { (if ((fit_code) == (2u64)) { 2u64 } else { 0u64 }) }) } else { (if is_integrated { (if has_disk { 1u64 } else { 2u64 }) } else { (if ((fit_code) == (2u64)) { (if has_disk { 1u64 } else { 2u64 }) } else { 0u64 }) }) }) })
+}
+
 /// SSOT #1477: check FullState candidate eligibility (including first_logits on exact hits) BEFORE comparing cand_len > best_len.
 #[inline]
 #[rustfmt::skip]

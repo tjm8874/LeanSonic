@@ -351,6 +351,9 @@ pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = 1152921504606846976;
 pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = 8388608;
 pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = 512;
 pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = 16;
+pub const NVME_CACHE_DIR_MODE_SSOT: u32 = 448;
+pub const NVME_CACHE_FILE_MODE_SSOT: u32 = 384;
+pub const NVME_CACHE_GROUP_OTHER_MASK_SSOT: u32 = 63;
 
 /// SSOT constants for `qwen_bpe.rs`, `serving/pipeline.rs`, and `serving/mod.rs` (Issue `#1129`).
 pub const QWEN_TOK_ENDOFTEXT_SSOT: u32 = 248044;

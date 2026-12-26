@@ -37,6 +37,65 @@ pub const TMPFS_MAGIC: i64 = crate::generated_spec::NVME_TMPFS_MAGIC_SSOT;
 /// Linux `statfs::f_type` magic for `ramfs` (`RAMFS_MAGIC`; #683).
 pub const RAMFS_MAGIC: i64 = crate::generated_spec::NVME_RAMFS_MAGIC_SSOT;
 
+/// Private Unix directory mode (`0o700`, owner-only `rwx------`; #1503, `tessera#4481`).
+pub const NVME_CACHE_DIR_MODE: u32 = crate::generated_spec::NVME_CACHE_DIR_MODE_SSOT;
+
+/// Private Unix file mode (`0o600`, owner-only `rw-------`; #1503, `tessera#4481`).
+pub const NVME_CACHE_FILE_MODE: u32 = crate::generated_spec::NVME_CACHE_FILE_MODE_SSOT;
+
+/// Creates `dir` and any missing parent directories with private Unix mode `0o700`
+/// without altering permissions of already-existing ancestor directories (`#1503`).
+fn create_dir_all_private_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut missing = Vec::new();
+        let mut cur = dir;
+        while !cur.exists() {
+            missing.push(cur.to_path_buf());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent == cur || parent.as_os_str().is_empty() {
+                break;
+            }
+            cur = parent;
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(NVME_CACHE_DIR_MODE);
+        for p in missing.into_iter().rev() {
+            match builder.create(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Creates or truncates a file with private Unix mode `0o600` (`#1503`).
+fn create_file_private_0600(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(NVME_CACHE_FILE_MODE);
+    }
+    opts.open(path)
+}
+
+/// Atomically writes `data` into a private `0o600` file (`#1503`).
+fn write_file_private_0600(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut f = create_file_private_0600(path)?;
+    f.write_all(data.as_ref())
+}
+
 /// Returns `true` when `f_type` identifies a volatile RAM-backed filesystem (`tmpfs` / `ramfs`; #683, #1022).
 #[inline]
 pub const fn is_volatile_ram_fs_type(f_type: i64) -> bool {
@@ -459,8 +518,11 @@ impl NvmePrefixCache {
         check_backing_fs_not_volatile(&root, allow_volatile_fs)?;
         let segments_dir = root.join("segments");
         let manifests_dir = root.join("manifests");
-        fs::create_dir_all(&segments_dir).map_err(|e| format!("create segments dir: {e}"))?;
-        fs::create_dir_all(&manifests_dir).map_err(|e| format!("create manifests dir: {e}"))?;
+        create_dir_all_private_0700(&root).map_err(|e| format!("create cache root dir: {e}"))?;
+        create_dir_all_private_0700(&segments_dir)
+            .map_err(|e| format!("create segments dir: {e}"))?;
+        create_dir_all_private_0700(&manifests_dir)
+            .map_err(|e| format!("create manifests dir: {e}"))?;
 
         let mut cache = Self {
             root_dir: root,
@@ -675,8 +737,8 @@ impl NvmePrefixCache {
             let final_path = self.segment_path(&sha);
             let tmp_path = self.segments_dir.join(format!("{sha}.seg.tmp"));
             let write_res = (|| -> Result<(), String> {
-                let mut f =
-                    fs::File::create(&tmp_path).map_err(|e| format!("create seg tmp: {e}"))?;
+                let mut f = create_file_private_0600(&tmp_path)
+                    .map_err(|e| format!("create seg tmp: {e}"))?;
                 f.write_all(chunk).map_err(|e| format!("write seg: {e}"))?;
                 f.sync_all().map_err(|e| format!("sync seg: {e}"))?;
                 fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename seg: {e}"))?;
@@ -719,7 +781,8 @@ impl NvmePrefixCache {
             .manifests_dir
             .join(format!("{chain_hash}.manifest.tmp"));
         let persist_res = (|| -> Result<(), String> {
-            fs::write(&m_tmp, manifest.to_text()).map_err(|e| format!("write manifest: {e}"))?;
+            write_file_private_0600(&m_tmp, manifest.to_text())
+                .map_err(|e| format!("write manifest: {e}"))?;
             fs::rename(&m_tmp, &m_path).map_err(|e| format!("rename manifest: {e}"))?;
             Ok(())
         })();
@@ -792,7 +855,7 @@ impl NvmePrefixCache {
                     if let Some(txt) = updated_text {
                         let m_path = self.manifest_path(hash);
                         let m_tmp = self.manifests_dir.join(format!("{hash}.manifest.tmp"));
-                        if fs::write(&m_tmp, txt).is_ok() {
+                        if write_file_private_0600(&m_tmp, txt).is_ok() {
                             let _ = fs::rename(&m_tmp, &m_path);
                         }
                     }
@@ -1705,7 +1768,7 @@ impl StreamingDiskEvictor {
     ) -> Result<Self, String> {
         let dir = dir.as_ref().to_path_buf();
         check_backing_fs_not_volatile(&dir, allow_volatile_fs)?;
-        fs::create_dir_all(&dir)
+        create_dir_all_private_0700(&dir)
             .map_err(|e| format!("create streaming evict dir {}: {e}", dir.display()))?;
         let cap =
             crate::generated_low_ir::nvme_clamp_evict_staging_bytes_1022_ir(staging_bytes as u64)
@@ -1864,7 +1927,7 @@ impl StreamingDiskEvictor {
         let fin = self.final_path(session_id);
 
         let res = (|| -> Result<StreamingEvictReceipt, String> {
-            let mut file = fs::File::create(&tmp)
+            let mut file = create_file_private_0600(&tmp)
                 .map_err(|e| format!("create evict tmp {}: {e}", tmp.display()))?;
             let mut hdr = [0u8; 24];
             hdr[0..8].copy_from_slice(EVICT_MAGIC);
@@ -2074,7 +2137,7 @@ impl StreamingDiskEvictor {
         let fin = self.final_path(session_id);
 
         let res = (|| -> Result<StreamingEvictReceipt, String> {
-            let mut file = fs::File::create(&tmp)
+            let mut file = create_file_private_0600(&tmp)
                 .map_err(|e| format!("create evict tmp {}: {e}", tmp.display()))?;
             let mut hdr = [0u8; 24];
             hdr[0..8].copy_from_slice(EVICT_MAGIC);
@@ -9472,5 +9535,172 @@ mod streaming_evict_tests {
         assert_eq!(snap.recurrent_bytes, rec_payload);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn red_green_1503_nvme_cache_and_evictor_enforce_private_0700_0600_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("leansonic_1503_perms_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("nvme_cache");
+        let evict_dir = base.join("stream_evict");
+
+        // 1. NvmePrefixCache dirs, segment files, and manifest files must strip group/other (0o077).
+        let mut cache = NvmePrefixCache::open_with_segment_size_opts(
+            &cache_dir,
+            4 * 1024 * 1024,
+            64,
+            4096,
+            true,
+        )
+        .expect("open cache");
+        let scope = PrefixCacheScope::new("m1503", "nvfp4", 1);
+        let tokens: Vec<u32> = (0..128).collect();
+        let kv = vec![0xABu8; 5000];
+        let rec = vec![0xCDu8; 512];
+        cache
+            .store_prefix(&scope, &tokens, &kv, &rec)
+            .expect("store");
+        let _ = cache
+            .restore_longest_prefix(&scope, &tokens)
+            .expect("restore");
+
+        for d in [
+            &cache_dir,
+            &cache_dir.join("segments"),
+            &cache_dir.join("manifests"),
+        ] {
+            let mode = fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "directory {} leaked group/other bits: mode={mode:04o}",
+                d.display()
+            );
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0700 for {}, got {mode:04o}",
+                d.display()
+            );
+        }
+        for sub in [cache_dir.join("segments"), cache_dir.join("manifests")] {
+            let entries: Vec<_> = fs::read_dir(&sub)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert!(!entries.is_empty());
+            for p in entries {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "file {} leaked group/other bits: mode={mode:04o}",
+                    p.display()
+                );
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "expected 0600 for {}, got {mode:04o}",
+                    p.display()
+                );
+            }
+        }
+
+        // 2. StreamingDiskEvictor dir and `.evict.bin` file must strip group/other (0o077).
+        let mut ev = StreamingDiskEvictor::open_checked(&evict_dir, 64 * 1024, 50, true)
+            .expect("open evictor");
+        let payload = vec![0x42u8; 4096];
+        let _ = ev
+            .evict_stream_bytes(
+                7,
+                payload.len(),
+                |off, dst| {
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("evict");
+
+        let ev_dir_mode = fs::metadata(&evict_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            ev_dir_mode & 0o077,
+            0,
+            "evictor dir leaked group/other bits: mode={ev_dir_mode:04o}"
+        );
+        assert_eq!(ev_dir_mode, 0o700);
+
+        let ev_file = ev.final_path(7);
+        let ev_file_mode = fs::metadata(&ev_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            ev_file_mode & 0o077,
+            0,
+            "evict file leaked group/other bits: mode={ev_file_mode:04o}"
+        );
+        assert_eq!(ev_file_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn red_green_1503_integrated_gpu_auto_park_routing_and_discrete_parity() {
+        use crate::sticky_slot::{
+            decide_prompt_park_route, decide_prompt_park_route_for_device, PromptParkFit,
+            PromptParkMode, PromptParkRoute,
+        };
+
+        // 1. Integrated GPU (`sm_121`): `Auto` NEVER selects `RamImage`, routes directly to
+        //    `StreamDisk` when NVMe evictor exists and `Drop` otherwise.
+        for fit in [
+            PromptParkFit::FitsNow,
+            PromptParkFit::FitsAfterEviction,
+            PromptParkFit::ExceedsTotalBudget,
+        ] {
+            assert_eq!(
+                decide_prompt_park_route_for_device(PromptParkMode::Auto, fit, true, true),
+                PromptParkRoute::StreamDisk,
+                "integrated Auto+disk must bypass RamImage to StreamDisk for {fit:?}"
+            );
+            assert_eq!(
+                decide_prompt_park_route_for_device(PromptParkMode::Auto, fit, false, true),
+                PromptParkRoute::Drop,
+                "integrated Auto without disk must Drop instead of same-pool D2H for {fit:?}"
+            );
+        }
+
+        // 2. Explicit `Image` override remains respected even on integrated GPU.
+        assert_eq!(
+            decide_prompt_park_route_for_device(
+                PromptParkMode::Image,
+                PromptParkFit::FitsNow,
+                true,
+                true
+            ),
+            PromptParkRoute::RamImage
+        );
+
+        // 3. Discrete GPU (`is_integrated_gpu = false`): 100% parity with legacy `decide_prompt_park_route`.
+        for mode in [
+            PromptParkMode::Auto,
+            PromptParkMode::Stream,
+            PromptParkMode::Image,
+        ] {
+            for fit in [
+                PromptParkFit::FitsNow,
+                PromptParkFit::FitsAfterEviction,
+                PromptParkFit::ExceedsTotalBudget,
+            ] {
+                for has_disk in [false, true] {
+                    assert_eq!(
+                        decide_prompt_park_route_for_device(mode, fit, has_disk, false),
+                        decide_prompt_park_route(mode, fit, has_disk)
+                    );
+                }
+            }
+        }
     }
 }
