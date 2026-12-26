@@ -4,6 +4,8 @@
 //! the Lean 4 `sm_120` hardware laws BEFORE invoking `nvcc`/`ptxas`, then ranks surviving
 //! candidates by whole-model algorithmic bandwidth & TFLOP/s ceilings.
 
+pub mod hive_core;
+
 use leansonic_core::generated_low_ir::{
     check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir, eval_perf_verdict_v320_packed_ir,
     kernel_lower_bound_ns_v320_ir, sm120_carveout_kib_ir,

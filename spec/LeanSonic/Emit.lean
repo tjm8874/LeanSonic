@@ -76,6 +76,7 @@ import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
 import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
+import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -1810,6 +1811,30 @@ def emitRustSpec : String :=
     , "pub const DORY2_STATE_ONLY_SKIPPED_WEIGHTS_1497_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2StateOnlySkippedWeights1497 ++ ";"
     , ""
+    , "// Issue `#1498`: LeanSonic Private Hive 24/7 Opportunistic GPU Research-to-Issue Loop"
+    , "pub const HIVE_MAX_EXACT_FAMILY_CODE_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveMaxExactFamilyCode1498 ++ ";"
+    , "pub const HIVE_MIN_ABBA_ROUNDS_GATE4_1498_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveMinAbbaRoundsGate4_1498 ++ ";"
+    , "pub const HIVE_MIN_ABBA_ROUNDS_PILOT_1498_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveMinAbbaRoundsPilot1498 ++ ";"
+    , "pub const HIVE_MIN_ABBA_ROUNDS_FORMAL_1498_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveMinAbbaRoundsFormal1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MIN_GAIN_BPS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMinGainBps1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MAX_REGRESSION_BPS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMaxRegressionBps1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MAX_IDLE_VRAM_MIB_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMaxIdleVramMiB1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MAX_TEMP_C_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMaxTempC1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MIN_IDLE_SECS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMinIdleSecs1498 ++ ";"
+    , "pub const HIVE_DEFAULT_MAX_RETRIES_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultMaxRetries1498 ++ ";"
+    , "pub const HIVE_DEFAULT_DAILY_ISSUE_CAP_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHive1498.hiveDefaultDailyIssueCap1498 ++ ";"
+    , ""
     , "// Issue `#1481`: Self-SSOT % Audit #22 (Engram-SSD Linux/io_uring ABI, FLIST & Qwen3.8 GDN-WY)"
     , "pub const ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT: i32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit22_1481.engramODirectFlagAarch64_1481 ++ ";"
@@ -2901,6 +2926,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
         LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
+        LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.SelfSsotAudit21_1465.selfSsotAudit21_1465Fns ++
         LeanSonic.Proofs.SelfSsotAudit22_1481.selfSsotAudit22Fns1481 ++
