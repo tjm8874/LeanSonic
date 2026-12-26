@@ -926,8 +926,47 @@ impl ServingBackend for NemoChonkServingBackend {
             serving_tools_allow_call_1443_ir(!req.tools.is_empty(), tool_choice_none);
         let suppress_tool_call_tok =
             serving_tool_choice_none_mask_active_1443_ir(!req.tools.is_empty(), tool_choice_none);
-        let use_step_loop =
-            grammar.is_some() || req.reasoning_budget_tokens.is_some() || suppress_tool_call_tok;
+        let forced_tool_choice = tools_active
+            && matches!(
+                req.tool_choice,
+                Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
+            );
+        let mut tool_enforcer = if forced_tool_choice {
+            let forced_prefix = match req.tool_choice.as_ref() {
+                Some(ToolChoice::NamedFunction(name)) => {
+                    let mut p =
+                        vec![leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS as usize];
+                    p.extend(
+                        self.tok
+                            .encode_ordinary(name)
+                            .into_iter()
+                            .map(|t| t as usize),
+                    );
+                    p.push(leansonic_core::nemochonk_gpu::tekken::TOK_ARGS as usize);
+                    p
+                }
+                _ => Vec::new(),
+            };
+            Some(
+                leansonic_core::serving::ToolChoiceEnforcer::new(
+                    req.tool_choice.clone(),
+                    vec![leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS as usize],
+                    false,
+                    Some(TOK_THINK_END as usize),
+                    forced_prefix,
+                )
+                .with_thinking_guard(
+                    req.thinking_disabled(),
+                    vec![leansonic_core::nemochonk_gpu::tekken::TOK_THINK as usize],
+                ),
+            )
+        } else {
+            None
+        };
+        let use_step_loop = grammar.is_some()
+            || req.reasoning_budget_tokens.is_some()
+            || suppress_tool_call_tok
+            || tool_enforcer.is_some();
         let use_mtp_for_req = self.spec_enabled && !use_step_loop;
 
         let mut guard = self
@@ -941,8 +980,9 @@ impl ServingBackend for NemoChonkServingBackend {
         let allow_reuse = nc_prefix_reuse_enabled();
         let allow_exact_resend = nc_prefix_exact_resend_enabled();
         let copy_mode = NcPrefixCopyMode::from_env();
-        let req_unconstrained_greedy =
-            req_is_unconstrained_greedy_1390(req) && !suppress_tool_call_tok;
+        let req_unconstrained_greedy = req_is_unconstrained_greedy_1390(req)
+            && !suppress_tool_call_tok
+            && tool_enforcer.is_none();
         let lcp_live = common_prefix_len(&cache.live_tokens, &prompt_ids);
         let exact_resend_cand = cache.exact_resend_first_tok(
             &prompt_ids,
@@ -1106,6 +1146,13 @@ impl ServingBackend for NemoChonkServingBackend {
                     grammar_gpu_masked,
                     &mut grammar_stats,
                 )?
+            } else if let Some(ref enf) = tool_enforcer {
+                if enf.is_forcing_active() {
+                    let mut logits = gpu.read_logits()?;
+                    enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32
+                } else {
+                    first_tok
+                }
             } else if suppress_tool_call_tok && first_tok == tok_tool_calls {
                 let mut logits = gpu.read_logits()?;
                 leansonic_core::serving::mask_logits_for_tool_choice_none(
@@ -1171,6 +1218,9 @@ impl ServingBackend for NemoChonkServingBackend {
                     }
                 }
                 ch_dec.push_tok(cur, tok_ref, &mut all_generated, on_event);
+                if let Some(ref mut enf) = tool_enforcer {
+                    enf.observe_token(cur as usize);
+                }
                 if !nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                     break;
                 }
@@ -1194,7 +1244,14 @@ impl ServingBackend for NemoChonkServingBackend {
                     }
                 } else {
                     let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
-                    if suppress_tool_call_tok && next_raw == tok_tool_calls {
+                    if let Some(ref enf) = tool_enforcer {
+                        if enf.is_forcing_active() {
+                            let mut logits = gpu.read_logits()?;
+                            enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32
+                        } else {
+                            next_raw
+                        }
+                    } else if suppress_tool_call_tok && next_raw == tok_tool_calls {
                         let mut logits = gpu.read_logits()?;
                         leansonic_core::serving::mask_logits_for_tool_choice_none(
                             &mut logits,

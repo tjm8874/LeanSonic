@@ -51,6 +51,7 @@ struct Job {
     cancel: Arc<AtomicBool>,
     reasoning_budget_tokens: Option<usize>,
     forbid_thinking: bool,
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
 }
 
 struct PendingPrefill {
@@ -64,6 +65,7 @@ struct PendingPrefill {
     cancel: Arc<AtomicBool>,
     reasoning_budget_tokens: Option<usize>,
     forbid_thinking: bool,
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
 }
 
 struct Active {
@@ -83,6 +85,8 @@ struct Active {
     in_thinking: bool,
     budget_guard: ReasoningBudgetGuard,
     forbid_thinking: bool,
+    /// Issue `#1502`: Lean-governed `ToolChoice::Required` / `NamedFunction` enforcer.
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
 }
 
 impl Active {
@@ -286,6 +290,17 @@ fn emit(a: &mut Active) -> bool {
         let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
         if close_now {
             if take == 1 {
+                // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking
+                // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
+                // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
+                if let Some(ref mut enf) = a.tool_enforcer {
+                    if enf.is_forcing_active() {
+                        if let Some(ftok) = enf.forced_single_token() {
+                            a.cur = ftok as u32;
+                        }
+                    }
+                    enf.observe_token(a.cur as usize);
+                }
                 if a.events.send(Event::Token(a.cur)).is_err() {
                     return false;
                 }
@@ -300,6 +315,17 @@ fn emit(a: &mut Active) -> bool {
             a.in_thinking = false;
             a.forbid_thinking = true;
         }
+    }
+    // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking
+    // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
+    // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
+    if let Some(ref mut enf) = a.tool_enforcer {
+        if enf.is_forcing_active() {
+            if let Some(ftok) = enf.forced_single_token() {
+                a.cur = ftok as u32;
+            }
+        }
+        enf.observe_token(a.cur as usize);
     }
     if a.events.send(Event::Token(a.cur)).is_err() {
         return false;
@@ -406,6 +432,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                         cancel: job.cancel,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         forbid_thinking: job.forbid_thinking,
+                        tool_enforcer: job.tool_enforcer,
                     });
                 }
                 Err(e) => {
@@ -480,6 +507,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                                 in_thinking: false,
                                 budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                                 forbid_thinking: p.forbid_thinking,
+                                tool_enforcer: p.tool_enforcer,
                             };
                             if emit(&mut a) {
                                 gpu.set_seq_forbid_thinking(a.seq, a.forbid_thinking);
@@ -554,6 +582,12 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
 }
 
 fn inkling_spec_rem_budget_1210(a: &Active) -> usize {
+    if a.tool_enforcer
+        .as_ref()
+        .is_some_and(|e| e.is_forcing_active())
+    {
+        return 0;
+    }
     let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
     let rem_budget = a.budget_guard.remaining_thinking();
     spec_effective_draft_cap_1210_ir(
@@ -817,6 +851,49 @@ impl ServingBackend for InklingBatchServingBackend {
             ));
         }
         let forbid_thinking = req.thinking_disabled() || is_qwen_thinking_disabled_effort(effort);
+        let tools_active = leansonic_core::generated_low_ir::serving_tools_allow_call_1443_ir(
+            !req.tools.is_empty(),
+            matches!(
+                req.tool_choice,
+                Some(leansonic_core::serving::ToolChoice::None)
+            ),
+        );
+        let tool_enforcer = if tools_active
+            && matches!(
+                req.tool_choice,
+                Some(
+                    leansonic_core::serving::ToolChoice::Required
+                        | leansonic_core::serving::ToolChoice::NamedFunction(_)
+                )
+            ) {
+            let forced_prefix: Vec<usize> = match req.tool_choice.as_ref() {
+                Some(leansonic_core::serving::ToolChoice::NamedFunction(name)) => self
+                    .tok
+                    .encode_ordinary(&format!("{{\"name\":\"{name}\",\"arguments\":"))
+                    .into_iter()
+                    .map(|t| t as usize)
+                    .collect(),
+                _ => self
+                    .tok
+                    .encode_ordinary("{\"name\":\"")
+                    .into_iter()
+                    .map(|t| t as usize)
+                    .collect(),
+            };
+            let openers: Vec<usize> = forced_prefix.first().copied().into_iter().collect();
+            Some(
+                leansonic_core::serving::ToolChoiceEnforcer::new(
+                    req.tool_choice.clone(),
+                    openers,
+                    false,
+                    Some(TOK_CONTENT_TEXT as usize),
+                    forced_prefix,
+                )
+                .with_thinking_guard(forbid_thinking, vec![TOK_CONTENT_THINKING as usize]),
+            )
+        } else {
+            None
+        };
         let (etx, erx) = mpsc::channel();
         self.jobs
             .lock()
@@ -828,16 +905,9 @@ impl ServingBackend for InklingBatchServingBackend {
                 cancel: Arc::clone(&cancel),
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 forbid_thinking,
+                tool_enforcer,
             })
             .map_err(|_| "scheduler stopped".to_string())?;
-
-        let tools_active = leansonic_core::generated_low_ir::serving_tools_allow_call_1443_ir(
-            !req.tools.is_empty(),
-            matches!(
-                req.tool_choice,
-                Some(leansonic_core::serving::ToolChoice::None)
-            ),
-        );
         let mut dec = InklingChannelDecoder::new_for_effort_with_tools(effort, tools_active);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
@@ -1003,6 +1073,7 @@ mod tests {
             in_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
+            tool_enforcer: None,
         };
         assert!(
             !emit(&mut a),
@@ -1035,6 +1106,7 @@ mod tests {
                 cancel: cancel_a,
                 reasoning_budget_tokens: None,
                 forbid_thinking: false,
+                tool_enforcer: None,
             },
             PendingPrefill {
                 seq: acq_b.slot_id,
@@ -1047,6 +1119,7 @@ mod tests {
                 cancel: cancel_b,
                 reasoning_budget_tokens: None,
                 forbid_thinking: false,
+                tool_enforcer: None,
             },
         ];
 
@@ -1077,6 +1150,7 @@ mod tests {
             in_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(Some(2)),
             forbid_thinking: false,
+            tool_enforcer: None,
         };
         let mut s1 = Active {
             seq: 1,
@@ -1091,6 +1165,7 @@ mod tests {
             in_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
+            tool_enforcer: None,
         };
 
         // Both enter thinking
@@ -1149,6 +1224,7 @@ mod tests {
             in_thinking: false,
             budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
+            tool_enforcer: None,
         };
         let (keep_len, done_i, closed_mid) =
             consume_spec_verify_slot_1210(&mut a, &[20, TOK_END_SAMPLING, 30, 40], 3);
@@ -1178,6 +1254,7 @@ mod tests {
             in_thinking: true,
             budget_guard: ReasoningBudgetGuard::new(Some(1)),
             forbid_thinking: false,
+            tool_enforcer: None,
         };
         assert_eq!(inkling_spec_rem_budget_1210(&a2), 0);
         let (keep_len2, done2, closed_mid2) =
@@ -1196,5 +1273,68 @@ mod tests {
             toks2.push(t);
         }
         assert_eq!(toks2, vec![60, TOK_CONTENT_TEXT]);
+    }
+
+    #[test]
+    fn red_green_1502_inkling2_tool_choice_named_waits_for_thinking_and_pauses_spec() {
+        let (tx, rx) = mpsc::channel();
+        let enforcer = leansonic_core::serving::ToolChoiceEnforcer::new(
+            Some(leansonic_core::serving::ToolChoice::NamedFunction(
+                "get_weather".into(),
+            )),
+            vec![500],
+            false,
+            Some(TOK_CONTENT_TEXT as usize),
+            vec![500, 501, 502],
+        )
+        .with_thinking_guard(false, vec![TOK_CONTENT_THINKING as usize]);
+
+        let mut a = Active {
+            seq: 0,
+            cur: TOK_CONTENT_THINKING,
+            emitted: 0,
+            max_new: 16,
+            events: tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![1, 2],
+            copy: ContextCopyIndex::new(4),
+            accept_ema: 0.65,
+            in_thinking: false,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            forbid_thinking: false,
+            tool_enforcer: Some(enforcer),
+        };
+        // While forcing is active, speculative drafting pauses (`budget == 0`)
+        assert_eq!(inkling_spec_rem_budget_1210(&a), 0);
+        // Step 0: `<|content_thinking|>` passes through uncorrupted!
+        assert!(emit(&mut a));
+        assert!(a.in_thinking);
+        // Step 1: reasoning token inside `<|content_thinking|>` passes through uncorrupted!
+        a.advance(77);
+        assert!(emit(&mut a));
+        // Step 2: `<|content_text|>` closes thinking
+        a.advance(TOK_CONTENT_TEXT);
+        assert!(emit(&mut a));
+        assert!(!a.in_thinking);
+        // Steps 3..5: model attempts plain text (99) -> forced sequentially to `[500, 501, 502]`!
+        for &expected in &[500u32, 501, 502] {
+            assert_eq!(inkling_spec_rem_budget_1210(&a), 0);
+            a.advance(99);
+            assert!(emit(&mut a));
+            assert_eq!(a.cur, expected);
+        }
+        // Once forced prefix finishes, speculative drafting resumes (`budget > 0`)!
+        assert!(inkling_spec_rem_budget_1210(&a) > 0);
+        let emitted: Vec<u32> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Token(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted,
+            vec![TOK_CONTENT_THINKING, 77, TOK_CONTENT_TEXT, 500, 501, 502]
+        );
     }
 }

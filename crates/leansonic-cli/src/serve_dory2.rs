@@ -29,7 +29,7 @@ use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend, StreamDelta,
-    ToolChoice,
+    ToolChoice, ToolChoiceEnforcer,
 };
 
 struct Dory2ServeState {
@@ -156,6 +156,11 @@ impl ServingBackend for Dory2ServingBackend {
             serving_tools_allow_call_1443_ir(!req.tools.is_empty(), tool_choice_none);
         let suppress_tool_call_tok =
             serving_tool_choice_none_mask_active_1443_ir(!req.tools.is_empty(), tool_choice_none);
+        let forced_tool_choice = tools_active
+            && matches!(
+                req.tool_choice,
+                Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
+            );
 
         let mut guard = self
             .state
@@ -287,7 +292,39 @@ impl ServingBackend for Dory2ServingBackend {
             keep_draft_for_resend,
             cold_short_skip_enabled,
         );
+        let mut tool_enforcer = if forced_tool_choice {
+            let forced_prefix = match req.tool_choice.as_ref() {
+                Some(ToolChoice::NamedFunction(name)) => {
+                    let mut p = vec![DORY2_TOK_TOOL_CALL as usize];
+                    p.extend(
+                        guard
+                            .gpu
+                            .tokenizer()
+                            .encode(&format!("<function={name}>"))
+                            .into_iter()
+                            .map(|t| t as usize),
+                    );
+                    p
+                }
+                _ => Vec::new(),
+            };
+            Some(
+                ToolChoiceEnforcer::new(
+                    req.tool_choice.clone(),
+                    vec![DORY2_TOK_TOOL_CALL as usize],
+                    in_think,
+                    Some(DORY2_TOK_THINK_END as usize),
+                    forced_prefix,
+                )
+                .with_thinking_guard(!enable_thinking, vec![DORY2_TOK_THINK as usize]),
+            )
+        } else {
+            None
+        };
+        let need_first_logits =
+            (grammar.is_some() && !in_think) || suppress_tool_call_tok || tool_enforcer.is_some();
         let use_spec = !skip_cold_draft_1491
+            && tool_enforcer.is_none()
             && dory2_tool_none_spec_eligible_1473_ir(
                 req_loops as u64,
                 self.draft_loops as u64,
@@ -308,9 +345,10 @@ impl ServingBackend for Dory2ServingBackend {
         // (with `first_logits` present whenever `need_first_logits` is true and no salt switch),
         // answer directly from the host snapshot with `0` GPU transfers, `0` syncs, and `0`
         // mutations to GPU `pos` / `last_prompt_tokens` / `live_kv` / cache LRU order.
-        let max1_host_enabled = std::env::var("DORY2_MAX1_HOST_ANSWER")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let max1_host_enabled = tool_enforcer.is_none()
+            && std::env::var("DORY2_MAX1_HOST_ANSWER")
+                .map(|v| v != "0")
+                .unwrap_or(true);
         let max1_host_sel = if max1_host_enabled {
             let eng_id = guard.gpu.engine_id();
             let snap_opt = guard.prefix_cache.find_exact_full_for_grammar(
@@ -479,7 +517,22 @@ impl ServingBackend for Dory2ServingBackend {
                 } else {
                     None
                 };
-                let first_tok_eff = if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
+                // Issue `#1502`: If `ToolChoice::Required` / `NamedFunction` is active, run
+                // Lean-governed step enforcement (allowing `<think>...</think>` to complete first
+                // when `enable_thinking = true`) before handing off remaining tokens to fast decode.
+                let mut pre_gen: Vec<u32> = Vec::new();
+                let mut stopped_early = false;
+                let mut cur_tok = if let Some(ref mut enf) = tool_enforcer {
+                    if enf.is_forcing_active() {
+                        let mut logits = match first_logits_opt {
+                            Some(fl) => fl,
+                            None => guard.gpu.read_last_logits()?,
+                        };
+                        enf.select_token_from_logits(&mut logits, DORY2_TOK_IM_END as usize) as u32
+                    } else {
+                        first_tok
+                    }
+                } else if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
                     let logits = match first_logits_opt {
                         Some(fl) => fl,
                         None => guard.gpu.read_last_logits()?,
@@ -488,28 +541,64 @@ impl ServingBackend for Dory2ServingBackend {
                 } else {
                     first_tok
                 };
-                let (gen, stopped, _stats) =
-                    guard.gpu.decode_loop_draft_streaming_with_options_1473(
-                        first_tok_eff,
-                        max_new,
-                        self.gamma,
-                        &DORY2_STOP_TOKENS,
-                        &cancel,
-                        use_spec,
-                        forbidden_tok,
-                        |tok| {
-                            if tok == DORY2_TOK_THINK {
-                                in_think = true;
-                            } else if tok == DORY2_TOK_THINK_END {
-                                in_think = false;
-                            } else if in_think {
-                                reasoning_ids.push(tok);
-                            } else {
-                                visible_ids.push(tok);
-                            }
-                        },
-                    )?;
-                (gen, stopped)
+                if let Some(ref mut enf) = tool_enforcer {
+                    while enf.is_forcing_active()
+                        && pre_gen.len() < max_new
+                        && !cancel.load(Ordering::Relaxed)
+                    {
+                        if dory2_tok_is_stop_1465_ir(cur_tok as u64) {
+                            stopped_early = true;
+                            break;
+                        }
+                        if cur_tok == DORY2_TOK_THINK {
+                            in_think = true;
+                        } else if cur_tok == DORY2_TOK_THINK_END {
+                            in_think = false;
+                        } else if in_think {
+                            reasoning_ids.push(cur_tok);
+                        } else {
+                            visible_ids.push(cur_tok);
+                        }
+                        enf.observe_token(cur_tok as usize);
+                        pre_gen.push(cur_tok);
+                        if pre_gen.len() >= max_new {
+                            break;
+                        }
+                        cur_tok = if let Some(bs) = enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT) {
+                            guard.gpu.forward_token_sparse_masked_1484(cur_tok, &bs)?
+                        } else {
+                            guard.gpu.forward_token(cur_tok)?
+                        };
+                    }
+                }
+                if stopped_early || pre_gen.len() >= max_new {
+                    (pre_gen, stopped_early)
+                } else {
+                    let rem_max = max_new - pre_gen.len();
+                    let (mut rest_gen, stopped, _stats) =
+                        guard.gpu.decode_loop_draft_streaming_with_options_1473(
+                            cur_tok,
+                            rem_max,
+                            self.gamma,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            use_spec,
+                            forbidden_tok,
+                            |tok| {
+                                if tok == DORY2_TOK_THINK {
+                                    in_think = true;
+                                } else if tok == DORY2_TOK_THINK_END {
+                                    in_think = false;
+                                } else if in_think {
+                                    reasoning_ids.push(tok);
+                                } else {
+                                    visible_ids.push(tok);
+                                }
+                            },
+                        )?;
+                    pre_gen.append(&mut rest_gen);
+                    (pre_gen, stopped)
+                }
             };
             (all_generated, hit_stop, cached_tokens)
         };

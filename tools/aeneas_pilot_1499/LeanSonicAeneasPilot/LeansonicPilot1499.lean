@@ -31,7 +31,7 @@ def core.num.Usize.saturating_mul
   | some x => ok x
 
 /-- [leansonic_core::generated_low_ir::dory2_tier_rows_remaining_1490_ir]:
-    Source: 'crates/leansonic-core/src/generated_low_ir.rs', lines 3576:0-3578:1
+    Source: 'crates/leansonic-core/src/generated_low_ir.rs', lines 3600:0-3602:1
     Visibility: public -/
 def generated_low_ir.dory2_tier_rows_remaining_1490_ir
   (pos : Std.U64) : Result Std.U64 := do
@@ -46,7 +46,7 @@ def generated_low_ir.dory2_tier_rows_remaining_1490_ir
       else ok 8#u64
 
 /-- [leansonic_core::generated_low_ir::dory2_spec_bcap_1490_ir]:
-    Source: 'crates/leansonic-core/src/generated_low_ir.rs', lines 3592:0-3594:1
+    Source: 'crates/leansonic-core/src/generated_low_ir.rs', lines 3616:0-3618:1
     Visibility: public -/
 def generated_low_ir.dory2_spec_bcap_1490_ir
   (rem : Std.U64) (pos : Std.U64) (max_ctx : Std.U64) : Result Std.U64 := do

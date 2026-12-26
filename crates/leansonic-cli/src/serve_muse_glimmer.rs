@@ -98,7 +98,6 @@ pub fn encode_muse_glimmer_chat_prompt_with_tools(
     tools: &[OpenAiToolDef],
     tool_choice: Option<&ToolChoice>,
 ) -> Vec<u32> {
-    let _ = tool_choice;
     let tools_active = serving_tools_inject_prompt_1443_ir(!tools.is_empty());
     let mut ids = Vec::with_capacity(256);
     ids.push(MG_TOK_BOS);
@@ -158,6 +157,20 @@ pub fn encode_muse_glimmer_chat_prompt_with_tools(
             ));
         }
         tools_doc.push_str("</tools>");
+        match tool_choice {
+            Some(ToolChoice::Required) => {
+                tools_doc.push_str(
+                    "\nYou MUST invoke one of the declared tools above in this turn using `<atem:function_calls><atem:invoke name=\"...\">...</atem:invoke></atem:function_calls>` (after any internal `self` reasoning).",
+                );
+            }
+            Some(ToolChoice::NamedFunction(name)) => {
+                let esc = escape_mg_text(name);
+                tools_doc.push_str(&format!(
+                    "\nYou MUST invoke the declared function `{esc}` in this turn using `<atem:function_calls><atem:invoke name=\"{esc}\">...</atem:invoke></atem:function_calls>` (after any internal `self` reasoning)."
+                ));
+            }
+            _ => {}
+        }
         sys_parts.push(tools_doc);
         recip_lines.push_str(&format!("\n# Valid recipients: {}.", recip_list.join(", ")));
         sys_parts.push(recip_lines);
@@ -2122,8 +2135,47 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 };
                 prefill_chunks_executed = prefill_slice.len().div_ceil(chunk_cap);
                 let first_tok = engine.prefill_tokens(prefill_slice)?;
+                let forced_tool_prefix_1502: Option<Vec<u32>> = if !req.tools.is_empty() {
+                    match req.tool_choice.as_ref() {
+                        Some(ToolChoice::Required) => {
+                            let p = self.tok.encode("<atem:function_calls><atem:invoke name=\"");
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p)
+                            }
+                        }
+                        Some(ToolChoice::NamedFunction(name)) => {
+                            let p = self.tok.encode(&format!(
+                                "<atem:function_calls><atem:invoke name=\"{}\">",
+                                escape_mg_text(name)
+                            ));
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p)
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let mut tool_enforcer_1502 = forced_tool_prefix_1502.as_ref().map(|pfx| {
+                    let pfx_usize: Vec<usize> = pfx.iter().map(|&t| t as usize).collect();
+                    leansonic_core::serving::ToolChoiceEnforcer::new(
+                        req.tool_choice.clone(),
+                        pfx_usize.first().copied().into_iter().collect(),
+                        false,
+                        Some(MG_TOK_EOM as usize),
+                        pfx_usize,
+                    )
+                    .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize])
+                });
                 let mut forced_close_injected = false;
-                let (em, hs) = if req.reasoning_budget_tokens.is_none() {
+                let (em, hs) = if req.reasoning_budget_tokens.is_none()
+                    && tool_enforcer_1502.is_none()
+                {
                     let (em, hs, _acc, _cyc) = engine.decode_streaming(
                         first_tok,
                         max_new,
@@ -2135,6 +2187,72 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             dec.push_token(&self.tok, tok_id, &mut *on_event);
                         },
                     )?;
+                    (em, hs)
+                } else if let Some(ref mut enf) = tool_enforcer_1502 {
+                    // Issue `#1502`: Allow internal `to=self` reasoning (`MG_TOK_HEADER_START..MG_TOK_EOM`)
+                    // to finish first when enabled, then enforce the required/named ATEM prefix via
+                    // Lean-governed `ToolChoiceEnforcer` (`0 B` extra VRAM) if the model did not open it.
+                    let mut saw_reasoning = false;
+                    let mut need_inject_tool = false;
+                    let (mut em, mut hs, _acc, _cyc) = engine.decode_streaming_until(
+                        first_tok,
+                        max_new,
+                        self.use_dflash2,
+                        &MG_STOP_TOKENS,
+                        &cancel,
+                        |tok_id| {
+                            token_ids.push(tok_id as usize);
+                            dec.push_token(&self.tok, tok_id, &mut *on_event);
+                            enf.observe_token(tok_id as usize);
+                            if dec.is_reasoning() {
+                                saw_reasoning = true;
+                                return true;
+                            }
+                            if enf.is_forcing_active()
+                                && dec.tool_calls_json.is_empty()
+                                && (saw_reasoning
+                                    || req.thinking_disabled()
+                                    || tok_id == MG_TOK_MESSAGE)
+                            {
+                                need_inject_tool = true;
+                                return false;
+                            }
+                            true
+                        },
+                    )?;
+                    if need_inject_tool && !hs && em < max_new && !cancel.load(Ordering::Relaxed) {
+                        let pfx: Vec<u32> = enf
+                            .remaining_forced_prefix()
+                            .iter()
+                            .map(|&t| t as u32)
+                            .collect();
+                        if !pfx.is_empty() {
+                            for &pt in &pfx {
+                                token_ids.push(pt as usize);
+                                dec.push_token(&self.tok, pt, &mut *on_event);
+                                enf.observe_token(pt as usize);
+                            }
+                            if let Ok(next_tok) = engine.prefill_tokens(&pfx) {
+                                forced_close_injected = true;
+                                let rem = max_new.saturating_sub(em);
+                                if rem > 0 {
+                                    let (em2, hs2, _acc2, _cyc2) = engine.decode_streaming(
+                                        next_tok,
+                                        rem,
+                                        self.use_dflash2,
+                                        &MG_STOP_TOKENS,
+                                        &cancel,
+                                        |tok_id| {
+                                            token_ids.push(tok_id as usize);
+                                            dec.push_token(&self.tok, tok_id, &mut *on_event);
+                                        },
+                                    )?;
+                                    em += em2;
+                                    hs = hs2;
+                                }
+                            }
+                        }
+                    }
                     (em, hs)
                 } else {
                     let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
