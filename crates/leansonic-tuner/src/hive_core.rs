@@ -9,14 +9,17 @@ use crate::{
     CandidateKnob,
 };
 use leansonic_core::generated_low_ir::{
-    hive_can_promote_1498_ir, hive_evidence_passes_1498_ir, hive_idle_gpu_admit_1498_ir,
-    hive_lease_eligible_1498_ir, hive_schedule_family_eligible_1498_ir,
+    hive_auth_role_admit_1498_ir, hive_can_promote_1498_ir, hive_evidence_passes_1498_ir,
+    hive_idle_gpu_admit_1498_ir, hive_lease_eligible_1498_ir, hive_lease_reclaimable_1498_ir,
+    hive_merge_take_incoming_1498_ir, hive_publish_admit_1498_ir,
+    hive_schedule_family_eligible_1498_ir, hive_watchdog_admit_1498_ir,
 };
 use leansonic_core::generated_spec::{
     HIVE_DEFAULT_DAILY_ISSUE_CAP_1498_SSOT, HIVE_DEFAULT_MAX_IDLE_VRAM_MIB_1498_SSOT,
     HIVE_DEFAULT_MAX_RETRIES_1498_SSOT, HIVE_DEFAULT_MAX_TEMP_C_1498_SSOT,
     HIVE_DEFAULT_MIN_GAIN_BPS_1498_SSOT, HIVE_DEFAULT_MIN_IDLE_SECS_1498_SSOT,
     HIVE_MIN_ABBA_ROUNDS_GATE4_1498_SSOT, HIVE_MIN_ABBA_ROUNDS_PILOT_1498_SSOT,
+    HIVE_ROLE_COORDINATOR_1498_SSOT, HIVE_ROLE_PUBLISHER_1498_SSOT, HIVE_ROLE_WORKER_1498_SSOT,
 };
 use leansonic_core::sha256::sha256_hex;
 
@@ -704,6 +707,223 @@ pub fn plan_dory2_phase1_candidates(
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2 Multi-Host Coordination, Watchdog & Isolated Publisher Helpers
+// ---------------------------------------------------------------------------
+
+/// Strict caller role separating GPU workers from the isolated opt-in Issue publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiveCallerRole {
+    Worker = 0,
+    Publisher = 1,
+    Coordinator = 2,
+}
+
+impl HiveCallerRole {
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Worker => HIVE_ROLE_WORKER_1498_SSOT,
+            Self::Publisher => HIVE_ROLE_PUBLISHER_1498_SSOT,
+            Self::Coordinator => HIVE_ROLE_COORDINATOR_1498_SSOT,
+        }
+    }
+}
+
+/// Constant-time byte-slice comparison for bearer tokens (zero external crates).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Lean-verified reboot-safe & expiry-only lease reclamation check (`PrivateHivePhase2_1498.lean`).
+pub const fn is_lease_reclaimable(
+    state: HiveTaskState,
+    now_secs: u64,
+    lease_expiry_secs: u64,
+    lease_boot_hi: u64,
+    lease_boot_lo: u64,
+    host_boot_hi: u64,
+    host_boot_lo: u64,
+) -> bool {
+    hive_lease_reclaimable_1498_ir(
+        state.code(),
+        now_secs,
+        lease_expiry_secs,
+        lease_boot_hi,
+        lease_boot_lo,
+        host_boot_hi,
+        host_boot_lo,
+    )
+}
+
+/// Lean-verified monotonic idempotent coordinator merge predicate (`PrivateHivePhase2_1498.lean`).
+pub const fn merge_should_take_incoming(
+    same_target: bool,
+    loc_state: HiveTaskState,
+    loc_epoch: u64,
+    loc_promoted: bool,
+    inc_state: HiveTaskState,
+    inc_epoch: u64,
+    inc_promoted: bool,
+) -> bool {
+    hive_merge_take_incoming_1498_ir(
+        same_target,
+        loc_state.code(),
+        loc_epoch,
+        loc_promoted,
+        inc_state.code(),
+        inc_epoch,
+        inc_promoted,
+    )
+}
+
+/// Lean-verified bearer-token & role isolation guard (`Worker` can never authorize `Publisher`).
+pub const fn authorize_role(
+    token_match: bool,
+    caller_role: HiveCallerRole,
+    required_role: HiveCallerRole,
+) -> bool {
+    hive_auth_role_admit_1498_ir(token_match, caller_role.code(), required_role.code())
+}
+
+/// Lean-verified isolated opt-in Issue publisher dedup & daily-cap guard.
+#[allow(clippy::too_many_arguments)]
+pub const fn can_publish_issue(
+    opt_in_enabled: bool,
+    caller_role: HiveCallerRole,
+    state: HiveTaskState,
+    already_promoted: bool,
+    existing_issue_found: bool,
+    hygiene_clean: bool,
+    daily_published: u64,
+    daily_cap: u64,
+) -> bool {
+    hive_publish_admit_1498_ir(
+        opt_in_enabled,
+        caller_role.code(),
+        state.code(),
+        already_promoted,
+        existing_issue_found,
+        hygiene_clean,
+        daily_published,
+        daily_cap,
+    )
+}
+
+/// Lean-verified 24/7 opportunistic watchdog fail-closed cycle admission guard.
+#[allow(clippy::too_many_arguments)]
+pub const fn watchdog_admits_cycle(
+    stop_sentinel: bool,
+    foreground_active: bool,
+    telemetry_ok: bool,
+    cooldown_elapsed: bool,
+    disk_free_mib: u64,
+    min_disk_mib: u64,
+    trial_budget_secs: u64,
+    remaining_budget_secs: u64,
+) -> bool {
+    hive_watchdog_admit_1498_ir(
+        stop_sentinel,
+        foreground_active,
+        telemetry_ok,
+        cooldown_elapsed,
+        disk_free_mib,
+        min_disk_mib,
+        trial_budget_secs,
+        remaining_budget_secs,
+    )
+}
+
+/// Phase 2 expanded exact `0-ULP` candidate set across chunk widths & CUDA Graph capture,
+/// statically screened by `rank_valid_candidates` and bound strictly per target SKU.
+pub fn plan_dory2_phase2_candidates(
+    sku: &BlackwellSkuProfile,
+) -> Result<Vec<PlannedHiveCandidate>, String> {
+    let mut cands = plan_dory2_phase1_candidates(sku)?;
+    let ceiling = lean_ssot_sol_ceiling_for_sku(sku).ok_or_else(|| {
+        format!(
+            "fail-closed: unknown GPU SKU `{}` not in Lean SSOT",
+            sku.name
+        )
+    })?;
+
+    let extra_knobs = vec![
+        CandidateKnob {
+            label: "dory2_prefill_chunk_4096_to_1024_sweep".into(),
+            tile_m: 64,
+            tile_n: 128,
+            tile_k: 64,
+            stages: 2,
+            threads_per_cta: 256,
+            est_regs_per_thread: 64,
+            user_smem_bytes: 16384,
+            ctas_per_sm: 2,
+            cluster_ctas: 1,
+            min_required_l1_kib: 64,
+        },
+        CandidateKnob {
+            label: "dory2_cuda_graph_off_to_on_ctrl".into(),
+            tile_m: 16,
+            tile_n: 128,
+            tile_k: 64,
+            stages: 2,
+            threads_per_cta: 128,
+            est_regs_per_thread: 48,
+            user_smem_bytes: 2560,
+            ctas_per_sm: 2,
+            cluster_ctas: 1,
+            min_required_l1_kib: 64,
+        },
+    ];
+    let ranked = rank_valid_candidates(sku, extra_knobs.clone());
+    if ranked.len() != extra_knobs.len() {
+        return Err(format!(
+            "SM120 discrete-cliff pruner rejected {}/{} Phase 2 Dory2 candidates on `{}`",
+            extra_knobs.len() - ranked.len(),
+            extra_knobs.len(),
+            sku.name
+        ));
+    }
+    let score_for = |lbl: &str| -> f64 {
+        extra_knobs
+            .iter()
+            .find(|k| k.label == lbl)
+            .and_then(|k| evaluate_candidate(sku, k.clone()).ok())
+            .map(|e| e.composite_score)
+            .unwrap_or(0.0)
+    };
+
+    cands.push(PlannedHiveCandidate {
+        label: "dory2_prefill_chunk_4096_to_1024_sweep".into(),
+        family: HiveScheduleFamily::Dory2PrefillChunk,
+        role: HiveTaskRole::NovelCandidate,
+        baseline_knob: "prefill_chunk=4096,wy_gdp=1,k=4".into(),
+        candidate_knob: "prefill_chunk=1024,wy_gdp=1,k=4".into(),
+        shape_key: "dory2_4b_q8_k4_p8192_prefill".into(),
+        tuner_score: score_for("dory2_prefill_chunk_4096_to_1024_sweep"),
+        sol_bw_mbps: ceiling.sustained_bw_mbps,
+        hypothesis: "Phase 2 novel chunk-width sweep (4096 -> 1024) on 8K prefill to measure finer L2 residency vs GEMM launch amortization at 0-ULP.".into(),
+    });
+    cands.push(PlannedHiveCandidate {
+        label: "dory2_cuda_graph_off_to_on_ctrl".into(),
+        family: HiveScheduleFamily::Dory2CudaGraph,
+        role: HiveTaskRole::PositiveControl,
+        baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=0,k=4".into(),
+        candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4".into(),
+        shape_key: "dory2_4b_q8_k4_p128_gen256_solo".into(),
+        tuner_score: score_for("dory2_cuda_graph_off_to_on_ctrl"),
+        sol_bw_mbps: ceiling.sustained_bw_mbps,
+        hypothesis: "Phase 2 decode positive control: enable CUDA Graph replay on K=4 solo decode to eliminate host launch overhead at 0-ULP.".into(),
+    });
+    Ok(cands)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,5 +1108,228 @@ mod tests {
         let mut unknown = pro5000.clone();
         unknown.name = "Unknown Experimental GPU";
         assert!(plan_dory2_phase1_candidates(&unknown).is_err());
+    }
+
+    #[test]
+    fn hive_phase2_lean_invariants_reclaim_merge_auth_publish_watchdog() {
+        // 1. Reboot-safe & expiry-only lease reclamation
+        assert!(!is_lease_reclaimable(
+            HiveTaskState::Leased,
+            100,
+            200,
+            0x11,
+            0x22,
+            0x11,
+            0x22
+        ));
+        assert!(is_lease_reclaimable(
+            HiveTaskState::Leased,
+            200,
+            200,
+            0x11,
+            0x22,
+            0x11,
+            0x22
+        ));
+        assert!(is_lease_reclaimable(
+            HiveTaskState::Leased,
+            100,
+            200,
+            0x11,
+            0x22,
+            0x99,
+            0x22
+        ));
+        assert!(!is_lease_reclaimable(
+            HiveTaskState::Validated,
+            999,
+            1,
+            0,
+            0,
+            1,
+            1
+        ));
+
+        // 2. Monotonic idempotent coordinator merge
+        // Cross-target rejected fail-closed
+        assert!(!merge_should_take_incoming(
+            false,
+            HiveTaskState::Queued,
+            0,
+            false,
+            HiveTaskState::Validated,
+            5,
+            true
+        ));
+        // Idempotent self-merge returns false
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            true,
+            HiveTaskState::Validated,
+            2,
+            true
+        ));
+        // Terminal Validated NEVER regresses or flips to Rejected
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            false,
+            HiveTaskState::Queued,
+            9,
+            false
+        ));
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            false,
+            HiveTaskState::Rejected,
+            9,
+            false
+        ));
+        // Terminal Validated absorbs promoted: false -> true (monotonic), never true -> false
+        assert!(merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            false,
+            HiveTaskState::Validated,
+            2,
+            true
+        ));
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Validated,
+            2,
+            true,
+            HiveTaskState::Validated,
+            2,
+            false
+        ));
+        // Non-terminal -> terminal accepted if epoch >= local && epoch > 0
+        assert!(merge_should_take_incoming(
+            true,
+            HiveTaskState::Leased,
+            1,
+            false,
+            HiveTaskState::Validated,
+            1,
+            false
+        ));
+        assert!(!merge_should_take_incoming(
+            true,
+            HiveTaskState::Leased,
+            2,
+            false,
+            HiveTaskState::Validated,
+            1,
+            false
+        ));
+
+        // 3. Strict worker / publisher role isolation
+        assert!(constant_time_eq(b"secret-token-1498", b"secret-token-1498"));
+        assert!(!constant_time_eq(
+            b"secret-token-1498",
+            b"secret-token-1499"
+        ));
+        assert!(!authorize_role(
+            true,
+            HiveCallerRole::Worker,
+            HiveCallerRole::Publisher
+        ));
+        assert!(authorize_role(
+            true,
+            HiveCallerRole::Publisher,
+            HiveCallerRole::Publisher
+        ));
+
+        // 4. Isolated opt-in publisher dedup & cap
+        assert!(!can_publish_issue(
+            false,
+            HiveCallerRole::Publisher,
+            HiveTaskState::Validated,
+            false,
+            false,
+            true,
+            0,
+            2
+        ));
+        assert!(!can_publish_issue(
+            true,
+            HiveCallerRole::Worker,
+            HiveTaskState::Validated,
+            false,
+            false,
+            true,
+            0,
+            2
+        ));
+        assert!(!can_publish_issue(
+            true,
+            HiveCallerRole::Publisher,
+            HiveTaskState::Validated,
+            false,
+            true, // existing issue found
+            true,
+            0,
+            2
+        ));
+        assert!(!can_publish_issue(
+            true,
+            HiveCallerRole::Publisher,
+            HiveTaskState::Validated,
+            false,
+            false,
+            false, // hygiene failed
+            0,
+            2
+        ));
+        assert!(can_publish_issue(
+            true,
+            HiveCallerRole::Publisher,
+            HiveTaskState::Validated,
+            false,
+            false,
+            true,
+            1,
+            2
+        ));
+        assert!(!can_publish_issue(
+            true,
+            HiveCallerRole::Publisher,
+            HiveTaskState::Validated,
+            false,
+            false,
+            true,
+            2, // cap reached
+            2
+        ));
+
+        // 5. Watchdog fail-closed admission
+        assert!(watchdog_admits_cycle(
+            false, false, true, true, 4096, 2048, 120, 600
+        ));
+        assert!(!watchdog_admits_cycle(
+            true, false, true, true, 4096, 2048, 120, 600
+        ));
+        assert!(!watchdog_admits_cycle(
+            false, true, true, true, 4096, 2048, 120, 600
+        ));
+        assert!(!watchdog_admits_cycle(
+            false, false, true, true, 1024, 2048, 120, 600
+        ));
+
+        // 6. Phase 2 5-candidate planner passes SM120 cliff pruner on both Blackwell SKUs
+        for sku in [
+            BlackwellSkuProfile::rtx_pro_5000_300w(),
+            BlackwellSkuProfile::rtx_pro_4500_200w(),
+        ] {
+            let p2 = plan_dory2_phase2_candidates(&sku).unwrap();
+            assert_eq!(p2.len(), 5);
+            assert!(p2.iter().all(|c| c.family.is_eligible()));
+        }
     }
 }

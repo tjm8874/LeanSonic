@@ -1,0 +1,465 @@
+/-
+  Issue `#1498` (Phase 2): LeanSonic Private Hive — Multi-Host Coordination,
+  Reboot-Safe Lease Recovery, 24/7 Watchdog Admission & Isolated Opt-In Publisher SSOT.
+
+  This module extends `PrivateHive1498` with constructive Lean 4 proofs and `LowRustIR`
+  exports governing Phase 2 multi-worker coordination and isolated Issue publishing:
+  1. Reboot-safe & expiry-only lease reclamation (active same-boot lease is never stolen).
+  2. Idempotent, monotonic coordinator ledger merge (cross-target rejected fail-closed,
+     terminal states `Validated`/`Rejected` never regress or flip, `promoted` bit never reverts).
+  3. Strict worker/publisher role isolation (`Worker` can never invoke `Publisher` writes,
+     enforcing zero GitHub write tokens on GPU workers).
+  4. Isolated opt-in Issue publisher deduplication & daily-cap guard (retries/duplicates
+     never double-file; hygiene & existing-Issue digest check mandatory).
+  5. 24/7 opportunistic watchdog fail-closed admission (`STOP` sentinel, foreground demand,
+     disk quota, daily GPU budget, thermal cooldown).
+
+  Zero `sorry`, zero custom axioms, zero Gate 0 touches, zero external crate dependencies.
+-/
+import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.PrivateHive1498
+
+namespace LeanSonic.Proofs.PrivateHivePhase2_1498
+
+open LeanSonic.Core.LowRustIR
+open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Proofs.PrivateHive1498
+
+-- ============================================================================
+-- 1. Phase 2 SSOT Constants (exported to Rust `generated_spec.rs`)
+-- ============================================================================
+
+/-- Caller role codes (strictly separating GPU workers from isolated Issue publisher). -/
+def hiveRoleWorker1498 : Nat := 0
+def hiveRolePublisher1498 : Nat := 1
+def hiveRoleCoordinator1498 : Nat := 2
+
+/-- Watchdog & coordinator operational defaults. -/
+def hiveDefaultMinDiskFreeMiB1498 : Nat := 2048
+def hiveDefaultLeaseTtlSecs1498 : Nat := 360
+def hiveDefaultHeartbeatSecs1498 : Nat := 60
+def hiveMaxMultiModelFamilyCode1498 : Nat := 5
+
+-- ============================================================================
+-- 2. Phase 2 Pure Predicates
+-- ============================================================================
+
+/-- A `Leased` task (`state = 1`) is reclaimable iff its lease deadline expired OR
+    the leasing host rebooted (`boot_id` mismatch). Active unexpired same-boot leases
+    are NEVER reclaimable (mutual exclusion preserved). -/
+def hiveLeaseReclaimable1498
+    (state nowSecs leaseExpirySecs leaseBootHi leaseBootLo hostBootHi hostBootLo : Nat) : Bool :=
+  decide (state = hiveStateLeased1498) &&
+  (decide (leaseExpirySecs ≤ nowSecs) ||
+   !decide (leaseBootHi = hostBootHi) ||
+   !decide (leaseBootLo = hostBootLo))
+
+/-- Monotonic idempotent coordinator ledger merge predicate: returns `true` iff the
+    incoming task record strictly supersedes the local record for the same canonical target.
+    - Cross-target merge (`targetMatch = false`) is always rejected (`false`).
+    - Terminal states (`Validated = 4`, `Rejected = 5`) NEVER regress to non-terminal states
+      and NEVER flip between `Validated` and `Rejected`; only `promoted: false -> true` on the
+      same terminal state is absorbed.
+    - Non-terminal -> terminal is accepted iff `incEpoch > 0 ∧ locEpoch ≤ incEpoch`.
+    - Active -> active accepts strictly higher epoch, or equal epoch with higher state code. -/
+def hiveMergeTakeIncoming1498
+    (targetMatch : Bool)
+    (locState locEpoch : Nat) (locPromoted : Bool)
+    (incState incEpoch : Nat) (incPromoted : Bool) : Bool :=
+  if !targetMatch then
+    false
+  else if decide (locState = hiveStateValidated1498) || decide (locState = hiveStateRejected1498) then
+    decide (incState = locState) && (!locPromoted) && incPromoted
+  else if decide (incState = hiveStateValidated1498) || decide (incState = hiveStateRejected1498) then
+    decide (0 < incEpoch) && decide (locEpoch ≤ incEpoch)
+  else
+    decide (locEpoch < incEpoch) ||
+    (decide (locEpoch = incEpoch) && decide (locState < incState))
+
+/-- Constant-time bearer-token & role isolation check: GPU workers (`role = 0`) can NEVER
+    authorize `Publisher` (`role = 1`) write operations. -/
+def hiveAuthRoleAdmit1498 (tokenMatch : Bool) (callerRole requiredRole : Nat) : Bool :=
+  tokenMatch && decide (callerRole = requiredRole)
+
+/-- Isolated opt-in Issue publisher admission guard: requires explicit owner opt-in,
+    `Publisher` role (`1`), `Validated` state (`4`), not already promoted, digest absent from
+    existing open/closed Issues, hygiene clean, and `dailyPublished < dailyCap`. -/
+def hivePublishAdmit1498
+    (optInEnabled : Bool) (callerRole state : Nat)
+    (alreadyPromoted existingIssueFound hygieneClean : Bool)
+    (dailyPublished dailyCap : Nat) : Bool :=
+  optInEnabled &&
+  decide (callerRole = hiveRolePublisher1498) &&
+  decide (state = hiveStateValidated1498) &&
+  (!alreadyPromoted) &&
+  (!existingIssueFound) &&
+  hygieneClean &&
+  decide (dailyPublished < dailyCap)
+
+/-- 24/7 opportunistic watchdog cycle admission: halts fail-closed on `STOP` sentinel,
+    active foreground serving, unobservable telemetry, low disk, exhausted budget, or
+    unexpired thermal cooldown. -/
+def hiveWatchdogAdmit1498
+    (stopSentinel foregroundActive telemetryOk cooldownElapsed : Bool)
+    (diskFreeMiB minDiskMiB trialBudgetSecs remainingBudgetSecs : Nat) : Bool :=
+  (!stopSentinel) &&
+  (!foregroundActive) &&
+  telemetryOk &&
+  cooldownElapsed &&
+  decide (minDiskMiB ≤ diskFreeMiB) &&
+  decide (0 < trialBudgetSecs) &&
+  decide (trialBudgetSecs ≤ remainingBudgetSecs)
+
+-- ============================================================================
+-- 3. Constructive Safety Theorems
+-- ============================================================================
+
+/-- **Theorem 8 (`hive_active_same_boot_lease_never_reclaimed_1498`)**:
+    An active unexpired lease (`nowSecs < leaseExpirySecs`) on the same boot (`bootHi/Lo`
+    matching) is NEVER reclaimable, and terminal tasks (`Validated`/`Rejected`) are NEVER
+    reclaimable. -/
+theorem hive_active_same_boot_lease_never_reclaimed_1498
+    (nowSecs leaseExpirySecs bHi bLo : Nat) (hUnexp : nowSecs < leaseExpirySecs) :
+    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs bHi bLo bHi bLo = false ∧
+    (∀ s, hiveIsTerminalState1498 s = true →
+      ∀ hHi hLo, hiveLeaseReclaimable1498 s nowSecs leaseExpirySecs bHi bLo hHi hLo = false) := by
+  constructor
+  · unfold hiveLeaseReclaimable1498
+    have hnot : ¬ (leaseExpirySecs ≤ nowSecs) := by omega
+    simp [hnot]
+  · intro s hTerm hHi hLo
+    unfold hiveIsTerminalState1498 hiveStateValidated1498 hiveStateRejected1498 at hTerm
+    unfold hiveLeaseReclaimable1498 hiveStateLeased1498
+    simp only [Bool.or_eq_true, beq_iff_eq] at hTerm
+    rcases hTerm with rfl | rfl <;> simp
+
+/-- **Theorem 9 (`hive_reboot_or_expiry_reclaims_lease_1498`)**:
+    A `Leased` task is deterministically reclaimable once expired OR after host reboot. -/
+theorem hive_reboot_or_expiry_reclaims_lease_1498
+    (nowSecs leaseExpirySecs lHi lLo hHi hLo : Nat)
+    (hTrig : leaseExpirySecs ≤ nowSecs ∨ lHi ≠ hHi ∨ lLo ≠ hLo) :
+    hiveLeaseReclaimable1498 hiveStateLeased1498 nowSecs leaseExpirySecs lHi lLo hHi hLo = true := by
+  unfold hiveLeaseReclaimable1498
+  rcases hTrig with hexp | hhi | hlo
+  · simp [hexp]
+  · simp [hhi]
+  · simp [hlo]
+
+/-- **Theorem 10 (`hive_merge_cross_target_rejected_1498`)**:
+    Merging records from distinct canonical targets (`targetMatch = false`) is always rejected. -/
+theorem hive_merge_cross_target_rejected_1498
+    (ls le is ie : Nat) (lp ip : Bool) :
+    hiveMergeTakeIncoming1498 false ls le lp is ie ip = false := by
+  unfold hiveMergeTakeIncoming1498
+  simp
+
+/-- **Theorem 11 (`hive_merge_idempotent_1498`)**:
+    Merging a task record with an identical copy is strictly idempotent (`false`, no mutation). -/
+theorem hive_merge_idempotent_1498 (tm : Bool) (s e : Nat) (p : Bool) :
+    hiveMergeTakeIncoming1498 tm s e p s e p = false := by
+  unfold hiveMergeTakeIncoming1498
+  by_cases htm : tm = false
+  · subst htm; simp
+  · have htmT : tm = true := by cases tm <;> simp_all
+    subst htmT
+    by_cases ht : (decide (s = hiveStateValidated1498) || decide (s = hiveStateRejected1498)) = true
+    · simp [ht]
+    · have htF : (decide (s = hiveStateValidated1498) || decide (s = hiveStateRejected1498)) = false := by
+        cases h : (decide (s = hiveStateValidated1498) || decide (s = hiveStateRejected1498)) <;> simp_all
+      simp [htF]
+
+/-- **Theorem 12 (`hive_merge_terminal_never_regresses_or_flips_1498`)**:
+    Once a task reaches a terminal state (`Validated` or `Rejected`), coordinator sync can
+    NEVER regress it to a non-terminal state, NEVER flip `Validated <-> Rejected`, and NEVER
+    revert `promoted = true` to `false`. -/
+theorem hive_merge_terminal_never_regresses_or_flips_1498
+    (ls le is ie : Nat) (lp ip : Bool)
+    (hTerm : hiveIsTerminalState1498 ls = true) :
+    (is ≠ ls → hiveMergeTakeIncoming1498 true ls le lp is ie ip = false) ∧
+    (lp = true → hiveMergeTakeIncoming1498 true ls le lp is ie ip = false) := by
+  unfold hiveIsTerminalState1498 at hTerm
+  simp only [Bool.or_eq_true, beq_iff_eq] at hTerm
+  have hDec : (decide (ls = hiveStateValidated1498) || decide (ls = hiveStateRejected1498)) = true := by
+    rcases hTerm with rfl | rfl <;> simp
+  constructor
+  · intro hne
+    unfold hiveMergeTakeIncoming1498
+    simp [hDec, hne]
+  · intro hlp
+    subst hlp
+    unfold hiveMergeTakeIncoming1498
+    simp [hDec]
+
+/-- **Theorem 13 (`hive_worker_cannot_authorize_publisher_1498`)**:
+    Even with a valid token, a GPU worker (`role = 0`) can NEVER pass `Publisher` (`role = 1`)
+    authorization or publisher admission (enforcing zero GitHub write power on GPU workers). -/
+theorem hive_worker_cannot_authorize_publisher_1498
+    (tok optIn prom dup hyg : Bool) (st pub cap : Nat) :
+    hiveAuthRoleAdmit1498 tok hiveRoleWorker1498 hiveRolePublisher1498 = false ∧
+    hivePublishAdmit1498 optIn hiveRoleWorker1498 st prom dup hyg pub cap = false := by
+  constructor
+  · unfold hiveAuthRoleAdmit1498 hiveRoleWorker1498 hiveRolePublisher1498
+    simp
+  · unfold hivePublishAdmit1498 hiveRoleWorker1498 hiveRolePublisher1498
+    simp
+
+/-- **Theorem 14 (`hive_publish_dedup_and_opt_in_enforced_1498`)**:
+    Issue publishing is strictly blocked if opt-in is disabled, already promoted, an existing
+    open/closed Issue already carries the digest, hygiene failed, state ≠ Validated, or daily
+    cap is exhausted. -/
+theorem hive_publish_dedup_and_opt_in_enforced_1498
+    (optIn prom dup hyg : Bool) (role st pub cap : Nat)
+    (hAdmit : hivePublishAdmit1498 optIn role st prom dup hyg pub cap = true) :
+    optIn = true ∧
+    role = hiveRolePublisher1498 ∧
+    st = hiveStateValidated1498 ∧
+    prom = false ∧
+    dup = false ∧
+    hyg = true ∧
+    pub < cap := by
+  unfold hivePublishAdmit1498 at hAdmit
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hAdmit
+  exact ⟨hAdmit.1.1.1.1.1.1, hAdmit.1.1.1.1.1.2, hAdmit.1.1.1.1.2,
+    hAdmit.1.1.1.2, hAdmit.1.1.2, hAdmit.1.2, hAdmit.2⟩
+
+/-- **Theorem 15 (`hive_watchdog_fail_closed_1498`)**:
+    The 24/7 opportunistic watchdog NEVER admits a trial when `STOP` is active, foreground
+    demand is detected, telemetry is unobservable, disk space is below quota, cooldown is
+    active, or remaining budget is insufficient. -/
+theorem hive_watchdog_fail_closed_1498
+    (stop fg tel cool : Bool) (df md tb rb : Nat)
+    (hAdmit : hiveWatchdogAdmit1498 stop fg tel cool df md tb rb = true) :
+    stop = false ∧ fg = false ∧ tel = true ∧ cool = true ∧
+    md ≤ df ∧ 0 < tb ∧ tb ≤ rb := by
+  unfold hiveWatchdogAdmit1498 at hAdmit
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hAdmit
+  exact ⟨hAdmit.1.1.1.1.1.1, hAdmit.1.1.1.1.1.2, hAdmit.1.1.1.1.2,
+    hAdmit.1.1.1.2, hAdmit.1.1.2, hAdmit.1.2, hAdmit.2⟩
+
+-- ============================================================================
+-- 4. LowRustIR Verified Codegen Exports (`generated_low_ir.rs`)
+-- ============================================================================
+
+def irHiveLeaseReclaimable1498Expr : BoolExpr :=
+  .and (.eq (.var "state") (.lit hiveStateLeased1498))
+    (.or (.or (.le (.var "lease_expiry_secs") (.var "now_secs"))
+              (.not (.eq (.var "lease_boot_hi") (.var "host_boot_hi"))))
+         (.not (.eq (.var "lease_boot_lo") (.var "host_boot_lo"))))
+
+theorem irHiveLeaseReclaimable1498_sound
+    (state nowSecs expSecs lHi lLo hHi hLo : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "state" then state
+          else if k == "now_secs" then nowSecs
+          else if k == "lease_expiry_secs" then expSecs
+          else if k == "lease_boot_hi" then lHi
+          else if k == "lease_boot_lo" then lLo
+          else if k == "host_boot_hi" then hHi
+          else if k == "host_boot_lo" then hLo
+          else 0
+        boolVal := fun _ => false }
+      irHiveLeaseReclaimable1498Expr =
+    hiveLeaseReclaimable1498 state nowSecs expSecs lHi lLo hHi hLo := by
+  unfold irHiveLeaseReclaimable1498Expr hiveLeaseReclaimable1498 hiveStateLeased1498
+  simp [evalBool, evalU64, Nat.min_eq_right (by decide : 1 ≤ u64MaxNat), Bool.or_assoc]
+
+def irHiveMergeTakeIncoming1498Expr : BoolExpr :=
+  .and (.var "target_match")
+    (.or
+      (.and
+        (.or (.eq (.var "loc_state") (.lit hiveStateValidated1498))
+             (.eq (.var "loc_state") (.lit hiveStateRejected1498)))
+        (.and (.and (.eq (.var "inc_state") (.var "loc_state"))
+                    (.not (.var "loc_promoted")))
+              (.var "inc_promoted")))
+      (.and
+        (.not (.or (.eq (.var "loc_state") (.lit hiveStateValidated1498))
+                   (.eq (.var "loc_state") (.lit hiveStateRejected1498))))
+        (.or
+          (.and
+            (.or (.eq (.var "inc_state") (.lit hiveStateValidated1498))
+                 (.eq (.var "inc_state") (.lit hiveStateRejected1498)))
+            (.and (.lt (.lit 0) (.var "inc_epoch"))
+                  (.le (.var "loc_epoch") (.var "inc_epoch"))))
+          (.and
+            (.not (.or (.eq (.var "inc_state") (.lit hiveStateValidated1498))
+                       (.eq (.var "inc_state") (.lit hiveStateRejected1498))))
+            (.or (.lt (.var "loc_epoch") (.var "inc_epoch"))
+                 (.and (.eq (.var "loc_epoch") (.var "inc_epoch"))
+                       (.lt (.var "loc_state") (.var "inc_state"))))))))
+
+theorem irHiveMergeTakeIncoming1498_sound
+    (tm : Bool) (ls le : Nat) (lp : Bool) (is ie : Nat) (ip : Bool) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "loc_state" then ls
+          else if k == "loc_epoch" then le
+          else if k == "inc_state" then is
+          else if k == "inc_epoch" then ie
+          else 0
+        boolVal := fun k =>
+          if k == "target_match" then tm
+          else if k == "loc_promoted" then lp
+          else if k == "inc_promoted" then ip
+          else false }
+      irHiveMergeTakeIncoming1498Expr =
+    hiveMergeTakeIncoming1498 tm ls le lp is ie ip := by
+  unfold irHiveMergeTakeIncoming1498Expr hiveMergeTakeIncoming1498
+    hiveStateValidated1498 hiveStateRejected1498
+  simp only [evalBool, evalU64,
+    Nat.min_eq_right (by decide : 0 ≤ u64MaxNat),
+    Nat.min_eq_right (by decide : 4 ≤ u64MaxNat),
+    Nat.min_eq_right (by decide : 5 ≤ u64MaxNat)]
+  cases tm
+  · simp
+  · by_cases hloc : (decide (ls = 4) || decide (ls = 5)) = true
+    · simp [hloc]
+    · have hlocF : (decide (ls = 4) || decide (ls = 5)) = false := by
+        cases h : (decide (ls = 4) || decide (ls = 5)) <;> simp_all
+      by_cases hinc : (decide (is = 4) || decide (is = 5)) = true
+      · simp [hlocF, hinc]
+      · have hincF : (decide (is = 4) || decide (is = 5)) = false := by
+          cases h : (decide (is = 4) || decide (is = 5)) <;> simp_all
+        simp [hlocF, hincF]
+
+def irHiveAuthRoleAdmit1498Expr : BoolExpr :=
+  .and (.var "token_match") (.eq (.var "caller_role") (.var "required_role"))
+
+theorem irHiveAuthRoleAdmit1498_sound (tok : Bool) (cr rr : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "caller_role" then cr
+          else if k == "required_role" then rr
+          else 0
+        boolVal := fun k =>
+          if k == "token_match" then tok else false }
+      irHiveAuthRoleAdmit1498Expr =
+    hiveAuthRoleAdmit1498 tok cr rr := by
+  unfold irHiveAuthRoleAdmit1498Expr hiveAuthRoleAdmit1498
+  simp [evalBool, evalU64]
+
+def irHivePublishAdmit1498Expr : BoolExpr :=
+  .and (.and (.and (.and (.and (.and
+    (.var "opt_in_enabled")
+    (.eq (.var "caller_role") (.lit hiveRolePublisher1498)))
+    (.eq (.var "state") (.lit hiveStateValidated1498)))
+    (.not (.var "already_promoted")))
+    (.not (.var "existing_issue_found")))
+    (.var "hygiene_clean"))
+    (.lt (.var "daily_published") (.var "daily_cap"))
+
+theorem irHivePublishAdmit1498_sound
+    (optIn : Bool) (role st : Nat) (prom dup hyg : Bool) (pub cap : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "caller_role" then role
+          else if k == "state" then st
+          else if k == "daily_published" then pub
+          else if k == "daily_cap" then cap
+          else 0
+        boolVal := fun k =>
+          if k == "opt_in_enabled" then optIn
+          else if k == "already_promoted" then prom
+          else if k == "existing_issue_found" then dup
+          else if k == "hygiene_clean" then hyg
+          else false }
+      irHivePublishAdmit1498Expr =
+    hivePublishAdmit1498 optIn role st prom dup hyg pub cap := by
+  unfold irHivePublishAdmit1498Expr hivePublishAdmit1498
+    hiveRolePublisher1498 hiveStateValidated1498
+  simp [evalBool, evalU64,
+    Nat.min_eq_right (by decide : 1 ≤ u64MaxNat),
+    Nat.min_eq_right (by decide : 4 ≤ u64MaxNat),
+    Bool.and_assoc]
+
+def irHiveWatchdogAdmit1498Expr : BoolExpr :=
+  .and (.and (.and (.and (.and (.and
+    (.not (.var "stop_sentinel"))
+    (.not (.var "foreground_active")))
+    (.var "telemetry_ok"))
+    (.var "cooldown_elapsed"))
+    (.le (.var "min_disk_mib") (.var "disk_free_mib")))
+    (.lt (.lit 0) (.var "trial_budget_secs")))
+    (.le (.var "trial_budget_secs") (.var "remaining_budget_secs"))
+
+theorem irHiveWatchdogAdmit1498_sound
+    (stop fg tel cool : Bool) (df md tb rb : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "disk_free_mib" then df
+          else if k == "min_disk_mib" then md
+          else if k == "trial_budget_secs" then tb
+          else if k == "remaining_budget_secs" then rb
+          else 0
+        boolVal := fun k =>
+          if k == "stop_sentinel" then stop
+          else if k == "foreground_active" then fg
+          else if k == "telemetry_ok" then tel
+          else if k == "cooldown_elapsed" then cool
+          else false }
+      irHiveWatchdogAdmit1498Expr =
+    hiveWatchdogAdmit1498 stop fg tel cool df md tb rb := by
+  unfold irHiveWatchdogAdmit1498Expr hiveWatchdogAdmit1498
+  simp [evalBool, evalU64,
+    Nat.min_eq_right (by decide : 0 ≤ u64MaxNat),
+    Bool.and_assoc]
+
+/-- Phase 2 LowRustIR functions emitted into `crates/leansonic-core/src/generated_low_ir.rs`. -/
+def privateHivePhase2_1498Fns : List FnDecl :=
+  [ { name := "hive_lease_reclaimable_1498_ir"
+      doc := "Issue `#1498` Phase 2: Reclaim a `Leased` task iff expired or host rebooted (`boot_id` changed)."
+      params :=
+        [ ("state", .u64)
+        , ("now_secs", .u64)
+        , ("lease_expiry_secs", .u64)
+        , ("lease_boot_hi", .u64)
+        , ("lease_boot_lo", .u64)
+        , ("host_boot_hi", .u64)
+        , ("host_boot_lo", .u64) ]
+      body := .retBool irHiveLeaseReclaimable1498Expr }
+  , { name := "hive_merge_take_incoming_1498_ir"
+      doc := "Issue `#1498` Phase 2: Idempotent monotonic coordinator ledger merge predicate (never regresses terminal states or cross-target merges)."
+      params :=
+        [ ("target_match", .bool)
+        , ("loc_state", .u64)
+        , ("loc_epoch", .u64)
+        , ("loc_promoted", .bool)
+        , ("inc_state", .u64)
+        , ("inc_epoch", .u64)
+        , ("inc_promoted", .bool) ]
+      body := .retBool irHiveMergeTakeIncoming1498Expr }
+  , { name := "hive_auth_role_admit_1498_ir"
+      doc := "Issue `#1498` Phase 2: Bearer-token & caller-role isolation gate (GPU worker cannot authorize publisher writes)."
+      params :=
+        [ ("token_match", .bool)
+        , ("caller_role", .u64)
+        , ("required_role", .u64) ]
+      body := .retBool irHiveAuthRoleAdmit1498Expr }
+  , { name := "hive_publish_admit_1498_ir"
+      doc := "Issue `#1498` Phase 2: Isolated opt-in Issue publisher dedup & daily-cap gate."
+      params :=
+        [ ("opt_in_enabled", .bool)
+        , ("caller_role", .u64)
+        , ("state", .u64)
+        , ("already_promoted", .bool)
+        , ("existing_issue_found", .bool)
+        , ("hygiene_clean", .bool)
+        , ("daily_published", .u64)
+        , ("daily_cap", .u64) ]
+      body := .retBool irHivePublishAdmit1498Expr }
+  , { name := "hive_watchdog_admit_1498_ir"
+      doc := "Issue `#1498` Phase 2: 24/7 opportunistic watchdog fail-closed cycle admission guard."
+      params :=
+        [ ("stop_sentinel", .bool)
+        , ("foreground_active", .bool)
+        , ("telemetry_ok", .bool)
+        , ("cooldown_elapsed", .bool)
+        , ("disk_free_mib", .u64)
+        , ("min_disk_mib", .u64)
+        , ("trial_budget_secs", .u64)
+        , ("remaining_budget_secs", .u64) ]
+      body := .retBool irHiveWatchdogAdmit1498Expr }
+  ]
+
+end LeanSonic.Proofs.PrivateHivePhase2_1498
