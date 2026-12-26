@@ -895,3 +895,99 @@ fn e2e_hive_phase2_multihost_distinct_boot_id_never_steals_active_lease() {
     let _ = coord.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
+    let dir = fresh_tmp_dir("p3_idle_15m");
+    let ledger = dir.join("ledger");
+
+    // 1. Plan Wave 2 (8 exact candidates) cleanly
+    let plan = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "plan",
+            "--wave2",
+            "--sku",
+            "5060ti",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hive plan --wave2");
+    assert!(
+        plan.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_out = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan_out.contains("candidates=8"), "got: {plan_out}");
+
+    // 2. Continuous idle-trigger watchdog: trigger=3s, interval=0 (1s virtual step/cycle), max_cycles=5
+    //    Cycles 1,2 accumulate (1/3s, 2/3s -> skipped_idle_streak=2), cycle 3 triggers (3/3s -> admitted=1, resets to 0),
+    //    cycles 4,5 accumulate again (1/3s, 2/3s -> skipped_idle_streak=4)!
+    let watch = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "watch",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0",
+            "--idle-trigger-secs",
+            "3",
+            "--interval-secs",
+            "0",
+            "--max-cycles",
+            "5",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run hive watch --idle-trigger-secs 3");
+    assert!(
+        watch.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+    let w_out = String::from_utf8_lossy(&watch.stdout);
+    assert!(
+        w_out.contains("admitted=1"),
+        "expected exactly 1 release in 5 cycles with trigger=3: {w_out}"
+    );
+    assert!(
+        w_out.contains("skipped_idle_streak=4"),
+        "expected 4 idle-accumulating cycles: {w_out}"
+    );
+    let state_json = fs::read_to_string(ledger.join("watch_state.json")).unwrap();
+    assert!(
+        state_json.contains("\"idle_trigger_secs\": 3"),
+        "state={state_json}"
+    );
+
+    // 3. Generate 15-minute systemd user service unit (`--idle-trigger-secs 900`)
+    let unit_path = dir.join("leansonic-hive-watch.service");
+    let gen_unit = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "systemd-unit",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--allow-gpus",
+            "0,1",
+            "--weights",
+            "/models/dory2.gguf",
+            "--out",
+            unit_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hive systemd-unit");
+    assert!(gen_unit.status.success());
+    let unit_txt = fs::read_to_string(&unit_path).unwrap();
+    assert!(
+        unit_txt.contains("--idle-trigger-secs 900"),
+        "unit={unit_txt}"
+    );
+    assert!(unit_txt.contains("--forever"), "unit={unit_txt}");
+    assert!(unit_txt.contains("--auto-replan wave2"), "unit={unit_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

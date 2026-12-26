@@ -1854,6 +1854,8 @@ def emitRustSpec : String :=
       ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultLeaseTtlSecs1498 ++ ";"
     , "pub const HIVE_DEFAULT_HEARTBEAT_SECS_1498_SSOT: u64 = "
       ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultHeartbeatSecs1498 ++ ";"
+    , "pub const HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveDefaultIdleTriggerSecs1498 ++ ";"
     , "pub const HIVE_MAX_MULTI_MODEL_FAMILY_CODE_1498_SSOT: u64 = "
       ++ toString LeanSonic.Proofs.PrivateHivePhase2_1498.hiveMaxMultiModelFamilyCode1498 ++ ";"
     , ""

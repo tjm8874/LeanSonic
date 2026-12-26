@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11094,
+  "theorem_count": 11100,
   "module_count": 178,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
@@ -1211,6 +1211,7 @@
     "HIVE_DEFAULT_MIN_DISK_FREE_MIB_1498_SSOT",
     "HIVE_DEFAULT_LEASE_TTL_SECS_1498_SSOT",
     "HIVE_DEFAULT_HEARTBEAT_SECS_1498_SSOT",
+    "HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT",
     "HIVE_MAX_MULTI_MODEL_FAMILY_CODE_1498_SSOT",
     "ENGRAM_O_DIRECT_FLAG_AARCH64_1481_SSOT",
     "ENGRAM_O_DIRECT_FLAG_X86_64_1481_SSOT",

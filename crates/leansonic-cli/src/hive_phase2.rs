@@ -14,15 +14,15 @@ use crate::hive::{
     HiveLedger, ProbeSubprocessSpec, LEDGER_FILE, STOP_SENTINEL_FILE,
 };
 use leansonic_core::generated_spec::{
-    HIVE_DEFAULT_LEASE_TTL_SECS_1498_SSOT, HIVE_DEFAULT_MAX_REGRESSION_BPS_1498_SSOT,
-    HIVE_DEFAULT_MIN_DISK_FREE_MIB_1498_SSOT,
+    HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT, HIVE_DEFAULT_LEASE_TTL_SECS_1498_SSOT,
+    HIVE_DEFAULT_MAX_REGRESSION_BPS_1498_SSOT, HIVE_DEFAULT_MIN_DISK_FREE_MIB_1498_SSOT,
 };
 use leansonic_core::serving::json_escape;
 use leansonic_core::sha256::sha256_hex;
 use leansonic_tuner::hive_core::{
-    authorize_role, can_publish_issue, constant_time_eq, is_lease_reclaimable,
-    merge_should_take_incoming, watchdog_admits_cycle, HiveCallerRole, HiveTaskState,
-    HiveVerificationEvidence,
+    authorize_role, can_publish_issue, constant_time_eq, idle_streak_next, idle_trigger_ready,
+    is_lease_reclaimable, merge_should_take_incoming, watchdog_admits_cycle, HiveCallerRole,
+    HiveTaskState, HiveVerificationEvidence,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -1169,6 +1169,8 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
     let mut min_disk_mib: u64 = HIVE_DEFAULT_MIN_DISK_FREE_MIB_1498_SSOT;
     let mut trial_budget_secs: u64 = 120;
     let mut abba_rounds: usize = 6;
+    let mut idle_trigger_secs: u64 = 0;
+    let mut auto_replan: Option<String> = None;
     let mut fg_probe_url: Option<String> = None;
     let mut dry_run = false;
     let mut i = 0;
@@ -1222,6 +1224,30 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
                     .and_then(|s| s.parse().ok())
                     .ok_or("bad --max-cycles")?;
             }
+            "--forever" => {
+                max_cycles = u64::MAX;
+                max_wall_secs = u64::MAX;
+            }
+            "--idle-trigger-secs" => {
+                i += 1;
+                idle_trigger_secs = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --idle-trigger-secs")?;
+            }
+            "--auto-15m" => {
+                idle_trigger_secs = HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT;
+            }
+            "--auto-replan" => {
+                i += 1;
+                let w = args.get(i).cloned().ok_or("missing --auto-replan")?;
+                if !matches!(w.as_str(), "phase2" | "extended" | "wave2") {
+                    return Err(format!(
+                        "fail-closed: unsupported --auto-replan `{w}` (expected phase2|extended|wave2)"
+                    ));
+                }
+                auto_replan = Some(w);
+            }
             "--min-disk-mib" => {
                 i += 1;
                 min_disk_mib = args
@@ -1263,6 +1289,9 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
     let mut skipped_stop: u64 = 0;
     let mut skipped_fg: u64 = 0;
     let mut skipped_guard: u64 = 0;
+    let mut skipped_idle_streak: u64 = 0;
+    let mut auto_replans: u64 = 0;
+    let mut idle_streak_secs: u64 = 0;
     let mut last_trial_done: Option<Instant> = None;
     let mut stop_reason = "max_cycles_or_wall_reached".to_string();
 
@@ -1270,6 +1299,7 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
         cycles += 1;
         let stop_sentinel = ledger_dir.join(STOP_SENTINEL_FILE).exists();
         if stop_sentinel {
+            idle_streak_secs = idle_streak_next(idle_streak_secs, 0, false, false, true);
             skipped_stop += 1;
             stop_reason = "stop_sentinel_detected".into();
             break;
@@ -1303,30 +1333,74 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
             trial_budget_secs,
             ledger.budget.remaining_secs(),
         );
+        // Lean 4 SSOT continuous idle-streak tracker (`hive_idle_streak_next_1498_ir`):
+        // advances by `poll_step` only while GPU is idle & foreground is quiet; resets to 0 on any activity!
+        let poll_step = if cycles == 1 && idle_trigger_secs > 0 && interval_secs > 0 {
+            interval_secs
+        } else {
+            interval_secs.max(if idle_trigger_secs > 0 { 1 } else { 0 })
+        };
+        idle_streak_secs =
+            idle_streak_next(idle_streak_secs, poll_step, ok, fg_active, stop_sentinel);
+        let streak_ready = idle_trigger_ready(idle_streak_secs, idle_trigger_secs);
+        let state_path = ledger_dir.join("watch_state.json");
+        let _ = fs::write(
+            &state_path,
+            format!(
+                "{{\n  \"schema\": \"leansonic.hive.watch_state.v1\",\n  \"idle_streak_secs\": {idle_streak_secs},\n  \"idle_trigger_secs\": {idle_trigger_secs},\n  \"probes_released\": {admitted},\n  \"auto_replans\": {auto_replans},\n  \"last_poll_unix\": {}\n}}\n",
+                now_unix_secs()
+            ),
+        );
+
         if !ok {
             if fg_active {
                 skipped_fg += 1;
                 println!(
-                    "[hive watch] cycle {cycles}: skipped (foreground active, probe={fg_ms:.1}ms)"
+                    "[hive watch] cycle {cycles}: skipped (foreground active, probe={fg_ms:.1}ms, idle_streak=0/{idle_trigger_secs}s)"
                 );
             } else {
                 skipped_guard += 1;
                 println!(
-                    "[hive watch] cycle {cycles}: skipped (telemetry_ok={telemetry_ok}, cooldown={cooldown_elapsed}, disk={disk_free_mib}/{min_disk_mib}MiB, rem_budget={}s)",
+                    "[hive watch] cycle {cycles}: skipped (telemetry_ok={telemetry_ok}, cooldown={cooldown_elapsed}, disk={disk_free_mib}/{min_disk_mib}MiB, rem_budget={}s, idle_streak=0/{idle_trigger_secs}s)",
                     ledger.budget.remaining_secs()
                 );
             }
+        } else if !streak_ready {
+            skipped_idle_streak += 1;
+            println!(
+                "[hive watch] cycle {cycles}: idle accumulating ({idle_streak_secs}/{idle_trigger_secs}s, waiting for continuous idle trigger)"
+            );
         } else {
             admitted += 1;
             println!(
-                "[hive watch] cycle {cycles}: ADMITTED (disk={disk_free_mib}MiB, fg_probe={fg_ms:.1}ms, dry_run={dry_run})"
+                "[hive watch] cycle {cycles}: RELEASED PROBE (idle_streak={idle_streak_secs}/{idle_trigger_secs}s, disk={disk_free_mib}MiB, fg_probe={fg_ms:.1}ms, dry_run={dry_run})"
             );
+            // Reset idle streak after releasing a probe so the next probe waits a fresh continuous idle window!
+            idle_streak_secs = 0;
             if !dry_run {
                 let allow_csv = allow_gpus
                     .iter()
                     .map(|g| g.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
+                // Optional auto-replan when local ledger has no remaining queued/verifying tasks
+                if let Some(ref wave) = auto_replan {
+                    let has_work = ledger.tasks.iter().any(|t| !t.core.state.is_terminal());
+                    if !has_work && coord_url.is_none() {
+                        let wave_flag = format!("--{wave}");
+                        let _ = crate::hive::run(&[
+                            "plan".into(),
+                            "--ledger".into(),
+                            ledger_dir.display().to_string(),
+                            "--allow-gpus".into(),
+                            allow_csv.clone(),
+                            "--weights".into(),
+                            weights.clone(),
+                            wave_flag,
+                        ]);
+                        auto_replans += 1;
+                    }
+                }
                 let step_res = if let Some(url) = &coord_url {
                     cmd_worker(&[
                         "--coord".into(),
@@ -1377,14 +1451,124 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
     let uptime_secs = t_start.elapsed().as_secs();
     let receipt_path = ledger_dir.join("watch_receipt.json");
     let receipt_json = format!(
-        "{{\n  \"schema\": \"leansonic.hive.watch_receipt.v1\",\n  \"uptime_secs\": {uptime_secs},\n  \"cycles\": {cycles},\n  \"admitted\": {admitted},\n  \"skipped_stop\": {skipped_stop},\n  \"skipped_foreground\": {skipped_fg},\n  \"skipped_guard\": {skipped_guard},\n  \"stop_reason\": \"{}\",\n  \"recorded_unix\": {}\n}}\n",
+        "{{\n  \"schema\": \"leansonic.hive.watch_receipt.v1\",\n  \"uptime_secs\": {uptime_secs},\n  \"cycles\": {cycles},\n  \"admitted\": {admitted},\n  \"skipped_stop\": {skipped_stop},\n  \"skipped_foreground\": {skipped_fg},\n  \"skipped_guard\": {skipped_guard},\n  \"skipped_idle_streak\": {skipped_idle_streak},\n  \"idle_trigger_secs\": {idle_trigger_secs},\n  \"idle_streak_secs\": {idle_streak_secs},\n  \"auto_replans\": {auto_replans},\n  \"stop_reason\": \"{}\",\n  \"recorded_unix\": {}\n}}\n",
         json_escape(&stop_reason),
         now_unix_secs()
     );
     fs::write(&receipt_path, receipt_json).map_err(|e| format!("write watch_receipt.json: {e}"))?;
     println!(
-        "[hive watch] finished: uptime={uptime_secs}s cycles={cycles} admitted={admitted} skipped_stop={skipped_stop} skipped_fg={skipped_fg} skipped_guard={skipped_guard} reason={stop_reason}"
+        "[hive watch] finished: uptime={uptime_secs}s cycles={cycles} admitted={admitted} skipped_stop={skipped_stop} skipped_fg={skipped_fg} skipped_guard={skipped_guard} skipped_idle_streak={skipped_idle_streak} trigger={idle_trigger_secs}s reason={stop_reason}"
     );
+    Ok(())
+}
+
+/// Generate a ready-to-enable `systemd --user` service unit for 24/7 15-minute continuous idle
+/// auto-probe execution (`leansonic hive systemd-unit`).
+pub fn cmd_systemd_unit(args: &[String]) -> Result<(), String> {
+    let mut ledger_dir = PathBuf::from("./hive-ledger");
+    let mut allow_gpus = String::from("0");
+    let mut weights = String::from("/path/to/dory2.0-4b.gguf");
+    let mut coord_url: Option<String> = None;
+    let mut token_env = "LEANSONIC_HIVE_TOKEN".to_string();
+    let mut idle_trigger_secs: u64 = HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT;
+    let mut interval_secs: u64 = 30;
+    let mut cooldown_secs: u64 = 120;
+    let mut auto_replan = "wave2".to_string();
+    let mut abba_rounds: usize = 8;
+    let mut fg_probe_url: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ledger" => {
+                i += 1;
+                ledger_dir = PathBuf::from(args.get(i).ok_or("missing --ledger")?);
+            }
+            "--allow-gpus" => {
+                i += 1;
+                allow_gpus = args.get(i).cloned().ok_or("missing --allow-gpus")?;
+            }
+            "--weights" => {
+                i += 1;
+                weights = args.get(i).cloned().ok_or("missing --weights")?;
+            }
+            "--coord" => {
+                i += 1;
+                coord_url = Some(args.get(i).cloned().ok_or("missing --coord")?);
+            }
+            "--token-env" => {
+                i += 1;
+                token_env = args.get(i).cloned().ok_or("missing --token-env")?;
+            }
+            "--idle-trigger-secs" => {
+                i += 1;
+                idle_trigger_secs = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --idle-trigger-secs")?;
+            }
+            "--interval-secs" => {
+                i += 1;
+                interval_secs = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --interval-secs")?;
+            }
+            "--cooldown-secs" => {
+                i += 1;
+                cooldown_secs = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --cooldown-secs")?;
+            }
+            "--auto-replan" => {
+                i += 1;
+                auto_replan = args.get(i).cloned().ok_or("missing --auto-replan")?;
+            }
+            "--abba-rounds" => {
+                i += 1;
+                abba_rounds = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --abba-rounds")?;
+            }
+            "--fg-probe-url" => {
+                i += 1;
+                fg_probe_url = Some(args.get(i).cloned().ok_or("missing --fg-probe-url")?);
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("missing --out")?));
+            }
+            other => return Err(format!("unknown hive systemd-unit arg `{other}`")),
+        }
+        i += 1;
+    }
+    let bin = env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "leansonic".into());
+    let mut exec = format!(
+        "{bin} hive watch --ledger {} --allow-gpus {allow_gpus} --weights {weights} --idle-trigger-secs {idle_trigger_secs} --interval-secs {interval_secs} --cooldown-secs {cooldown_secs} --abba-rounds {abba_rounds} --auto-replan {auto_replan} --forever",
+        ledger_dir.display()
+    );
+    if let Some(ref u) = coord_url {
+        exec.push_str(&format!(" --coord {u} --token-env {token_env}"));
+    }
+    if let Some(ref fg) = fg_probe_url {
+        exec.push_str(&format!(" --fg-probe-url {fg}"));
+    }
+    let unit = format!(
+        "[Unit]\nDescription=LeanSonic Private Hive 15-Minute Idle Auto-Probe Watchdog\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=CUDA_DEVICE_ORDER=PCI_BUS_ID\nExecStart={exec}\nRestart=on-failure\nRestartSec=30\nNice=10\n\n[Install]\nWantedBy=default.target\n"
+    );
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir systemd dir: {e}"))?;
+        }
+        fs::write(&path, &unit).map_err(|e| format!("write systemd unit: {e}"))?;
+        println!("[hive systemd-unit] wrote {}", path.display());
+    } else {
+        print!("{unit}");
+    }
     Ok(())
 }
 
