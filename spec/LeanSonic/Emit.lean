@@ -82,6 +82,7 @@ import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
+import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
@@ -1970,6 +1971,16 @@ private def emitRustSpecPart3 : List String :=
     , "pub const INK2_TOK_CONTENT_TEXT_1523_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.ink2TokContentText1523 ++ ";"
     , ""
+    , "// Issue `#1533`: BF16 / FP8 E4M3 0.5-ULP Weight-Sticking Deadzone Constants"
+    , "pub const BF16_EXP_MAX_FINITE_1533_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.bf16ExpMaxFinite1533 ++ ";"
+    , "pub const BF16_MANT_BITS_1533_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.bf16MantBits1533 ++ ";"
+    , "pub const FP8_E4M3_EXP_MAX_FINITE_1533_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.fp8E4m3ExpMaxFinite1533 ++ ";"
+    , "pub const FP8_E4M3_MANT_BITS_1533_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.fp8E4m3MantBits1533 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3195,6 +3206,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistAndShortSuffix1518_1519Fns ++
         LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.toolChoiceFastPaths1513_1514Fns ++
         LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524.inkling2BatchPrefillAndToolSpec1523_1524Fns ++
+        LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.krakenBitVecAndBf16Deadzone1533Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++

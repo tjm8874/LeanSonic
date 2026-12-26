@@ -74,6 +74,7 @@ else
 fi
 python3 tools/render_release_notes.py --self-test
 python3 ci/audit_sass.py --self-test
+python3 tools/audit_kraken_bitvec_1533.py --self-test
 python3 tools/audit_ptx_lean.py --self-test
 python3 tools/audit_ptx_lean.py
 python3 tools/audit_constant_provenance.py --self-test
