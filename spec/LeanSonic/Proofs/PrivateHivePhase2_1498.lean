@@ -38,6 +38,7 @@ def hiveRoleCoordinator1498 : Nat := 2
 def hiveDefaultMinDiskFreeMiB1498 : Nat := 2048
 def hiveDefaultLeaseTtlSecs1498 : Nat := 360
 def hiveDefaultHeartbeatSecs1498 : Nat := 60
+def hiveDefaultIdleTriggerSecs1498 : Nat := 900
 def hiveMaxMultiModelFamilyCode1498 : Nat := 5
 
 -- ============================================================================
@@ -111,6 +112,24 @@ def hiveWatchdogAdmit1498
   decide (minDiskMiB ≤ diskFreeMiB) &&
   decide (0 < trialBudgetSecs) &&
   decide (trialBudgetSecs ≤ remainingBudgetSecs)
+
+/-- Phase 3 continuous idle-streak transition (`#1498`):
+    Advances the continuous idle streak by `pollIntervalSecs` (saturating at `u64::MAX`)
+    ONLY when `gpuIdleOk = true ∧ fgActive = false ∧ stopSentinel = false`.
+    Any GPU activity, foreground serving demand, or `STOP` sentinel resets the streak to `0`. -/
+def hiveIdleStreakNext1498
+    (prevStreakSecs pollIntervalSecs : Nat)
+    (gpuIdleOk fgActive stopSentinel : Bool) : Nat :=
+  if gpuIdleOk && (!fgActive) && (!stopSentinel) then
+    satAdd64 prevStreakSecs pollIntervalSecs
+  else
+    0
+
+/-- Phase 3 continuous idle-trigger readiness (`#1498`):
+    Returns `true` iff `streakSecs >= triggerSecs` (for `triggerSecs = 900`, requires 15
+    uninterrupted idle minutes before releasing the next probe). -/
+def hiveIdleTriggerReady1498 (streakSecs triggerSecs : Nat) : Bool :=
+  decide (triggerSecs ≤ streakSecs)
 
 -- ============================================================================
 -- 3. Constructive Safety Theorems
@@ -250,6 +269,35 @@ theorem hive_watchdog_fail_closed_1498
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hAdmit
   exact ⟨hAdmit.1.1.1.1.1.1, hAdmit.1.1.1.1.1.2, hAdmit.1.1.1.1.2,
     hAdmit.1.1.1.2, hAdmit.1.1.2, hAdmit.1.2, hAdmit.2⟩
+
+/-- **Theorem 16 (`hive_idle_streak_resets_on_activity_1498`)**:
+    Any busy GPU (`gpuIdleOk = false`), active foreground serving (`fgActive = true`), or
+    `STOP` sentinel (`stopSentinel = true`) IMMEDIATELY resets the continuous idle streak to `0`. -/
+theorem hive_idle_streak_resets_on_activity_1498
+    (prev poll : Nat) (gpuIdle fg stop : Bool)
+    (hBusy : gpuIdle = false ∨ fg = true ∨ stop = true) :
+    hiveIdleStreakNext1498 prev poll gpuIdle fg stop = 0 := by
+  unfold hiveIdleStreakNext1498
+  rcases hBusy with h | h | h <;> simp [h]
+
+/-- **Theorem 17 (`hive_idle_trigger_never_fires_early_1498`)**:
+    For any `streakSecs < triggerSecs`, `hiveIdleTriggerReady1498` is strictly `false`
+    (in particular, after any busy reset to `0` with `triggerSecs = 900`, it cannot fire early). -/
+theorem hive_idle_trigger_never_fires_early_1498
+    (streak trigger : Nat) (hLt : streak < trigger) :
+    hiveIdleTriggerReady1498 streak trigger = false := by
+  unfold hiveIdleTriggerReady1498
+  have hnot : ¬ (trigger ≤ streak) := by omega
+  simp [hnot]
+
+/-- **Theorem 18 (`hive_idle_streak_advances_when_idle_1498`)**:
+    When idle (`gpuIdleOk = true ∧ fgActive = false ∧ stopSentinel = false`) and below `u64::MAX`,
+    the continuous idle streak advances strictly by `pollIntervalSecs`. -/
+theorem hive_idle_streak_advances_when_idle_1498
+    (prev poll : Nat) (hBound : prev + poll ≤ u64MaxNat) :
+    hiveIdleStreakNext1498 prev poll true false false = prev + poll := by
+  unfold hiveIdleStreakNext1498 satAdd64
+  simp [Nat.min_eq_right hBound]
 
 -- ============================================================================
 -- 4. LowRustIR Verified Codegen Exports (`generated_low_ir.rs`)
@@ -422,6 +470,44 @@ theorem irHiveWatchdogAdmit1498_sound
     Nat.min_eq_right (by decide : 0 ≤ u64MaxNat),
     Bool.and_assoc]
 
+def irHiveIdleStreakNext1498Expr : U64Expr :=
+  .ite
+    (.and (.and (.var "gpu_idle_ok") (.not (.var "fg_active"))) (.not (.var "stop_sentinel")))
+    (.satAdd (.var "prev_streak_secs") (.var "poll_interval_secs"))
+    (.lit 0)
+
+theorem irHiveIdleStreakNext1498_sound
+    (prev poll : Nat) (gpuIdle fg stop : Bool) :
+    evalU64
+      { u64Val := fun k =>
+          if k == "prev_streak_secs" then prev
+          else if k == "poll_interval_secs" then poll
+          else 0
+        boolVal := fun k =>
+          if k == "gpu_idle_ok" then gpuIdle
+          else if k == "fg_active" then fg
+          else if k == "stop_sentinel" then stop
+          else false }
+      irHiveIdleStreakNext1498Expr =
+    hiveIdleStreakNext1498 prev poll gpuIdle fg stop := by
+  unfold irHiveIdleStreakNext1498Expr hiveIdleStreakNext1498
+  simp [evalU64, evalBool, Nat.min_eq_right (by decide : 0 ≤ u64MaxNat)]
+
+def irHiveIdleTriggerReady1498Expr : BoolExpr :=
+  .le (.var "trigger_secs") (.var "streak_secs")
+
+theorem irHiveIdleTriggerReady1498_sound (streak trigger : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          if k == "streak_secs" then streak
+          else if k == "trigger_secs" then trigger
+          else 0
+        boolVal := fun _ => false }
+      irHiveIdleTriggerReady1498Expr =
+    hiveIdleTriggerReady1498 streak trigger := by
+  unfold irHiveIdleTriggerReady1498Expr hiveIdleTriggerReady1498
+  simp [evalBool, evalU64]
+
 /-- Phase 2 LowRustIR functions emitted into `crates/leansonic-core/src/generated_low_ir.rs`. -/
 def privateHivePhase2_1498Fns : List FnDecl :=
   [ { name := "hive_lease_reclaimable_1498_ir"
@@ -478,6 +564,21 @@ def privateHivePhase2_1498Fns : List FnDecl :=
         , ("trial_budget_secs", .u64)
         , ("remaining_budget_secs", .u64) ]
       body := .retBool irHiveWatchdogAdmit1498Expr }
+  , { name := "hive_idle_streak_next_1498_ir"
+      doc := "Issue `#1498` Phase 3: Continuous idle-streak transition (saturating add while idle; immediate reset to 0 on GPU/foreground/STOP activity)."
+      params :=
+        [ ("prev_streak_secs", .u64)
+        , ("poll_interval_secs", .u64)
+        , ("gpu_idle_ok", .bool)
+        , ("fg_active", .bool)
+        , ("stop_sentinel", .bool) ]
+      body := .retU64 irHiveIdleStreakNext1498Expr }
+  , { name := "hive_idle_trigger_ready_1498_ir"
+      doc := "Issue `#1498` Phase 3: Continuous idle-trigger readiness (`streak_secs >= trigger_secs`, default `900s` = 15 min)."
+      params :=
+        [ ("streak_secs", .u64)
+        , ("trigger_secs", .u64) ]
+      body := .retBool irHiveIdleTriggerReady1498Expr }
   ]
 
 end LeanSonic.Proofs.PrivateHivePhase2_1498

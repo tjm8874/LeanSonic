@@ -3825,6 +3825,22 @@ pub const fn hive_watchdog_admit_1498_ir(stop_sentinel: bool, foreground_active:
     (((((((!(stop_sentinel)) && (!(foreground_active))) && telemetry_ok) && cooldown_elapsed) && ((min_disk_mib) <= (disk_free_mib))) && ((0u64) < (trial_budget_secs))) && ((trial_budget_secs) <= (remaining_budget_secs)))
 }
 
+/// Issue `#1498` Phase 3: Continuous idle-streak transition (saturating add while idle; immediate reset to 0 on GPU/foreground/STOP activity).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_idle_streak_next_1498_ir(prev_streak_secs: u64, poll_interval_secs: u64, gpu_idle_ok: bool, fg_active: bool, stop_sentinel: bool) -> u64 {
+    (if ((gpu_idle_ok && (!(fg_active))) && (!(stop_sentinel))) { (prev_streak_secs).saturating_add(poll_interval_secs) } else { 0u64 })
+}
+
+/// Issue `#1498` Phase 3: Continuous idle-trigger readiness (`streak_secs >= trigger_secs`, default `900s` = 15 min).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn hive_idle_trigger_ready_1498_ir(streak_secs: u64, trigger_secs: u64) -> bool {
+    ((trigger_secs) <= (streak_secs))
+}
+
 /// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
 #[inline]
 #[rustfmt::skip]

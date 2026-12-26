@@ -10,9 +10,9 @@ use crate::{
 };
 use leansonic_core::generated_low_ir::{
     hive_auth_role_admit_1498_ir, hive_can_promote_1498_ir, hive_evidence_passes_1498_ir,
-    hive_idle_gpu_admit_1498_ir, hive_lease_eligible_1498_ir, hive_lease_reclaimable_1498_ir,
-    hive_merge_take_incoming_1498_ir, hive_publish_admit_1498_ir,
-    hive_schedule_family_eligible_1498_ir, hive_watchdog_admit_1498_ir,
+    hive_idle_gpu_admit_1498_ir, hive_idle_streak_next_1498_ir, hive_idle_trigger_ready_1498_ir,
+    hive_lease_eligible_1498_ir, hive_lease_reclaimable_1498_ir, hive_merge_take_incoming_1498_ir,
+    hive_publish_admit_1498_ir, hive_schedule_family_eligible_1498_ir, hive_watchdog_admit_1498_ir,
 };
 use leansonic_core::generated_spec::{
     HIVE_DEFAULT_DAILY_ISSUE_CAP_1498_SSOT, HIVE_DEFAULT_MAX_IDLE_VRAM_MIB_1498_SSOT,
@@ -845,6 +845,31 @@ pub const fn watchdog_admits_cycle(
     )
 }
 
+/// Lean-verified Phase 3 continuous idle-streak transition (`PrivateHivePhase2_1498.lean`):
+/// advances `prev_streak_secs` by `poll_interval_secs` iff the GPU is idle with no foreground
+/// demand and no `STOP` sentinel; otherwise resets immediately to `0`.
+pub const fn idle_streak_next(
+    prev_streak_secs: u64,
+    poll_interval_secs: u64,
+    gpu_idle_ok: bool,
+    fg_active: bool,
+    stop_sentinel: bool,
+) -> u64 {
+    hive_idle_streak_next_1498_ir(
+        prev_streak_secs,
+        poll_interval_secs,
+        gpu_idle_ok,
+        fg_active,
+        stop_sentinel,
+    )
+}
+
+/// Lean-verified Phase 3 continuous idle-trigger readiness (`streak_secs >= trigger_secs`,
+/// default `900s = 15 min` via `HIVE_DEFAULT_IDLE_TRIGGER_SECS_1498_SSOT`).
+pub const fn idle_trigger_ready(streak_secs: u64, trigger_secs: u64) -> bool {
+    hive_idle_trigger_ready_1498_ir(streak_secs, trigger_secs)
+}
+
 /// Phase 2 expanded exact `0-ULP` candidate set across chunk widths & CUDA Graph capture,
 /// statically screened by `rank_valid_candidates` and bound strictly per target SKU.
 pub fn plan_dory2_phase2_candidates(
@@ -1076,6 +1101,165 @@ pub fn plan_dory2_phase2_extended_candidates(
         },
     ]);
     Ok(cands)
+}
+
+/// Phase 3 Wave 2 exact `0-ULP` 8-candidate schedule matrix:
+/// - 3-point GQA3 Split-KV context sweep (`p=1024, 2048, 8192`) to diagnose the `5060 Ti`
+///   `p=4096` `0-ULP` boundary and cross-SKU Split-KV breakeven points,
+/// - Elastic mid-loop (`K=2`, `K=3`) decode CTA, CUDA Graph, and 8K/16K prefill chunk sweeps,
+/// - 16K long-context WY-GDP exact gain probe.
+pub fn plan_dory2_wave2_candidates(
+    sku: &BlackwellSkuProfile,
+) -> Result<Vec<PlannedHiveCandidate>, String> {
+    let ceiling = lean_ssot_sol_ceiling_for_sku(sku).ok_or_else(|| {
+        format!(
+            "fail-closed: unknown GPU SKU `{}` not in Lean SSOT",
+            sku.name
+        )
+    })?;
+    let prefill_knob = |lbl: &str| CandidateKnob {
+        label: lbl.into(),
+        tile_m: 64,
+        tile_n: 128,
+        tile_k: 64,
+        stages: 2,
+        threads_per_cta: 256,
+        est_regs_per_thread: 64,
+        user_smem_bytes: 16384,
+        ctas_per_sm: 2,
+        cluster_ctas: 1,
+        min_required_l1_kib: 64,
+    };
+    let decode_knob = |lbl: &str| CandidateKnob {
+        label: lbl.into(),
+        tile_m: 16,
+        tile_n: 128,
+        tile_k: 64,
+        stages: 2,
+        threads_per_cta: 128,
+        est_regs_per_thread: 48,
+        user_smem_bytes: 2560,
+        ctas_per_sm: 2,
+        cluster_ctas: 1,
+        min_required_l1_kib: 64,
+    };
+    let knobs = vec![
+        decode_knob("dory2_w2_gqa3_splitkv_p1024"),
+        decode_knob("dory2_w2_gqa3_splitkv_p2048"),
+        decode_knob("dory2_w2_gqa3_splitkv_p8192"),
+        decode_knob("dory2_w2_gdp_cta_192_to_96_k2"),
+        prefill_knob("dory2_w2_prefill_chunk_2048_to_4096_k2_p8k"),
+        prefill_knob("dory2_w2_prefill_chunk_2048_to_4096_k3_p16k"),
+        decode_knob("dory2_w2_cuda_graph_k2_ctrl"),
+        prefill_knob("dory2_w2_wy_gdp_off_to_on_p16k"),
+    ];
+    let ranked = rank_valid_candidates(sku, knobs.clone());
+    if ranked.len() != knobs.len() {
+        return Err(format!(
+            "SM120 discrete-cliff pruner rejected {}/{} Wave 2 Dory2 candidates on `{}`",
+            knobs.len() - ranked.len(),
+            knobs.len(),
+            sku.name
+        ));
+    }
+    let score_for = |lbl: &str| -> f64 {
+        knobs
+            .iter()
+            .find(|k| k.label == lbl)
+            .and_then(|k| evaluate_candidate(sku, k.clone()).ok())
+            .map(|e| e.composite_score)
+            .unwrap_or(0.0)
+    };
+    Ok(vec![
+        PlannedHiveCandidate {
+            label: "dory2_w2_gqa3_splitkv_p1024".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=0,graph=1,k=4,p=1024,gen=128".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4,p=1024,gen=128".into(),
+            shape_key: "dory2_4b_q8_k4_p1024_gen128_solo".into(),
+            tuner_score: score_for("dory2_w2_gqa3_splitkv_p1024"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 GQA3 Split-KV 1K-context crossover & 0-ULP diagnostic across 4 Blackwell SKUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_gqa3_splitkv_p2048".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=0,graph=1,k=4,p=2048,gen=128".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4,p=2048,gen=128".into(),
+            shape_key: "dory2_4b_q8_k4_p2048_gen128_solo".into(),
+            tuner_score: score_for("dory2_w2_gqa3_splitkv_p2048"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 GQA3 Split-KV 2K-context crossover & 0-ULP diagnostic across 4 Blackwell SKUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_gqa3_splitkv_p8192".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=0,graph=1,k=4,p=8192,gen=128".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=4,p=8192,gen=128".into(),
+            shape_key: "dory2_4b_q8_k4_p8192_gen128_solo".into(),
+            tuner_score: score_for("dory2_w2_gqa3_splitkv_p8192"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 GQA3 Split-KV 8K-context scaling & 0-ULP diagnostic across 4 Blackwell SKUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_gdp_cta_192_to_96_k2".into(),
+            family: HiveScheduleFamily::Dory2GdpCta,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=2,p=128,gen=256".into(),
+            candidate_knob: "gdp_cta=96,gqa3_splitkv=1,graph=1,k=2,p=128,gen=256".into(),
+            shape_key: "dory2_4b_q8_k2_p128_gen256_solo".into(),
+            tuner_score: score_for("dory2_w2_gdp_cta_192_to_96_k2"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 elastic K=2 GDP CTA 192 -> 96 wave-quantization test across 36..110 SM Blackwell SKUs.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_prefill_chunk_2048_to_4096_k2_p8k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=2048,wy_gdp=1,k=2,p=8192".into(),
+            candidate_knob: "prefill_chunk=4096,wy_gdp=1,k=2,p=8192".into(),
+            shape_key: "dory2_4b_q8_k2_p8192_prefill".into(),
+            tuner_score: score_for("dory2_w2_prefill_chunk_2048_to_4096_k2_p8k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 elastic K=2 8K prefill chunk widening (2048 -> 4096) at 0-ULP.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_prefill_chunk_2048_to_4096_k3_p16k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=2048,wy_gdp=1,k=3,p=16384".into(),
+            candidate_knob: "prefill_chunk=4096,wy_gdp=1,k=3,p=16384".into(),
+            shape_key: "dory2_4b_q8_k3_p16384_prefill".into(),
+            tuner_score: score_for("dory2_w2_prefill_chunk_2048_to_4096_k3_p16k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 elastic K=3 16K prefill chunk widening (2048 -> 4096) at 0-ULP.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_cuda_graph_k2_ctrl".into(),
+            family: HiveScheduleFamily::Dory2CudaGraph,
+            role: HiveTaskRole::PositiveControl,
+            baseline_knob: "gdp_cta=192,gqa3_splitkv=1,graph=0,k=2,p=128,gen=256".into(),
+            candidate_knob: "gdp_cta=192,gqa3_splitkv=1,graph=1,k=2,p=128,gen=256".into(),
+            shape_key: "dory2_4b_q8_k2_p128_gen256_solo".into(),
+            tuner_score: score_for("dory2_w2_cuda_graph_k2_ctrl"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 K=2 positive control: CUDA Graph replay off -> on at 0-ULP.".into(),
+        },
+        PlannedHiveCandidate {
+            label: "dory2_w2_wy_gdp_off_to_on_p16k".into(),
+            family: HiveScheduleFamily::Dory2PrefillChunk,
+            role: HiveTaskRole::NovelCandidate,
+            baseline_knob: "prefill_chunk=4096,wy_gdp=0,k=4,p=16384".into(),
+            candidate_knob: "prefill_chunk=4096,wy_gdp=1,k=4,p=16384".into(),
+            shape_key: "dory2_4b_q8_k4_p16384_prefill".into(),
+            tuner_score: score_for("dory2_w2_wy_gdp_off_to_on_p16k"),
+            sol_bw_mbps: ceiling.sustained_bw_mbps,
+            hypothesis: "Wave 2 long-context 16K WY-GDP exact speedup quantification across all 4 Blackwell SKUs.".into(),
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -1516,6 +1700,20 @@ mod tests {
             let ext = plan_dory2_phase2_extended_candidates(&sku).unwrap();
             assert_eq!(ext.len(), 12);
             assert!(ext.iter().all(|c| c.family.is_eligible()));
+            let w2 = plan_dory2_wave2_candidates(&sku).unwrap();
+            assert_eq!(w2.len(), 8);
+            assert!(w2.iter().all(|c| c.family.is_eligible()));
         }
+
+        // 7. Phase 3 continuous 15-minute idle-streak state machine invariants
+        assert_eq!(idle_streak_next(0, 30, true, false, false), 30);
+        assert_eq!(idle_streak_next(870, 30, true, false, false), 900);
+        assert_eq!(idle_streak_next(870, 30, false, false, false), 0);
+        assert_eq!(idle_streak_next(870, 30, true, true, false), 0);
+        assert_eq!(idle_streak_next(870, 30, true, false, true), 0);
+        assert!(!idle_trigger_ready(899, 900));
+        assert!(idle_trigger_ready(900, 900));
+        assert!(idle_trigger_ready(930, 900));
+        assert!(idle_trigger_ready(0, 0));
     }
 }

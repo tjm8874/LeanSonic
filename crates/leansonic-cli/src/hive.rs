@@ -19,9 +19,9 @@ use leansonic_core::serving::json_escape;
 use leansonic_core::sha256::sha256_hex;
 use leansonic_tuner::hive_core::{
     plan_dory2_phase1_candidates, plan_dory2_phase2_candidates,
-    plan_dory2_phase2_extended_candidates, HiveBudgetLedger, HiveError, HiveIdleTelemetry,
-    HivePolicy, HiveScheduleFamily, HiveTargetIdentity, HiveTaskCore, HiveTaskRole, HiveTaskState,
-    HiveVerificationEvidence,
+    plan_dory2_phase2_extended_candidates, plan_dory2_wave2_candidates, HiveBudgetLedger,
+    HiveError, HiveIdleTelemetry, HivePolicy, HiveScheduleFamily, HiveTargetIdentity, HiveTaskCore,
+    HiveTaskRole, HiveTaskState, HiveVerificationEvidence,
 };
 use leansonic_tuner::BlackwellSkuProfile;
 use std::collections::BTreeMap;
@@ -1215,6 +1215,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
     let mut phase2 = false;
     let mut extended = false;
+    let mut wave2 = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1244,6 +1245,7 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
             "--dry-run" => dry_run = true,
             "--phase2" => phase2 = true,
             "--extended" => extended = true,
+            "--wave2" => wave2 = true,
             other => return Err(format!("unknown hive plan arg `{other}`")),
         }
         i += 1;
@@ -1276,7 +1278,9 @@ fn cmd_plan(args: &[String]) -> Result<(), String> {
         )
     };
 
-    let planned = if extended {
+    let planned = if wave2 {
+        plan_dory2_wave2_candidates(&sku_profile)?
+    } else if extended {
         plan_dory2_phase2_extended_candidates(&sku_profile)?
     } else if phase2 {
         plan_dory2_phase2_candidates(&sku_profile)?
@@ -1879,20 +1883,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("worker") => crate::hive_phase2::cmd_worker(&args[1..]),
         Some("sync") => crate::hive_phase2::cmd_sync(&args[1..]),
         Some("watch") => crate::hive_phase2::cmd_watch(&args[1..]),
+        Some("systemd-unit") => crate::hive_phase2::cmd_systemd_unit(&args[1..]),
         Some("publish") => crate::hive_phase2::cmd_publish(&args[1..]),
         _ => {
-            println!("Usage: leansonic hive <plan|status|run|verify|draft|stop|serve-coord|worker|sync|watch|publish> [OPTIONS]");
-            println!("  plan        --ledger <dir> [--allow-gpus 0,1 | --sku pro5000] [--weights <path>] [--phase2] [--daily-budget-min N] [--dry-run]");
-            println!("  status      --ledger <dir> [--allow-gpus 0,1]");
-            println!("  run         --ledger <dir> --allow-gpus <idx> --weights <path> [--abba-rounds 6] [--max-trials 3] [--dry-run]");
-            println!("  verify      --ledger <dir> --allow-gpus <idx> --weights <path> [--abba-rounds 6] [--dry-run]");
-            println!("  draft       --ledger <dir> [--out-dir <dir>]");
-            println!("  stop        --ledger <dir>");
-            println!("  serve-coord --ledger <dir> [--bind 127.0.0.1:18498] [--token-env LEANSONIC_HIVE_TOKEN] [--lease-ttl-secs 360]");
-            println!("  worker      --coord <http://host:port> --token-env <VAR> --allow-gpus <idx> --weights <path> [--fallback-ledger <dir>]");
-            println!("  sync        --coord <http://host:port> --token-env <VAR> --ledger <dir>");
-            println!("  watch       --ledger <dir> --allow-gpus <idx> --weights <path> [--coord <url>] [--max-wall-secs 86400] [--fg-probe-url <url>]");
-            println!("  publish     --ledger <dir> --out-dir <dir> [--repo owner/name] [--execute] [--mock-gh-dir <dir>]");
+            println!("Usage: leansonic hive <plan|status|run|verify|draft|stop|serve-coord|worker|sync|watch|systemd-unit|publish> [OPTIONS]");
+            println!("  plan         --ledger <dir> [--allow-gpus 0,1 | --sku pro5000] [--weights <path>] [--phase2|--extended|--wave2] [--daily-budget-min N] [--dry-run]");
+            println!("  status       --ledger <dir> [--allow-gpus 0,1]");
+            println!("  run          --ledger <dir> --allow-gpus <idx> --weights <path> [--abba-rounds 6] [--max-trials 3] [--dry-run]");
+            println!("  verify       --ledger <dir> --allow-gpus <idx> --weights <path> [--abba-rounds 6] [--dry-run]");
+            println!("  draft        --ledger <dir> [--out-dir <dir>]");
+            println!("  stop         --ledger <dir>");
+            println!("  serve-coord  --ledger <dir> [--bind 127.0.0.1:18498] [--token-env LEANSONIC_HIVE_TOKEN] [--lease-ttl-secs 360]");
+            println!("  worker       --coord <http://host:port> --token-env <VAR> --allow-gpus <idx> --weights <path> [--fallback-ledger <dir>]");
+            println!("  sync         --coord <http://host:port> --token-env <VAR> --ledger <dir>");
+            println!("  watch        --ledger <dir> --allow-gpus <idx> --weights <path> [--coord <url>] [--idle-trigger-secs 900|--auto-15m] [--auto-replan wave2] [--forever] [--fg-probe-url <url>]");
+            println!("  systemd-unit --ledger <dir> --allow-gpus <idx> --weights <path> [--coord <url>] [--idle-trigger-secs 900] [--out <path>]");
+            println!("  publish      --ledger <dir> --out-dir <dir> [--repo owner/name] [--execute] [--mock-gh-dir <dir>]");
             Ok(())
         }
     }
