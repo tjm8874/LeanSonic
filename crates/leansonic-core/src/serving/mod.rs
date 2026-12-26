@@ -27,9 +27,9 @@ use crate::generated_low_ir::{
     request_exceeds_context_budget_1129_ir, serving_idx_in_bounds_1129_ir,
     serving_len_non_empty_1129_ir, should_run_parallel_tool_align_1129_ir,
     slot_decode_has_next_step_1129_ir, slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
-    stream_include_usage_effective_1129_ir, tool_choice_close_ends_thinking_1129_ir,
-    tool_choice_is_satisfied_1129_ir, tool_choice_should_force_named_1129_ir,
-    tool_choice_should_force_required_1129_ir, written_cache_should_evict_1129_ir,
+    stream_include_usage_effective_1129_ir, tool_choice_is_satisfied_1502_ir,
+    tool_choice_next_thinking_active_1502_ir, tool_choice_step_mode_1502_ir,
+    written_cache_should_evict_1129_ir,
     written_cache_tc_eligible_1129_ir, written_cache_triple_valid_1129_ir,
 };
 use crate::generated_spec::{
@@ -409,6 +409,10 @@ pub struct ToolChoiceEnforcer {
     choice: Option<ToolChoice>,
     opener_token_ids: Vec<usize>,
     thinking_active: bool,
+    /// Issue `#1502` (`tessera#4504`): `true` at step 0 when `enable_thinking = true`
+    /// (`forbid_thinking = false`), prompt has not already opened `<think>`, and `think_open` /
+    /// `think_close` tokens are configured — permits `{think_open} ∪ forced_tool_entry` at step 0.
+    think_pending: bool,
     think_close_token_id: Option<usize>,
     forced_prefix_tokens: Vec<usize>,
     prefix_cursor: usize,
@@ -431,6 +435,7 @@ impl ToolChoiceEnforcer {
             choice,
             opener_token_ids,
             thinking_active,
+            think_pending: false,
             think_close_token_id,
             forced_prefix_tokens,
             prefix_cursor: 0,
@@ -440,8 +445,11 @@ impl ToolChoiceEnforcer {
         }
     }
 
-    /// Attach the `enable_thinking: false` thinking-opener token-ID suppression guard (`Issue #450`).
-    /// When `forbid_thinking == false`, this is a `0-ULP` no-op.
+    /// Attach the `enable_thinking` thinking-opener guard (`Issue #450`, `#1502`).
+    /// - When `forbid_thinking == true`: suppresses `think_open_token_ids` to `-inf` and forces
+    ///   `Required`/`NamedFunction` immediately from step 0.
+    /// - When `forbid_thinking == false`: arms `think_pending` at step 0 if not already inside
+    ///   `<think>` and both open/close tokens exist (`tessera#4504` thinking-before-tool order).
     pub fn with_thinking_guard(
         mut self,
         forbid_thinking: bool,
@@ -450,59 +458,210 @@ impl ToolChoiceEnforcer {
         self.forbid_thinking = forbid_thinking;
         if forbid_thinking {
             self.thinking_active = false;
+            self.think_pending = false;
+        } else if !self.thinking_active
+            && !think_open_token_ids.is_empty()
+            && self.think_close_token_id.is_some()
+            && matches!(
+                self.choice,
+                Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
+            )
+        {
+            self.think_pending = true;
         }
         self.think_open_token_ids = think_open_token_ids;
         self
     }
 
-    /// Apply token-ID-based logit masks (`tool_choice` + optional `enable_thinking: false` guard)
-    /// before sampling/argmax for the current generation step.
+    #[inline]
+    fn choice_code(&self) -> u64 {
+        match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) => 0,
+            Some(ToolChoice::None) => 1,
+            Some(ToolChoice::Required) => 2,
+            Some(ToolChoice::NamedFunction(_)) => 3,
+        }
+    }
+
+    #[inline]
+    pub fn step_mode(&self) -> u64 {
+        tool_choice_step_mode_1502_ir(
+            self.choice_code(),
+            self.forbid_thinking,
+            self.thinking_active,
+            self.think_pending,
+            !self.think_open_token_ids.is_empty(),
+            self.required_triggered,
+            self.prefix_cursor as u64,
+            self.forced_prefix_tokens.len() as u64,
+        )
+    }
+
+    /// Returns `true` when this enforcer enforces `Required` or `NamedFunction`.
+    #[inline]
+    pub fn is_forced_choice(&self) -> bool {
+        matches!(
+            self.choice,
+            Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
+        )
+    }
+
+    /// Returns `true` while a `Required`/`NamedFunction` constraint (or pre-tool `<think>` phase)
+    /// is still active and has not yet completed forced tool entry (`#1502`).
+    #[inline]
+    pub fn is_forcing_active(&self) -> bool {
+        self.is_forced_choice() && !self.is_satisfied()
+    }
+
+    /// Returns `Some(tok)` when the current step deterministically forces a single exact token ID
+    /// (`step_mode == 4` or `step_mode == 2` with a single opener token).
+    #[inline]
+    pub fn forced_single_token(&self) -> Option<usize> {
+        match self.step_mode() {
+            2 if self.opener_token_ids.len() == 1 => Some(self.opener_token_ids[0]),
+            4 => self.forced_prefix_tokens.get(self.prefix_cursor).copied(),
+            _ => None,
+        }
+    }
+
+    /// Build the exact per-step `AllowBitset` for GPU backends that support bitset masking
+    /// (`0 B` extra VRAM, returns `None` when the current step needs no tool-choice mask).
+    pub fn step_allow_bitset(&self, vocab_size: usize) -> Option<crate::grammar::AllowBitset> {
+        let mode = self.step_mode();
+        match mode {
+            0 => {
+                if self.forbid_thinking && !self.think_open_token_ids.is_empty() {
+                    let mut bs = crate::grammar::AllowBitset::new_all(vocab_size);
+                    for &id in &self.think_open_token_ids {
+                        bs.disallow(id);
+                    }
+                    Some(bs)
+                } else {
+                    None
+                }
+            }
+            1 => {
+                let mut bs = crate::grammar::AllowBitset::new_all(vocab_size);
+                for &id in &self.opener_token_ids {
+                    bs.disallow(id);
+                }
+                if self.forbid_thinking {
+                    for &id in &self.think_open_token_ids {
+                        bs.disallow(id);
+                    }
+                }
+                Some(bs)
+            }
+            2 => {
+                let mut bs = crate::grammar::AllowBitset::new_empty(vocab_size);
+                for &id in &self.opener_token_ids {
+                    bs.allow(id);
+                }
+                Some(bs)
+            }
+            3 => {
+                let mut bs = crate::grammar::AllowBitset::new_empty(vocab_size);
+                for &id in &self.opener_token_ids {
+                    bs.allow(id);
+                }
+                for &id in &self.think_open_token_ids {
+                    bs.allow(id);
+                }
+                Some(bs)
+            }
+            4 => {
+                let mut bs = crate::grammar::AllowBitset::new_empty(vocab_size);
+                if let Some(&id) = self.forced_prefix_tokens.get(self.prefix_cursor) {
+                    bs.allow(id);
+                }
+                Some(bs)
+            }
+            5 => {
+                let mut bs = crate::grammar::AllowBitset::new_empty(vocab_size);
+                if let Some(&id) = self.forced_prefix_tokens.first() {
+                    bs.allow(id);
+                }
+                for &id in &self.think_open_token_ids {
+                    bs.allow(id);
+                }
+                Some(bs)
+            }
+            _ => None,
+        }
+    }
+
+    /// Apply token-ID-based logit masks (`tool_choice` + optional `enable_thinking` guard)
+    /// before sampling/argmax for the current generation step (driven by `tool_choice_step_mode_1502_ir`).
     pub fn apply_logits_mask(&self, logits: &mut [f32]) {
         if self.forbid_thinking {
             mask_logits_for_thinking_disabled(logits, false, &self.think_open_token_ids);
         }
-        match self.choice.as_ref() {
-            None | Some(ToolChoice::Auto) => {}
-            Some(ToolChoice::None) => {
+        match self.step_mode() {
+            0 => {}
+            1 => {
                 mask_logits_for_tool_choice_none(
                     logits,
                     Some(&ToolChoice::None),
                     &self.opener_token_ids,
                 );
             }
-            Some(ToolChoice::Required) => {
-                if tool_choice_should_force_required_1129_ir(
-                    self.thinking_active,
-                    self.required_triggered,
-                ) {
-                    mask_logits_for_tool_choice_required(logits, &self.opener_token_ids);
+            2 => {
+                mask_logits_for_tool_choice_required(logits, &self.opener_token_ids);
+            }
+            3 => {
+                let mut allowed = Vec::with_capacity(
+                    self.opener_token_ids.len() + self.think_open_token_ids.len(),
+                );
+                allowed.extend_from_slice(&self.opener_token_ids);
+                allowed.extend_from_slice(&self.think_open_token_ids);
+                mask_logits_for_tool_choice_required(logits, &allowed);
+            }
+            4 => {
+                if let Some(&tok) = self.forced_prefix_tokens.get(self.prefix_cursor) {
+                    mask_logits_for_forced_token(logits, tok);
                 }
             }
-            Some(ToolChoice::NamedFunction(_)) => {
-                if tool_choice_should_force_named_1129_ir(
-                    self.thinking_active,
-                    self.prefix_cursor as u64,
-                    self.forced_prefix_tokens.len() as u64,
-                ) {
-                    mask_logits_for_forced_token(
-                        logits,
-                        self.forced_prefix_tokens[self.prefix_cursor],
-                    );
+            5 => {
+                let mut allowed = Vec::with_capacity(1 + self.think_open_token_ids.len());
+                if let Some(&tok) = self.forced_prefix_tokens.first() {
+                    allowed.push(tok);
                 }
+                allowed.extend_from_slice(&self.think_open_token_ids);
+                mask_logits_for_tool_choice_required(logits, &allowed);
             }
+            _ => {}
         }
     }
 
-    /// Advance enforcer state after `emitted_token_id` is chosen.
-    pub fn observe_token(&mut self, emitted_token_id: usize) {
-        if self.thinking_active {
-            if tool_choice_close_ends_thinking_1129_ir(
-                self.thinking_active,
-                self.think_close_token_id.is_some(),
-                self.think_close_token_id == Some(emitted_token_id),
-            ) {
-                self.thinking_active = false;
+    /// Apply `apply_logits_mask` and return deterministic lowest-ID-wins greedy argmax (`#1502`).
+    pub fn select_token_from_logits(&self, logits: &mut [f32], fallback: usize) -> usize {
+        self.apply_logits_mask(logits);
+        let mut best_id = fallback;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if !v.is_nan() && v > best_val {
+                best_val = v;
+                best_id = i;
             }
+        }
+        best_id
+    }
+
+    /// Advance enforcer state after `emitted_token_id` is chosen (driven by Lean 4 `#1502` SSOT).
+    pub fn observe_token(&mut self, emitted_token_id: usize) {
+        let was_thinking = self.thinking_active;
+        let was_pending = self.think_pending;
+        let is_think_open = self.think_open_token_ids.contains(&emitted_token_id);
+        let is_think_close = self.think_close_token_id == Some(emitted_token_id);
+        let next_thinking = tool_choice_next_thinking_active_1502_ir(
+            was_thinking,
+            was_pending,
+            is_think_open,
+            is_think_close,
+        );
+        self.thinking_active = next_thinking;
+        self.think_pending = false;
+        if was_thinking || next_thinking {
             return;
         }
         match self.choice.as_ref() {
@@ -518,19 +677,27 @@ impl ToolChoiceEnforcer {
         }
     }
 
-    /// Returns `true` once a `Required` opener or full `NamedFunction` prefix has been emitted.
+    /// Returns `true` once a `Required` opener or full `NamedFunction` prefix has been emitted
+    /// (or immediately for `Auto` / `None`).
     pub fn is_satisfied(&self) -> bool {
-        let kind: u64 = match self.choice.as_ref() {
-            None | Some(ToolChoice::Auto) | Some(ToolChoice::None) => 0,
-            Some(ToolChoice::Required) => 2,
-            Some(ToolChoice::NamedFunction(_)) => 3,
-        };
-        tool_choice_is_satisfied_1129_ir(
-            kind,
+        tool_choice_is_satisfied_1502_ir(
+            self.choice_code(),
+            self.thinking_active,
+            self.think_pending,
             self.required_triggered,
             self.prefix_cursor as u64,
             self.forced_prefix_tokens.len() as u64,
         )
+    }
+
+    /// Returns remaining unemitted `forced_prefix_tokens` (used by backends that inject deterministic
+    /// prefix tokens directly after thinking completes).
+    pub fn remaining_forced_prefix(&self) -> &[usize] {
+        if self.prefix_cursor < self.forced_prefix_tokens.len() {
+            &self.forced_prefix_tokens[self.prefix_cursor..]
+        } else {
+            &[]
+        }
     }
 }
 

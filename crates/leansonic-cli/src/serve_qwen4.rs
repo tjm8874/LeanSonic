@@ -69,6 +69,7 @@ struct Q4Job {
     starts_in_thinking: bool,
     forbid_thinking: bool,
     static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
@@ -2142,6 +2143,7 @@ struct Q4PendingPrefill {
     starts_in_thinking: bool,
     forbid_thinking: bool,
     static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
@@ -2188,6 +2190,7 @@ struct Q4Active {
     max_new: usize,
     in_thinking: bool,
     forbid_thinking: bool,
+    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     budget_guard: ReasoningBudgetGuard,
     cancel: Arc<AtomicBool>,
@@ -2213,7 +2216,10 @@ fn emit_q4(a: &mut Q4Active) -> bool {
         let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
         if close_now {
             if serve_q4_u64_eq_1170_ir(take as u64, 1) {
-                if a.events.send(Q4Event::Token(a.cur)).is_err() {
+                if let Some(ref mut enf) = a.tool_enforcer {
+        enf.observe_token(a.cur as usize);
+    }
+    if a.events.send(Q4Event::Token(a.cur)).is_err() {
                     return false;
                 }
                 a.emitted += 1;
@@ -2229,6 +2235,9 @@ fn emit_q4(a: &mut Q4Active) -> bool {
             a.forbid_thinking = true;
         }
     }
+    if let Some(ref mut enf) = a.tool_enforcer {
+        enf.observe_token(a.cur as usize);
+    }
     if a.events.send(Q4Event::Token(a.cur)).is_err() {
         return false;
     }
@@ -2241,6 +2250,12 @@ fn emit_q4(a: &mut Q4Active) -> bool {
 }
 
 fn q4_spec_draft_cap_1210(a: &Q4Active) -> usize {
+    if a.tool_enforcer
+        .as_ref()
+        .is_some_and(|e| e.is_forcing_active())
+    {
+        return 0;
+    }
     let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
     let rem_budget = a.budget_guard.remaining_thinking();
     spec_effective_draft_cap_1210_ir(
@@ -2925,6 +2940,7 @@ fn qwen4_scheduler_with_cache(
                         starts_in_thinking: job.starts_in_thinking,
                         forbid_thinking: job.forbid_thinking,
                         static_allow_bitset: job.static_allow_bitset,
+                        tool_enforcer: job.tool_enforcer,
                         grammar: job.grammar,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
@@ -3132,6 +3148,7 @@ fn qwen4_scheduler_with_cache(
                         starts_in_thinking: job.starts_in_thinking,
                         forbid_thinking: job.forbid_thinking,
                         static_allow_bitset: job.static_allow_bitset,
+                        tool_enforcer: job.tool_enforcer,
                         grammar: job.grammar,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
@@ -3234,7 +3251,16 @@ fn qwen4_scheduler_with_cache(
                 let active_start = active.len();
                 for (p, tok) in folded_batch.into_iter().zip(toks) {
                     gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
-                    if let Some(ref bs) = p.static_allow_bitset {
+                    if let Some(ref enf) = p.tool_enforcer {
+                        if let Some(bs) = enf.step_allow_bitset(leansonic_core::qwen4_gpu::Q4_VOCAB)
+                        {
+                            let _ = gpu.set_slot_allow_bitset(p.slot, &bs);
+                        } else if let Some(ref bs) = p.static_allow_bitset {
+                            let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                        } else {
+                            gpu.clear_slot_allow_bitset(p.slot);
+                        }
+                    } else if let Some(ref bs) = p.static_allow_bitset {
                         let _ = gpu.set_slot_allow_bitset(p.slot, bs);
                     } else {
                         gpu.clear_slot_allow_bitset(p.slot);
@@ -3246,6 +3272,7 @@ fn qwen4_scheduler_with_cache(
                         max_new: p.max_new,
                         in_thinking: p.starts_in_thinking,
                         forbid_thinking: p.forbid_thinking,
+                        tool_enforcer: p.tool_enforcer,
                         grammar: p.grammar,
                         budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                         cancel: p.cancel,
@@ -3301,6 +3328,7 @@ fn qwen4_scheduler_with_cache(
                                 max_new: p.max_new,
                                 in_thinking: p.starts_in_thinking,
                                 forbid_thinking: p.forbid_thinking,
+                                tool_enforcer: p.tool_enforcer,
                                 grammar: p.grammar,
                                 budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                                 cancel: p.cancel,
@@ -3566,6 +3594,7 @@ fn qwen4_scheduler_with_cache(
                             max_new: p.max_new,
                             in_thinking: p.starts_in_thinking,
                             forbid_thinking: p.forbid_thinking,
+                            tool_enforcer: p.tool_enforcer,
                             grammar: p.grammar,
                             budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                             cancel: p.cancel,
@@ -3745,7 +3774,20 @@ fn qwen4_scheduler_with_cache(
             let mut ai = 0usize;
             while serve_q4_cursor_has_pending_1170_ir(ai as u64, active.len() as u64) {
                 let a = &mut active[ai];
-                if !a.in_thinking {
+                if let Some(ref enf) = a.tool_enforcer {
+                    if let Some(bs) = enf.step_allow_bitset(leansonic_core::qwen4_gpu::Q4_VOCAB) {
+                        let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
+                    } else if !a.in_thinking {
+                        if let Some(ref mut g) = a.grammar {
+                            let bs = g.allow_bitset().clone();
+                            let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
+                        } else {
+                            gpu.clear_slot_allow_bitset(a.slot);
+                        }
+                    } else {
+                        gpu.clear_slot_allow_bitset(a.slot);
+                    }
+                } else if !a.in_thinking {
                     if let Some(ref mut g) = a.grammar {
                         let bs = g.allow_bitset().clone();
                         let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
@@ -4008,6 +4050,41 @@ impl ServingBackend for Qwen4BatchServingBackend {
             )
         });
 
+        let tool_enforcer = if !req.tools.is_empty()
+            && matches!(
+                req.tool_choice,
+                Some(
+                    leansonic_core::serving::ToolChoice::Required
+                        | leansonic_core::serving::ToolChoice::NamedFunction(_)
+                )
+            ) {
+            let forced_prefix = match req.tool_choice.as_ref() {
+                Some(leansonic_core::serving::ToolChoice::NamedFunction(name)) => {
+                    let mut p = vec![leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN as usize];
+                    p.extend(
+                        self.tok
+                            .encode(&format!("\n<function={name}>\n"))
+                            .into_iter()
+                            .map(|t| t as usize),
+                    );
+                    p
+                }
+                _ => Vec::new(),
+            };
+            Some(
+                leansonic_core::serving::ToolChoiceEnforcer::new(
+                    req.tool_choice.clone(),
+                    vec![leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN as usize],
+                    !thinking_off,
+                    Some(QWEN_TOK_THINK_CLOSE as usize),
+                    forced_prefix,
+                )
+                .with_thinking_guard(thinking_off, vec![QWEN_TOK_THINK_OPEN as usize]),
+            )
+        } else {
+            None
+        };
+
         let (ev_tx, ev_rx) = mpsc::channel::<Q4Event>();
         {
             let tx = self
@@ -4020,6 +4097,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 starts_in_thinking: !thinking_off,
                 forbid_thinking: thinking_off,
                 static_allow_bitset,
+                tool_enforcer,
                 grammar,
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 cancel: Arc::clone(&cancel),
@@ -4770,6 +4848,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             starts_in_thinking: false,
             forbid_thinking: false,
             static_allow_bitset: None,
+            tool_enforcer: None,
             grammar: None,
             reasoning_budget_tokens: None,
             cancel: Arc::clone(&cancel),
@@ -5791,6 +5870,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            tool_enforcer: None,
             grammar: None,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel),
@@ -5825,6 +5905,7 @@ mod qwen4_668_tests {
             max_new: 1000,
             in_thinking: true,
             forbid_thinking: false,
+            tool_enforcer: None,
             grammar: None,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel2),
@@ -5845,6 +5926,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            tool_enforcer: None,
             grammar: None,
             budget_guard: ReasoningBudgetGuard::new(Some(2)),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -10463,6 +10545,7 @@ mod qwen4_668_tests {
                     starts_in_thinking: false,
                     forbid_thinking: false,
                     static_allow_bitset: None,
+            tool_enforcer: None,
                     grammar: None,
                     reasoning_budget_tokens: None,
                     cancel: Arc::clone(&cancel),
@@ -11338,6 +11421,7 @@ mod qwen4_668_tests {
                     starts_in_thinking: false,
                     forbid_thinking: false,
                     static_allow_bitset: None,
+            tool_enforcer: None,
                     grammar: None,
                     reasoning_budget_tokens: None,
                     cancel: Arc::clone(&cancel),
@@ -12243,6 +12327,7 @@ mod qwen4_668_tests {
                         starts_in_thinking: false,
                         forbid_thinking: false,
                         static_allow_bitset: None,
+            tool_enforcer: None,
                         grammar: None,
                         reasoning_budget_tokens: None,
                         cancel: Arc::clone(&cancel),
@@ -17062,6 +17147,7 @@ mod qwen4_668_tests {
                     starts_in_thinking: false,
                     forbid_thinking: false,
                     static_allow_bitset: None,
+            tool_enforcer: None,
                     grammar: None,
                     reasoning_budget_tokens: None,
                     cancel: Arc::clone(&cancel),
@@ -17768,6 +17854,7 @@ mod qwen4_668_tests {
                     starts_in_thinking: false,
                     forbid_thinking: false,
                     static_allow_bitset: None,
+            tool_enforcer: None,
                     grammar: None,
                     reasoning_budget_tokens: None,
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -20939,6 +21026,7 @@ mod qwen4_668_tests {
                 max_new,
                 in_thinking,
                 forbid_thinking: false,
+                tool_enforcer: None,
                 grammar: None,
                 budget_guard: ReasoningBudgetGuard::new(budget),
                 cancel: Arc::new(AtomicBool::new(false)),

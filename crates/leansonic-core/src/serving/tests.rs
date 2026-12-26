@@ -1894,3 +1894,106 @@ fn reasoning_history_cache_repeated_exchange_cumulative_sig_1130_1147() {
     );
     assert!(!cache.record_turn("", "OK", &[], "orphan", true, true));
 }
+
+#[test]
+fn red_green_1502_tool_choice_allows_spontaneous_thinking_before_forced_tool() {
+    // Model opens `<think>` (100) spontaneously at step 0, thinks, closes `</think>` (101),
+    // then MUST be forced to emit `<tool_call>` (200) + named prefix `[200, 201, 202]`.
+    // 1. ToolChoice::Required with enable_thinking=true (`forbid_thinking=false`)
+    let mut req_enf = ToolChoiceEnforcer::new(
+        Some(ToolChoice::Required),
+        vec![200],
+        false,
+        Some(101),
+        vec![],
+    )
+    .with_thinking_guard(false, vec![100]);
+
+    let mut step0 = vec![1.0f32; 256];
+    step0[100] = 9.0; // model prefers `<think>`
+    step0[200] = 5.0; // tool opener also allowed
+    step0[42] = 12.0; // ordinary text MUST be masked!
+    req_enf.apply_logits_mask(&mut step0);
+    assert!(
+        step0[100].is_finite(),
+        "step 0 with enable_thinking=true MUST allow `<think>` (100) before forced tool call (#1502)"
+    );
+    assert!(step0[200].is_finite(), "step 0 MUST also allow tool opener (200)");
+    assert_eq!(step0[42], f32::NEG_INFINITY, "ordinary text MUST be masked at step 0");
+
+    // Model picks `<think>` -> enters InThinking; ordinary reasoning text MUST NOT be masked!
+    req_enf.observe_token(100);
+    let mut inside_think = vec![1.0f32; 256];
+    inside_think[42] = 8.0;
+    req_enf.apply_logits_mask(&mut inside_think);
+    assert!(
+        inside_think[42].is_finite(),
+        "reasoning tokens inside `<think>...</think>` MUST remain unmasked"
+    );
+
+    // Model closes `</think>` -> next step MUST immediately force tool opener (200) ONLY!
+    req_enf.observe_token(101);
+    let mut after_think = vec![1.0f32; 256];
+    after_think[100] = 10.0;
+    after_think[42] = 10.0;
+    after_think[200] = 2.0;
+    req_enf.apply_logits_mask(&mut after_think);
+    assert!(after_think[200].is_finite());
+    assert_eq!(after_think[42], f32::NEG_INFINITY);
+    assert_eq!(after_think[100], f32::NEG_INFINITY);
+    req_enf.observe_token(200);
+    assert!(req_enf.is_satisfied());
+
+    // 2. ToolChoice::NamedFunction with enable_thinking=true -> thinks -> forces `[200, 201, 202]`
+    let mut named_enf = ToolChoiceEnforcer::new(
+        Some(ToolChoice::NamedFunction("get_weather".into())),
+        vec![200],
+        false,
+        Some(101),
+        vec![200, 201, 202],
+    )
+    .with_thinking_guard(false, vec![100]);
+
+    let mut n0 = vec![1.0f32; 256];
+    named_enf.apply_logits_mask(&mut n0);
+    assert!(n0[100].is_finite());
+    assert!(n0[200].is_finite());
+    assert_eq!(n0[42], f32::NEG_INFINITY);
+
+    named_enf.observe_token(100);
+    named_enf.observe_token(42);
+    named_enf.observe_token(101);
+    for &expected in &[200usize, 201, 202] {
+        assert!(!named_enf.is_satisfied());
+        let mut l = vec![1.0f32; 256];
+        named_enf.apply_logits_mask(&mut l);
+        assert!(l[expected].is_finite());
+        assert_eq!(l[42], f32::NEG_INFINITY);
+        named_enf.observe_token(expected);
+    }
+    assert!(named_enf.is_satisfied());
+
+    // 3. `forbid_thinking=true` MUST mask `<think>` at step 0 and force immediately!
+    let no_think = ToolChoiceEnforcer::new(
+        Some(ToolChoice::Required),
+        vec![200],
+        false,
+        Some(101),
+        vec![],
+    )
+    .with_thinking_guard(true, vec![100]);
+    let mut nt0 = vec![1.0f32; 256];
+    no_think.apply_logits_mask(&mut nt0);
+    assert_eq!(nt0[100], f32::NEG_INFINITY);
+    assert!(nt0[200].is_finite());
+    assert_eq!(nt0[42], f32::NEG_INFINITY);
+
+    // 4. `Auto` MUST be 0-ULP no-op
+    let auto_enf = ToolChoiceEnforcer::new(Some(ToolChoice::Auto), vec![200], false, Some(101), vec![])
+        .with_thinking_guard(false, vec![100]);
+    let orig = vec![1.25f32; 256];
+    let mut copy = orig.clone();
+    auto_enf.apply_logits_mask(&mut copy);
+    assert_eq!(copy, orig);
+    assert!(auto_enf.is_satisfied());
+}

@@ -3489,6 +3489,30 @@ pub const fn serving_tool_call_name_allowed_1483_ir(tools_active: bool, is_decla
     (tools_active && is_declared)
 }
 
+/// Issue `#1502` (`tessera#4504`): Step mask action selector (`0=NoOp, 1=MaskNone, 2=ForceRequired, 3=ForceRequiredOrThinkOpen, 4=ForceNamed, 5=ForceNamedOrThinkOpen`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_step_mode_1502_ir(choice_code: u64, forbid_thinking: bool, thinking_active: bool, think_pending: bool, has_think_open: bool, required_triggered: bool, prefix_cursor: u64, prefix_len: u64) -> u64 {
+    (if ((choice_code) == (1u64)) { 1u64 } else { (if ((choice_code) == (2u64)) { (if (thinking_active || required_triggered) { 0u64 } else { (if (((!(forbid_thinking)) && think_pending) && has_think_open) { 3u64 } else { 2u64 }) }) } else { (if ((choice_code) == (3u64)) { (if (thinking_active || ((prefix_len) <= (prefix_cursor))) { 0u64 } else { (if ((((!(forbid_thinking)) && think_pending) && has_think_open) && ((prefix_cursor) == (0u64))) { 5u64 } else { 4u64 }) }) } else { 0u64 }) }) })
+}
+
+/// Issue `#1502`: Next `thinking_active` state after observing emitted token (supports spontaneous `<think>` entry from `think_pending` and close on `</think>`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_next_thinking_active_1502_ir(thinking_active: bool, think_pending: bool, is_think_open: bool, is_think_close: bool) -> bool {
+    ((thinking_active && (!(is_think_close))) || (((!(thinking_active)) && think_pending) && is_think_open))
+}
+
+/// Issue `#1502`: Returns `true` iff no forced tool-entry or thinking-before-tool constraint remains.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_is_satisfied_1502_ir(choice_code: u64, thinking_active: bool, think_pending: bool, required_triggered: bool, prefix_cursor: u64, prefix_len: u64) -> bool {
+    ((((choice_code) == (2u64)) && (((!(thinking_active)) && (!(think_pending))) && required_triggered)) || ((((choice_code) == (3u64)) && (((!(thinking_active)) && (!(think_pending))) && ((prefix_len) <= (prefix_cursor)))) || (((choice_code) != (2u64)) && ((choice_code) != (3u64)))))
+}
+
 /// SSOT #1477: check FullState candidate eligibility (including first_logits on exact hits) BEFORE comparing cand_len > best_len.
 #[inline]
 #[rustfmt::skip]
