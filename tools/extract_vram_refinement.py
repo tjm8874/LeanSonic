@@ -54,6 +54,7 @@ TARGET_FUNCTION_BINDINGS: tuple[tuple[str, str, str], ...] = (
     (SOURCE_REL_PATH, "VramBudgetLedger", "budget_bytes"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "committed_bytes"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "remaining_bytes"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "try_reserve_checked"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "try_reserve"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "release"),
 )
@@ -261,14 +262,24 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
                 body,
                 ("self.budget_bytes.saturating_sub(self.committed_bytes)",),
             )
+        elif name == "try_reserve_checked":
+            if ".saturating_add(" in body:
+                raise ValueError(
+                    "`try_reserve_checked` must NOT use `.saturating_add(` (allows usize::MAX over-reservation); use `.checked_add(`"
+                )
+            if ".checked_add(" not in body:
+                raise ValueError("`try_reserve_checked` must use `.checked_add(` to reject overflow fail-closed")
+            _require_clauses(name, body, ("if next > self.budget_bytes",))
         elif name == "try_reserve":
             if ".saturating_add(" in body:
                 raise ValueError(
-                    "`try_reserve` must NOT use `.saturating_add(` (allows usize::MAX over-reservation); use `.checked_add(`"
+                    "`try_reserve` must NOT use `.saturating_add(`; delegate to `try_reserve_checked`"
                 )
-            if ".checked_add(" not in body:
-                raise ValueError("`try_reserve` must use `.checked_add(` to reject overflow fail-closed")
-            _require_clauses(name, body, ("if next > self.budget_bytes",))
+            _require_clauses(name, body, ("match self.try_reserve_checked(bytes)",))
+            if "self.committed_bytes =" in body:
+                raise ValueError(
+                    "`try_reserve` wrapper must NOT mutate `self.committed_bytes` directly; delegate to `try_reserve_checked`"
+                )
         elif name == "release":
             _require_exact_body(
                 name,
@@ -310,7 +321,7 @@ def u64MaxNat : Nat := 18446744073709551615
 /-- Exact `2^64` modulus (`u64MaxNat + 1`). -/
 def u64Mod : Nat := 18446744073709551616
 
-/-- SHA-256 of the extracted Rust `vram_admission.rs` function slices (18 functions). -/
+/-- SHA-256 of the extracted Rust `vram_admission.rs` function slices (19 functions). -/
 def extractedRustSourceSha256 : String :=
   "{source_sha256}"
 
@@ -530,9 +541,9 @@ end LeanSonic.Generated.VramAdmissionRustModel
 
 
 def run_self_test(rust_src: str) -> int:
-    # 1. Clean production source must succeed across all 18 functions
+    # 1. Clean production source must succeed across all 19 functions
     bodies, sha = validate_extracted_functions(rust_src)
-    assert len(bodies) == len(TARGET_FUNCTIONS) == 18 and len(sha) == 64
+    assert len(bodies) == len(TARGET_FUNCTIONS) == 19 and len(sha) == 64
 
     # 2. Negative test (#637 Gate 1): mutating one `saturating_mul` to `wrapping_mul` MUST fail
     mutated = rust_src.replace(".saturating_mul(n_seqs)", ".wrapping_mul(n_seqs)", 1)
@@ -635,7 +646,7 @@ def run_self_test(rust_src: str) -> int:
 
     print(
         "[PASS] vram_admission refinement extractor self-test: "
-        "18 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
+        "19 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
         "3 `memory_plan_fits` strict-inequality relaxations, and 5 `#1014` return-expr drifts rejected."
     )
     return 0
@@ -670,12 +681,12 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"[PASS] vram_admission Rust->Lean refinement model synced (18 fns, sha256={sha[:16]}...).")
+        print(f"[PASS] vram_admission Rust->Lean refinement model synced (19 fns, sha256={sha[:16]}...).")
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(rendered, encoding="utf-8")
-    print(f"[INFO] Wrote {out_path} (18 fns, source sha256={sha[:16]}...)")
+    print(f"[INFO] Wrote {out_path} (19 fns, source sha256={sha[:16]}...)")
     return 0
 
 
