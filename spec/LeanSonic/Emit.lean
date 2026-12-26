@@ -78,6 +78,7 @@ import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
 import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
 import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
+import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
@@ -2948,6 +2949,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++
         LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
+        LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509.dory2SparseBatchAndRow7Json1508_1509Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++

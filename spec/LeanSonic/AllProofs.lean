@@ -116,6 +116,7 @@ import LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485
 import LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484
 import LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491
 import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
+import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.SelfSsotAudit20_1442

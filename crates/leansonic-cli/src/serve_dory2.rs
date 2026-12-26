@@ -247,6 +247,12 @@ impl ServingBackend for Dory2ServingBackend {
             self.kv_mode,
             true,
             need_first_logits,
+        ) || guard.gpu.can_hit_row7_json_1509(
+            &prompt_ids,
+            req_loops,
+            self.kv_mode,
+            false,
+            need_first_logits,
         ) {
             prompt_len
         } else {
