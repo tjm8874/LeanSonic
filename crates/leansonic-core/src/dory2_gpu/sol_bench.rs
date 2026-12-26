@@ -7614,4 +7614,234 @@ mod tests {
             }
         }
     }
+
+    /// Issue `#1514` Dual-Blackwell `0-ULP` + `N=12` 3-Arm ABBA (`A` Solo vs `B` GrammarBatch
+    /// vs `C` Shifted 8-Slot Single-Row Q8 Projection) for `ToolChoice::NamedFunction`.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1514)"]
+    fn gpu_1514_named_tool_batch_dual_blackwell() {
+        use crate::dory2_gpu::{
+            DORY2_TOK_IM_END, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
+        };
+        use crate::generated_spec::DORY2_VOCAB_1423_SSOT;
+        use crate::serving::{ToolChoice, ToolChoiceEnforcer};
+
+        let gguf_path =
+            std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF to Dory2.0-4B GGUF");
+        let mode = std::env::var("DORY2_1514_MODE").unwrap_or_else(|_| "all".to_string());
+        let pairs: usize = std::env::var("DORY2_1514_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let mut eng =
+            Dory2GpuEngine::load_from_path(Path::new(&gguf_path), 8_192).expect("load Dory2");
+        eng.set_num_loops(4).unwrap();
+        eng.set_draft_loops(1).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        eng.set_use_cuda_graphs(true);
+        let cancel = AtomicBool::new(false);
+
+        let prompt_128: Vec<u32> = (0..128).map(|i| 800 + (i * 23 % 5000)).collect();
+        let make_forced = |name: &str, e: &Dory2GpuEngine| -> Vec<usize> {
+            let mut p = vec![DORY2_TOK_TOOL_CALL as usize];
+            p.extend(
+                e.tokenizer()
+                    .encode(&format!("<function={name}>"))
+                    .into_iter()
+                    .map(|t| t as usize),
+            );
+            p
+        };
+        let short_name = "get_weather";
+        let med_name = "get_regional_weather_forecast";
+        let long_name = "fetch_detailed_regional_meteorological_forecast_summary_report_v2";
+        let forced_short = make_forced(short_name, &eng);
+        let forced_med = make_forced(med_name, &eng);
+        let forced_long = make_forced(long_name, &eng);
+        eprintln!(
+            "[#1514 SETUP] short_len={} med_len={} long_len={}",
+            forced_short.len(),
+            forced_med.len(),
+            forced_long.len()
+        );
+
+        let run_named = |e: &mut Dory2GpuEngine,
+                         arm_mode: u8,
+                         forced: &[usize],
+                         max_new: usize,
+                         graph_on: bool|
+         -> (Vec<u32>, Vec<u32>, f64, f64) {
+            e.set_use_cuda_graphs(graph_on);
+            e.set_named_tool_batch_mode_1514(arm_mode);
+            e.reset_named_tool_batch_stats_1514();
+            let mut cache = Dory2PrefixCache::new(1);
+            e.invalidate_row7_resend();
+            e.invalidate_row6_fork();
+            let t_all = Instant::now();
+            let (first_tok, _, _) = e
+                .prefill_with_prefix_cache_for_grammar(&prompt_128, false, true, &mut cache)
+                .unwrap();
+            let mut enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction("fn".to_string())),
+                vec![DORY2_TOK_TOOL_CALL as usize],
+                false,
+                Some(DORY2_TOK_THINK_END as usize),
+                forced.to_vec(),
+            )
+            .with_thinking_guard(true, vec![DORY2_TOK_THINK as usize]);
+            let mut logits = e.read_last_logits().unwrap();
+            let mut cur_tok =
+                enf.select_token_from_logits(&mut logits, DORY2_TOK_IM_END as usize) as u32;
+            let _ = first_tok;
+            let mut pre_gen = Vec::new();
+            let t_span = Instant::now();
+            while enf.is_forcing_active() && pre_gen.len() < max_new {
+                if cur_tok == DORY2_TOK_IM_END {
+                    break;
+                }
+                enf.observe_token(cur_tok as usize);
+                pre_gen.push(cur_tok);
+                if pre_gen.len() >= max_new {
+                    break;
+                }
+                let rem_out = max_new - pre_gen.len();
+                if let Some(emitted) = e
+                    .verify_named_tool_batch_1514(
+                        cur_tok,
+                        enf.step_mode(),
+                        enf.remaining_forced_prefix(),
+                        rem_out,
+                        true,
+                        false,
+                        &[DORY2_TOK_THINK as usize],
+                        Some(DORY2_TOK_THINK_END as usize),
+                    )
+                    .unwrap()
+                {
+                    let n_em = emitted.len();
+                    for &tok in &emitted[..n_em - 1] {
+                        enf.observe_token(tok as usize);
+                        pre_gen.push(tok);
+                    }
+                    cur_tok = emitted[n_em - 1];
+                } else if let Some(bs) = enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT) {
+                    cur_tok = e.forward_token_sparse_masked_1484(cur_tok, &bs).unwrap();
+                } else {
+                    cur_tok = e.forward_token(cur_tok).unwrap();
+                }
+            }
+            let span_ms = t_span.elapsed().as_secs_f64() * 1e3;
+            // Verify argument-start dense logits (100% 0-ULP after forced prefix!)
+            let arg_first = e.forward_token(cur_tok).unwrap();
+            let arg_logits: Vec<u32> = e
+                .read_last_logits()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let rem = max_new.saturating_sub(pre_gen.len());
+            if rem > 0 {
+                pre_gen.push(cur_tok);
+                if rem > 1 {
+                    let (mut rest, _, _) = e
+                        .decode_loop_draft_streaming_with_options_1473(
+                            arg_first,
+                            rem - 1,
+                            4,
+                            &DORY2_STOP_TOKENS,
+                            &cancel,
+                            false,
+                            None,
+                            |_| {},
+                        )
+                        .unwrap();
+                    pre_gen.append(&mut rest);
+                }
+            }
+            let e2e_ms = t_all.elapsed().as_secs_f64() * 1e3;
+            (pre_gen, arg_logits, span_ms, e2e_ms)
+        };
+
+        // 1. 0-ULP Parity across Graph ON/OFF & short/med/long names (Arm A == Arm B == Arm C)
+        for graph_on in [true, false] {
+            for (tag, fvec) in [
+                ("short", &forced_short),
+                ("med", &forced_med),
+                ("long", &forced_long),
+            ] {
+                let (ta, la, _, _) = run_named(&mut eng, 0, fvec, 32, graph_on);
+                let (tb, lb, _, _) = run_named(&mut eng, 1, fvec, 32, graph_on);
+                let (tc, lc, _, _) = run_named(&mut eng, 2, fvec, 32, graph_on);
+                assert_eq!(ta, tb, "#1514 B toks mismatch {tag} g={graph_on}");
+                assert_eq!(ta, tc, "#1514 C toks mismatch {tag} g={graph_on}");
+                assert_eq!(
+                    la, lb,
+                    "#1514 B arg-start logits 0-ULP mismatch {tag} g={graph_on}"
+                );
+                assert_eq!(
+                    la, lc,
+                    "#1514 C arg-start logits 0-ULP mismatch {tag} g={graph_on}"
+                );
+            }
+            eprintln!("[#1514 0-ULP PASS graph={graph_on}] short+med+long A==B==C EXACT");
+        }
+
+        if mode == "sanitizer" || mode == "parity" {
+            return;
+        }
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+
+        // 2. Interleaved N=12 ABBA: A vs B, A vs C, B vs C on med (len~7) and long (len~14)
+        for (tag, fvec) in [("med", &forced_med), ("long", &forced_long)] {
+            // Warmup all 3 arms
+            let _ = run_named(&mut eng, 0, fvec, 32, true);
+            let _ = run_named(&mut eng, 1, fvec, 32, true);
+            let _ = run_named(&mut eng, 2, fvec, 32, true);
+
+            for (pair_tag, arm_x, arm_y) in
+                [("A->B", 0u8, 1u8), ("A->C", 0u8, 2u8), ("B->C", 1u8, 2u8)]
+            {
+                let (mut sx, mut sy, mut ex, mut ey) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut s_wins, mut e_wins) = (0usize, 0usize);
+                for i in 0..pairs {
+                    let (rx, ry) = if i % 2 == 0 {
+                        let x = run_named(&mut eng, arm_x, fvec, 32, true);
+                        let y = run_named(&mut eng, arm_y, fvec, 32, true);
+                        ((x.2, x.3), (y.2, y.3))
+                    } else {
+                        let y = run_named(&mut eng, arm_y, fvec, 32, true);
+                        let x = run_named(&mut eng, arm_x, fvec, 32, true);
+                        ((x.2, x.3), (y.2, y.3))
+                    };
+                    if ry.0 < rx.0 {
+                        s_wins += 1;
+                    }
+                    if ry.1 < rx.1 {
+                        e_wins += 1;
+                    }
+                    sx.push(rx.0);
+                    sy.push(ry.0);
+                    ex.push(rx.1);
+                    ey.push(ry.1);
+                }
+                let (msx, msy, mex, mey) = (med(&mut sx), med(&mut sy), med(&mut ex), med(&mut ey));
+                eprintln!(
+                    "[#1514 ABBA N={pairs} {tag}(rem={}) {pair_tag}] Span {msx:.2}->{msy:.2} ms ({:+.2}%, {s_wins}/{pairs}) | E2E {mex:.2}->{mey:.2} ms ({:+.2}%, {e_wins}/{pairs})",
+                    fvec.len() - 1,
+                    (msy - msx) / msx * 100.0,
+                    (mey - mex) / mex * 100.0
+                );
+            }
+        }
+    }
 }

@@ -15,8 +15,9 @@ use leansonic_core::generated_low_ir::{
     nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
     nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
     nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
-    nc_tekken_text_nonempty_1387_ir, serving_tool_choice_none_mask_active_1443_ir,
-    serving_tools_allow_call_1443_ir, session_park_admit_1425_ir,
+    nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
+    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+    session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
@@ -42,6 +43,100 @@ fn nc_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_NC_PREFIX_REUSE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+/// Issue `#1513`: Per-request telemetry for NemoChonk tool-choice forcing fast paths
+/// (Arm B: `mode 0` unconstrained thinking `1 KiB` block-max check; Arm C: `mode 2/4` 1-tile
+/// sparse NVFP4 projection).
+#[derive(Debug, Default, Clone, Copy)]
+struct NcToolForceStats1513 {
+    mode0_fast_hits: usize,
+    mode0_fallbacks: usize,
+    single_tile_hits: usize,
+    full_read_steps: usize,
+    d2h_bytes: u64,
+    sel_ns: u64,
+    named_span_ns: u64,
+}
+
+/// Issue `#1513`: Single-step forward + selection while `ToolChoiceEnforcer::is_forcing_active()`.
+/// - `arm_mode == 0`: Arm A (baseline `forward_token(_, true)` + `1 MiB` `read_logits()`).
+/// - `arm_mode == 1`: Arm B (`mode 0` `!forbid_thinking` `1 KiB` `block_vals` + `#1368` exponent guard).
+/// - `arm_mode == 2`: Arm C (Arm B + `mode 2/4` single forced token `1`-tile sparse NVFP4 projection).
+///
+/// Branch is chosen BEFORE `forward_token` (strictly zero double-forward, `0-ULP` exact).
+fn forward_and_select_tool_force_1513(
+    gpu: &mut NemoChonkGpuEngine,
+    enf: &leansonic_core::serving::ToolChoiceEnforcer,
+    cur: u32,
+    arm_mode: u8,
+    stats: &mut NcToolForceStats1513,
+) -> Result<u32, String> {
+    let t_step0 = Instant::now();
+    let mode = enf.step_mode();
+    let forcing = enf.is_forcing_active();
+    let single_tok = enf.forced_single_token();
+    let conflict = single_tok.is_some_and(|id| enf.conflicts_with_forbid_thinking(id));
+
+    // Arm C (`mode 2/4`, single forced token, no conflict): 1-tile sparse NVFP4 projection!
+    if arm_mode >= 2 {
+        if let Some((tile_arg, _)) =
+            gpu.tool_force_single_tile_1513(true, forcing, mode, single_tok, conflict)
+        {
+            let _ = gpu.forward_token(cur, false)?;
+            let ts0 = Instant::now();
+            let (tok, d2h_b, ..) = gpu
+                .grammar_sparse_tile_nvfp4_lmhead_argmax_u64(&tile_arg, 1, TOK_EOS, false, false)?;
+            stats.sel_ns += ts0.elapsed().as_nanos() as u64;
+            stats.named_span_ns += t_step0.elapsed().as_nanos() as u64;
+            stats.single_tile_hits += 1;
+            stats.d2h_bytes += d2h_b;
+            return Ok(tok);
+        }
+    }
+
+    // Standard forward with full logits (Arm A / Arm B / fallback)
+    let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
+    if !forcing {
+        return Ok(next_raw);
+    }
+
+    // Arm B (`mode 0`, unconstrained thinking): 1 KiB block-max + `#1368` exponent guard!
+    if nc_tool_force_mode0_eligible_1513_ir(
+        arm_mode >= 1,
+        forcing,
+        mode,
+        enf.is_thinking_forbidden(),
+    ) {
+        let ts0 = Instant::now();
+        let mut block_vals = [0.0_f32; NC_ARGMAX_BLOCKS_1368_SSOT];
+        gpu.read_argmax_block_vals(&mut block_vals)?;
+        stats.d2h_bytes += (NC_ARGMAX_BLOCKS_1368_SSOT * 4) as u64;
+        let cand_u64 = next_raw as u64;
+        let vocab_u64 = NC_VOCAB_SSOT as u64;
+        if cand_u64 < vocab_u64 {
+            let blk = nc_grammar_argmax_block_idx_1368_ir(cand_u64) as usize;
+            let val_bits = block_vals[blk].to_bits() as u64;
+            if nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits) {
+                stats.sel_ns += ts0.elapsed().as_nanos() as u64;
+                stats.mode0_fast_hits += 1;
+                return Ok(next_raw);
+            }
+        }
+        stats.sel_ns += ts0.elapsed().as_nanos() as u64;
+        stats.mode0_fallbacks += 1;
+    }
+
+    let ts0 = Instant::now();
+    let mut logits = gpu.read_logits()?;
+    let tok = enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32;
+    stats.sel_ns += ts0.elapsed().as_nanos() as u64;
+    if mode == 2 || mode == 4 {
+        stats.named_span_ns += t_step0.elapsed().as_nanos() as u64;
+    }
+    stats.full_read_steps += 1;
+    stats.d2h_bytes += (logits.len() * 4) as u64;
+    Ok(tok)
 }
 
 fn nc_prefix_exact_resend_enabled() -> bool {
@@ -1243,24 +1338,39 @@ impl ServingBackend for NemoChonkServingBackend {
                         gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
                     }
                 } else {
-                    let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
                     if let Some(ref enf) = tool_enforcer {
                         if enf.is_forcing_active() {
+                            let arm_mode = if req.reasoning_budget_tokens.is_none()
+                                && !suppress_tool_call_tok
+                            {
+                                2u8
+                            } else {
+                                0u8
+                            };
+                            let mut tf_stats = NcToolForceStats1513::default();
+                            forward_and_select_tool_force_1513(
+                                gpu,
+                                enf,
+                                cur,
+                                arm_mode,
+                                &mut tf_stats,
+                            )?
+                        } else {
+                            gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
+                        }
+                    } else {
+                        let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
+                        if suppress_tool_call_tok && next_raw == tok_tool_calls {
                             let mut logits = gpu.read_logits()?;
-                            enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32
+                            leansonic_core::serving::mask_logits_for_tool_choice_none(
+                                &mut logits,
+                                Some(&ToolChoice::None),
+                                &[tok_tool_calls as usize],
+                            );
+                            argmax_nc_f32(&logits)
                         } else {
                             next_raw
                         }
-                    } else if suppress_tool_call_tok && next_raw == tok_tool_calls {
-                        let mut logits = gpu.read_logits()?;
-                        leansonic_core::serving::mask_logits_for_tool_choice_none(
-                            &mut logits,
-                            Some(&ToolChoice::None),
-                            &[tok_tool_calls as usize],
-                        );
-                        argmax_nc_f32(&logits)
-                    } else {
-                        next_raw
                     }
                 };
             }
@@ -4653,6 +4763,367 @@ mod tests {
             "[#1422 VRAM] start_free={:.2} MiB -> end_free={:.2} MiB (delta={:+} B)",
             vram_start as f64 / (1024.0 * 1024.0),
             vram_end as f64 / (1024.0 * 1024.0),
+            vram_start as i64 - vram_end as i64
+        );
+    }
+
+    /// Issue `#1513` Real Red->Green Unit Verification:
+    /// Exhaustively verifies `nc_tool_force_mode0_eligible_1513_ir`,
+    /// `nc_tool_force_single_tile_eligible_1513_ir`, and all `262,144` single-ID tile roundtrips.
+    #[test]
+    fn red_green_1513_tool_force_mode0_and_single_tile_invariants() {
+        use leansonic_core::generated_low_ir::{
+            nc_sparse_tile_pack_1422_ir, nc_tool_force_mode0_eligible_1513_ir,
+            nc_tool_force_single_tile_eligible_1513_ir,
+        };
+        assert!(nc_tool_force_mode0_eligible_1513_ir(true, true, 0, false));
+        assert!(!nc_tool_force_mode0_eligible_1513_ir(false, true, 0, false));
+        assert!(!nc_tool_force_mode0_eligible_1513_ir(true, false, 0, false));
+        assert!(!nc_tool_force_mode0_eligible_1513_ir(true, true, 2, false));
+        assert!(!nc_tool_force_mode0_eligible_1513_ir(true, true, 0, true));
+
+        assert!(nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 2, true, 42, 262_144, false, true, 65_536, 0
+        ));
+        assert!(nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 4, true, 262_143, 262_144, false, true, 8, 0
+        ));
+        assert!(!nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 0, true, 42, 262_144, false, true, 65_536, 0
+        ));
+        assert!(!nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 4, true, 42, 262_144, true, true, 65_536, 0
+        ));
+        assert!(!nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 4, true, 42, 262_144, false, false, 65_536, 0
+        ));
+        assert!(!nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 4, true, 262_144, 262_144, false, true, 65_536, 0
+        ));
+        assert!(!nc_tool_force_single_tile_eligible_1513_ir(
+            true, true, 4, false, 42, 262_144, false, true, 65_536, 0
+        ));
+
+        for v in 0..262_144u64 {
+            let tile_id = v >> 4;
+            let lane_mask = 1u64 << (v & 15);
+            let packed = nc_sparse_tile_pack_1422_ir(tile_id, lane_mask);
+            let dec_tile = packed >> 16;
+            let dec_mask = packed & 0xFFFF;
+            assert_eq!(dec_tile, tile_id);
+            assert_eq!(dec_mask, lane_mask);
+            assert_eq!((dec_tile << 4) | (dec_mask.trailing_zeros() as u64), v);
+        }
+    }
+
+    /// Issue `#1513` Dual-Blackwell Physical GPU `0-ULP` + `N=12` Interleaved ABBA Verification.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk-Nano-95B weights (#1513)"]
+    fn bench_1513_nc_tool_force_fast_paths() {
+        use super::*;
+        use leansonic_core::nemochonk_gpu::tekken::{TOK_ARGS, TOK_THINK, TOK_TOOL_CALLS};
+        use leansonic_core::serving::ToolChoiceEnforcer;
+
+        let model_dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1513_MODE").unwrap_or_else(|_| "all".to_string());
+        let pairs: usize = std::env::var("NC_1513_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let ctx_len: usize = std::env::var("NC_1513_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8_192);
+        let tok = TekkenTokenizer::load_from_dir(std::path::Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+        let mut gpu = NemoChonkGpuEngine::load_from_dir(std::path::Path::new(&model_dir), ctx_len)
+            .expect("load NemoChonk");
+
+        let mut think_prompt = vec![1u32, 3];
+        let body = tok.encode_ordinary(
+            "You have access to a weather tool. First think step by step in detail about \
+             barometric pressure, jet streams, humidity gradients, seasonal anomalies, and \
+             five different cities before calling the tool. Write a thorough analysis first: \
+             Tokyo, Osaka, Sapporo, Fukuoka, Naha, Seattle, London, Zurich, Reykjavik, Nairobi.",
+        );
+        while think_prompt.len() < 512 {
+            think_prompt.extend_from_slice(&body);
+        }
+        think_prompt.truncate(512);
+        think_prompt.push(4);
+
+        let fn_name = "fetch_detailed_regional_meteorological_forecast_report_v2";
+        let mut forced_prefix = vec![TOK_TOOL_CALLS as usize];
+        forced_prefix.extend(tok.encode_ordinary(fn_name).into_iter().map(|t| t as usize));
+        forced_prefix.push(TOK_ARGS as usize);
+        eprintln!(
+            "[#1513 SETUP] device=`{}` output_nvfp4={} fn_name_tokens={}",
+            gpu.device_name(),
+            gpu.is_output_weight_nvfp4(),
+            forced_prefix.len()
+        );
+
+        let run_think_arm = |g: &mut NemoChonkGpuEngine,
+                             arm_mode: u8,
+                             max_steps: usize|
+         -> (Vec<u32>, Vec<u32>, NcToolForceStats1513, f64) {
+            g.reset().expect("reset");
+            let _ = g.prefill_tokens(&think_prompt).expect("prefill think");
+            let mut enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::Required),
+                vec![TOK_TOOL_CALLS as usize],
+                true,
+                Some(TOK_THINK_END as usize),
+                Vec::new(),
+            )
+            .with_thinking_guard(false, vec![TOK_THINK as usize]);
+            let mut stats = NcToolForceStats1513::default();
+            let mut cur = TOK_THINK;
+            let mut out = vec![cur];
+            let t0 = Instant::now();
+            for _ in 0..max_steps {
+                cur = forward_and_select_tool_force_1513(g, &enf, cur, arm_mode, &mut stats)
+                    .expect("step think");
+                if nc_tekken_is_stop_tok_1285_ir(cur as u64) {
+                    break;
+                }
+                out.push(cur);
+                enf.observe_token(cur as usize);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let _ = g.forward_token(cur, true).expect("next dense");
+            let lg: Vec<u32> = g
+                .read_logits()
+                .expect("read next logits")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            (out, lg, stats, elapsed_ms)
+        };
+
+        let run_named_arm = |g: &mut NemoChonkGpuEngine,
+                             arm_mode: u8|
+         -> (Vec<u32>, Vec<u32>, NcToolForceStats1513, f64) {
+            g.reset().expect("reset");
+            let _ = g
+                .prefill_tokens(&think_prompt[..256])
+                .expect("prefill named");
+            let mut enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction(fn_name.to_string())),
+                vec![TOK_TOOL_CALLS as usize],
+                false,
+                Some(TOK_THINK_END as usize),
+                forced_prefix.clone(),
+            )
+            .with_thinking_guard(true, vec![TOK_THINK as usize]);
+            let mut stats = NcToolForceStats1513::default();
+            let mut logits = g.read_logits().expect("first logits");
+            let mut cur = enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32;
+            let mut out = vec![cur];
+            enf.observe_token(cur as usize);
+            let t0 = Instant::now();
+            while enf.is_forcing_active() {
+                cur = forward_and_select_tool_force_1513(g, &enf, cur, arm_mode, &mut stats)
+                    .expect("step named");
+                out.push(cur);
+                enf.observe_token(cur as usize);
+            }
+            let span_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let _ = g.forward_token(cur, true).expect("post-named dense");
+            let lg: Vec<u32> = g
+                .read_logits()
+                .expect("read post-named logits")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            (out, lg, stats, span_ms)
+        };
+
+        let think_steps = if mode == "sanitizer" { 16 } else { 160 };
+        // Warmup 1 pass so Stage-4 macro scratch & Clock-LFU cache settle before VRAM delta and trajectory 0-ULP checks.
+        let _ = run_think_arm(&mut gpu, 0, think_steps);
+        let _ = run_named_arm(&mut gpu, 0);
+        let vram_start = gpu.free_vram_bytes().expect("vram start");
+
+        // Same-state per-step 0-ULP check for Arm B (1 KiB block_vals vs 1 MiB read_logits on identical GPU state).
+        {
+            gpu.reset().expect("reset same-state");
+            let _ = gpu
+                .prefill_tokens(&think_prompt)
+                .expect("prefill same-state");
+            let mut enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::Required),
+                vec![TOK_TOOL_CALLS as usize],
+                true,
+                Some(TOK_THINK_END as usize),
+                Vec::new(),
+            )
+            .with_thinking_guard(false, vec![TOK_THINK as usize]);
+            let mut cur = TOK_THINK;
+            let mut same_hits = 0usize;
+            for step in 0..think_steps {
+                let next_raw = gpu
+                    .forward_token(cur, true)
+                    .expect("fwd")
+                    .unwrap_or(TOK_EOS);
+                let mut block_vals = [0.0_f32; NC_ARGMAX_BLOCKS_1368_SSOT];
+                gpu.read_argmax_block_vals(&mut block_vals)
+                    .expect("block_vals");
+                let mut logits = gpu.read_logits().expect("read_logits");
+                let ref_tok = enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32;
+                let fast_ok = nc_tool_force_mode0_eligible_1513_ir(
+                    true,
+                    enf.is_forcing_active(),
+                    enf.step_mode(),
+                    enf.is_thinking_forbidden(),
+                ) && (next_raw as u64) < (NC_VOCAB_SSOT as u64)
+                    && nc_grammar_fast_argmax_ok_1368_ir(
+                        next_raw as u64,
+                        NC_VOCAB_SSOT as u64,
+                        true,
+                        block_vals[nc_grammar_argmax_block_idx_1368_ir(next_raw as u64) as usize]
+                            .to_bits() as u64,
+                    );
+                let arm_b_tok = if fast_ok {
+                    same_hits += 1;
+                    next_raw
+                } else {
+                    ref_tok
+                };
+                assert_eq!(
+                    arm_b_tok, ref_tok,
+                    "#1513 same-state Arm B mismatch at step {step}!"
+                );
+                cur = ref_tok;
+                if nc_tekken_is_stop_tok_1285_ir(cur as u64) {
+                    break;
+                }
+                enf.observe_token(cur as usize);
+            }
+            assert!(same_hits >= 1, "#1513 same-state Arm B must hit fast path");
+            eprintln!(
+                "[#1513 SAME-STATE ARM B 0-ULP PASS] steps={think_steps} same_hits={same_hits} (EXACT)"
+            );
+        }
+
+        let (ta_ids, ta_lg, sta, _) = run_think_arm(&mut gpu, 0, think_steps);
+        let (tb_ids, tb_lg, stb, _) = run_think_arm(&mut gpu, 1, think_steps);
+        if !gpu.is_offloaded() && mode != "sanitizer" {
+            assert_eq!(
+                ta_ids, tb_ids,
+                "#1513 Arm B thinking tokens 0-ULP mismatch!"
+            );
+            assert_eq!(
+                ta_lg, tb_lg,
+                "#1513 Arm B next dense logits 0-ULP mismatch!"
+            );
+        } else if !gpu.is_offloaded() {
+            assert_eq!(
+                ta_ids, tb_ids,
+                "#1513 Arm B thinking tokens 0-ULP mismatch!"
+            );
+        }
+        assert!(stb.mode0_fast_hits >= think_steps / 2);
+        let d2h_red = (1.0 - (stb.d2h_bytes as f64 / sta.d2h_bytes.max(1) as f64)) * 100.0;
+        eprintln!(
+            "[#1513 ARM B 0-ULP PASS] steps={} fast_hits={} fallbacks={} D2H {}->{} B (-{d2h_red:.2}%)",
+            ta_ids.len(),
+            stb.mode0_fast_hits,
+            stb.mode0_fallbacks,
+            sta.d2h_bytes,
+            stb.d2h_bytes
+        );
+
+        let (na_ids, na_lg, sna, _) = run_named_arm(&mut gpu, 0);
+        let (nb_ids, nb_lg, _snb, _) = run_named_arm(&mut gpu, 1);
+        let (nc_ids, nc_lg, snc, _) = run_named_arm(&mut gpu, 2);
+        assert_eq!(na_ids, nb_ids);
+        assert_eq!(na_ids, nc_ids, "#1513 Arm C named tokens 0-ULP mismatch!");
+        if !gpu.is_offloaded() && mode != "sanitizer" {
+            assert_eq!(na_lg, nb_lg);
+            assert_eq!(
+                na_lg, nc_lg,
+                "#1513 Arm C post-named dense logits 0-ULP mismatch!"
+            );
+        }
+        if gpu.is_output_weight_nvfp4() {
+            assert_eq!(snc.single_tile_hits, forced_prefix.len() - 1);
+        }
+        eprintln!(
+            "[#1513 ARM C 0-ULP PASS] named_len={} single_tile_hits={} D2H {}->{} B",
+            na_ids.len(),
+            snc.single_tile_hits,
+            sna.d2h_bytes,
+            snc.d2h_bytes
+        );
+
+        if mode == "sanitizer" || mode == "parity" {
+            return;
+        }
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+
+        let (mut a_ms, mut b_ms) = (Vec::new(), Vec::new());
+        let mut wins_b = 0usize;
+        for i in 0..pairs {
+            let (ma, mb) = if i % 2 == 0 {
+                let a = run_think_arm(&mut gpu, 0, 160).3;
+                let b = run_think_arm(&mut gpu, 1, 160).3;
+                (a, b)
+            } else {
+                let b = run_think_arm(&mut gpu, 1, 160).3;
+                let a = run_think_arm(&mut gpu, 0, 160).3;
+                (a, b)
+            };
+            if mb < ma {
+                wins_b += 1;
+            }
+            a_ms.push(ma);
+            b_ms.push(mb);
+        }
+        let mta = med(&mut a_ms);
+        let mtb = med(&mut b_ms);
+        let tok_a = 160.0 / (mta / 1000.0);
+        let tok_b = 160.0 / (mtb / 1000.0);
+        eprintln!(
+            "[#1513 ABBA N={pairs} THINK 160tok A->B] {mta:.2}->{mtb:.2} ms ({tok_a:.2}->{tok_b:.2} tok/s, {:+.2}%, {wins_b}/{pairs} wins) | D2H -{d2h_red:.2}%",
+            (tok_b - tok_a) / tok_a * 100.0
+        );
+
+        let (mut nb_ms, mut nc_ms) = (Vec::new(), Vec::new());
+        let mut wins_c = 0usize;
+        for i in 0..pairs {
+            let (mb, mc) = if i % 2 == 0 {
+                let b = run_named_arm(&mut gpu, 1).3;
+                let c = run_named_arm(&mut gpu, 2).3;
+                (b, c)
+            } else {
+                let c = run_named_arm(&mut gpu, 2).3;
+                let b = run_named_arm(&mut gpu, 1).3;
+                (b, c)
+            };
+            if mc < mb {
+                wins_c += 1;
+            }
+            nb_ms.push(mb);
+            nc_ms.push(mc);
+        }
+        let mnb = med(&mut nb_ms);
+        let mnc = med(&mut nc_ms);
+        let vram_end = gpu.free_vram_bytes().expect("vram end");
+        eprintln!(
+            "[#1513 ABBA N={pairs} NAMED ({}tok) B->C] {mnb:.2}->{mnc:.2} ms ({:+.2}%, {wins_c}/{pairs} wins) | VRAM delta={:+} B",
+            forced_prefix.len() - 1,
+            (mnc - mnb) / mnb * 100.0,
             vram_start as i64 - vram_end as i64
         );
     }

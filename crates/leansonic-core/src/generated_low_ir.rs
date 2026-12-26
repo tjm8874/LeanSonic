@@ -3785,6 +3785,38 @@ pub const fn dory2_short_suffix_need_query_1519_ir(max_g_avail: u64) -> bool {
     ((2u64) <= (max_g_avail))
 }
 
+/// Issue #1513 Arm B: Returns true iff NemoChonk tool-forcing step is unconstrained thinking (mode 0, !forbid_thinking) eligible for 1 KiB block-max fast-path.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tool_force_mode0_eligible_1513_ir(enabled: bool, forcing_active: bool, step_mode: u64, forbid_thinking: bool) -> bool {
+    (((enabled && forcing_active) && ((step_mode) == (0u64))) && (!(forbid_thinking)))
+}
+
+/// Issue #1513 Arm C: Dedicated fail-closed eligibility guard for 1-tile sparse NVFP4 projection on mode 2/4 single forced token (never faking grammar flags).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tool_force_single_tile_eligible_1513_ir(enabled: bool, forcing_active: bool, step_mode: u64, has_single_tok: bool, tok_id: u64, vocab: u64, conflict_forbid_think: bool, output_is_nvfp4: bool, dsa_out_bytes: u64, dsa_out_align8: u64) -> bool {
+    (((((((((enabled && forcing_active) && (((step_mode) == (2u64)) || ((step_mode) == (4u64)))) && has_single_tok) && ((tok_id) < (vocab))) && ((vocab) == (262144u64))) && (!(conflict_forbid_think))) && output_is_nvfp4) && ((8u64) <= (dsa_out_bytes))) && ((dsa_out_align8) == (0u64)))
+}
+
+/// Issue #1514: Bounded batch size B = min(rem_forced, rem_out, 7) for Dory2 NamedFunction verification.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_named_tool_batch_len_1514_ir(rem_forced: u64, rem_out: u64) -> u64 {
+    ({ let _a = ({ let _a = rem_forced; let _b = rem_out; if _a <= _b { _a } else { _b } }); let _b = 7u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Issue #1514: Fail-closed eligibility guard for Dory2 NamedFunction B-position single-row Q8 batch verification (3 <= B <= 7, mode 4, K=4, same tier).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_named_tool_batch_eligible_1514_ir(enabled: bool, step_mode: u64, batch_b: u64, num_loops: u64, spec_enabled: bool, all_ids_valid: bool, is_q8: bool, pos0: u64, max_ctx: u64, tier0: u64, tier_end: u64) -> bool {
+    (((((((((enabled && ((step_mode) == (4u64))) && ((3u64) <= (batch_b))) && ((batch_b) <= (7u64))) && ((num_loops) == (4u64))) && spec_enabled) && all_ids_valid) && is_q8) && (((pos0).saturating_add(batch_b)) < (max_ctx))) && ((tier0) == (tier_end)))
+}
+
 /// Issue `#1498`: Only exact order/precision/memory-preserving schedule families (`0..=2`) are eligible.
 #[inline]
 #[rustfmt::skip]

@@ -80,6 +80,7 @@ import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
+import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
@@ -1946,6 +1947,20 @@ private def emitRustSpecPart3 : List String :=
     , "pub const DORY2_SHORT_SUFFIX_CAP_1519_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2ShortSuffixCap1519 ++ ";"
     , ""
+    , "// Issues `#1513` & `#1514`: Tool-Choice Forcing Fast Paths (NemoChonk & Dory2)"
+    , "pub const NC_TOOL_FORCE_SINGLE_EMPTY_CTAS_1513_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.ncToolForceSingleEmptyCtas1513 ++ ";"
+    , "pub const NC_TOOL_FORCE_SINGLE_BUILT_TILES_1513_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.ncToolForceSingleBuiltTiles1513 ++ ";"
+    , "pub const DORY2_NAMED_BATCH_MIN_B_1514_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.dory2NamedBatchMinB1514 ++ ";"
+    , "pub const DORY2_NAMED_BATCH_MAX_B_1514_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.dory2NamedBatchMaxB1514 ++ ";"
+    , "pub const DORY2_NAMED_BATCH_XI8_STRIDE_1514_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.dory2NamedBatchXi8Stride1514 ++ ";"
+    , "pub const DORY2_NAMED_BATCH_XSCALE_STRIDE_1514_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.dory2NamedBatchXScaleStride1514 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3169,6 +3184,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497.dory2Row6ForkAndStateOnly1496_1497Fns ++
         LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509.dory2SparseBatchAndRow7Json1508_1509Fns ++
         LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519.dory2WyHistAndShortSuffix1518_1519Fns ++
+        LeanSonic.Proofs.ToolChoiceFastPaths1513_1514.toolChoiceFastPaths1513_1514Fns ++
         LeanSonic.Proofs.PrivateHive1498.privateHive1498Fns ++
         LeanSonic.Proofs.PrivateHivePhase2_1498.privateHivePhase2_1498Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++

@@ -4324,3 +4324,47 @@ extern "C" __global__ void dory2_argmax_masked_batch_stage2_1480(
         }
     }
 }
+
+// ============================================================================
+// 15. Issue `#1514`: Named Tool-Choice Single-Row Q8_0 DP4A Batch Verifier
+// ============================================================================
+// Grid = `(B, 1, 1)` (`3 <= B <= 7`), Block = `(32, 1, 1)` (1 warp per row).
+// Shares `draft_toks_dev[0..B+1]` (`[cur, f_1, ..., f_B]`): row `j` reads its
+// unique allowed vocab ID `target_id = draft_toks_dev[j + 1]`, evaluates ONLY
+// that 1 row of the Q8_0 LM head via `dory2_q8_dp4a_row_b1_val_1484` (0-ULP
+// identical to Solo `#1484` & dense LM head), and maps NaN/`-inf` (order key 0)
+// to `fallback_tok_id` (`IM_END`). `+0 B` SMEM, `+0 B` VRAM, `0` mask H2D.
+extern "C" __global__ void dory2_q8_dp4a_named_single_batch_1514(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const int32_t* __restrict__ draft_toks_shifted,
+    int32_t* __restrict__ out_tok_ids,
+    int K,
+    int vocab_size,
+    int32_t fallback_tok_id
+) {
+    int row = (int)blockIdx.x;
+    int lane = (int)threadIdx.x;
+    int target_id = (int)draft_toks_shifted[row + 1];
+    if (target_id < 0 || target_id >= vocab_size) {
+        if (lane == 0) {
+            out_tok_ids[row] = fallback_tok_id;
+        }
+        return;
+    }
+    int n_blks = K >> 5;
+    float v = dory2_q8_dp4a_row_b1_val_1484(
+        w_i8,
+        w_scale_f16,
+        x_i8 + (size_t)row * (size_t)K,
+        x_scale + (size_t)row * (size_t)n_blks,
+        target_id,
+        K
+    );
+    if (lane == 0) {
+        uint32_t key = dory2_f32_to_order_key_1454(v);
+        out_tok_ids[row] = (key == 0u) ? fallback_tok_id : (int32_t)target_id;
+    }
+}
