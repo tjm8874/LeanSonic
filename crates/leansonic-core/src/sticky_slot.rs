@@ -2777,42 +2777,51 @@ pub enum PromptParkRoute {
     Drop,
 }
 
+/// Pure device-aware routing decision between Host-RAM image park, `StreamingDiskEvictor`,
+/// and drop (`#846`, `#1503` `basalt#4675`).
+/// Backed by Lean 4 `HardeningAudit1503.decidePromptParkRoute1503` (`decide_prompt_park_route_1503_ir`):
+/// on integrated/unified-memory GPUs (`is_integrated_gpu = true`), `Auto` bypasses pointless
+/// same-pool Host-RAM D2H copies (routing directly to `StreamDisk` if available, else `Drop`),
+/// while discrete GPUs (`is_integrated_gpu = false`) preserve exact `0-ULP` parity.
+#[inline]
+pub const fn decide_prompt_park_route_for_device(
+    mode: PromptParkMode,
+    fit: PromptParkFit,
+    has_disk_evictor: bool,
+    is_integrated_gpu: bool,
+) -> PromptParkRoute {
+    let mode_code: u64 = match mode {
+        PromptParkMode::Auto => 0,
+        PromptParkMode::Stream => 1,
+        PromptParkMode::Image => 2,
+    };
+    let fit_code: u64 = match fit {
+        PromptParkFit::FitsNow => 0,
+        PromptParkFit::FitsAfterEviction => 1,
+        PromptParkFit::ExceedsTotalBudget => 2,
+    };
+    match crate::generated_low_ir::decide_prompt_park_route_1503_ir(
+        mode_code,
+        fit_code,
+        has_disk_evictor,
+        is_integrated_gpu,
+    ) {
+        0 => PromptParkRoute::RamImage,
+        1 => PromptParkRoute::StreamDisk,
+        _ => PromptParkRoute::Drop,
+    }
+}
+
 /// Pure routing decision between Host-RAM image park, `StreamingDiskEvictor`, and drop (`#846`).
-/// Mirrors Lean 4 `decidePromptParkRoute` (`streaming_disk_park_routing_and_staging_cap_846`).
+/// Mirrors Lean 4 `decidePromptParkRoute` (`streaming_disk_park_routing_and_staging_cap_846`)
+/// for discrete GPUs (`is_integrated_gpu = false`).
 #[inline]
 pub const fn decide_prompt_park_route(
     mode: PromptParkMode,
     fit: PromptParkFit,
     has_disk_evictor: bool,
 ) -> PromptParkRoute {
-    match mode {
-        PromptParkMode::Image => match fit {
-            PromptParkFit::ExceedsTotalBudget => PromptParkRoute::Drop,
-            PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => PromptParkRoute::RamImage,
-        },
-        PromptParkMode::Stream => {
-            if has_disk_evictor {
-                PromptParkRoute::StreamDisk
-            } else {
-                match fit {
-                    PromptParkFit::ExceedsTotalBudget => PromptParkRoute::Drop,
-                    PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => {
-                        PromptParkRoute::RamImage
-                    }
-                }
-            }
-        }
-        PromptParkMode::Auto => match fit {
-            PromptParkFit::ExceedsTotalBudget => {
-                if has_disk_evictor {
-                    PromptParkRoute::StreamDisk
-                } else {
-                    PromptParkRoute::Drop
-                }
-            }
-            PromptParkFit::FitsNow | PromptParkFit::FitsAfterEviction => PromptParkRoute::RamImage,
-        },
-    }
+    decide_prompt_park_route_for_device(mode, fit, has_disk_evictor, false)
 }
 
 /// Safe Host-RAM ceiling for `PromptParkPool` derived from currently available Host/cgroup RAM

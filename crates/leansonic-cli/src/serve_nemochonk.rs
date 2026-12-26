@@ -934,12 +934,11 @@ impl ServingBackend for NemoChonkServingBackend {
         let mut tool_enforcer = if forced_tool_choice {
             let forced_prefix = match req.tool_choice.as_ref() {
                 Some(ToolChoice::NamedFunction(name)) => {
-                    let mut p = vec![
-                        leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS as usize,
-                    ];
+                    let mut p =
+                        vec![leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS as usize];
                     p.extend(
                         self.tok
-                            .encode(name)
+                            .encode_ordinary(name)
                             .into_iter()
                             .map(|t| t as usize),
                     );

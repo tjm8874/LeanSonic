@@ -2139,14 +2139,22 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     match req.tool_choice.as_ref() {
                         Some(ToolChoice::Required) => {
                             let p = self.tok.encode("<atem:function_calls><atem:invoke name=\"");
-                            if p.is_empty() { None } else { Some(p) }
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p)
+                            }
                         }
                         Some(ToolChoice::NamedFunction(name)) => {
                             let p = self.tok.encode(&format!(
                                 "<atem:function_calls><atem:invoke name=\"{}\">",
                                 escape_mg_text(name)
                             ));
-                            if p.is_empty() { None } else { Some(p) }
+                            if p.is_empty() {
+                                None
+                            } else {
+                                Some(p)
+                            }
                         }
                         _ => None,
                     }
@@ -2162,10 +2170,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         Some(MG_TOK_EOM as usize),
                         pfx_usize,
                     )
-                    .with_thinking_guard(
-                        req.thinking_disabled(),
-                        vec![MG_TOK_START as usize],
-                    )
+                    .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize])
                 });
                 let mut forced_close_injected = false;
                 let (em, hs) = if req.reasoning_budget_tokens.is_none()
@@ -2205,7 +2210,9 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             }
                             if enf.is_forcing_active()
                                 && dec.tool_calls_json.is_empty()
-                                && (saw_reasoning || req.thinking_disabled() || tok_id == MG_TOK_MESSAGE)
+                                && (saw_reasoning
+                                    || req.thinking_disabled()
+                                    || tok_id == MG_TOK_MESSAGE)
                             {
                                 need_inject_tool = true;
                                 return false;

@@ -291,17 +291,17 @@ fn emit(a: &mut Active) -> bool {
         if close_now {
             if take == 1 {
                 // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking
-    // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
-    // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
-    if let Some(ref mut enf) = a.tool_enforcer {
-        if enf.is_forcing_active() {
-            if let Some(ftok) = enf.forced_single_token() {
-                a.cur = ftok as u32;
-            }
-        }
-        enf.observe_token(a.cur as usize);
-    }
-    if a.events.send(Event::Token(a.cur)).is_err() {
+                // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
+                // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
+                if let Some(ref mut enf) = a.tool_enforcer {
+                    if enf.is_forcing_active() {
+                        if let Some(ftok) = enf.forced_single_token() {
+                            a.cur = ftok as u32;
+                        }
+                    }
+                    enf.observe_token(a.cur as usize);
+                }
+                if a.events.send(Event::Token(a.cur)).is_err() {
                     return false;
                 }
                 a.emitted += 1;

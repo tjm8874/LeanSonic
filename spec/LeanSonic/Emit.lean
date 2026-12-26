@@ -79,6 +79,7 @@ import LeanSonic.Proofs.Dory2Row6ForkAndStateOnly1496_1497
 import LeanSonic.Proofs.PrivateHive1498
 import LeanSonic.Proofs.PrivateHivePhase2_1498
 import LeanSonic.Proofs.HardeningAudit1502
+import LeanSonic.Proofs.HardeningAudit1503
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -470,6 +471,9 @@ def emitRustSpec : String :=
     , "pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingAndPrompt1081.heapTrimMinDestroyedBytes1081 ++ ";"
     , "pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.reasoningHistoryCacheMaxEntries1130 ++ ";"
     , "pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = " ++ toString LeanSonic.Proofs.diskEvictDefaultMaxIdleAge1131 ++ ";"
+    , "pub const NVME_CACHE_DIR_MODE_SSOT: u32 = " ++ toString LeanSonic.Proofs.HardeningAudit1503.nvmeCacheDirModeSsot1503 ++ ";"
+    , "pub const NVME_CACHE_FILE_MODE_SSOT: u32 = " ++ toString LeanSonic.Proofs.HardeningAudit1503.nvmeCacheFileModeSsot1503 ++ ";"
+    , "pub const NVME_CACHE_GROUP_OTHER_MASK_SSOT: u32 = " ++ toString LeanSonic.Proofs.HardeningAudit1503.nvmeCacheGroupOtherMaskSsot1503 ++ ";"
     , ""
     , "/// SSOT constants for `qwen_bpe.rs`, `serving/pipeline.rs`, and `serving/mod.rs` (Issue `#1129`)."
     , "pub const QWEN_TOK_ENDOFTEXT_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokEndOfText1129 ++ ";"
@@ -2939,6 +2943,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1466_1467.hardeningAudit1466_1467Fns ++
         LeanSonic.Proofs.HardeningAudit1482_1483.hardeningAudit1482_1483Fns ++
         LeanSonic.Proofs.HardeningAudit1502.hardeningAudit1502Fns ++
+        LeanSonic.Proofs.HardeningAudit1503.hardeningAudit1503Fns ++
         LeanSonic.Proofs.Dory2CacheAndLongResend1477_1479_1485.dory2CacheAndLongResend1477_1479_1485Fns ++
         LeanSonic.Proofs.Dory2BatchCGpuOpt1478_1480_1484.dory2BatchCGpuOpt1478_1480_1484Fns ++
         LeanSonic.Proofs.Dory2SpecWidthAndColdDraft1490_1491.dory2SpecWidthAndColdDraft1490_1491Fns ++

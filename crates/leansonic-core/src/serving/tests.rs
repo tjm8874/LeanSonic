@@ -1918,8 +1918,15 @@ fn red_green_1502_tool_choice_allows_spontaneous_thinking_before_forced_tool() {
         step0[100].is_finite(),
         "step 0 with enable_thinking=true MUST allow `<think>` (100) before forced tool call (#1502)"
     );
-    assert!(step0[200].is_finite(), "step 0 MUST also allow tool opener (200)");
-    assert_eq!(step0[42], f32::NEG_INFINITY, "ordinary text MUST be masked at step 0");
+    assert!(
+        step0[200].is_finite(),
+        "step 0 MUST also allow tool opener (200)"
+    );
+    assert_eq!(
+        step0[42],
+        f32::NEG_INFINITY,
+        "ordinary text MUST be masked at step 0"
+    );
 
     // Model picks `<think>` -> enters InThinking; ordinary reasoning text MUST NOT be masked!
     req_enf.observe_token(100);
@@ -1989,8 +1996,9 @@ fn red_green_1502_tool_choice_allows_spontaneous_thinking_before_forced_tool() {
     assert_eq!(nt0[42], f32::NEG_INFINITY);
 
     // 4. `Auto` MUST be 0-ULP no-op
-    let auto_enf = ToolChoiceEnforcer::new(Some(ToolChoice::Auto), vec![200], false, Some(101), vec![])
-        .with_thinking_guard(false, vec![100]);
+    let auto_enf =
+        ToolChoiceEnforcer::new(Some(ToolChoice::Auto), vec![200], false, Some(101), vec![])
+            .with_thinking_guard(false, vec![100]);
     let orig = vec![1.25f32; 256];
     let mut copy = orig.clone();
     auto_enf.apply_logits_mask(&mut copy);

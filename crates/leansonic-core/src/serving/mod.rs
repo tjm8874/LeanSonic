@@ -29,8 +29,8 @@ use crate::generated_low_ir::{
     slot_decode_has_next_step_1129_ir, slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
     stream_include_usage_effective_1129_ir, tool_choice_is_satisfied_1502_ir,
     tool_choice_next_thinking_active_1502_ir, tool_choice_step_mode_1502_ir,
-    written_cache_should_evict_1129_ir,
-    written_cache_tc_eligible_1129_ir, written_cache_triple_valid_1129_ir,
+    written_cache_should_evict_1129_ir, written_cache_tc_eligible_1129_ir,
+    written_cache_triple_valid_1129_ir,
 };
 use crate::generated_spec::{
     DECODE_ROUNDS_PER_PREFILL_CHUNK, MAX_CONCURRENT_SLOTS, PREFILL_CHUNK_TOKENS,
