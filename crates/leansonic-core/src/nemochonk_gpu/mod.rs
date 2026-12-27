@@ -921,6 +921,13 @@ pub struct NemoChonkFullSessionSnapshot {
     pub kv_scales_raw: Vec<u8>, // non-empty only when kv_int8 == true
 }
 
+impl crate::prefix_park::ParkedSnapshot for NemoChonkFullSessionSnapshot {
+    #[inline]
+    fn stored_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+}
+
 /// Issue `#1385`: Prefix-snapshot Host⇄Device copy transport mode (Arms A / B / C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NcPrefixCopyMode {

@@ -484,6 +484,7 @@ def repoPathRules : List PathRule :=
   , { kind := .prefixMatch, pattern := "kernels/", component := .commonHeaders }
 
     -- Rust crate components (`commonFlist`, `commonServing`, `inkling2Engine`, `qwen38Engine`, `qwen4Engine`, `commonCore`)
+  , { kind := .exact,       pattern := "crates/leansonic-core/src/flist_codec.rs", component := .commonFlist }
   , { kind := .exact,       pattern := "crates/leansonic-core/src/flist_quant.rs", component := .commonFlist }
   , { kind := .exact,       pattern := "crates/leansonic-core/src/flist_quant_gpu.rs", component := .commonFlist }
   , { kind := .exact,       pattern := "crates/leansonic-core/src/inkling2_flist.rs", component := .commonFlist }

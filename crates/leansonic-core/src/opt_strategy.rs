@@ -158,7 +158,7 @@ impl ModelArchTraits {
         }
     }
 
-    /// Look up one of the 5 canonical Lean SSOT models by slug or common alias.
+    /// Look up one of the 6 canonical Lean SSOT models by slug or common alias.
     pub fn find_canonical_by_slug(slug: &str) -> Option<&'static ModelTraitsSpec> {
         let norm = slug.trim().to_ascii_lowercase();
         let target = match norm.as_str() {
@@ -175,6 +175,7 @@ impl ModelArchTraits {
             | "mistral5"
             | "nemochonk"
             | "nemochonk-nano-95b-a7b" => "mistral-5-nano",
+            "dory2" | "dory2.0" | "dory2.0-4b" | "dory2-4b" | "nemotron-dory2" => "dory2",
             other => other,
         };
         MODEL_TRAITS_CATALOG.iter().find(|m| m.slug == target)
@@ -468,7 +469,7 @@ impl ModelArchTraits {
         };
         let raw = std::fs::read_to_string(&cfg_path).map_err(|e| {
             format!(
-                "failed to read `{}` (and `{arg}` is not a canonical slug: qwen4|qwen38|inkling2|muse-glimmer|mistral-5-nano): {e}",
+                "failed to read `{}` (and `{arg}` is not a canonical slug: qwen4|qwen38|inkling2|muse-glimmer|mistral-5-nano|dory2): {e}",
                 cfg_path.display()
             )
         })?;
@@ -1026,6 +1027,12 @@ fn detect_canonical_spec(
         || arch_joined.contains("mistral5")
     {
         return ModelArchTraits::find_canonical_by_slug("mistral-5-nano");
+    }
+    if model_type.contains("dory2")
+        || model_type.contains("dory_2")
+        || arch_joined.contains("dory2")
+    {
+        return ModelArchTraits::find_canonical_by_slug("dory2");
     }
     None
 }

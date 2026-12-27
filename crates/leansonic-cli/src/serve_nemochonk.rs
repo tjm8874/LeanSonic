@@ -17,7 +17,6 @@ use leansonic_core::generated_low_ir::{
     nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
-    session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
@@ -147,12 +146,7 @@ fn nc_prefix_exact_resend_enabled() -> bool {
 
 #[inline]
 fn req_is_unconstrained_greedy_1390(req: &GenerationRequest) -> bool {
-    req.response_format.is_none()
-        && req.reasoning_budget_tokens.is_none()
-        && req.tools.is_empty()
-        && req.tool_choice.is_none()
-        && req.temperature <= 0.0
-        && req.script_filter.is_none()
+    leansonic_core::serving::is_unconstrained_greedy_request(req)
 }
 
 fn nc_grammar_argmax_fast_enabled() -> bool {
@@ -216,49 +210,17 @@ fn count_nvfp4_masked_pairs_and_empty_ctas(words: &[u32]) -> (usize, usize) {
 
 #[inline]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+    leansonic_core::serving::common_prefix_len(a, b)
 }
 
-/// UTF-8 safe streaming flush helper for Tekken token byte chunks.
-fn flush_utf8_stream<F: FnMut(&str)>(buf: &mut Vec<u8>, mut emit: F) {
-    while nc_tekken_text_nonempty_1387_ir(buf.len() as u64) {
-        match std::str::from_utf8(buf) {
-            Ok(s) => {
-                if nc_tekken_text_nonempty_1387_ir(s.len() as u64) {
-                    emit(s);
-                }
-                buf.clear();
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if nc_tekken_text_nonempty_1387_ir(valid as u64) {
-                    if let Ok(s) = std::str::from_utf8(&buf[..valid]) {
-                        emit(s);
-                    }
-                    buf.drain(..valid);
-                }
-                if let Some(bad_len) = e.error_len() {
-                    emit("\u{FFFD}");
-                    buf.drain(..bad_len);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
+/// UTF-8 safe streaming flush helper for Tekken token byte chunks (`#1527` shared serving core).
+fn flush_utf8_stream<F: FnMut(&str)>(buf: &mut Vec<u8>, emit: F) {
+    leansonic_core::serving::flush_utf8_stream(buf, emit);
 }
 
 /// Masked greedy argmax over FP32 logits `[NC_VOCAB]` using an already-fetched `AllowBitset`.
 fn masked_argmax_with_allow(logits: &[f32], allow: &AllowBitset) -> u32 {
-    let mut best_id = TOK_EOS;
-    let mut best_val = f32::NEG_INFINITY;
-    for (id, &val) in logits.iter().enumerate() {
-        if allow.is_allowed(id) && val > best_val {
-            best_val = val;
-            best_id = id as u32;
-        }
-    }
-    best_id
+    leansonic_core::serving::masked_argmax_with_allow_or(logits, allow, TOK_EOS)
 }
 
 /// Issue `#1368` / `#1381` / `#1406` / `#1422`: Per-request telemetry for GPU argmax grammar
@@ -487,100 +449,12 @@ fn forward_and_select_visible_grammar_token(
 }
 
 fn nc_exppack_enabled() -> bool {
-    std::env::var("LEANSONIC_EXPPACK_KV")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
+    leansonic_core::prefix_park::exppack_kv_enabled()
 }
 
-struct NcParkedSessionEntry {
-    tokens: Vec<u32>,
-    snap: NemoChonkFullSessionSnapshot,
-    last_used: u64,
-}
-
-/// Issue `#1425`: Bounded LRU multi-session Host-RAM `PromptParkPool` for `NemoChonk`
-/// (`Pop-Before-Park` `#728`, cgroup-clamped budget `#683`, `#830` Linux heap trim, `ExpPack` BF16 KV).
-struct NcSessionParkPool {
-    budget_bytes: usize,
-    used_bytes: usize,
-    tick: u64,
-    entries: Vec<NcParkedSessionEntry>,
-}
-
-impl NcSessionParkPool {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes,
-            used_bytes: 0,
-            tick: 0,
-            entries: Vec::new(),
-        }
-    }
-
-    fn pop_longest_strict_prefix(
-        &mut self,
-        prompt_ids: &[u32],
-    ) -> Option<(Vec<u32>, NemoChonkFullSessionSnapshot)> {
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, e) in self.entries.iter().enumerate() {
-            let plen = e.tokens.len();
-            if plen >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
-                && plen < prompt_ids.len()
-                && prompt_ids.starts_with(&e.tokens)
-                && best.is_none_or(|(_, bl)| plen > bl)
-            {
-                best = Some((idx, plen));
-            }
-        }
-        let (idx, _) = best?;
-        let entry = self.entries.swap_remove(idx);
-        self.used_bytes = self.used_bytes.saturating_sub(entry.snap.stored_bytes);
-        Some((entry.tokens, entry.snap))
-    }
-
-    fn park(&mut self, tokens: Vec<u32>, snap: NemoChonkFullSessionSnapshot) -> bool {
-        let entry_bytes = snap.stored_bytes;
-        if !session_park_admit_1425_ir(
-            self.budget_bytes > 0,
-            tokens.len() as u64,
-            EXPPACK_PARK_MIN_TOKENS_1425_SSOT as u64,
-            entry_bytes as u64,
-            self.budget_bytes as u64,
-        ) {
-            return false;
-        }
-        let mut freed = 0usize;
-        if let Some(dup_idx) = self.entries.iter().position(|e| e.tokens == tokens) {
-            let old = self.entries.swap_remove(dup_idx);
-            self.used_bytes = self.used_bytes.saturating_sub(old.snap.stored_bytes);
-            freed = freed.saturating_add(old.snap.stored_bytes);
-        }
-        while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
-            let Some((lru_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-            else {
-                break;
-            };
-            let evicted = self.entries.swap_remove(lru_idx);
-            self.used_bytes = self.used_bytes.saturating_sub(evicted.snap.stored_bytes);
-            freed = freed.saturating_add(evicted.snap.stored_bytes);
-        }
-        if leansonic_core::host_ram::should_trim_heap(freed) {
-            let _ = leansonic_core::host_ram::release_free_heap_if_linux();
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
-        self.entries.push(NcParkedSessionEntry {
-            tokens,
-            snap,
-            last_used: self.tick,
-        });
-        true
-    }
-}
+/// Issue `#1425` / `#1527` Phase 2: Delegated directly to shared `UnifiedPrefixParkPool`.
+type NcSessionParkPool =
+    leansonic_core::prefix_park::UnifiedPrefixParkPool<NemoChonkFullSessionSnapshot>;
 
 struct NcPrefixCache {
     /// Tokens currently materialized in live GPU KV + GDP buffers (`0..cur_pos`).
@@ -1164,7 +1038,7 @@ impl ServingBackend for NemoChonkServingBackend {
                     };
                     if allow_reuse
                         && cache.live_tokens.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
-                        && cache.park_pool.budget_bytes > 0
+                        && cache.park_pool.budget_bytes() > 0
                         && gpu.current_pos() == cache.live_tokens.len()
                     {
                         if let Ok(full_snap) = gpu
@@ -1438,15 +1312,7 @@ impl ServingBackend for NemoChonkServingBackend {
 
 /// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
 fn argmax_nc_f32(logits: &[f32]) -> u32 {
-    let mut best_id = TOK_EOS;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if !v.is_nan() && v > best_val {
-            best_val = v;
-            best_id = i as u32;
-        }
-    }
-    best_id
+    leansonic_core::serving::argmax_f32_det_or(logits, TOK_EOS)
 }
 
 #[cfg(test)]

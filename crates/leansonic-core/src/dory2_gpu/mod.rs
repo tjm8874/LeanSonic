@@ -92,11 +92,7 @@ const DORY2_GDP_STATE_FLOATS: usize =
 const DORY2_CONV_STATE_FLOATS: usize = DORY2_CONV_STATE_FLOATS_1465_SSOT;
 const DORY2_MAX_VERIFY_B: usize = DORY2_MAX_VERIFY_B_1465_SSOT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Dory2KvMode {
-    PerLoop,
-    LastLoop,
-}
+pub use crate::prefix_park_tiered::Dory2KvMode;
 
 pub(super) enum Dory2Linear {
     Q8Split {

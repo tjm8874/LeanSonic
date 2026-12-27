@@ -102,6 +102,18 @@ fn synthetic_hf_config_json(slug: &str) -> &'static str {
                 "total_weight_bytes": 52076478464
             }"#
         }
+        "dory2" => {
+            r#"{
+                "model_type": "dory2",
+                "architectures": ["Dory2ForCausalLM"],
+                "num_hidden_layers": 52,
+                "vocab_size": 131072,
+                "layer_types": ["gdp", "full_attention"],
+                "mtp_num_hidden_layers": 1,
+                "has_dflash2": false,
+                "total_weight_bytes": 4617089843
+            }"#
+        }
         other => panic!("unexpected canonical slug: {other}"),
     }
 }
@@ -111,13 +123,13 @@ fn synthetic_hf_config_json(slug: &str) -> &'static str {
 #[test]
 fn gate3_60_cell_three_way_parity_lean_ir_and_config_json() {
     assert_eq!(OPT_PASS_COUNT_1374_SSOT, 19);
-    assert_eq!(MODEL_TRAITS_CATALOG.len(), 5);
+    assert_eq!(MODEL_TRAITS_CATALOG.len(), 6);
     assert_eq!(REFERENCE_4_SKUS_1374.len(), 4);
-    assert_eq!(LEAN_60_CELL_PARITY_TABLE.len(), 60);
+    assert_eq!(LEAN_60_CELL_PARITY_TABLE.len(), 72);
 
-    // 1. Direct SSOT 60-cell check
-    let checked = check_all_60_cells_parity().expect("all 60 Lean SSOT cells must match");
-    assert_eq!(checked, 60);
+    // 1. Direct SSOT 72-cell check (6 canonical models x 4 SKUs x 3 KV modes)
+    let checked = check_all_60_cells_parity().expect("all 72 Lean SSOT cells must match");
+    assert_eq!(checked, 72);
 
     // 2. Full 3-way parity including HuggingFace `config.json` parser
     for &(model_idx, sku_idx, kv_code, lean_mask) in LEAN_60_CELL_PARITY_TABLE {

@@ -1506,6 +1506,13 @@ pub struct MuseGlimmerParkedState {
     pub kv_payload: Vec<u8>,
 }
 
+impl crate::prefix_park::ParkedSnapshot for MuseGlimmerParkedState {
+    #[inline]
+    fn stored_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+}
+
 /// Split-KV partition count selection policy for batched `DFlash-2` verification (`#1272`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchedDf2SplitKvMode {

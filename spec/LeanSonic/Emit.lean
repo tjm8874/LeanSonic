@@ -3095,10 +3095,13 @@ def emitRustOptStrategy : String :=
      ] ++ skuRows ++
      [ "];"
      , ""
-     , "/// Lean-evaluated 60-cell (`5 models x 4 SKUs x 3 KV modes`) reference parity table (`#1374`)."
-     , "pub const LEAN_60_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = &["
+     , "/// Lean-evaluated 72-cell (`6 models x 4 SKUs x 3 KV modes`) reference parity table (`#1374`, `#1527`)."
+     , "pub const LEAN_72_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = &["
      ] ++ parityRows ++
      [ "];"
+     , ""
+     , "/// Backwards-compatible alias pointing to all canonical cells (`6 models x 4 SKUs x 3 KV modes`)."
+     , "pub const LEAN_60_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = LEAN_72_CELL_PARITY_TABLE;"
      , ""
      ])
 

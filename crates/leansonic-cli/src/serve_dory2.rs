@@ -735,15 +735,7 @@ fn select_first_token_from_host_1485(
 /// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
 #[cfg(test)]
 fn argmax_dory2_f32(logits: &[f32]) -> u32 {
-    let mut best_id = DORY2_STOP_TOKENS[0];
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if !v.is_nan() && v > best_val {
-            best_val = v;
-            best_id = i as u32;
-        }
-    }
-    best_id
+    leansonic_core::serving::argmax_f32_det_or(logits, DORY2_STOP_TOKENS[0])
 }
 
 #[cfg(test)]
