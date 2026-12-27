@@ -3289,8 +3289,7 @@ def main (args : List String) : IO UInt32 := do
   IO.FS.writeFile optStratRsPath emitRustOptStrategy
   IO.FS.writeFile archMdPath emitArchitectureAndKernelMapMd
   IO.FS.writeFile emitKernelPath emitKernelProofsLean
-  IO.FS.writeFile lowIrRsPath
-    (LeanSonic.Core.LowRustIR.emitRustModule
+  let allLowIrFns : List LeanSonic.Core.LowRustIR.FnDecl :=
       (LeanSonic.Proofs.V3Foundation.v3LowRustIrFunctions ++
         [ LeanSonic.Proofs.irIsSupersededTailSnapshot966Fn
         , LeanSonic.Proofs.VramAdmission.irSelectVmmCompressionType967Fn ] ++
@@ -3428,7 +3427,12 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
-        LeanSonic.Proofs.servingSpecTail1210Fns))
+        LeanSonic.Proofs.servingSpecTail1210Fns)
+  -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
+  for f in allLowIrFns do
+    if !LeanSonic.Proofs.LowRustIrCodeGenSound1488.fnDeclHygiene1572 f then
+      throw <| IO.userError s!"[leansonic-gen] #1572 LowRustIR hygiene violation in fn `{f.name}`"
+  IO.FS.writeFile lowIrRsPath (LeanSonic.Core.LowRustIR.emitRustModule allLowIrFns)
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {optStratRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
