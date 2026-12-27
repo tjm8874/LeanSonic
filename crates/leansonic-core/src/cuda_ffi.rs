@@ -53,12 +53,15 @@ pub const CU_STREAM_NON_BLOCKING: c_uint = CU_STREAM_NON_BLOCKING_SSOT;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = CU_EVENT_DISABLE_TIMING_SSOT;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = CU_STREAM_CAPTURE_MODE_GLOBAL_SSOT;
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = CU_LAUNCH_ATTR_PDL_SSOT;
-/// CUDA Driver API `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` (`4`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
-pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: c_int = 4;
-/// CUDA Driver API `CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH` (`120`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
-pub const CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH: c_int = 120;
-/// CUDA Driver API `CU_STREAM_CAPTURE_STATUS_NONE` (`0`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
-pub const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
+/// CUDA Driver API `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` (`4`, verified in CUDA 13.0 `<cuda.h>`, `#1209`, `#1565`).
+pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: c_int =
+    crate::generated_spec::CU_LAUNCH_ATTR_CLUSTER_DIM_1565_SSOT;
+/// CUDA Driver API `CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH` (`120`, verified in CUDA 13.0 `<cuda.h>`, `#1209`, `#1565`).
+pub const CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH: c_int =
+    crate::generated_spec::CU_DEV_ATTR_CLUSTER_LAUNCH_1565_SSOT;
+/// CUDA Driver API `CU_STREAM_CAPTURE_STATUS_NONE` (`0`, verified in CUDA 13.0 `<cuda.h>`, `#1209`, `#1565`).
+pub const CU_STREAM_CAPTURE_STATUS_NONE: c_int =
+    crate::generated_spec::CU_STREAM_CAPTURE_STATUS_NONE_1565_SSOT;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = CU_DEV_ATTR_SM_COUNT_SSOT;
 pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = CU_DEV_ATTR_INTEGRATED_SSOT;
 pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = CU_DEV_ATTR_L2_CACHE_SIZE_SSOT;
@@ -81,11 +84,12 @@ pub const CU_MEM_ALLOCATION_COMP_NONE: u8 = CU_MEM_ALLOC_COMP_NONE_SSOT;
 /// CUDA Driver API `CU_MEM_ALLOCATION_COMP_GENERIC` (`1`, hardware lossless L2-ROP compression, `#967`).
 pub const CU_MEM_ALLOCATION_COMP_GENERIC: u8 = CU_MEM_ALLOC_COMP_GENERIC_SSOT;
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = CU_MEM_ALLOC_TYPE_PINNED_SSOT;
-pub const CU_MEM_LOCATION_TYPE_NONE: c_int = 0;
+pub const CU_MEM_LOCATION_TYPE_NONE: c_int = crate::generated_spec::CU_MEM_LOC_TYPE_NONE_1565_SSOT;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = CU_MEM_LOC_TYPE_DEVICE_SSOT;
-pub const CU_MEM_LOCATION_TYPE_HOST: c_int = 2;
-pub const CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_int = 1;
-pub const CU_MEMCPY_FLAG_DEFAULT: c_uint = 0;
+pub const CU_MEM_LOCATION_TYPE_HOST: c_int = crate::generated_spec::CU_MEM_LOC_TYPE_HOST_1565_SSOT;
+pub const CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_int =
+    crate::generated_spec::CU_MEMCPY_SRC_ORDER_STREAM_1565_SSOT;
+pub const CU_MEMCPY_FLAG_DEFAULT: c_uint = crate::generated_spec::CU_MEMCPY_FLAG_DEFAULT_1565_SSOT;
 
 /// CUDA 12.8+ / 13.0+ Driver API `CUmemcpyAttributes` (`#1385`, `size=24, align=4`).
 #[repr(C)]
@@ -286,11 +290,11 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-const RTLD_NOW: c_int = 2;
+const RTLD_NOW: c_int = crate::generated_spec::POSIX_RTLD_NOW_1565_SSOT;
 #[cfg(target_os = "linux")]
-const RTLD_GLOBAL: c_int = 0x100;
+const RTLD_GLOBAL: c_int = crate::generated_spec::POSIX_RTLD_GLOBAL_LINUX_1565_SSOT;
 #[cfg(all(unix, not(target_os = "linux")))]
-const RTLD_GLOBAL: c_int = 0x8;
+const RTLD_GLOBAL: c_int = crate::generated_spec::POSIX_RTLD_GLOBAL_MACOS_1565_SSOT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

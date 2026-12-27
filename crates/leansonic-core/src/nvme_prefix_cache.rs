@@ -1255,7 +1255,7 @@ pub struct StreamingEvictReceipt {
 
 #[cfg(target_os = "linux")]
 fn advise_hugepage_inner_1183(buf: &mut [u8], enabled: bool) -> bool {
-    const MADV_HUGEPAGE: core::ffi::c_int = 14;
+    const MADV_HUGEPAGE: core::ffi::c_int = crate::generated_spec::NVME_MADV_HUGEPAGE_1565_SSOT;
     extern "C" {
         fn madvise(
             addr: *mut core::ffi::c_void,
@@ -1329,10 +1329,10 @@ impl InodeMutationWatcher1168 {
     fn arm_before_open(path: &Path) -> Option<Self> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        const IN_NONBLOCK: core::ffi::c_int = 0o4000;
-        const IN_CLOEXEC: core::ffi::c_int = 0o2000000;
+        const IN_NONBLOCK: core::ffi::c_int = crate::generated_spec::NVME_IN_NONBLOCK_1565_SSOT;
+        const IN_CLOEXEC: core::ffi::c_int = crate::generated_spec::NVME_IN_CLOEXEC_1565_SSOT;
         // IN_MODIFY (0x2) | IN_ATTRIB (0x4) | IN_CLOSE_WRITE (0x8) | IN_DELETE_SELF (0x400) | IN_MOVE_SELF (0x800)
-        const IN_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0400 | 0x0000_0800;
+        const IN_MASK: u32 = crate::generated_spec::NVME_IN_MASK_1565_SSOT;
         extern "C" {
             fn inotify_init1(flags: core::ffi::c_int) -> core::ffi::c_int;
             fn inotify_add_watch(
@@ -1389,15 +1389,15 @@ impl InodeMutationWatcher1168 {
             tv_sec: i64,
             tv_nsec: i64,
         }
-        const EVFILT_VNODE: i16 = -4;
-        const EV_ADD: u16 = 0x0001;
-        const EV_CLEAR: u16 = 0x0020;
-        const NOTE_DELETE: u32 = 0x0000_0001;
-        const NOTE_WRITE: u32 = 0x0000_0002;
-        const NOTE_EXTEND: u32 = 0x0000_0004;
-        const NOTE_ATTRIB: u32 = 0x0000_0008;
-        const NOTE_RENAME: u32 = 0x0000_0020;
-        const NOTE_REVOKE: u32 = 0x0000_0040;
+        const EVFILT_VNODE: i16 = crate::generated_spec::NVME_EVFILT_VNODE_1565_SSOT;
+        const EV_ADD: u16 = crate::generated_spec::NVME_EV_ADD_1565_SSOT;
+        const EV_CLEAR: u16 = crate::generated_spec::NVME_EV_CLEAR_1565_SSOT;
+        const NOTE_DELETE: u32 = crate::generated_spec::NVME_NOTE_DELETE_1565_SSOT;
+        const NOTE_WRITE: u32 = crate::generated_spec::NVME_NOTE_WRITE_1565_SSOT;
+        const NOTE_EXTEND: u32 = crate::generated_spec::NVME_NOTE_EXTEND_1565_SSOT;
+        const NOTE_ATTRIB: u32 = crate::generated_spec::NVME_NOTE_ATTRIB_1565_SSOT;
+        const NOTE_RENAME: u32 = crate::generated_spec::NVME_NOTE_RENAME_1565_SSOT;
+        const NOTE_REVOKE: u32 = crate::generated_spec::NVME_NOTE_REVOKE_1565_SSOT;
         extern "C" {
             fn kqueue() -> core::ffi::c_int;
             fn kevent(
@@ -5360,7 +5360,7 @@ impl StreamingDiskParkStore {
         // so generous-budget (`D >= x + y`) paths perform zero `/proc` syscalls.
         let avail_host_bytes =
             avail_host_bytes_override.unwrap_or_else(crate::host_ram::available_host_ram_bytes);
-        const HOST_HEADROOM_1097: u64 = 64 * 1024 * 1024;
+        const HOST_HEADROOM_1097: u64 = crate::generated_spec::NVME_HOST_HEADROOM_1097_1565_SSOT;
         if !crate::generated_low_ir::host_ram_admits_disk_preread_1097_ir(
             avail_host_bytes as u64,
             x_bytes as u64,
@@ -5541,9 +5541,9 @@ mod streaming_evict_tests {
 
     #[test]
     fn nvme_prefix_cache_rejects_tmpfs_and_ramfs_683() {
-        const EXT4_MAGIC: i64 = 0xEF53;
-        const XFS_MAGIC: i64 = 0x5846_5342;
-        const BTRFS_MAGIC: i64 = 0x9123_683E;
+        const EXT4_MAGIC: i64 = crate::generated_spec::NVME_EXT4_MAGIC_1565_SSOT;
+        const XFS_MAGIC: i64 = crate::generated_spec::NVME_XFS_MAGIC_1565_SSOT;
+        const BTRFS_MAGIC: i64 = crate::generated_spec::NVME_BTRFS_MAGIC_1565_SSOT;
 
         assert!(is_volatile_ram_fs_type(TMPFS_MAGIC));
         assert!(is_volatile_ram_fs_type(RAMFS_MAGIC));

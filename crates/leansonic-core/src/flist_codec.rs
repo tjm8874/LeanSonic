@@ -73,7 +73,10 @@ unsafe impl Sync for FlistModuleFns {}
 pub fn load_flist_kernels(ctx: &CudaContextHandle) -> Result<FlistModuleFns, String> {
     let image = match std::env::var("LEANSONIC_FLIST_CUBIN_PATH") {
         Ok(path) => std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?,
-        Err(_) => compile_cuda_to_ptx_nvrtc(FLIST_KERNEL_SRC, "compute_120")?,
+        Err(_) => {
+            let expanded = crate::common_cuda::inline_common_cuda(FLIST_KERNEL_SRC);
+            compile_cuda_to_ptx_nvrtc(&expanded, "compute_120")?
+        }
     };
     let mut module: CUmodule = core::ptr::null_mut();
     unsafe {
