@@ -2621,8 +2621,8 @@ mod cgroup_tests {
         assert!(!q4_ms_prod.contains("LEANSONIC_SUFFIX_BATCH_MAX_C"));
 
         // 5. Muse-Glimmer `mg_fused_scale_argmax_enabled` must cache via `OnceLock`.
-        let mg_mod = std::fs::read_to_string(src_dir.join("muse_glimmer_gpu/mod.rs"))
-            .expect("muse_glimmer mod");
+        let mg_mod = std::fs::read_to_string(src_dir.join("blocks/swa_gqa_dense_nvfp4/mod.rs"))
+            .expect("swa_gqa_dense_nvfp4 mod");
         let idx = mg_mod
             .find("fn mg_fused_scale_argmax_enabled()")
             .expect("mg_fused_scale_argmax_enabled");

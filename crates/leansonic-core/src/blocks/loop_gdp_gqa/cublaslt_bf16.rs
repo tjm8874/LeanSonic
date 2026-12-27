@@ -1,4 +1,4 @@
-//! `Dory2GpuEngine` bindings delegating `CublasLtBf16` to `crate::cublaslt_bf16_fp8` (`#1527` Phase 2).
+//! `LoopGdpGqaEngine` bindings delegating `CublasLtBf16` to `crate::cublaslt_bf16_fp8` (`#1527` Phase 2).
 #![allow(unused_imports)]
 pub use crate::cublaslt_bf16_fp8::*;
 use crate::cuda_ffi::{CUdeviceptr, DeviceBuf};
@@ -7,7 +7,7 @@ use crate::generated_spec::*;
 use core::ffi::c_void;
 use std::collections::HashMap;
 
-impl super::Dory2GpuEngine {
+impl super::LoopGdpGqaEngine {
     pub fn use_fp8_prefill(&self) -> bool {
         self.use_fp8_prefill
     }

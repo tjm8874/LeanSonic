@@ -11,10 +11,12 @@
 
 pub mod ffn;
 pub mod head;
+pub mod loop_gdp_gqa;
 pub mod memory;
 pub mod mixer;
 pub mod residual;
 pub mod spec;
+pub mod swa_gqa_dense_nvfp4;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
 use crate::generated_spec::{

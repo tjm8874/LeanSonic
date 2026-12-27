@@ -839,7 +839,8 @@ mod tests {
 
         if mode == "plant_oob" {
             let ctx = CudaContextHandle::init(0).expect("ctx");
-            let fns = Dory2KernelFns::compile(&ctx).expect("compile");
+            let fns = Dory2KernelFns::compile(&ctx, &crate::dory2_gpu::inline_dory2_cuda())
+                .expect("compile");
             let buf = DeviceBuf::alloc_zeroed(&ctx, 256 * 4).unwrap();
             let mut p = buf.ptr;
             let mut tot = 272i32; // 16 floats past exact 1024 B buffer -> rc == 77!
@@ -1849,7 +1850,8 @@ mod tests {
         use core::ffi::c_void;
 
         let ctx = CudaContextHandle::init(0).expect("cuda ctx");
-        let fns = Dory2KernelFns::compile(&ctx).expect("compile dory2 kernels");
+        let fns = Dory2KernelFns::compile(&ctx, &crate::dory2_gpu::inline_dory2_cuda())
+            .expect("compile dory2 kernels");
         let plant_oob = std::env::var("DORY2_TEST_PLANT_OOB_1454").as_deref() == Ok("1");
 
         // Exact-size allocations (planted OOB intentionally shrinks logits by 16 B -> must trap rc=77!)
@@ -6816,7 +6818,8 @@ mod tests {
         use core::ffi::c_void;
 
         let ctx = CudaContextHandle::init(0).expect("cuda ctx");
-        let fns = Dory2KernelFns::compile(&ctx).expect("compile dory2 kernels");
+        let fns = Dory2KernelFns::compile(&ctx, &crate::dory2_gpu::inline_dory2_cuda())
+            .expect("compile dory2 kernels");
         let n = DORY2_VOCAB_1423_SSOT;
         let k = DORY2_HIDDEN_1423_SSOT;
         let n_blks = k / 32;
