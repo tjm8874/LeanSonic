@@ -31,13 +31,13 @@ use leansonic_core::qwen_bpe::{
     PrefixTokenCache, QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
     QWEN_TOK_THINK_OPEN,
 };
+use leansonic_core::serving::channel_dialects::QwenDialect;
 use leansonic_core::serving::{
     can_fold_prefill_delta, can_fold_short_within_budget, eff_rem_at_admission,
     next_prefill_slice_len_eff_rem, select_next_pending_prefill, short_fold_round_budget,
     yielded_reinsert_index, FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage,
-    PendingPrefillMeta, PrefillYieldConfig, PrefillYieldStats, ReasoningBudgetGuard,
-    ServingBackend, StreamDelta, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS,
-    SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+    PendingPrefillMeta, PrefillYieldConfig, PrefillYieldStats, ServingBackend, ServingTurnPipeline,
+    StreamDelta, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 #[cfg(test)]
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
@@ -2177,39 +2177,40 @@ struct Q4Active {
     max_new: usize,
     in_thinking: bool,
     forbid_thinking: bool,
-    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
-    budget_guard: ReasoningBudgetGuard,
+    turn_pipe: ServingTurnPipeline<QwenDialect>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
     hist: Vec<u32>,
 }
 
 fn emit_q4(a: &mut Q4Active) -> bool {
-    if a.cancel.load(Ordering::Relaxed) {
+    if a.turn_pipe.is_cancelled() || a.cancel.load(Ordering::Relaxed) {
         return false;
     }
+    a.turn_pipe.dialect.in_thinking = a.in_thinking;
     if qwen4_should_stop_chat_token_1170_ir(a.cur as u64, a.in_thinking) {
         let _ = a.events.send(Q4Event::Done(true));
         return false;
     }
     if serve_q4_u64_eq_1170_ir(a.cur as u64, QWEN_TOK_THINK_OPEN as u64) {
         a.in_thinking = true;
+        a.turn_pipe.dialect.in_thinking = true;
     } else if serve_q4_u64_eq_1170_ir(a.cur as u64, QWEN_TOK_THINK_CLOSE as u64) {
         a.in_thinking = false;
+        a.turn_pipe.dialect.in_thinking = false;
     } else if a.in_thinking {
-        // Issue #714 (`ReasoningBudgetGuard` wiring): enforce exact thinking-token budget and
-        // inject `</think>` at the exact boundary so visible answer generation begins cleanly.
-        let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
+        // Issue #714 / #1554 (`ServingTurnPipeline` wiring): enforce exact thinking-token budget
+        // and inject `</think>` at the exact boundary so visible answer generation begins cleanly.
+        let (take, close_now) = a.turn_pipe.accept_thinking_step();
         if close_now {
             if serve_q4_u64_eq_1170_ir(take as u64, 1) {
-                if let Some(ref mut enf) = a.tool_enforcer {
-                    enf.observe_token(a.cur as usize);
-                }
+                a.turn_pipe.observe_tool_token(a.cur);
                 if a.events.send(Q4Event::Token(a.cur)).is_err() {
                     return false;
                 }
                 a.emitted += 1;
+                a.turn_pipe.generated_tokens = a.emitted;
                 if serve_q4_emitted_reached_limit_1170_ir(a.emitted as u64, a.max_new as u64) {
                     let _ = a.events.send(Q4Event::Done(false));
                     return false;
@@ -2218,17 +2219,18 @@ fn emit_q4(a: &mut Q4Active) -> bool {
             }
             a.cur = QWEN_TOK_THINK_CLOSE;
             a.in_thinking = false;
+            a.turn_pipe.dialect.in_thinking = false;
             // Issue #897: lock out `<think>` re-entry on this slot once its budget closes!
             a.forbid_thinking = true;
+            a.turn_pipe.forbid_thinking = true;
         }
     }
-    if let Some(ref mut enf) = a.tool_enforcer {
-        enf.observe_token(a.cur as usize);
-    }
+    a.turn_pipe.observe_tool_token(a.cur);
     if a.events.send(Q4Event::Token(a.cur)).is_err() {
         return false;
     }
     a.emitted += 1;
+    a.turn_pipe.generated_tokens = a.emitted;
     if serve_q4_emitted_reached_limit_1170_ir(a.emitted as u64, a.max_new as u64) {
         let _ = a.events.send(Q4Event::Done(false));
         return false;
@@ -2237,14 +2239,11 @@ fn emit_q4(a: &mut Q4Active) -> bool {
 }
 
 fn q4_spec_draft_cap_1210(a: &Q4Active) -> usize {
-    if a.tool_enforcer
-        .as_ref()
-        .is_some_and(|e| e.is_forcing_active())
-    {
+    if a.turn_pipe.is_tool_forcing_active() {
         return 0;
     }
     let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
-    let rem_budget = a.budget_guard.remaining_thinking();
+    let rem_budget = a.turn_pipe.budget_guard.remaining_thinking();
     spec_effective_draft_cap_1210_ir(
         7,
         rem_new,
@@ -3257,6 +3256,18 @@ fn qwen4_scheduler_with_cache(
                     } else {
                         gpu.clear_slot_allow_bitset(p.slot);
                     }
+                    let turn_pipe = ServingTurnPipeline::with_optional_controls(
+                        QwenDialect::new(
+                            p.starts_in_thinking,
+                            QWEN_TOK_THINK_OPEN,
+                            QWEN_TOK_THINK_CLOSE,
+                        ),
+                        p.reasoning_budget_tokens,
+                        p.tool_enforcer,
+                        p.forbid_thinking,
+                        p.max_new,
+                        Some(Arc::clone(&p.cancel)),
+                    );
                     let mut a = Q4Active {
                         slot: p.slot,
                         cur: tok,
@@ -3264,9 +3275,8 @@ fn qwen4_scheduler_with_cache(
                         max_new: p.max_new,
                         in_thinking: p.starts_in_thinking,
                         forbid_thinking: p.forbid_thinking,
-                        tool_enforcer: p.tool_enforcer,
                         grammar: p.grammar,
-                        budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                        turn_pipe,
                         cancel: p.cancel,
                         events: p.events,
                         hist: p.prompt,
@@ -3313,6 +3323,18 @@ fn qwen4_scheduler_with_cache(
                                     g.advance_token(tok);
                                 }
                             }
+                            let turn_pipe = ServingTurnPipeline::with_optional_controls(
+                                QwenDialect::new(
+                                    p.starts_in_thinking,
+                                    QWEN_TOK_THINK_OPEN,
+                                    QWEN_TOK_THINK_CLOSE,
+                                ),
+                                p.reasoning_budget_tokens,
+                                p.tool_enforcer,
+                                p.forbid_thinking,
+                                p.max_new,
+                                Some(Arc::clone(&p.cancel)),
+                            );
                             let mut a = Q4Active {
                                 slot: p.slot,
                                 cur: tok,
@@ -3320,9 +3342,8 @@ fn qwen4_scheduler_with_cache(
                                 max_new: p.max_new,
                                 in_thinking: p.starts_in_thinking,
                                 forbid_thinking: p.forbid_thinking,
-                                tool_enforcer: p.tool_enforcer,
                                 grammar: p.grammar,
-                                budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                                turn_pipe,
                                 cancel: p.cancel,
                                 events: p.events,
                                 hist: p.prompt,
@@ -3579,6 +3600,18 @@ fn qwen4_scheduler_with_cache(
                                 g.advance_token(tok);
                             }
                         }
+                        let turn_pipe = ServingTurnPipeline::with_optional_controls(
+                            QwenDialect::new(
+                                p.starts_in_thinking,
+                                QWEN_TOK_THINK_OPEN,
+                                QWEN_TOK_THINK_CLOSE,
+                            ),
+                            p.reasoning_budget_tokens,
+                            p.tool_enforcer,
+                            p.forbid_thinking,
+                            p.max_new,
+                            Some(Arc::clone(&p.cancel)),
+                        );
                         let mut a = Q4Active {
                             slot: p.slot,
                             cur: tok,
@@ -3586,9 +3619,8 @@ fn qwen4_scheduler_with_cache(
                             max_new: p.max_new,
                             in_thinking: p.starts_in_thinking,
                             forbid_thinking: p.forbid_thinking,
-                            tool_enforcer: p.tool_enforcer,
                             grammar: p.grammar,
-                            budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
+                            turn_pipe,
                             cancel: p.cancel,
                             events: p.events,
                             hist: p.prompt,
@@ -3766,7 +3798,7 @@ fn qwen4_scheduler_with_cache(
             let mut ai = 0usize;
             while serve_q4_cursor_has_pending_1170_ir(ai as u64, active.len() as u64) {
                 let a = &mut active[ai];
-                if let Some(ref enf) = a.tool_enforcer {
+                if let Some(enf) = a.turn_pipe.tool_enforcer_ref() {
                     if let Some(bs) = enf.step_allow_bitset(leansonic_core::qwen4_gpu::Q4_VOCAB) {
                         let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
                     } else if !a.in_thinking {
@@ -5862,9 +5894,15 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
-            tool_enforcer: None,
             grammar: None,
-            budget_guard: ReasoningBudgetGuard::new(None),
+            turn_pipe: ServingTurnPipeline::with_optional_controls(
+                QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
+                None,
+                None,
+                false,
+                16,
+                Some(Arc::clone(&cancel)),
+            ),
             cancel: Arc::clone(&cancel),
             events: tx,
             hist: vec![1, 2, 3],
@@ -5897,9 +5935,15 @@ mod qwen4_668_tests {
             max_new: 1000,
             in_thinking: true,
             forbid_thinking: false,
-            tool_enforcer: None,
             grammar: None,
-            budget_guard: ReasoningBudgetGuard::new(None),
+            turn_pipe: ServingTurnPipeline::with_optional_controls(
+                QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
+                None,
+                None,
+                false,
+                1000,
+                Some(Arc::clone(&cancel2)),
+            ),
             cancel: Arc::clone(&cancel2),
             events: tx2,
             hist: vec![1],
@@ -5918,9 +5962,15 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
-            tool_enforcer: None,
             grammar: None,
-            budget_guard: ReasoningBudgetGuard::new(Some(2)),
+            turn_pipe: ServingTurnPipeline::with_optional_controls(
+                QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
+                Some(2),
+                None,
+                false,
+                16,
+                None,
+            ),
             cancel: Arc::new(AtomicBool::new(false)),
             events: tx3,
             hist: vec![1],
@@ -21018,9 +21068,15 @@ mod qwen4_668_tests {
                 max_new,
                 in_thinking,
                 forbid_thinking: false,
-                tool_enforcer: None,
                 grammar: None,
-                budget_guard: ReasoningBudgetGuard::new(budget),
+                turn_pipe: ServingTurnPipeline::with_optional_controls(
+                    QwenDialect::new(in_thinking, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
+                    budget,
+                    None,
+                    false,
+                    max_new,
+                    None,
+                ),
                 cancel: Arc::new(AtomicBool::new(false)),
                 events: tx,
                 hist: vec![1, 2, 3],

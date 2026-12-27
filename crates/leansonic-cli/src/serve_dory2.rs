@@ -27,9 +27,10 @@ use leansonic_core::generated_low_ir::{
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
+use leansonic_core::serving::channel_dialects::Dory2Dialect;
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend, StreamDelta,
-    ToolChoice, ToolChoiceEnforcer,
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
+    ServingTurnPipeline, StreamDelta, ToolChoice, ToolChoiceEnforcer,
 };
 
 struct Dory2ServeState {
@@ -298,7 +299,7 @@ impl ServingBackend for Dory2ServingBackend {
             keep_draft_for_resend,
             cold_short_skip_enabled,
         );
-        let mut tool_enforcer = if forced_tool_choice {
+        let tool_enforcer_opt = if forced_tool_choice {
             let forced_prefix = match req.tool_choice.as_ref() {
                 Some(ToolChoice::NamedFunction(name)) => {
                     let mut p = vec![DORY2_TOK_TOOL_CALL as usize];
@@ -327,10 +328,19 @@ impl ServingBackend for Dory2ServingBackend {
         } else {
             None
         };
-        let need_first_logits =
-            (grammar.is_some() && !in_think) || suppress_tool_call_tok || tool_enforcer.is_some();
+        let mut turn_pipe = ServingTurnPipeline::with_optional_controls(
+            Dory2Dialect::new(in_think, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+            req.reasoning_budget_tokens,
+            tool_enforcer_opt,
+            !enable_thinking,
+            max_new,
+            Some(Arc::clone(&cancel)),
+        );
+        let need_first_logits = (grammar.is_some() && !in_think)
+            || suppress_tool_call_tok
+            || turn_pipe.tool_enforcer_ref().is_some();
         let use_spec = !skip_cold_draft_1491
-            && tool_enforcer.is_none()
+            && turn_pipe.tool_enforcer_ref().is_none()
             && dory2_tool_none_spec_eligible_1473_ir(
                 req_loops as u64,
                 self.draft_loops as u64,
@@ -351,7 +361,7 @@ impl ServingBackend for Dory2ServingBackend {
         // (with `first_logits` present whenever `need_first_logits` is true and no salt switch),
         // answer directly from the host snapshot with `0` GPU transfers, `0` syncs, and `0`
         // mutations to GPU `pos` / `last_prompt_tokens` / `live_kv` / cache LRU order.
-        let max1_host_enabled = tool_enforcer.is_none()
+        let max1_host_enabled = turn_pipe.tool_enforcer_ref().is_none()
             && std::env::var("DORY2_MAX1_HOST_ANSWER")
                 .map(|v| v != "0")
                 .unwrap_or(true);
@@ -528,16 +538,14 @@ impl ServingBackend for Dory2ServingBackend {
                 // when `enable_thinking = true`) before handing off remaining tokens to fast decode.
                 let mut pre_gen: Vec<u32> = Vec::new();
                 let mut stopped_early = false;
-                let mut cur_tok = if let Some(ref mut enf) = tool_enforcer {
-                    if enf.is_forcing_active() {
-                        let mut logits = match first_logits_opt {
-                            Some(fl) => fl,
-                            None => guard.gpu.read_last_logits()?,
-                        };
-                        enf.select_token_from_logits(&mut logits, DORY2_TOK_IM_END as usize) as u32
-                    } else {
-                        first_tok
-                    }
+                let mut cur_tok = if turn_pipe.is_tool_forcing_active() {
+                    let mut logits = match first_logits_opt {
+                        Some(fl) => fl,
+                        None => guard.gpu.read_last_logits()?,
+                    };
+                    turn_pipe
+                        .select_forced_token_from_logits(&mut logits, DORY2_TOK_IM_END as usize)
+                        .unwrap_or(first_tok)
                 } else if suppress_tool_call_tok && first_tok == DORY2_TOK_TOOL_CALL {
                     let logits = match first_logits_opt {
                         Some(fl) => fl,
@@ -547,10 +555,10 @@ impl ServingBackend for Dory2ServingBackend {
                 } else {
                     first_tok
                 };
-                if let Some(ref mut enf) = tool_enforcer {
-                    while enf.is_forcing_active()
+                if turn_pipe.tool_enforcer_ref().is_some() {
+                    while turn_pipe.is_tool_forcing_active()
                         && pre_gen.len() < max_new
-                        && !cancel.load(Ordering::Relaxed)
+                        && !turn_pipe.is_cancelled()
                     {
                         if dory2_tok_is_stop_1465_ir(cur_tok as u64) {
                             stopped_early = true;
@@ -558,14 +566,16 @@ impl ServingBackend for Dory2ServingBackend {
                         }
                         if cur_tok == DORY2_TOK_THINK {
                             in_think = true;
+                            turn_pipe.dialect.in_thinking = true;
                         } else if cur_tok == DORY2_TOK_THINK_END {
                             in_think = false;
+                            turn_pipe.dialect.in_thinking = false;
                         } else if in_think {
                             reasoning_ids.push(cur_tok);
                         } else {
                             visible_ids.push(cur_tok);
                         }
-                        enf.observe_token(cur_tok as usize);
+                        turn_pipe.observe_tool_token(cur_tok);
                         pre_gen.push(cur_tok);
                         if pre_gen.len() >= max_new {
                             break;
@@ -578,10 +588,14 @@ impl ServingBackend for Dory2ServingBackend {
                         } else {
                             &[][..]
                         };
+                        let (step_mode, rem_pfx) = {
+                            let enf = turn_pipe.tool_enforcer_ref().unwrap();
+                            (enf.step_mode(), enf.remaining_forced_prefix().to_vec())
+                        };
                         if let Some(emitted) = guard.gpu.verify_named_tool_batch_1514(
                             cur_tok,
-                            enf.step_mode(),
-                            enf.remaining_forced_prefix(),
+                            step_mode,
+                            &rem_pfx,
                             rem_out,
                             self.spec_enabled,
                             suppress_tool_call_tok,
@@ -596,14 +610,16 @@ impl ServingBackend for Dory2ServingBackend {
                                 }
                                 if tok == DORY2_TOK_THINK {
                                     in_think = true;
+                                    turn_pipe.dialect.in_thinking = true;
                                 } else if tok == DORY2_TOK_THINK_END {
                                     in_think = false;
+                                    turn_pipe.dialect.in_thinking = false;
                                 } else if in_think {
                                     reasoning_ids.push(tok);
                                 } else {
                                     visible_ids.push(tok);
                                 }
-                                enf.observe_token(tok as usize);
+                                turn_pipe.observe_tool_token(tok);
                                 pre_gen.push(tok);
                             }
                             if stopped_early || pre_gen.len() >= max_new {
@@ -611,8 +627,10 @@ impl ServingBackend for Dory2ServingBackend {
                             }
                             cur_tok = emitted[n_em - 1];
                         } else {
-                            cur_tok = if let Some(bs) = enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT)
-                            {
+                            let bs_opt = turn_pipe
+                                .tool_enforcer_ref()
+                                .and_then(|enf| enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT));
+                            cur_tok = if let Some(bs) = bs_opt {
                                 guard.gpu.forward_token_sparse_masked_1484(cur_tok, &bs)?
                             } else {
                                 guard.gpu.forward_token(cur_tok)?

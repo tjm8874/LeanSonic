@@ -1,12 +1,19 @@
-//! Speculative Drafter Blocks (`#1529`).
+//! Speculative Drafter Blocks (`#1529`, `#1554` Wave 2A).
 
 pub mod dflash2;
+pub mod dflash2_compact_host;
+pub mod dflash2_w8_host;
+pub mod dmtp_host;
+pub mod dspark_host;
 pub mod mtp;
+pub mod mtp_host;
 
 use crate::blocks::{BlockStateLayout, BlockStateOps};
 
-pub use dflash2::{DFlash2Block, DFlash2BlockSpec, DFlash2GraphRunner};
-pub use mtp::{MtpBlock, MtpBlockSpec};
+pub use dflash2::{DFlash2Block, DFlash2BlockSpec, DFlash2GraphRunner, Df2SharedCertHead};
+pub use mtp::{
+    Group32Ref, MtpBlock, MtpBlockSpec, Q4Ref, SpecStats, SpecTargetModel, SpecVerifyRunner,
+};
 
 /// Zero-cost static-dispatch enum over all verified speculative drafter blocks.
 pub enum SpecBlock {

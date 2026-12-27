@@ -13,6 +13,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::generated_low_ir::{
+    serving_turn_pause_spec_1554_ir, serving_turn_step_decision_1554_ir,
+    spec_effective_draft_cap_1210_ir,
+};
 use crate::grammar::AllowBitset;
 use crate::serving::{GenerationRequest, OpenAiToolDef, ReasoningBudgetGuard, ToolChoiceEnforcer};
 
@@ -51,12 +55,27 @@ pub enum TurnStepDecision {
     Cancelled,
 }
 
-/// Unified per-turn serving controller wiring [`ReasoningBudgetGuard`], [`ToolChoiceEnforcer`],
-/// cancellation propagation (`#750`/`#809`), and dialect stop/channel transitions.
+impl TurnStepDecision {
+    #[inline]
+    pub const fn from_lean_ir(code: u64) -> Self {
+        match code {
+            1 => Self::ForceCloseThinking,
+            2 => Self::StopEos,
+            3 => Self::StopLength,
+            4 => Self::Cancelled,
+            _ => Self::Continue,
+        }
+    }
+}
+
+/// Unified per-turn serving controller wiring [`ReasoningBudgetGuard`], optional
+/// [`ToolChoiceEnforcer`], thinking lockout (`#897`), cancellation propagation (`#750`/`#809`),
+/// and dialect stop/channel transitions governed by `Wave2AServingAndSpec1554.lean`.
 pub struct ServingTurnPipeline<D: ChannelDialect> {
     pub dialect: D,
     pub budget_guard: ReasoningBudgetGuard,
-    pub tool_enforcer: ToolChoiceEnforcer,
+    pub tool_enforcer: Option<ToolChoiceEnforcer>,
+    pub forbid_thinking: bool,
     pub max_new_tokens: usize,
     pub generated_tokens: usize,
     cancel: Option<Arc<AtomicBool>>,
@@ -73,7 +92,29 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
         Self {
             dialect,
             budget_guard,
+            tool_enforcer: Some(tool_enforcer),
+            forbid_thinking: false,
+            max_new_tokens,
+            generated_tokens: 0,
+            cancel,
+        }
+    }
+
+    /// Constructs a turn pipeline with optional `reasoning_budget_tokens` and optional
+    /// `ToolChoiceEnforcer` (`#1554` Wave 2A constructor for all 5 `serve_*.rs` backends).
+    pub fn with_optional_controls(
+        dialect: D,
+        reasoning_budget_tokens: Option<usize>,
+        tool_enforcer: Option<ToolChoiceEnforcer>,
+        forbid_thinking: bool,
+        max_new_tokens: usize,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            dialect,
+            budget_guard: ReasoningBudgetGuard::new(reasoning_budget_tokens),
             tool_enforcer,
+            forbid_thinking,
             max_new_tokens,
             generated_tokens: 0,
             cancel,
@@ -87,42 +128,131 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
+    #[inline]
+    pub fn tool_enforcer_ref(&self) -> Option<&ToolChoiceEnforcer> {
+        self.tool_enforcer.as_ref()
+    }
+
+    #[inline]
+    pub fn tool_enforcer_mut(&mut self) -> Option<&mut ToolChoiceEnforcer> {
+        self.tool_enforcer.as_mut()
+    }
+
+    #[inline]
+    pub fn is_tool_forcing_active(&self) -> bool {
+        self.tool_enforcer
+            .as_ref()
+            .is_some_and(|enf| enf.is_forcing_active())
+    }
+
+    #[inline]
+    pub fn tool_step_mode(&self) -> u64 {
+        self.tool_enforcer.as_ref().map_or(0, |enf| enf.step_mode())
+    }
+
     /// Applies active `ToolChoiceEnforcer` / `forbid_thinking` logit masking before sampling.
     #[inline]
     pub fn mask_logits(&self, logits: &mut [f32]) {
-        if let Some(bs) = self.tool_enforcer.step_allow_bitset(logits.len()) {
-            bs.apply_to_logits(logits);
+        if let Some(ref enf) = self.tool_enforcer {
+            if let Some(bs) = enf.step_allow_bitset(logits.len()) {
+                bs.apply_to_logits(logits);
+            }
+        }
+    }
+
+    /// Selects a forced tool token from `logits` if `ToolChoiceEnforcer::is_forcing_active()`.
+    #[inline]
+    pub fn select_forced_token_from_logits(
+        &self,
+        logits: &mut [f32],
+        eos_id: usize,
+    ) -> Option<u32> {
+        let enf = self.tool_enforcer.as_ref()?;
+        if enf.is_forcing_active() {
+            Some(enf.select_token_from_logits(logits, eos_id) as u32)
+        } else {
+            None
         }
     }
 
     /// Returns `true` when speculative decoding must be paused for the current step (e.g.,
-    /// forced tool-choice prefix or active `ToolChoice::Required` transition; `#1502`).
+    /// forced tool-choice prefix or active `ToolChoice::Required` transition; `#1502`, `#1554`).
     #[inline]
     pub fn must_pause_speculation(&self) -> bool {
-        self.tool_enforcer.step_mode() >= 2
+        serving_turn_pause_spec_1554_ir(self.tool_step_mode())
+    }
+
+    /// Computes Lean-governed speculative draft cap (`#1210`) respecting `ToolChoiceEnforcer`,
+    /// remaining `max_new_tokens`, and `ReasoningBudgetGuard`.
+    #[inline]
+    pub fn spec_draft_cap(&self, max_draft: usize) -> usize {
+        if self.is_tool_forcing_active() {
+            return 0;
+        }
+        let rem_new = self.max_new_tokens.saturating_sub(self.generated_tokens) as u64;
+        let rem_budget = self.budget_guard.remaining_thinking();
+        spec_effective_draft_cap_1210_ir(
+            max_draft as u64,
+            rem_new,
+            self.dialect.in_thinking_channel(),
+            rem_budget.is_some(),
+            rem_budget.unwrap_or(0) as u64,
+        ) as usize
+    }
+
+    /// Consumes 1 thinking token from `budget_guard` and returns `(take, close_now)`.
+    /// Automatically locks `forbid_thinking = true` when `close_now` triggers (`#897`).
+    #[inline]
+    pub fn accept_thinking_step(&mut self) -> (usize, bool) {
+        let (take, close_now) = self.budget_guard.accept_thinking_batch(1);
+        if close_now {
+            self.forbid_thinking = true;
+        }
+        (take, close_now)
+    }
+
+    /// Advances `tool_enforcer` observation if present.
+    #[inline]
+    pub fn observe_tool_token(&mut self, token_id: u32) {
+        if let Some(ref mut enf) = self.tool_enforcer {
+            enf.observe_token(token_id as usize);
+        }
     }
 
     /// Observes a committed token ID, updating `ToolChoiceEnforcer`, `ReasoningBudgetGuard`,
-    /// token counters, and cancellation status deterministically.
+    /// token counters, and cancellation status deterministically via `serving_turn_step_decision_1554_ir`.
     pub fn observe_token(&mut self, token_id: u32) -> TurnStepDecision {
-        if self.is_cancelled() {
-            return TurnStepDecision::Cancelled;
+        let cancelled = self.is_cancelled();
+        if !cancelled {
+            self.observe_tool_token(token_id);
         }
-        self.tool_enforcer.observe_token(token_id as usize);
-        if self.dialect.is_stop_token(token_id) {
-            return TurnStepDecision::StopEos;
+        let is_stop = self.dialect.is_stop_token(token_id);
+        let in_think = self.dialect.in_thinking_channel();
+        let is_think_close = self.dialect.is_think_close_token(token_id);
+        let budget_close_now = if !cancelled
+            && !is_stop
+            && self.generated_tokens.saturating_add(1) < self.max_new_tokens
+            && in_think
+            && !is_think_close
+        {
+            let (_take, should_close) = self.accept_thinking_step();
+            should_close
+        } else {
+            false
+        };
+        let dec = TurnStepDecision::from_lean_ir(serving_turn_step_decision_1554_ir(
+            cancelled,
+            is_stop,
+            in_think,
+            is_think_close,
+            budget_close_now,
+            self.generated_tokens as u64,
+            self.max_new_tokens as u64,
+        ));
+        if !cancelled && !is_stop {
+            self.generated_tokens = self.generated_tokens.saturating_add(1);
         }
-        self.generated_tokens = self.generated_tokens.saturating_add(1);
-        if self.generated_tokens >= self.max_new_tokens {
-            return TurnStepDecision::StopLength;
-        }
-        if self.dialect.in_thinking_channel() && !self.dialect.is_think_close_token(token_id) {
-            let (_take, should_close) = self.budget_guard.accept_thinking_batch(1);
-            if should_close {
-                return TurnStepDecision::ForceCloseThinking;
-            }
-        }
-        TurnStepDecision::Continue
+        dec
     }
 }
 
@@ -348,5 +478,68 @@ mod tests {
             resolve_declared_tool_name("hallucinated_tool", &tools),
             None
         );
+    }
+
+    #[test]
+    fn red_green_1554_all_five_channel_dialects_and_cancel_eos_precedence() {
+        use crate::serving::channel_dialects::{
+            Dory2Dialect, InklingDialect, MuseAtemDialect, QwenDialect, TekkenDialect,
+        };
+
+        let q = QwenDialect::new(true, 151667, 151668);
+        assert!(q.is_think_open_token(151667));
+        assert!(q.is_think_close_token(151668));
+        assert!(q.in_thinking_channel());
+
+        let ink = InklingDialect::new(false, 100001, 100010, 100011);
+        assert!(ink.is_stop_token(100001));
+        assert!(ink.is_think_open_token(100010));
+        assert!(ink.is_think_close_token(100011));
+        assert!(!ink.in_thinking_channel());
+
+        let muse = MuseAtemDialect::new();
+        assert!(!muse.in_thinking_channel());
+
+        let tekken = TekkenDialect::new(true, 34, 35);
+        assert!(tekken.is_think_open_token(34));
+        assert!(tekken.is_think_close_token(35));
+        assert!(tekken.in_thinking_channel());
+
+        let dory = Dory2Dialect::new(false, 151667, 151668);
+        assert!(dory.is_think_open_token(151667));
+        assert!(dory.is_think_close_token(151668));
+        assert!(!dory.in_thinking_channel());
+
+        // EOS takes precedence over Length at the final step (`turn_eos_before_length_1554`).
+        let mut pipe =
+            ServingTurnPipeline::with_optional_controls(ink, Some(1), None, false, 1, None);
+        assert_eq!(pipe.observe_token(100001), TurnStepDecision::StopEos);
+
+        // Inside `<think>`, Required tool choice does not pause speculation (`#1523`), whereas once
+        // outside `<think>`, `must_pause_speculation()` triggers and `spec_draft_cap` drops to 0.
+        let enforcer_thinking =
+            ToolChoiceEnforcer::new(Some(ToolChoice::Required), vec![77], true, Some(11), vec![]);
+        let pipe_thinking = ServingTurnPipeline::with_optional_controls(
+            QwenDialect::new(true, 10, 11),
+            None,
+            Some(enforcer_thinking),
+            false,
+            32,
+            None,
+        );
+        assert!(!pipe_thinking.must_pause_speculation());
+
+        let enforcer_active =
+            ToolChoiceEnforcer::new(Some(ToolChoice::Required), vec![77], false, None, vec![]);
+        let pipe_tool = ServingTurnPipeline::with_optional_controls(
+            QwenDialect::new(false, 10, 11),
+            None,
+            Some(enforcer_active),
+            false,
+            32,
+            None,
+        );
+        assert_eq!(pipe_tool.spec_draft_cap(8), 0);
+        assert!(pipe_tool.must_pause_speculation());
     }
 }

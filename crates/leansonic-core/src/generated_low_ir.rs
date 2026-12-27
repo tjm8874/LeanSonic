@@ -10473,6 +10473,38 @@ pub const fn spec_indexed_residual_need_alloc_1560_ir(cur_len: u64, vocab_size: 
     ((cur_len) < (vocab_size))
 }
 
+/// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_turn_step_decision_1554_ir(cancelled: bool, is_stop: bool, in_think: bool, is_think_close: bool, budget_close_now: bool, gen_tokens: u64, max_new: u64) -> u64 {
+    (if cancelled { 4u64 } else { (if is_stop { 2u64 } else { (if ((max_new) <= ((gen_tokens).saturating_add(1u64))) { 3u64 } else { (if (in_think && ((!(is_think_close)) && budget_close_now)) { 1u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1554: pause speculative drafting when ToolChoiceEnforcer step_mode >= 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_turn_pause_spec_1554_ir(tool_step_mode: u64) -> bool {
+    ((2u64) <= (tool_step_mode))
+}
+
+/// SSOT #1554: proposal-only verify draft width min(cap, remaining) when policy_allowed, else 0 (independent of realized draft tokens).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_runner_draft_width_1554_ir(cap: u64, remaining: u64, policy_allowed: bool) -> u64 {
+    (if policy_allowed { ({ let _a = cap; let _b = remaining; if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
+/// SSOT #1554: verify accepted draft prefix length <= drafted count.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_runner_accept_prefix_valid_1554_ir(accepted: u64, drafted: u64) -> bool {
+    ((accepted) <= (drafted))
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

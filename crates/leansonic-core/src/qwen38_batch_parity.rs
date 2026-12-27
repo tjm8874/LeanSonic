@@ -40,7 +40,7 @@ struct Gpu {
 impl Gpu {
     fn new() -> Result<Self, String> {
         let ctx = CudaContextHandle::init(0)?;
-        let m = crate::qwen38_mtp::load_module(
+        let m = crate::blocks::spec::mtp_host::load_module(
             &ctx,
             "LEANSONIC_QWEN38_CUBIN_PATH",
             "qwen38_sm120a.cubin",

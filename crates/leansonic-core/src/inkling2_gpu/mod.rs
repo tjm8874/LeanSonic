@@ -1915,7 +1915,7 @@ pub(crate) fn pdl_all_enabled(ctx: &CudaContextHandle, marker: Option<CUfunction
 }
 
 pub(crate) use crate::cuda_ffi::{
-    allocate_planar_q8, allocate_planar_q8_with_q16, launch_pdl_3d, upload_bf16_rows,
+    allocate_planar_q8, allocate_planar_q8_with_q16, upload_bf16_rows,
 };
 pub use crate::cuda_ffi::{pack_q8_16_bf16_rows, pack_q8_rows, repack_bf16_to_planar_q8_64};
 

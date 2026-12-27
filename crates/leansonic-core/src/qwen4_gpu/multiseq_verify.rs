@@ -3045,7 +3045,7 @@ impl Qwen4GpuEngine {
                     ns[si] = df2.enqueue_draft_nosync(
                         embed_ptr,
                         target_head,
-                        None,
+                        None::<&crate::qwen4_gpu::cert_head::Q4CertHeadGpu>,
                         cur_toks[si],
                         k,
                         false,
