@@ -889,14 +889,20 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         && prefix_state.prompt_ids.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
                         && prefix_state.park_pool.budget_bytes() > 0
                     {
-                        if let Ok(snap) = engine.snapshot_slot0_state(mg_exppack_enabled()) {
+                        if let Ok(snap) = engine.snapshot_slot0_state_pure_prefill(
+                            prefix_state.prompt_ids.len(),
+                            mg_exppack_enabled(),
+                        ) {
                             let prev_toks = std::mem::take(&mut prefix_state.prompt_ids);
                             let _ = prefix_state.park_pool.park(prev_toks, snap);
                         }
                     }
                     prefix_state.invalidate();
                     if let Some((pop_toks, pop_snap)) = popped {
-                        if engine.restore_slot0_state(&pop_snap).is_ok() {
+                        if engine
+                            .restore_slot0_state_checked(&pop_snap, pop_toks.len())
+                            .is_ok()
+                        {
                             parked_reuse_len = pop_toks.len();
                             prefix_state.gpu_global_tokens = pop_toks;
                         }

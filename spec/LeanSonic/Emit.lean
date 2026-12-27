@@ -88,6 +88,7 @@ import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
+import LeanSonic.Proofs.PrefixParkPurity1582
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.CommonCudaSsot1565
@@ -3545,6 +3546,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
+        LeanSonic.Proofs.PrefixParkPurity1582.prefixParkPurity1582Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

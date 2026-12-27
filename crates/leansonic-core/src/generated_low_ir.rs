@@ -10545,6 +10545,30 @@ pub const fn qsa_dec_q8_eligible_1567_ir(n_blocks: u64, bounded_kv_active: bool,
     (((16384u64) <= (n_blocks)) && ((!(bounded_kv_active)) && (!(has_non_finite))))
 }
 
+/// Lean #1582 LowRustIR: pure-prefill snapshot pos == prompt_len invariant (TensorFold#12252).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn park_snapshot_pos_invariant_1582_ir(prompt_len: u64, snap_pos: u64, pure_prefill_only: bool) -> bool {
+    ((pure_prefill_only && ((0u64) < (prompt_len))) && ((snap_pos) == (prompt_len)))
+}
+
+/// Lean #1582 LowRustIR: Muse-Glimmer live slot-0 pure-prefill snapshot safety gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_pure_prefill_park_safe_1582_ir(prompt_len: u64, engine_pos: u64, written_hw: u64, swa_ring_cap: u64, df2_hw: u64, df2_ring_cap: u64, has_df2: bool) -> bool {
+    ((((0u64) < (prompt_len)) && ((prompt_len) <= (engine_pos))) && (((((engine_pos) == (prompt_len)) && ((written_hw) == (prompt_len))) && ((!(has_df2)) || ((df2_hw) <= (prompt_len)))) || (((written_hw) <= (swa_ring_cap)) && ((!(has_df2)) || ((df2_hw) <= (df2_ring_cap))))))
+}
+
+/// Lean #1582 LowRustIR: UnifiedPrefixParkPool strict-prefix superseded drop before LRU (basalt#5072).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn unified_park_is_superseded_1582_ir(old_len: u64, new_len: u64, lcp_len: u64) -> bool {
+    ((((0u64) < (old_len)) && ((old_len) < (new_len))) && ((lcp_len) == (old_len)))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

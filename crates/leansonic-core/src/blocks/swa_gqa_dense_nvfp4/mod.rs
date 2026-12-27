@@ -1493,6 +1493,9 @@ pub struct MuseGlimmerParkedState {
     pub swa_rows: usize,
     pub df2_ctx_len: Option<usize>,
     pub df2_active_rows: usize,
+    /// Issue `#1582` (`TensorFold#12252`): `true` iff captured strictly at a pure-prefill
+    /// boundary with zero post-decode KV/SWA contamination.
+    pub pure_prefill: bool,
     pub compressed: bool,
     pub raw_kv_bytes: usize,
     pub stored_bytes: usize,
@@ -1503,6 +1506,16 @@ impl crate::prefix_park::ParkedSnapshot for MuseGlimmerParkedState {
     #[inline]
     fn stored_bytes(&self) -> usize {
         self.stored_bytes
+    }
+
+    #[inline]
+    fn snap_pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn is_pure_prefill(&self) -> bool {
+        self.pure_prefill
     }
 }
 
@@ -2892,11 +2905,124 @@ impl SwaGqaDenseNvfp4Engine {
             swa_rows,
             df2_ctx_len,
             df2_active_rows,
+            pure_prefill: pos > 0 && pos == self.written_high_water,
             compressed: use_exppack,
             raw_kv_bytes: raw_bytes,
             stored_bytes,
             kv_payload,
         })
+    }
+
+    /// Issue `#1582` (`TensorFold#12252`): Pure-prefill-validated slot-0 snapshot governed by
+    /// Lean 4 `mg_pure_prefill_park_safe_1582_ir`.
+    ///
+    /// Guarantees `snap.pos == expected_prompt_len` and `snap.pure_prefill == true` by rejecting
+    /// post-decode snapshots whenever SWA or DFlash-2 rings have wrapped past `expected_prompt_len`,
+    /// while cleanly slicing pure-prefill prefix rows `[0..expected_prompt_len)` when the rings
+    /// remained unwrapped.
+    pub fn snapshot_slot0_state_pure_prefill(
+        &self,
+        expected_prompt_len: usize,
+        use_exppack: bool,
+    ) -> Result<MuseGlimmerParkedState, String> {
+        if self.basin_cfg.is_some() {
+            return Err(
+                "snapshot_slot0_state_pure_prefill unsupported when BasinKV is active".to_string(),
+            );
+        }
+        let has_df2 = self.df2.is_some();
+        let df2_hw = self.df2_written_high_water();
+        if expected_prompt_len > self.gpu_full_cap
+            || !crate::generated_low_ir::mg_pure_prefill_park_safe_1582_ir(
+                expected_prompt_len as u64,
+                self.pos as u64,
+                self.written_high_water as u64,
+                self.swa_ring_cap as u64,
+                df2_hw as u64,
+                dflash2_nvfp4::DF2_SWA_RING as u64,
+                has_df2,
+            )
+        {
+            return Err(format!(
+                "snapshot_slot0_state_pure_prefill: fail-closed (prompt_len={expected_prompt_len}, pos={}, hw={}, swa_cap={}, df2_hw={df2_hw})",
+                self.pos, self.written_high_water, self.swa_ring_cap
+            ));
+        }
+        let _ = self.ctx.bind_current();
+        self.ctx.sync_compute()?;
+        let pos = expected_prompt_len;
+        let full_plane_bytes = pos * MG_KV_DIM * 2;
+        let swa_rows = pos.min(self.swa_ring_cap);
+        let swa_plane_bytes = swa_rows * MG_KV_DIM * 2;
+        let (df2_ctx_len, df2_active_rows, df2_raw) = if let Some(ref df2) = self.df2 {
+            let (cl, ar, buf) = df2.snapshot_slot0_kv_raw_at_pos(pos)?;
+            (Some(cl), ar, buf)
+        } else {
+            (None, 0, Vec::new())
+        };
+        let target_full_bytes = MG_FULL_LAYERS * 2 * full_plane_bytes;
+        let target_swa_bytes = MG_SWA_LAYERS * 2 * swa_plane_bytes;
+        let raw_bytes = target_full_bytes + target_swa_bytes + df2_raw.len();
+        let mut raw = vec![0u8; raw_bytes];
+        let mut off = 0usize;
+        if full_plane_bytes > 0 {
+            for l in 0..MG_FULL_LAYERS {
+                self.full_k[l].copy_to_host_bytes(&mut raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+                self.full_v[l].copy_to_host_bytes(&mut raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+            }
+        }
+        if swa_plane_bytes > 0 {
+            for l in 0..MG_SWA_LAYERS {
+                self.swa_k[l].copy_to_host_bytes(&mut raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+                self.swa_v[l].copy_to_host_bytes(&mut raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+            }
+        }
+        if !df2_raw.is_empty() {
+            raw[off..off + df2_raw.len()].copy_from_slice(&df2_raw);
+        }
+        let kv_payload = if use_exppack {
+            crate::exppack::exppack_compress_bf16_bytes(&raw)?
+        } else {
+            raw
+        };
+        let stored_bytes = kv_payload.len();
+        Ok(MuseGlimmerParkedState {
+            pos,
+            full_pos: pos,
+            written_high_water: pos,
+            swa_rows,
+            df2_ctx_len,
+            df2_active_rows,
+            pure_prefill: true,
+            compressed: use_exppack,
+            raw_kv_bytes: raw_bytes,
+            stored_bytes,
+            kv_payload,
+        })
+    }
+
+    /// Issue `#1582`: Fail-closed pure-prefill restore enforcing Lean 4
+    /// `park_snapshot_pos_invariant_1582_ir(expected_prompt_len, snap.pos, snap.pure_prefill)`.
+    pub fn restore_slot0_state_checked(
+        &mut self,
+        snap: &MuseGlimmerParkedState,
+        expected_prompt_len: usize,
+    ) -> Result<(), String> {
+        if !crate::generated_low_ir::park_snapshot_pos_invariant_1582_ir(
+            expected_prompt_len as u64,
+            snap.pos as u64,
+            snap.pure_prefill,
+        ) {
+            return Err(format!(
+                "restore_slot0_state_checked: fail-closed provenance mismatch (expected_prompt_len={expected_prompt_len}, snap.pos={}, pure_prefill={})",
+                snap.pos, snap.pure_prefill
+            ));
+        }
+        self.restore_slot0_state(snap)
     }
 
     /// Issue `#1425`: Restore a `MuseGlimmerParkedState` (decompressing `ExpPack` with fail-closed
