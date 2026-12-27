@@ -123,6 +123,7 @@ import LeanSonic.Proofs.Dory2SparseBatchAndRow7Json1508_1509
 import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
+import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.MuseGlimmerSwaRetainAndExact1535_1536
 import LeanSonic.Proofs.PrivateHive1498

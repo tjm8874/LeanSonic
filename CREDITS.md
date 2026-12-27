@@ -166,6 +166,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     MIT License — Issue `#1546`): clean-room conceptual problem identification; Lean 4 `0-TV`
     width-independence proofs and `proposal_only_max_prob` gating implemented from scratch in
     `HardeningAudit1545_1546.lean`, `spec_sampling.rs`, and `qwen38_mtp.rs`; zero external code copied.
+  - Inkling-2-Mini NamedFunction post-thinking forced-prefix batched verify & fractional prefill
+    DFlash-2 8-row block skip (`jesdga95/basalt#4590` MIT, `Niko1221/Strata#9244` MIT,
+    `vllm-project/vllm#15490` Apache-2.0, `sgl-project/sglang#42401` Apache-2.0, and
+    *Grammar-as-a-Drafter* `arXiv:2611.28349` — Issues `#1540`, `#1541`): clean-room Lean 4
+    `LowRustIR` proofs (`Inkling2ForcedPrefixAndFracPrefill1540_1541.lean`) with Blackwell
+    `no_normal_contender` + `MAX_SPEC_TOKENS (8)` MoE Coupon-Collector protection and 8-row
+    aligned fractional skip + remaining-window disconnect retry guard implemented from scratch in
+    `inkling2_gpu/{decode,multiseq}.rs` and `serve_batch.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify

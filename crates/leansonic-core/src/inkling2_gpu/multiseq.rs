@@ -357,6 +357,22 @@ impl Inkling2GpuEngine {
     /// token, which equals what B = 1 decode steps of that sequence would produce. Positions and
     /// `short_conv4` histories do not move until `commit_verify_round` keeps each run's
     /// accepted prefix.
+    /// Issue `#1540`: Maximum rows a single `verify_round` call can accept (`<= MAX_MS_ROWS`).
+    pub fn verify_row_capacity_1540(&self) -> usize {
+        MAX_MS_ROWS.min(self.prefill.capacity)
+    }
+
+    /// Issue `#1540`: Remaining context headroom (`max_ctx - pos`) for sequence `seq`.
+    pub fn seq_rem_ctx_1540(&self, seq: usize) -> usize {
+        let pos =
+            if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(seq as u64, self.cur_seq as u64) {
+                self.host_pos
+            } else {
+                self.seq_pos.get(seq).copied().unwrap_or(0)
+            };
+        self.max_ctx.saturating_sub(pos)
+    }
+
     pub fn verify_round(&mut self, runs: &[(usize, &[u32])]) -> Result<Vec<Vec<u32>>, String> {
         let b_len: usize = runs.iter().map(|r| r.1.len()).sum();
         let max_rows = MAX_MS_ROWS.min(self.prefill.capacity);

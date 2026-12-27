@@ -2167,6 +2167,26 @@ impl Inkling2GpuEngine {
         b1_enabled: bool,
         b2_enabled: bool,
     ) -> Result<(Option<u32>, f64), String> {
+        self.prefill_tokens_with_outer_remaining_1541(
+            tokens,
+            outer_remaining,
+            b1_enabled,
+            b2_enabled,
+            false,
+        )
+    }
+
+    /// Issue `#1541`: Extends `#1524` chunked prefill with 8-row block-aligned fractional DFlash-2
+    /// prefill skipping (`frac_skip_enabled`) when `0 < outer_remaining < DF2_WINDOW (2048)` on
+    /// standalone DFlash-2 (no DSpark/BasinKV/BoundedKV/MemT).
+    pub fn prefill_tokens_with_outer_remaining_1541(
+        &mut self,
+        tokens: &[u32],
+        outer_remaining: usize,
+        b1_enabled: bool,
+        b2_enabled: bool,
+        frac_skip_enabled: bool,
+    ) -> Result<(Option<u32>, f64), String> {
         let _nvtx = crate::nvtx_range!("Inkling2::Prefill");
         assert!(!tokens.is_empty());
         if !crate::generated_low_ir::ink2_ctx_fits_1208_ir(
@@ -2215,12 +2235,14 @@ impl Inkling2GpuEngine {
             return Ok((Some(next_tok), t0.elapsed().as_secs_f64() * 1000.0));
         }
 
-        // `#1524`: BasinKV and BoundedKV remain on baseline `outer_remaining = 0` semantics.
+        // `#1524` / `#1541`: BasinKV and BoundedKV remain on baseline `outer_remaining = 0`;
+        // fractional 8-row DFlash-2 skip (`#1541`) is gated strictly to standalone DFlash-2.
         let use_b1 = b1_enabled && self.basin_kv.is_none() && self.bounded_kv.is_none();
         let use_b2 = b2_enabled
             && self.basin_kv.is_none()
             && self.bounded_kv.is_none()
             && self.dflash2.is_some();
+        let use_frac = use_b2 && frac_skip_enabled && self.drafter.is_none() && self.memt.is_none();
 
         self.ensure_prefill_capacity(tokens.len())?;
         if let Some(memt) = self.memt.as_mut() {
@@ -2296,11 +2318,12 @@ impl Inkling2GpuEngine {
             )?;
             self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
             let rem_after = tokens.len() - (offset + chunk_len);
-            let df2_keep = crate::generated_low_ir::ink2_prefill_df2_keep_tail_1524_ir(
+            let df2_keep = crate::generated_low_ir::ink2_prefill_df2_keep_tail_1541_ir(
                 chunk_len as u64,
                 rem_after as u64,
                 outer_remaining as u64,
                 use_b2,
+                use_frac,
             ) as usize;
             self.enqueue_drafter_context_tail(chunk_len, df2_keep)?;
             self.host_pos += chunk_len;
