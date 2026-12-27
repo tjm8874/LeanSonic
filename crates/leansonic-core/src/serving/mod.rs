@@ -3590,6 +3590,7 @@ pub fn parse_openai_generation_request(
 }
 
 pub mod channel_dialects;
+pub use channel_dialects::{ActiveChannel, InklingChannelDecoder, QwenChannelDecoder};
 pub mod http_server;
 pub mod pipeline;
 pub mod prefill_yield;

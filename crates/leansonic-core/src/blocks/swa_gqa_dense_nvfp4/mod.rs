@@ -1617,8 +1617,10 @@ impl SoloAdaptiveVerifyController {
     // Hardware-calibrated relative step costs on Blackwell `mg_gqa16_splitkv_part_tc`:
     // buckets 0..=2 (`k = 2, 4, 8`) run `grid.y = 1` (1x Global KV read), while bucket 3 (`k = 16`)
     // runs `grid.y = 2` (2x Global KV read).
-    const DENSE_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] = [1.000, 1.010, 1.032, 1.058];
-    const KV_PER_64K_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] = [0.048, 0.050, 0.062, 0.105];
+    const DENSE_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] =
+        crate::generated_spec::MG_SOLO_DENSE_REL_1581_SSOT;
+    const KV_PER_64K_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] =
+        crate::generated_spec::MG_SOLO_KV_PER_64K_REL_1581_SSOT;
 
     pub fn new(sm_count: usize) -> Self {
         let enabled = std::env::var("LEANSONIC_MG_SOLO_ADAPTIVE").ok().as_deref() != Some("0");
@@ -3136,11 +3138,11 @@ impl SwaGqaDenseNvfp4Engine {
         }
         let win_rows = MuseGlimmerSwaCheckpoint::compute_win_rows(snap_pos, self.swa_ring_cap);
         let row_bytes = MG_KV_DIM * 2;
-        const BLK_ROWS: usize = 64;
-        const TGT_WIN: usize = 2176;
-        const TGT_BLKS: usize = 34;
-        const DF2_WIN: usize = dflash2_nvfp4::DF2_SWA_RING;
-        const DF2_BLKS: usize = 33;
+        const BLK_ROWS: usize = crate::generated_spec::MG_SWA_BLK_ROWS_1581_SSOT;
+        const TGT_WIN: usize = crate::generated_spec::MG_SWA_TGT_WIN_1581_SSOT;
+        const TGT_BLKS: usize = crate::generated_spec::MG_SWA_TGT_BLKS_1581_SSOT;
+        const DF2_WIN: usize = crate::generated_spec::MG_SWA_DF2_WIN_1581_SSOT;
+        const DF2_BLKS: usize = crate::generated_spec::MG_SWA_DF2_BLKS_1581_SSOT;
         let df2_row_bytes = dflash2_nvfp4::DF2_KV_DIM * 2;
         let tgt_blk_raw_bytes = MG_SWA_LAYERS * 2 * BLK_ROWS * row_bytes;
         let df2_blk_raw_bytes = dflash2_nvfp4::DF2_LAYERS * 2 * BLK_ROWS * df2_row_bytes;
@@ -3707,11 +3709,11 @@ impl SwaGqaDenseNvfp4Engine {
                 target_blocks,
                 df2_blocks,
             } => {
-                const BLK_ROWS: usize = 64;
-                const TGT_WIN: usize = 2176;
-                const TGT_BLKS: usize = 34;
-                const DF2_WIN: usize = dflash2_nvfp4::DF2_SWA_RING;
-                const DF2_BLKS: usize = 33;
+                const BLK_ROWS: usize = crate::generated_spec::MG_SWA_BLK_ROWS_1581_SSOT;
+                const TGT_WIN: usize = crate::generated_spec::MG_SWA_TGT_WIN_1581_SSOT;
+                const TGT_BLKS: usize = crate::generated_spec::MG_SWA_TGT_BLKS_1581_SSOT;
+                const DF2_WIN: usize = crate::generated_spec::MG_SWA_DF2_WIN_1581_SSOT;
+                const DF2_BLKS: usize = crate::generated_spec::MG_SWA_DF2_BLKS_1581_SSOT;
                 let df2_row_bytes = dflash2_nvfp4::DF2_KV_DIM * 2;
                 let tgt_blk_raw_bytes = MG_SWA_LAYERS * 2 * BLK_ROWS * row_bytes;
                 let df2_blk_raw_bytes = dflash2_nvfp4::DF2_LAYERS * 2 * BLK_ROWS * df2_row_bytes;

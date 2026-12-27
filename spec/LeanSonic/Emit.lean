@@ -89,6 +89,7 @@ import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
+import LeanSonic.Proofs.SelfSsotAudit27_1581
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.CommonCudaSsot1565
@@ -2149,6 +2150,53 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxUncertain1567 ++ ";"
     , "pub const QSA_DEC_Q8_TOP_K_1567_SSOT: usize = "
       ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8TopK1567 ++ ";"
+    , "// Issue `#1581`: Self-SSOT % Audit #27 (SWA Block-Sharing, Qwen4 Spilled Layer Bytes & HTTP POSIX ABI)"
+    , "pub const MG_SWA_BLK_ROWS_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.mgSwaBlkRows1581 ++ ";"
+    , "pub const MG_SWA_TGT_WIN_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.mgSwaTgtWin1581 ++ ";"
+    , "pub const MG_SWA_TGT_BLKS_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.mgSwaTgtBlks1581 ++ ";"
+    , "pub const MG_SWA_DF2_WIN_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.mgSwaDf2Win1581 ++ ";"
+    , "pub const MG_SWA_DF2_BLKS_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.mgSwaDf2Blks1581 ++ ";"
+    , "pub const MG_SOLO_DENSE_REL_1581_SSOT: [f64; 4] = [1.000, 1.010, 1.032, 1.058];"
+    , "pub const MG_SOLO_KV_PER_64K_REL_1581_SSOT: [f64; 4] = [0.048, 0.050, 0.062, 0.105];"
+    , "pub const Q4_NVFP4_LAYER_GU_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerGuBytes1581 ++ ";"
+    , "pub const Q4_NVFP4_LAYER_GUSC_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerGuscBytes1581 ++ ";"
+    , "pub const Q4_NVFP4_LAYER_GUSC2_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerGusc2Bytes1581 ++ ";"
+    , "pub const Q4_NVFP4_LAYER_DN_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerDnBytes1581 ++ ";"
+    , "pub const Q4_NVFP4_LAYER_DNSC_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerDnscBytes1581 ++ ";"
+    , "pub const Q4_NVFP4_LAYER_DNSC2_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4Nvfp4LayerDnsc2Bytes1581 ++ ";"
+    , "pub const Q4_PF_STAGE_MIN_FREE_BYTES_1581_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.q4PfStageMinFreeBytes1581 ++ ";"
+    , "pub const POSIX_POLLERR_1581_SSOT: i16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixPollErr1581 ++ ";"
+    , "pub const POSIX_POLLHUP_1581_SSOT: i16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixPollHup1581 ++ ";"
+    , "pub const POSIX_POLLRDHUP_1581_SSOT: i16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixPollRdhup1581 ++ ";"
+    , "pub const KQUEUE_EVFILT_READ_1581_SSOT: i16 = -"
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.kqueueEvfiltReadNeg1581 ++ ";"
+    , "pub const KQUEUE_EV_ADD_1581_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.kqueueEvAdd1581 ++ ";"
+    , "pub const KQUEUE_EV_ONESHOT_1581_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.kqueueEvOneshot1581 ++ ";"
+    , "pub const KQUEUE_EV_EOF_1581_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.kqueueEvEof1581 ++ ";"
+    , "pub const POSIX_MSG_PEEK_1581_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixMsgPeek1581 ++ ";"
+    , "pub const POSIX_MSG_DONTWAIT_BSD_1581_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixMsgDontwaitBsd1581 ++ ";"
+    , "pub const POSIX_MSG_DONTWAIT_LINUX_1581_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit27_1581.posixMsgDontwaitLinux1581 ++ ";"
     , "pub const NVME_NOTE_REVOKE_1565_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeNoteRevoke1565 ++ ";"
     , "pub const NVME_HOST_HEADROOM_1097_1565_SSOT: u64 = "
@@ -3547,6 +3595,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
         LeanSonic.Proofs.PrefixParkPurity1582.prefixParkPurity1582Fns ++
+        LeanSonic.Proofs.SelfSsotAudit27_1581.selfSsotAudit27_1581Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

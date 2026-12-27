@@ -1657,3 +1657,296 @@ impl ChannelDialect for Dory2Dialect {
         self.in_thinking
     }
 }
+
+/// Unified decoded output channel tag shared by `InklingChannelDecoder` and `QwenChannelDecoder`
+/// (`#1581`: hoisted out of `leansonic-cli/src/main.rs` into shared `serving/channel_dialects.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveChannel {
+    None,
+    Thinking,
+    VisibleText,
+    ToolCall,
+}
+
+impl ActiveChannel {
+    #[inline]
+    pub const fn to_u64(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Thinking => 1,
+            Self::VisibleText => 2,
+            Self::ToolCall => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::Thinking,
+            2 => Self::VisibleText,
+            3 => Self::ToolCall,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Answer-channel state machine for `Inkling-2-Mini` (`Issue #25`, `#333`, `#1172`, `#1581`):
+/// Driven 1-to-1 by Lean 4 `LowRustIR` (`inkling_channel_*_1172_ir`), separating
+/// `model/thinking` (`200008`), `model/text` (`200004`), and `model/tool_call` (`200005`)
+/// while cleanly recovering omitted `<|message_model|>` / `<|end_message|>` boundaries
+/// and preserving `forbid_thinking`, `answer_complete`, and zero special-tag leakage.
+pub struct InklingChannelDecoder {
+    in_model_msg: bool,
+    channel: ActiveChannel,
+    pub answer_complete: bool,
+    pub forbid_thinking: bool,
+    pub thinking_violated: bool,
+    pub tools_active: bool,
+    pub text_bytes: Vec<u8>,
+    pub reasoning_bytes: Vec<u8>,
+    pub tool_bytes: Vec<u8>,
+    pub tool_calls_raw: Vec<Vec<u8>>,
+}
+
+impl Default for InklingChannelDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InklingChannelDecoder {
+    pub fn new() -> Self {
+        Self::new_for_effort("low")
+    }
+
+    pub fn new_for_effort(effort: &str) -> Self {
+        Self::new_for_effort_with_tools(effort, true)
+    }
+
+    pub fn new_for_effort_with_tools(effort: &str, tools_active: bool) -> Self {
+        Self {
+            in_model_msg: false,
+            channel: ActiveChannel::None,
+            answer_complete: false,
+            forbid_thinking: crate::qwen_bpe::is_qwen_thinking_disabled_effort(effort),
+            thinking_violated: false,
+            tools_active,
+            text_bytes: Vec::new(),
+            reasoning_bytes: Vec::new(),
+            tool_bytes: Vec::new(),
+            tool_calls_raw: Vec::new(),
+        }
+    }
+
+    pub fn tool_calls_json(&self) -> Vec<String> {
+        if !self.tools_active {
+            return Vec::new();
+        }
+        self.tool_calls_raw
+            .iter()
+            .filter_map(|raw| {
+                let s = String::from_utf8_lossy(raw);
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let candidate = trimmed.to_string();
+                if crate::serving::parse_inkling_json_tool_calls(std::slice::from_ref(&candidate))
+                    .is_empty()
+                {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            })
+            .collect()
+    }
+
+    /// Filter extracted JSON tool call blocks against `req.tools` (`#1483`), rejecting unoffered
+    /// function names via Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir`.
+    pub fn tool_calls_json_for_tools(
+        &self,
+        tools: &[crate::serving::OpenAiToolDef],
+    ) -> Vec<String> {
+        if !self.tools_active || tools.is_empty() {
+            return Vec::new();
+        }
+        self.tool_calls_raw
+            .iter()
+            .filter_map(|raw| {
+                let s = String::from_utf8_lossy(raw);
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let candidate = trimmed.to_string();
+                let filtered = crate::serving::parse_inkling_json_tool_calls_filtered(
+                    std::slice::from_ref(&candidate),
+                    tools,
+                );
+                if filtered.is_empty() {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            })
+            .collect()
+    }
+
+    pub fn push_token_with<'a>(
+        &mut self,
+        tok_id: u32,
+        decode_fn: impl FnOnce(u32) -> &'a [u8],
+    ) -> ActiveChannel {
+        use crate::generated_low_ir::{
+            inkling_channel_accept_tool_open_1405_ir,
+            inkling_channel_emit_target_with_tools_1405_ir,
+            inkling_channel_next_answer_complete_with_tools_1405_ir,
+            inkling_channel_step_next_channel_1172_ir, inkling_channel_step_next_in_model_1172_ir,
+            inkling_channel_step_next_thinking_violated_1172_ir,
+        };
+        let cur_ch = self.channel.to_u64();
+        let tid = tok_id as u64;
+        let emitted = ActiveChannel::from_u64(inkling_channel_emit_target_with_tools_1405_ir(
+            cur_ch,
+            tid,
+            self.tools_active,
+        ));
+        let next_ch = ActiveChannel::from_u64(inkling_channel_step_next_channel_1172_ir(
+            cur_ch,
+            self.answer_complete,
+            self.forbid_thinking,
+            tid,
+        ));
+        let next_in_model = inkling_channel_step_next_in_model_1172_ir(
+            self.in_model_msg,
+            self.answer_complete,
+            self.forbid_thinking,
+            tid,
+        );
+        let next_ans_complete = inkling_channel_next_answer_complete_with_tools_1405_ir(
+            cur_ch,
+            self.answer_complete,
+            tid,
+            self.tools_active,
+        );
+        let next_violated = inkling_channel_step_next_thinking_violated_1172_ir(
+            self.answer_complete,
+            self.forbid_thinking,
+            self.thinking_violated,
+            tid,
+        );
+
+        self.in_model_msg = next_in_model;
+        self.channel = next_ch;
+        self.answer_complete = next_ans_complete;
+        self.thinking_violated = next_violated;
+
+        if inkling_channel_accept_tool_open_1405_ir(tid, self.tools_active) {
+            self.tool_calls_raw.push(Vec::new());
+        }
+
+        match emitted {
+            ActiveChannel::VisibleText => {
+                self.text_bytes.extend_from_slice(decode_fn(tok_id));
+                ActiveChannel::VisibleText
+            }
+            ActiveChannel::Thinking => {
+                self.reasoning_bytes.extend_from_slice(decode_fn(tok_id));
+                ActiveChannel::Thinking
+            }
+            ActiveChannel::ToolCall => {
+                let bytes = decode_fn(tok_id);
+                self.tool_bytes.extend_from_slice(bytes);
+                if let Some(cur_call) = self.tool_calls_raw.last_mut() {
+                    cur_call.extend_from_slice(bytes);
+                } else {
+                    self.tool_calls_raw.push(bytes.to_vec());
+                }
+                ActiveChannel::ToolCall
+            }
+            ActiveChannel::None => ActiveChannel::None,
+        }
+    }
+}
+
+/// Answer-channel state machine for `Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` (`<think>...</think>`,
+/// `#585`, `#1276`, `#1581`): separates `<think>` (`248068..248069`) and text-level sticky
+/// `</think>` boundaries from visible assistant text.
+pub struct QwenChannelDecoder {
+    parser: crate::serving::ThinkTagStreamParser,
+    pub answer_complete: bool,
+    pub text_bytes: Vec<u8>,
+    pub reasoning_bytes: Vec<u8>,
+}
+
+impl QwenChannelDecoder {
+    pub fn new(starts_in_thinking: bool) -> Self {
+        Self {
+            // Issue #1276 (`Strata#10440`): Qwen4 / Qwen3.8 use special token ID
+            // `QWEN_TOK_THINK_CLOSE` (248069) as the authoritative channel boundary so
+            // literal BPE `</think>` inside reasoning prose never leaks into visible content.
+            parser: crate::serving::ThinkTagStreamParser::new_token_id_authoritative(
+                starts_in_thinking,
+            ),
+            answer_complete: false,
+            text_bytes: Vec::new(),
+            reasoning_bytes: Vec::new(),
+        }
+    }
+
+    pub fn push_token_with<'a>(
+        &mut self,
+        tok_id: u32,
+        is_special: bool,
+        decode_fn: impl FnOnce(u32) -> &'a [u8],
+    ) -> ActiveChannel {
+        use crate::generated_spec::{
+            QWEN_TOK_ENDOFTEXT_SSOT, QWEN_TOK_IM_END_SSOT, QWEN_TOK_THINK_CLOSE_SSOT,
+            QWEN_TOK_THINK_OPEN_SSOT,
+        };
+        match tok_id {
+            QWEN_TOK_THINK_OPEN_SSOT => {
+                self.parser
+                    .push_think_open_token(&mut self.reasoning_bytes, &mut self.text_bytes);
+                ActiveChannel::None
+            }
+            QWEN_TOK_THINK_CLOSE_SSOT => {
+                self.parser
+                    .push_think_close_token(&mut self.reasoning_bytes);
+                ActiveChannel::None
+            }
+            QWEN_TOK_IM_END_SSOT | QWEN_TOK_ENDOFTEXT_SSOT => {
+                self.parser
+                    .finish(&mut self.reasoning_bytes, &mut self.text_bytes);
+                if !self.parser.in_thinking() {
+                    self.answer_complete = true;
+                }
+                ActiveChannel::None
+            }
+            _ if is_special => ActiveChannel::None,
+            _ => {
+                let outcome = self.parser.push_bytes(
+                    decode_fn(tok_id),
+                    &mut self.reasoning_bytes,
+                    &mut self.text_bytes,
+                );
+                if outcome.emitted_visible > 0 {
+                    ActiveChannel::VisibleText
+                } else if outcome.emitted_reasoning > 0 {
+                    ActiveChannel::Thinking
+                } else {
+                    ActiveChannel::None
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self, hit_stop_token: bool) {
+        self.parser
+            .finish(&mut self.reasoning_bytes, &mut self.text_bytes);
+        if hit_stop_token && !self.parser.in_thinking() {
+            self.answer_complete = true;
+        }
+    }
+}

@@ -10569,6 +10569,22 @@ pub const fn unified_park_is_superseded_1582_ir(old_len: u64, new_len: u64, lcp_
     ((((0u64) < (old_len)) && ((old_len) < (new_len))) && ((lcp_len) == (old_len)))
 }
 
+/// Lean #1581 LowRustIR: Muse-Glimmer SWA 64-row block partition invariant (`n_blks * blk_rows == win_rows`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_block_partition_ok_1581_ir(blk_rows: u64, win_rows: u64, n_blks: u64) -> bool {
+    ((((0u64) < (blk_rows)) && ((0u64) < (n_blks))) && (((n_blks).saturating_mul(blk_rows)) == (win_rows)))
+}
+
+/// Lean #1581 LowRustIR: Qwen4 spilled NVFP4 layer weight/scale byte-layout conservation & headroom check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_nvfp4_spilled_bytes_ok_1581_ir(gu: u64, gusc: u64, gusc2: u64, dn: u64, dnsc: u64, dnsc2: u64, min_free: u64) -> bool {
+    ((((((((gu) == (268435456u64)) && ((gusc) == (33554432u64))) && ((gusc2) == (2048u64))) && ((dn) == (134217728u64))) && ((dnsc) == (16777216u64))) && ((dnsc2) == (1024u64))) && (((gu).saturating_add((gusc).saturating_add((gusc2).saturating_add((dn).saturating_add((dnsc).saturating_add(dnsc2)))))) < (min_free)))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

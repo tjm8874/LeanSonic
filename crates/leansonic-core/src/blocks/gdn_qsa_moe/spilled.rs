@@ -7,7 +7,7 @@ use crate::cuda_ffi::{
 };
 use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint};
 
-use super::{MoeWeightsGpu, Q4_D, Q4_EXP, Q4_LAYERS, Q4_MOE_FF};
+use super::{MoeWeightsGpu, Q4_LAYERS};
 
 pub(crate) enum TierBuf {
     Vram(DeviceBuf),
@@ -116,13 +116,20 @@ pub(crate) struct Q4SpilledPrefillStager {
     pub(crate) last_dn_slot: Option<usize>,
 }
 
-pub(crate) const Q4_NVFP4_LAYER_GU_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2); // 256 MiB
-pub(crate) const Q4_NVFP4_LAYER_GUSC_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16); // 32 MiB
-pub(crate) const Q4_NVFP4_LAYER_GUSC2_BYTES: usize = Q4_EXP * 2 * 4; // 2 KiB
-pub(crate) const Q4_NVFP4_LAYER_DN_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 2); // 128 MiB
-pub(crate) const Q4_NVFP4_LAYER_DNSC_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 16); // 16 MiB
-pub(crate) const Q4_NVFP4_LAYER_DNSC2_BYTES: usize = Q4_EXP * 4; // 1 KiB
-pub(crate) const Q4_PF_STAGE_MIN_FREE_BYTES: usize = 460 * 1024 * 1024;
+pub(crate) const Q4_NVFP4_LAYER_GU_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_GU_BYTES_1581_SSOT; // 256 MiB
+pub(crate) const Q4_NVFP4_LAYER_GUSC_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_GUSC_BYTES_1581_SSOT; // 32 MiB
+pub(crate) const Q4_NVFP4_LAYER_GUSC2_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_GUSC2_BYTES_1581_SSOT; // 2 KiB
+pub(crate) const Q4_NVFP4_LAYER_DN_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_DN_BYTES_1581_SSOT; // 128 MiB
+pub(crate) const Q4_NVFP4_LAYER_DNSC_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_DNSC_BYTES_1581_SSOT; // 16 MiB
+pub(crate) const Q4_NVFP4_LAYER_DNSC2_BYTES: usize =
+    crate::generated_spec::Q4_NVFP4_LAYER_DNSC2_BYTES_1581_SSOT; // 1 KiB
+pub(crate) const Q4_PF_STAGE_MIN_FREE_BYTES: usize =
+    crate::generated_spec::Q4_PF_STAGE_MIN_FREE_BYTES_1581_SSOT;
 
 impl Drop for Q4SpilledPrefillStager {
     fn drop(&mut self) {
