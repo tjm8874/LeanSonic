@@ -20,10 +20,10 @@
 
 namespace q4_bq {
 
-static constexpr int kFmtQ8  = 0;
-static constexpr int kFmtQ6  = 1;
-static constexpr int kFmtQ4  = 2;
-static constexpr int kFmtFp8 = 3;
+static constexpr int kFmtQ8  = leansonic::verified::kQ4FmtQ8_1544;
+static constexpr int kFmtQ6  = leansonic::verified::kQ4FmtQ6_1544;
+static constexpr int kFmtQ4  = leansonic::verified::kQ4FmtQ4_1544;
+static constexpr int kFmtFp8 = leansonic::verified::kQ4FmtFp8_1544;
 
 __device__ __forceinline__ uint32_t ld_stream_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1338,8 +1338,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bq_hc_down_inj_b8(
         const uint4* p0 = reinterpret_cast<const uint4*>(inj_bf16 + static_cast<size_t>(base_r) * kQ4HcD) + tid;
         const uint4* p1 = reinterpret_cast<const uint4*>(inj_bf16 + static_cast<size_t>(base_r + 1) * kQ4HcD) + tid;
         const float4* xp = reinterpret_cast<const float4*>(hc_norm_f32 + static_cast<size_t>(b0) * kQ4HcD) + tid * 2;
-        constexpr int s4 = kQ4HcD >> 2;
-        constexpr int n8 = kQ4HcD >> 3;
+        constexpr int s4 = leansonic::verified::kQ4HcStride4_1544;
+        constexpr int n8 = leansonic::verified::kQ4HcStride8_1544;
         float* s_inj = reinterpret_cast<float*>(sx_q); // [2 * 8 * 8] = 512 B
         const int w = tid >> 5;
         float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
@@ -1409,7 +1409,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bq_hc_down_inj_b8(
     const int lane = tid & 31;
     const int sub_cb = lane >> 3;
     const int c8 = lane & 7;
-    constexpr int n_cb = 64; // 8192 / 128
+    constexpr int n_cb = leansonic::verified::kQ4HcNCb128_1544; // 8192 / 128
 
     if (rows_cta == 2) {
         const int r0 = cta_x * 2;
@@ -1540,7 +1540,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_bq_hc_down_inj_b8(
             }
         }
     } else {
-        constexpr int q_stride = kQ4HcD >> 2;
+        constexpr int q_stride = leansonic::verified::kQ4HcStride4_1544;
         #pragma unroll 1
         for (int step = 0; step < 2; ++step) {
             const int cb_base = step * 32 + warp * 4;
@@ -1630,7 +1630,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_fp8_hc_down_inj_b8(
         const int ir = sub >> 2;
         const int ks4 = sub & 3;
         if (ir >= 4 || inj_bf16 == nullptr || hc_inj_out == nullptr) return;
-        constexpr int s4 = kQ4HcD >> 2;
+        constexpr int s4 = leansonic::verified::kQ4HcStride4_1544;
         const uint4* p0 = reinterpret_cast<const uint4*>(
             inj_bf16 + static_cast<size_t>(ir) * kQ4HcD + static_cast<size_t>(ks4) * 2048u) + tid;
         const uint4 w0 = q4_ld_stream_u4(p0);
@@ -1687,7 +1687,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_fp8_hc_down_inj_b8(
     const int br = lane & 7;              // 0..7
     const int c0 = tid4 * 2;              // 0..6 (`all 8 MMA N-cols active!`)
     const bool small_m = (cnt_m <= 8);
-    constexpr int n_cb = 64;
+    constexpr int n_cb = leansonic::verified::kQ4HcNCb128_1544;
 
     const uint4 bv0_0 = load_w16_tc(kFmtFp8, wd_main, nullptr, static_cast<size_t>(r_base + r0_ld), kQ4HcD, cb0, c8_ld);
     const uint4 bv1_0 = load_w16_tc(kFmtFp8, wd_main, nullptr, static_cast<size_t>(r_base + r0_ld + 4), kQ4HcD, cb0, c8_ld);
@@ -2163,7 +2163,7 @@ extern "C" __global__ void __launch_bounds__(128, 7) q4_vf_fp8_hc_down_inj_sm9k_
         const int ir = sub >> 2;
         const int ks4 = sub & 3;
         if (ir >= 4 || inj_bf16 == nullptr || hc_inj_out == nullptr) return;
-        constexpr int s4 = kQ4HcD >> 2;
+        constexpr int s4 = leansonic::verified::kQ4HcStride4_1544;
         const uint4* p0 = reinterpret_cast<const uint4*>(
             inj_bf16 + static_cast<size_t>(ir) * kQ4HcD + static_cast<size_t>(ks4) * 2048u) + tid;
         const uint4 w0 = q4_ld_stream_u4(p0);
@@ -2219,7 +2219,7 @@ extern "C" __global__ void __launch_bounds__(128, 7) q4_vf_fp8_hc_down_inj_sm9k_
     const int c8_ld = lane & 7;
     const int br = lane & 7;
     const int c0 = tid4 * 2;
-    constexpr int n_cb = 64;
+    constexpr int n_cb = leansonic::verified::kQ4HcNCb128_1544;
 
     const uint4 bv0_0 = load_w16_tc(kFmtFp8, wd_main, nullptr, static_cast<size_t>(r_base + r0_ld), kQ4HcD, cb0, c8_ld);
     const uint4 bv1_0 = load_w16_tc(kFmtFp8, wd_main, nullptr, static_cast<size_t>(r_base + r0_ld + 4), kQ4HcD, cb0, c8_ld);

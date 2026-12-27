@@ -599,11 +599,11 @@ template<bool Pair>
 __device__ __forceinline__ void q4_down_fixed_impl(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const float* __restrict__ mid, float* __restrict__ parts, int expert, int p, int mate) {
-    constexpr int Steps = 4;
+    constexpr int Steps = leansonic::verified::kQ4DownSteps1544;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int base = blockIdx.x * Steps * 16 + warp * 4 + (Pair && p > mate ? 2 : 0);
     const int first = Pair ? min(p, mate) : p, second = max(p, mate);
-    constexpr int R = Pair ? 2 : 4;
+    constexpr int R = Pair ? leansonic::verified::kQ4DownPairR1544 : leansonic::verified::kQ4DownSingleR1544;
     const int off = (expert * 2048 + base) * 32 + lane;
     const uint2* wc = reinterpret_cast<const uint2*>(codes) + off;
     const uint8_t* ws = scales + off;
@@ -1005,7 +1005,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_groupe
             }
         };
 
-        constexpr int n_stages = kQ4MoeFf / 32; // 16
+        constexpr int n_stages = leansonic::verified::kQ4MoeStages32_1544; // 16
         issue_a_stage(0, 0);
         uint2 wv_pf = make_uint2(0u, 0u);
         float sc_pf = 0.0f;
@@ -1235,7 +1235,7 @@ __device__ __forceinline__ void mma_nvfp4_sm120_m16n8k64(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)) || (__CUDA_ARCH__ == 1210 && (defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL))))
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kQ4ZeroU16_1544;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -1542,7 +1542,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_up_mxf4(
     float acc_u[8][4] = {};
     const int live_wt = (wt == 0) ? cnt0 : cnt1;
 
-    constexpr int kStages = kQ4D / 64; // 32
+    constexpr int kStages = leansonic::verified::kQ4DStages64_1544; // 32
     issue_stage(0, 0);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -1783,7 +1783,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_mxf4(
     float acc[8][4] = {};
     const int live_wt = (wt == 0) ? cnt0 : cnt1;
 
-    constexpr int kStages = kQ4MoeFf / 64; // 8
+    constexpr int kStages = leansonic::verified::kQ4MoeStages64_1544; // 8
     issue_stage(0, 0);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -2017,7 +2017,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
 
         float acc_g[4] = {};
         float acc_u[4] = {};
-        constexpr int kStages = kQ4D / 64; // 32
+        constexpr int kStages = leansonic::verified::kQ4DStages64_1544; // 32
         issue_stage(0, 0);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -2227,7 +2227,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n
         };
 
         float acc[4] = {};
-        constexpr int kStages = kQ4MoeFf / 64; // 8
+        constexpr int kStages = leansonic::verified::kQ4MoeStages64_1544; // 8
         issue_stage(0, 0);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -3259,7 +3259,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_qsa_score_blocks_tc(
 // (`s_cand`) + 1-barrier double-buffered output compaction.
 // Works identically for Decode (`Grid (1, 1)`, `step_meta != nullptr`) and Batched Prefill (`Grid (1, B)`, `step_meta == nullptr`).
 // Produces strictly ascending `sel_blocks[0 .. min(n_blocks, 512) - 1]` with `0-ULP` smallest-index tie-breaking!
-constexpr int kQ4RadixSmemCap = 8192; // 32,768 B static (`32K` tokens at 0 dyn SMEM; `+40,960 B` dyn -> `73.7K` tokens in SMEM!)
+constexpr int kQ4RadixSmemCap = leansonic::verified::kQ4RadixSmemCap1544; // 32,768 B static (`32K` tokens at 0 dyn SMEM; `+40,960 B` dyn -> `73.7K` tokens in SMEM!)
 extern "C" __global__ void __launch_bounds__(256, 1) q4_qsa_select_top512_radix(
     const float* scores_batch,                    // [B_or_1, mask_stride]
     const int* step_meta,                         // if non-null: pos = step_meta[1]; else pos = start_pos + blockIdx.y

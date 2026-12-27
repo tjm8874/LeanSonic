@@ -28,15 +28,15 @@ typedef unsigned long long uint64_t;
 
 namespace {
 
-constexpr int kQ4D      = 2048;
-constexpr int kQ4HcD    = 8192;
-constexpr int kQ4TopK   = 8;
-constexpr int kQ4MoeFf  = 512;
-constexpr int kQ4Vocab  = 248320;
-constexpr int kQ4QsaNQ  = 16;
-constexpr int kQ4QsaNKV = 2;
-constexpr int kQ4RopeD  = 64;
-constexpr uint32_t kWeylMult = 0x61C88647u;
+constexpr int kQ4D      = leansonic::verified::kQ4D1544;
+constexpr int kQ4HcD    = leansonic::verified::kQ4HcD1544;
+constexpr int kQ4TopK   = leansonic::verified::kQ4TopK1544;
+constexpr int kQ4MoeFf  = leansonic::verified::kQ4MoeFf1544;
+constexpr int kQ4Vocab  = leansonic::verified::kQ4Vocab1544;
+constexpr int kQ4QsaNQ  = leansonic::verified::kQ4QsaNQ1544;
+constexpr int kQ4QsaNKV = leansonic::verified::kQ4QsaNKV1544;
+constexpr int kQ4RopeD  = leansonic::verified::kQ4RopeD1544;
+constexpr uint32_t kWeylMult = leansonic::verified::kQ4WeylMult1544;
 
 __device__ __forceinline__ uint16_t f32_to_f16(float x) {
     uint16_t h;
@@ -201,9 +201,9 @@ __device__ __forceinline__ void fp8x4_e4m3_to_f32x4(
 #endif
 }
 
-constexpr int kQ4KvFlagIntBase2Max = 0x100;
-constexpr int kQ4KvFlagPrefetchU4 = 0x200;
-constexpr float kQ4Log2E = 1.44269504088896340736f;
+constexpr int kQ4KvFlagIntBase2Max = leansonic::verified::kQ4KvFlagIntBase2Max1544;
+constexpr int kQ4KvFlagPrefetchU4 = leansonic::verified::kQ4KvFlagPrefetchU41544;
+constexpr float kQ4Log2E = leansonic::verified::kQ4Log2E1544;
 
 __device__ __forceinline__ float ptx_exp(float x) {
     float y;
@@ -287,7 +287,7 @@ __device__ __forceinline__ uint16_t q4_f64_dd_to_bf16_rn(double hi, double lo) {
     if (exp_b >= 1) {
         uint32_t m7 = static_cast<uint32_t>(m52 >> 45);
         const uint64_t rem = m52 & ((1ULL << 45) - 1ULL);
-        constexpr uint64_t half = 1ULL << 44;
+        constexpr uint64_t half = leansonic::verified::kQ4Bf16RoundHalf1544;
         const bool round_up = (rem > half)
             || (rem == half && (lo_dir > 0 || (lo_dir == 0 && (m7 & 1u) != 0u)));
         if (round_up) {
@@ -545,7 +545,7 @@ __device__ __forceinline__ void q4_flist_unpack_group128_u32(
             uint32_t w4 = 0u;
             #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
-                constexpr int k = 3;
+                constexpr int k = leansonic::verified::kQ4FlistK3_1544;
                 const int bit_pos = (j * 4 + sub) * 3;
                 const int wi = bit_pos >> 5;
                 const int bi = bit_pos & 31;
@@ -583,7 +583,7 @@ __device__ __forceinline__ void q4_flist_unpack_group128_u32(
             uint32_t w4 = 0u;
             #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
-                constexpr int k = 5;
+                constexpr int k = leansonic::verified::kQ4FlistK5_1544;
                 const int bit_pos = (j * 4 + sub) * 5;
                 const int wi = bit_pos >> 5;
                 const int bi = bit_pos & 31;
@@ -2540,7 +2540,7 @@ extern "C" __global__ void q4_ms_qsa_norm_rope_kv_write(
 
 // 8a. Flash-Decoding Split-KV QSA Decode (GQA 8Q:1KV warp-per-head, Dense or Sparse Top-512 Blocks!).
 // Grid: `(2, 32, B)` (2 KV heads x 32 KV splits x `B >= 1` tokens), Block: `256`.
-constexpr int kQ4QsaSplits = 32;
+constexpr int kQ4QsaSplits = leansonic::verified::kQ4QsaSplits1544;
 template <bool USE_PREFIX = false, bool USE_SLOT_BIAS = false>
 __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const float* q_4096,
