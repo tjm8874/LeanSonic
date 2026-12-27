@@ -35,10 +35,10 @@ fn probe_peer_hangup_non_consuming_1171(fd: core::ffi::c_int) -> (bool, bool, bo
         events: i16,
         revents: i16,
     }
-    const POLLERR: i16 = 0x0008;
-    const POLLHUP: i16 = 0x0010;
+    const POLLERR: i16 = crate::generated_spec::POSIX_POLLERR_1581_SSOT;
+    const POLLHUP: i16 = crate::generated_spec::POSIX_POLLHUP_1581_SSOT;
     #[cfg(target_os = "linux")]
-    const POLLRDHUP: i16 = 0x2000;
+    const POLLRDHUP: i16 = crate::generated_spec::POSIX_POLLRDHUP_1581_SSOT;
     extern "C" {
         fn poll(
             fds: *mut PollFd,
@@ -95,10 +95,10 @@ fn probe_peer_hangup_non_consuming_1171(fd: core::ffi::c_int) -> (bool, bool, bo
             tv_sec: i64,
             tv_nsec: i64,
         }
-        const EVFILT_READ: i16 = -1;
-        const EV_ADD: u16 = 0x0001;
-        const EV_ONESHOT: u16 = 0x0010;
-        const EV_EOF: u16 = 0x8000;
+        const EVFILT_READ: i16 = crate::generated_spec::KQUEUE_EVFILT_READ_1581_SSOT;
+        const EV_ADD: u16 = crate::generated_spec::KQUEUE_EV_ADD_1581_SSOT;
+        const EV_ONESHOT: u16 = crate::generated_spec::KQUEUE_EV_ONESHOT_1581_SSOT;
+        const EV_EOF: u16 = crate::generated_spec::KQUEUE_EV_EOF_1581_SSOT;
         extern "C" {
             fn kqueue() -> core::ffi::c_int;
             fn kevent(
@@ -175,11 +175,11 @@ fn probe_peer_hangup_non_consuming_1171(fd: core::ffi::c_int) -> (bool, bool, bo
 #[cfg(unix)]
 fn is_tcp_peer_disconnected(stream: &TcpStream) -> bool {
     use std::os::unix::io::AsRawFd;
-    const MSG_PEEK: i32 = 0x02;
+    const MSG_PEEK: i32 = crate::generated_spec::POSIX_MSG_PEEK_1581_SSOT;
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
-    const MSG_DONTWAIT: i32 = 0x80;
+    const MSG_DONTWAIT: i32 = crate::generated_spec::POSIX_MSG_DONTWAIT_BSD_1581_SSOT;
     #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd")))]
-    const MSG_DONTWAIT: i32 = 0x40;
+    const MSG_DONTWAIT: i32 = crate::generated_spec::POSIX_MSG_DONTWAIT_LINUX_1581_SSOT;
 
     extern "C" {
         fn recv(
