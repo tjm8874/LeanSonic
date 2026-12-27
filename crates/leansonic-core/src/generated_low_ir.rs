@@ -10505,6 +10505,22 @@ pub const fn q38_sampled_skip_next_q_1569_ir(out_len: u64, max_new_tokens: u64) 
     ((max_new_tokens) <= ((out_len).saturating_add(1u64)))
 }
 
+/// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_exact_resend_live_gdp_skip_eligible_1568_ir(exact_resend_1390_ok: bool, live_reusable: bool, gpu_gen: u64, slot_gen: u64, cur_pos: u64, slot_pos: u64, live_tokens_eq: bool, mtp_kv_pos_eq: bool, pending_empty: bool, parity_and_ptrs_eq: bool, history_eq: bool) -> bool {
+    (exact_resend_1390_ok && (live_reusable && (((0u64) < (gpu_gen)) && (((gpu_gen) == (slot_gen)) && (((cur_pos) == (slot_pos)) && (live_tokens_eq && (mtp_kv_pos_eq && (pending_empty && (parity_and_ptrs_eq && history_eq)))))))))
+}
+
+/// SSOT #1568: re-publish live GPU GDP reusability ONLY after clean non-cancelled non-step-loop clamped max_new == 1 with unchanged gpu_gen == slot_gen > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_exact_resend_live_gdp_republish_1568_ir(slot_valid: bool, allow_reuse: bool, not_cancelled: bool, not_step_loop: bool, clamped_max_new: u64, gpu_gen: u64, slot_gen: u64) -> bool {
+    (slot_valid && (allow_reuse && (not_cancelled && (not_step_loop && (((clamped_max_new) == (1u64)) && (((0u64) < (gpu_gen)) && ((gpu_gen) == (slot_gen))))))))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
