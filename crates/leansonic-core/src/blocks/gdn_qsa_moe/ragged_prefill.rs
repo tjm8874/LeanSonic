@@ -10,7 +10,7 @@ use super::*;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_unpack_bq_scratch(
+    pub(crate) fn pf_unpack_bq_scratch(
         &self,
         bq: &dense_quant::BlockQuantGpu,
         dst_i8: CUdeviceptr,
@@ -60,7 +60,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_launch_w8a8_streamk(
+    pub(crate) fn pf_launch_w8a8_streamk(
         &self,
         w_i8: CUdeviceptr,
         w_sc_f16: CUdeviceptr,
@@ -158,7 +158,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_gemm_bf16_from_xb(
+    pub(crate) fn pf_gemm_bf16_from_xb(
         &self,
         w: CUdeviceptr,
         xb: CUdeviceptr,
@@ -225,7 +225,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_gemm_bf16_ext(
+    pub(crate) fn pf_gemm_bf16_ext(
         &self,
         w: CUdeviceptr,
         x: CUdeviceptr,
@@ -335,7 +335,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_gemm_bf16(
+    pub(crate) fn pf_gemm_bf16(
         &self,
         w: CUdeviceptr,
         x: CUdeviceptr,
@@ -349,7 +349,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_gemm_dense(
+    pub(crate) fn pf_gemm_dense(
         &self,
         w: &DenseWeight,
         x: CUdeviceptr,
@@ -612,7 +612,7 @@ impl Qwen4GpuEngine {
 }
 
 impl Q4PrefillScratch {
-    pub(super) fn alloc_with_mode(
+    pub(crate) fn alloc_with_mode(
         ctx: &Arc<CudaContextHandle>,
         compact_16gb: bool,
     ) -> Result<Self, String> {
@@ -1064,7 +1064,7 @@ pub(crate) fn build_ragged_prefill_plan(
     })
 }
 
-pub(super) struct RaggedWaveRuntime<'a> {
+pub(crate) struct RaggedWaveRuntime<'a> {
     pub plan: &'a RaggedPrefillPlan,
     pub d_slot_ptrs: CUdeviceptr,
     pub d_slot_meta: CUdeviceptr,
@@ -1082,7 +1082,7 @@ pub(super) struct RaggedWaveRuntime<'a> {
 impl Qwen4GpuEngine {
     /// Per-slot Layer-1 PLE causal conv + ring commit for a ragged wave (`0-ULP` isolated).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prefill_ragged_ple_conv(
+    pub(crate) fn prefill_ragged_ple_conv(
         &self,
         rw: &RaggedWaveRuntime<'_>,
         ple: &PleGpu,
@@ -1129,7 +1129,7 @@ impl Qwen4GpuEngine {
 
     /// Post-Final-HC tail gather (`d_hc` + `x_last`), DFlash 2 per-slot tap commit, and single
     /// batched `lm_head` + argmax/sampling across all `C` slots in the ragged wave.
-    pub(super) fn prefill_ragged_tail_and_logits(
+    pub(crate) fn prefill_ragged_tail_and_logits(
         &mut self,
         rw: &RaggedWaveRuntime<'_>,
         pf_hc: CUdeviceptr,
@@ -1322,7 +1322,7 @@ impl Qwen4GpuEngine {
                 b_cap = b_cap.min(4096);
             }
             if self.dflash2.is_some() {
-                b_cap = b_cap.min(crate::qwen4_dflash2::Q4_DF2_WINDOW);
+                b_cap = b_cap.min(crate::blocks::spec::dflash2_w8_host::Q4_DF2_WINDOW);
             }
             let bytes_per_chunk = if self.use_wy_fp8_prefill {
                 1_441_920usize
@@ -1381,7 +1381,7 @@ impl Qwen4GpuEngine {
         Ok(results)
     }
 
-    fn run_ragged_prefill_wave(
+    pub(crate) fn run_ragged_prefill_wave(
         &mut self,
         wave: &[(usize, &[u32], bool)],
     ) -> Result<Vec<u32>, String> {
@@ -1798,7 +1798,7 @@ impl Qwen4GpuEngine {
     /// whenever `sm_120`, FP16/INT8 KV (`kv_mode != 2`), `sel_ptr == 0` (dense), `b > 0`, and
     /// `start_pos + b <= 2048` (default ON; disable via `LEANSONIC_Q4_BF16_QSA_2Q_PDL=0`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_bf16_qsa_flash_attn_931(
+    pub(crate) fn launch_bf16_qsa_flash_attn_931(
         &self,
         mut qo: CUdeviceptr,
         mut qg: CUdeviceptr,
@@ -1897,7 +1897,7 @@ impl Qwen4GpuEngine {
 }
 
 #[cfg(test)]
-mod v3_bf16_tc_launch_planner_tests {
+pub(crate) mod v3_bf16_tc_launch_planner_tests {
     use crate::generated_low_ir::plan_q4_bf16_tc_packed_ir;
 
     #[test]
@@ -2006,6 +2006,7 @@ mod v3_bf16_tc_launch_planner_tests {
     #[test]
     fn red_green_1336_qwen4_gpu_core_ssot_boundaries() {
         use super::*;
+        use crate::blocks::gdn_qsa_moe::dense_quant::{Q4DenseFmt, Q4DenseQuantProfile};
         use crate::generated_low_ir::{
             q4_bcast_mode_clamp_1336_ir, q4_bounded_kv_phys_cap_valid_1336_ir,
             q4_bounded_kv_should_enable_1336_ir, q4_dense_kernel_fmt_by_id_1336_ir,
@@ -2014,7 +2015,6 @@ mod v3_bf16_tc_launch_planner_tests {
             q4_ragged_plan_counts_valid_1336_ir, q4_ragged_slot_count_valid_1336_ir,
             q4_weights_flist_group_end_1336_ir,
         };
-        use crate::qwen4_gpu::dense_quant::{Q4DenseFmt, Q4DenseQuantProfile};
 
         // 1. RaggedMeta layout non-overlap and 32 KiB bounds (compile-time checked)
         const {

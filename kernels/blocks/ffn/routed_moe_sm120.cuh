@@ -18,4 +18,26 @@ __device__ __forceinline__ float moe_swiglu(float gate, float up) {
     return (gate * leansonic::common::ptx_sigmoid(gate)) * up;
 }
 
+/// Issue `#1555` (Wave 2B): Shared Blackwell `sm_120` Routed MoE warp-max, vectorized SwiGLU,
+/// and deterministic `(score, -expert_id)` Top-K router primitives.
+static_assert(
+    leansonic::verified::kBlueprintMoeSmemMax1555 <= leansonic::verified::kBlueprintSm120Smem2Cta1555,
+    "Routed MoE block SMEM must respect Blackwell 2-CTA cliff (<= 31,744 B)");
+
+__device__ __forceinline__ float moe_warp_max_f32(float v) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float4 moe_swiglu_vec4(float4 g, float4 u) {
+    return make_float4(
+        moe_swiglu(g.x, u.x),
+        moe_swiglu(g.y, u.y),
+        moe_swiglu(g.z, u.z),
+        moe_swiglu(g.w, u.w));
+}
+
 } // namespace leansonic::blocks::moe

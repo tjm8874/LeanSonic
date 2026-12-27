@@ -1,4 +1,21 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
+#[allow(unused_imports)]
+use crate::generated_low_ir::*;
+#[allow(unused_imports)]
+use crate::generated_spec::*;
+#[allow(unused_imports)]
+use core::ffi::c_void;
+#[allow(unused_imports)]
+use std::path::Path;
+#[allow(unused_imports)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[allow(unused_imports)]
+use std::time::Instant;
 
 #[test]
 fn red_green_1209_select_qsa_cluster_width_ir() {

@@ -20,6 +20,42 @@ impl CertifiedHeadSpec {
         }
     }
 
+    pub const fn qwen4() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_Q4_HIDDEN_DIM_1555_SSOT,
+            vocab_size: crate::generated_spec::BLUEPRINT_Q4_VOCAB_1555_SSOT,
+            weight_format: QuantFormat::Bf16,
+            use_cauchy_schwarz_cert: true,
+        }
+    }
+
+    pub const fn qwen38() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+            vocab_size: crate::generated_spec::BLUEPRINT_Q38_VOCAB_1555_SSOT,
+            weight_format: QuantFormat::Flist,
+            use_cauchy_schwarz_cert: true,
+        }
+    }
+
+    pub const fn inkling2() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_INK2_HIDDEN_DIM_1555_SSOT,
+            vocab_size: crate::generated_spec::BLUEPRINT_INK2_VOCAB_1555_SSOT,
+            weight_format: QuantFormat::W8A8,
+            use_cauchy_schwarz_cert: true,
+        }
+    }
+
+    pub const fn nemochonk() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
+            vocab_size: crate::generated_spec::BLUEPRINT_NC_VOCAB_1555_SSOT,
+            weight_format: QuantFormat::Nvfp4,
+            use_cauchy_schwarz_cert: true,
+        }
+    }
+
     #[inline]
     pub const fn layout(&self) -> BlockStateLayout {
         BlockStateLayout {

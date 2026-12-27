@@ -1300,39 +1300,45 @@ def audit_ptx_launch_decls(
 
 
 def audit_qwen4_rust_launch_wiring(root: Path) -> list[str]:
-    """CPU Gate 2 audit of Qwen4 Rust launch_registry wiring and CUDA bar.sync bounds (#1040)."""
-    q4_dir = root / "crates" / "leansonic-core" / "src" / "qwen4_gpu"
-    reg_path = q4_dir / "launch_registry.rs"
+    """CPU Gate 2 audit of Qwen4 Rust launch_registry wiring and CUDA bar.sync bounds (#1040/#1555)."""
+    src_root = root / "crates" / "leansonic-core" / "src"
+    q4_dir = src_root / "qwen4_gpu"
+    gdn_block_dir = src_root / "blocks" / "gdn_qsa_moe"
+    reg_path = gdn_block_dir / "launch_registry.rs"
+    if not reg_path.is_file():
+        reg_path = q4_dir / "launch_registry.rs"
     if not reg_path.is_file():
         return [f"missing Qwen4 host launch registry: {reg_path.relative_to(root).as_posix()}"]
     decls, violations = parse_rust_launch_decls(reg_path)
 
-    # 1. Every `load("q4_...")` / `get("q4_...")` in Qwen4 must be explicitly registered
-    for fname in ("mod.rs", "bounded_kv.rs", "cert_head.rs"):
-        p = q4_dir / fname
-        if not p.is_file():
-            continue
-        src = p.read_text(encoding="utf-8", errors="replace")
-        for m in RE_RUST_LOAD_Q4.finditer(src):
-            entry = m.group(1)
-            if entry not in decls:
+    # 1. Every `load("q4_...")` / `get("q4_...")` in Qwen4 / GdnQsaMoe block must be explicitly registered
+    for base_dir, label in ((gdn_block_dir, "blocks/gdn_qsa_moe"), (q4_dir, "qwen4_gpu")):
+        for fname in ("mod.rs", "bounded_kv.rs", "cert_head.rs"):
+            p = base_dir / fname
+            if not p.is_file():
+                continue
+            src = p.read_text(encoding="utf-8", errors="replace")
+            for m in RE_RUST_LOAD_Q4.finditer(src):
+                entry = m.group(1)
+                if entry not in decls:
+                    violations.append(
+                        f"{label}/{fname}: loaded kernel `{entry}` is unregistered in launch_registry.rs"
+                    )
+
+    # 2. Forbid hardcoded `(static_smem=0, ..., min_bar=0)` bypasses in Qwen4 / GdnQsaMoe launch helpers
+    for base_dir, label in ((gdn_block_dir, "blocks/gdn_qsa_moe"), (q4_dir, "qwen4_gpu")):
+        for fname in ("mod.rs", "decode.rs"):
+            p = base_dir / fname
+            if not p.is_file():
+                continue
+            src = p.read_text(encoding="utf-8", errors="replace")
+            if "CudaLaunchContract::new(" in src:
                 violations.append(
-                    f"qwen4_gpu/{fname}: loaded kernel `{entry}` is unregistered in launch_registry.rs"
+                    f"{label}/{fname}: direct CudaLaunchContract::new(...) bypass forbidden; use VerifiedCuFunction::build_contract"
                 )
 
-    # 2. Forbid hardcoded `(static_smem=0, ..., min_bar=0)` bypasses in Qwen4 launch helpers
-    for fname in ("mod.rs", "decode.rs"):
-        p = q4_dir / fname
-        if not p.is_file():
-            continue
-        src = p.read_text(encoding="utf-8", errors="replace")
-        if "CudaLaunchContract::new(" in src:
-            violations.append(
-                f"qwen4_gpu/{fname}: direct CudaLaunchContract::new(...) bypass forbidden; use VerifiedCuFunction::build_contract"
-            )
-
     # 3. Cross-check `qwen4_sm120` TU CUDA source `bar.sync` thread requirements against host declarations
-    #    (#1050: include parent directory parts so `kernels/include/qwen4/*.cuh` headers are audited too!)
+    #    (#1050/#1555: include both `kernels/include/qwen4/*.cuh` AND `kernels/blocks/**` headers!)
     kernels_dir = root / "kernels"
     for cu_path in sorted(kernels_dir.rglob("*")):
         if not cu_path.is_file() or cu_path.suffix not in {".cu", ".cuh"}:
@@ -1342,6 +1348,7 @@ def audit_qwen4_rust_launch_wiring(root: Path) -> list[str]:
         rel_parts = cu_path.relative_to(kernels_dir).parts
         if (
             "qwen4" not in rel_parts
+            and "blocks" not in rel_parts
             and "qwen4" not in cu_path.name
             and "q4" not in cu_path.name
         ):
@@ -2915,7 +2922,9 @@ def main() -> int:
 
     if args.ptx:
         ptx_violations: list[str] = []
-        default_q4_reg = args.root / "crates" / "leansonic-core" / "src" / "qwen4_gpu" / "launch_registry.rs"
+        default_q4_reg = args.root / "crates" / "leansonic-core" / "src" / "blocks" / "gdn_qsa_moe" / "launch_registry.rs"
+        if not default_q4_reg.is_file():
+            default_q4_reg = args.root / "crates" / "leansonic-core" / "src" / "qwen4_gpu" / "launch_registry.rs"
         for ptx_path in args.ptx:
             if not ptx_path.is_file():
                 print(f"[FAIL] PTX file not found: {ptx_path}", file=sys.stderr)

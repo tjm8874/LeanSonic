@@ -21,6 +21,10 @@ impl Inkling2GpuEngine {
         enable_cuda_graph: bool,
         spec_k: usize,
     ) -> Result<Self, String> {
+        let bp_desc =
+            crate::blueprint_engine::inkling2_blueprint_descriptor(1, max_ctx.max(1), spec_k > 0)?;
+        let _bp_validated =
+            crate::blueprint_engine::BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;
         Self::load_model_path(
             model_dir.as_ref(),
             max_ctx,

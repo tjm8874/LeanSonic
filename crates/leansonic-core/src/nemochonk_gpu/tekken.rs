@@ -1,2 +1,2 @@
-//! Re-exported from unified `crate::tekken` (`#1527` Phase 2).
-pub use crate::tekken::*;
+//! Thin re-export of shared `blocks::gdp_dsa_moe::tekken` (`#1555` Wave 2B).
+pub use crate::blocks::gdp_dsa_moe::tekken::*;

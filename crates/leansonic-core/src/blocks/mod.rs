@@ -9,7 +9,10 @@
 //! - Zero `dyn Trait` virtual dispatch on hot paths; all runtime dispatch uses static `enum`
 //!   monomorphization (`+0 ns`, `+0 B` VRAM) and preserves full CUDA Graph capture.
 
+pub mod dense_quant_block;
 pub mod ffn;
+pub mod gdn_qsa_moe;
+pub mod gdp_dsa_moe;
 pub mod head;
 pub mod loop_gdp_gqa;
 pub mod memory;

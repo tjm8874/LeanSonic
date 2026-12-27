@@ -10,15 +10,18 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::blocks::ffn::{DenseFfnBlock, DenseFfnSpec, FfnBlock};
+use crate::blocks::ffn::{DenseFfnBlock, DenseFfnSpec, FfnBlock, RoutedMoeBlock, RoutedMoeSpec};
 use crate::blocks::head::{
     CertifiedHeadBlock, CertifiedHeadSpec, HeadBlock, SparseMaskedHeadBlock, SparseMaskedHeadSpec,
 };
-use crate::blocks::memory::MemoryBlock;
+use crate::blocks::memory::{MemoryBlock, PleEngramBlock, PleEngramSpec};
 use crate::blocks::mixer::{
-    GdpBlock, GdpBlockSpec, GqaFullBlock, GqaFullBlockSpec, MixerBlock, SwaBlock, SwaBlockSpec,
+    DsaBlock, DsaBlockSpec, GdnBlock, GdnBlockSpec, GdpBlock, GdpBlockSpec, GqaFullBlock,
+    GqaFullBlockSpec, MixerBlock, QsaBlock, QsaBlockSpec, QsaKvQuantMode, SwaBlock, SwaBlockSpec,
 };
-use crate::blocks::residual::{RecurrentLoopBlock, RecurrentLoopSpec, ResidualBlock};
+use crate::blocks::residual::{
+    HcResidualBlock, HcResidualSpec, RecurrentLoopBlock, RecurrentLoopSpec, ResidualBlock,
+};
 use crate::blocks::spec::{DFlash2Block, DFlash2BlockSpec, MtpBlock, MtpBlockSpec, SpecBlock};
 use crate::blocks::{BlockStateLayout, BlockStateOps};
 use crate::cuda_ffi::{CUstream, CudaContextHandle};
@@ -28,9 +31,18 @@ use crate::generated_low_ir::{
 };
 use crate::generated_spec::{
     BLUEPRINT_DORY2_HIDDEN_DIM_1529_SSOT, BLUEPRINT_DORY2_PHYS_LAYERS_1529_SSOT,
-    BLUEPRINT_DORY2_VOCAB_1529_SSOT, BLUEPRINT_MG_GLOBAL_LAYERS_1529_SSOT,
-    BLUEPRINT_MG_HIDDEN_DIM_1529_SSOT, BLUEPRINT_MG_LAYERS_1529_SSOT,
-    BLUEPRINT_MG_SWA_LAYERS_1529_SSOT, BLUEPRINT_MG_VOCAB_1529_SSOT,
+    BLUEPRINT_DORY2_VOCAB_1529_SSOT, BLUEPRINT_INK2_GLOBAL_LAYERS_1555_SSOT,
+    BLUEPRINT_INK2_HIDDEN_DIM_1555_SSOT, BLUEPRINT_INK2_LAYERS_1555_SSOT,
+    BLUEPRINT_INK2_SWA_LAYERS_1555_SSOT, BLUEPRINT_INK2_VOCAB_1555_SSOT,
+    BLUEPRINT_MG_GLOBAL_LAYERS_1529_SSOT, BLUEPRINT_MG_HIDDEN_DIM_1529_SSOT,
+    BLUEPRINT_MG_LAYERS_1529_SSOT, BLUEPRINT_MG_SWA_LAYERS_1529_SSOT, BLUEPRINT_MG_VOCAB_1529_SSOT,
+    BLUEPRINT_NC_DSA_LAYERS_1555_SSOT, BLUEPRINT_NC_GDP_LAYERS_1555_SSOT,
+    BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT, BLUEPRINT_NC_LAYERS_1555_SSOT, BLUEPRINT_NC_VOCAB_1555_SSOT,
+    BLUEPRINT_Q38_GDN_LAYERS_1555_SSOT, BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+    BLUEPRINT_Q38_LAYERS_1555_SSOT, BLUEPRINT_Q38_QSA_LAYERS_1555_SSOT,
+    BLUEPRINT_Q38_VOCAB_1555_SSOT, BLUEPRINT_Q4_GDN_LAYERS_1555_SSOT,
+    BLUEPRINT_Q4_HIDDEN_DIM_1555_SSOT, BLUEPRINT_Q4_LAYERS_1555_SSOT,
+    BLUEPRINT_Q4_QSA_LAYERS_1555_SSOT, BLUEPRINT_Q4_VOCAB_1555_SSOT,
 };
 
 /// One verified transformer / hybrid layer composed purely of static-dispatch blocks.
@@ -391,12 +403,260 @@ pub fn dory2_blueprint_descriptor(
     })
 }
 
+/// Canonical `Qwen4-35B-A3B` blueprint (`30` GDN + `10` QSA, HC-4, PLE, 256E Top-8, `#1555`).
+pub fn qwen4_blueprint_descriptor(
+    max_slots: usize,
+    max_ctx: usize,
+    with_dflash2: bool,
+) -> Result<BlueprintDescriptor, String> {
+    let mut layers = Vec::with_capacity(BLUEPRINT_Q4_LAYERS_1555_SSOT);
+    for l in 0..BLUEPRINT_Q4_LAYERS_1555_SSOT {
+        let is_qsa = (l + 1) % 4 == 0;
+        let mixer = if is_qsa {
+            MixerBlock::Qsa(QsaBlock::new(
+                QsaBlockSpec::qwen4(max_ctx, QsaKvQuantMode::Int8Group32),
+                max_slots,
+            )?)
+        } else {
+            MixerBlock::Gdn(GdnBlock::new(GdnBlockSpec::qwen4(), max_slots)?)
+        };
+        layers.push(BlueprintLayer {
+            layer_idx: l,
+            hidden_dim: BLUEPRINT_Q4_HIDDEN_DIM_1555_SSOT,
+            mixer,
+            ffn: FfnBlock::RoutedMoe(RoutedMoeBlock {
+                spec: RoutedMoeSpec::qwen4(),
+            }),
+            memory: MemoryBlock::PleEngram(PleEngramBlock::new(PleEngramSpec::qwen4(), max_slots)?),
+        });
+    }
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Gdn(_)))
+            .count(),
+        BLUEPRINT_Q4_GDN_LAYERS_1555_SSOT
+    );
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Qsa(_)))
+            .count(),
+        BLUEPRINT_Q4_QSA_LAYERS_1555_SSOT
+    );
+    let drafter = if with_dflash2 {
+        Some(SpecBlock::DFlash2(DFlash2Block::new(
+            DFlash2BlockSpec::qwen4(2112),
+            max_slots,
+        )?))
+    } else {
+        None
+    };
+    Ok(BlueprintDescriptor {
+        slug: "qwen4",
+        hidden_dim: BLUEPRINT_Q4_HIDDEN_DIM_1555_SSOT,
+        vocab_size: BLUEPRINT_Q4_VOCAB_1555_SSOT,
+        max_slots,
+        total_weight_bytes: 21_582_210_662,
+        residual: ResidualBlock::HyperConnection(HcResidualBlock {
+            spec: HcResidualSpec::qwen4(),
+        }),
+        layers,
+        head: HeadBlock::CertifiedHead(CertifiedHeadBlock {
+            spec: CertifiedHeadSpec::qwen4(),
+        }),
+        drafter,
+    })
+}
+
+/// Canonical `Qwen3.8-Flash-Next` blueprint (`36` GDN + `12` QSA, HC-4, PLE, 512E Top-10, `#1555`).
+pub fn qwen38_blueprint_descriptor(
+    max_slots: usize,
+    max_ctx: usize,
+) -> Result<BlueprintDescriptor, String> {
+    let mut layers = Vec::with_capacity(BLUEPRINT_Q38_LAYERS_1555_SSOT);
+    for l in 0..BLUEPRINT_Q38_LAYERS_1555_SSOT {
+        let is_qsa = (l + 1) % 4 == 0;
+        let mixer = if is_qsa {
+            MixerBlock::Qsa(QsaBlock::new(
+                QsaBlockSpec::qwen38(max_ctx, QsaKvQuantMode::Int8Group32),
+                max_slots,
+            )?)
+        } else {
+            MixerBlock::Gdn(GdnBlock::new(GdnBlockSpec::qwen38(), max_slots)?)
+        };
+        layers.push(BlueprintLayer {
+            layer_idx: l,
+            hidden_dim: BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+            mixer,
+            ffn: FfnBlock::RoutedMoe(RoutedMoeBlock {
+                spec: RoutedMoeSpec::qwen38(),
+            }),
+            memory: MemoryBlock::PleEngram(PleEngramBlock::new(
+                PleEngramSpec::qwen38(),
+                max_slots,
+            )?),
+        });
+    }
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Gdn(_)))
+            .count(),
+        BLUEPRINT_Q38_GDN_LAYERS_1555_SSOT
+    );
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Qsa(_)))
+            .count(),
+        BLUEPRINT_Q38_QSA_LAYERS_1555_SSOT
+    );
+    Ok(BlueprintDescriptor {
+        slug: "qwen38",
+        hidden_dim: BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+        vocab_size: BLUEPRINT_Q38_VOCAB_1555_SSOT,
+        max_slots,
+        total_weight_bytes: 42_949_672_960,
+        residual: ResidualBlock::HyperConnection(HcResidualBlock {
+            spec: HcResidualSpec::qwen38(),
+        }),
+        layers,
+        head: HeadBlock::CertifiedHead(CertifiedHeadBlock {
+            spec: CertifiedHeadSpec::qwen38(),
+        }),
+        drafter: Some(SpecBlock::Mtp(MtpBlock::new(
+            MtpBlockSpec::qwen38_mtp(),
+            max_slots,
+        )?)),
+    })
+}
+
+/// Canonical `Inkling-2-Mini` blueprint (`16` SWA + `8` Global GQA, 128E Top-8, `#1555`).
+pub fn inkling2_blueprint_descriptor(
+    max_slots: usize,
+    max_ctx: usize,
+    with_dflash2: bool,
+) -> Result<BlueprintDescriptor, String> {
+    let mut layers = Vec::with_capacity(BLUEPRINT_INK2_LAYERS_1555_SSOT);
+    for l in 0..BLUEPRINT_INK2_LAYERS_1555_SSOT {
+        let is_global = (l + 1) % 3 == 0;
+        let mixer = if is_global {
+            MixerBlock::GqaFull(GqaFullBlock::new(
+                GqaFullBlockSpec::inkling2(max_ctx),
+                max_slots,
+            )?)
+        } else {
+            MixerBlock::Swa(SwaBlock::new(SwaBlockSpec::inkling2(1024), max_slots)?)
+        };
+        layers.push(BlueprintLayer {
+            layer_idx: l,
+            hidden_dim: BLUEPRINT_INK2_HIDDEN_DIM_1555_SSOT,
+            mixer,
+            ffn: FfnBlock::RoutedMoe(RoutedMoeBlock {
+                spec: RoutedMoeSpec::inkling2(),
+            }),
+            memory: MemoryBlock::None,
+        });
+    }
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Swa(_)))
+            .count(),
+        BLUEPRINT_INK2_SWA_LAYERS_1555_SSOT
+    );
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::GqaFull(_)))
+            .count(),
+        BLUEPRINT_INK2_GLOBAL_LAYERS_1555_SSOT
+    );
+    let drafter = if with_dflash2 {
+        Some(SpecBlock::DFlash2(DFlash2Block::new(
+            DFlash2BlockSpec::inkling2(2048),
+            max_slots,
+        )?))
+    } else {
+        None
+    };
+    Ok(BlueprintDescriptor {
+        slug: "inkling2",
+        hidden_dim: BLUEPRINT_INK2_HIDDEN_DIM_1555_SSOT,
+        vocab_size: BLUEPRINT_INK2_VOCAB_1555_SSOT,
+        max_slots,
+        total_weight_bytes: 19_756_849_561,
+        residual: ResidualBlock::Standard,
+        layers,
+        head: HeadBlock::CertifiedHead(CertifiedHeadBlock {
+            spec: CertifiedHeadSpec::inkling2(),
+        }),
+        drafter,
+    })
+}
+
+/// Canonical `Mistral-5-Nano (NemoChonk-95B-A7B)` blueprint (`32` GDP + `8` DSA, 512E Top-8, `#1555`).
+pub fn nemochonk_blueprint_descriptor(
+    max_slots: usize,
+    max_ctx: usize,
+) -> Result<BlueprintDescriptor, String> {
+    let mut layers = Vec::with_capacity(BLUEPRINT_NC_LAYERS_1555_SSOT);
+    for l in 0..BLUEPRINT_NC_LAYERS_1555_SSOT {
+        let is_dsa = (l + 1) % 5 == 0;
+        let mixer = if is_dsa {
+            MixerBlock::Dsa(DsaBlock::new(DsaBlockSpec::nemochonk(max_ctx), max_slots)?)
+        } else {
+            MixerBlock::Gdp(GdpBlock::new(GdpBlockSpec::nemochonk(), max_slots)?)
+        };
+        layers.push(BlueprintLayer {
+            layer_idx: l,
+            hidden_dim: BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
+            mixer,
+            ffn: FfnBlock::RoutedMoe(RoutedMoeBlock {
+                spec: RoutedMoeSpec::nemochonk(),
+            }),
+            memory: MemoryBlock::None,
+        });
+    }
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Gdp(_)))
+            .count(),
+        BLUEPRINT_NC_GDP_LAYERS_1555_SSOT
+    );
+    debug_assert_eq!(
+        layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerBlock::Dsa(_)))
+            .count(),
+        BLUEPRINT_NC_DSA_LAYERS_1555_SSOT
+    );
+    Ok(BlueprintDescriptor {
+        slug: "mistral-5-nano",
+        hidden_dim: BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
+        vocab_size: BLUEPRINT_NC_VOCAB_1555_SSOT,
+        max_slots,
+        total_weight_bytes: 52_076_478_464,
+        residual: ResidualBlock::Standard,
+        layers,
+        head: HeadBlock::CertifiedHead(CertifiedHeadBlock {
+            spec: CertifiedHeadSpec::nemochonk(),
+        }),
+        drafter: Some(SpecBlock::Mtp(MtpBlock::new(
+            MtpBlockSpec::nemochonk_mtp(),
+            max_slots,
+        )?)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn blueprint_engine_validates_muse_glimmer_and_dory2_and_rejects_bad_configs() {
+    fn blueprint_engine_validates_all_six_canonical_models_and_rejects_bad_configs() {
         let mg_desc = muse_glimmer_blueprint_descriptor(1, 4096, true).unwrap();
         let mut mg: BlueprintEngine<(usize, usize)> =
             BlueprintEngine::new(mg_desc, 32 * 1024 * 1024 * 1024, 16).unwrap();
@@ -409,6 +669,30 @@ mod tests {
             BlueprintEngine::new(dory_desc, 16 * 1024 * 1024 * 1024, 16).unwrap();
         assert_eq!(dory.layers.len(), 52);
         dory.reset_slot(0).unwrap();
+
+        let q4_desc = qwen4_blueprint_descriptor(1, 4096, true).unwrap();
+        let mut q4: BlueprintEngine<(usize, usize)> =
+            BlueprintEngine::new(q4_desc, 32 * 1024 * 1024 * 1024, 16).unwrap();
+        assert_eq!(q4.layers.len(), 40);
+        q4.reset_slot(0).unwrap();
+
+        let q38_desc = qwen38_blueprint_descriptor(1, 4096).unwrap();
+        let mut q38: BlueprintEngine<(usize, usize)> =
+            BlueprintEngine::new(q38_desc, 72 * 1024 * 1024 * 1024, 16).unwrap();
+        assert_eq!(q38.layers.len(), 48);
+        q38.reset_slot(0).unwrap();
+
+        let ink2_desc = inkling2_blueprint_descriptor(2, 4096, true).unwrap();
+        let mut ink2: BlueprintEngine<(usize, usize)> =
+            BlueprintEngine::new(ink2_desc, 32 * 1024 * 1024 * 1024, 16).unwrap();
+        assert_eq!(ink2.layers.len(), 24);
+        ink2.reset_slot(0).unwrap();
+
+        let nc_desc = nemochonk_blueprint_descriptor(1, 4096).unwrap();
+        let mut nc: BlueprintEngine<(usize, usize)> =
+            BlueprintEngine::new(nc_desc, 72 * 1024 * 1024 * 1024, 16).unwrap();
+        assert_eq!(nc.layers.len(), 40);
+        nc.reset_slot(0).unwrap();
 
         // Negative control 1: VRAM overbudget rejected by Lean IR
         let mg_over = muse_glimmer_blueprint_descriptor(1, 4096, true).unwrap();

@@ -296,10 +296,10 @@ fn bench_cert_head_standalone_abba5() {
             include_str!("../../../kernels/qwen38_qsa_sm120.cu"),
             include_str!("../../../kernels/qwen38_gdn_wy_sm120.cu"),
         );
-        let q38_src = inline_cuda(&q38_raw.replace(
+        let q38_src = crate::common_cuda::inline_common_cuda(&inline_cuda(&q38_raw.replace(
             "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#include \"qwen38_gdn_wy_sm120.cu\"\n#endif",
             &q38_in1,
-        ));
+        )));
         let q38_img = crate::cuda_ffi::compile_cuda_to_ptx_nvrtc(&q38_src, "compute_120a")
             .expect("compile q38");
         let mut m_q38: CUmodule = core::ptr::null_mut();

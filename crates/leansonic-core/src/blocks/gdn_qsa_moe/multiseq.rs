@@ -8,7 +8,7 @@ use crate::generated_low_ir as low_ir;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_c4(
+    pub(crate) fn gemv_c4(
         &self,
         w: CUdeviceptr,
         x: CUdeviceptr,
@@ -48,7 +48,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments, dead_code)]
-    pub(super) fn gemv_dense_c4(
+    pub(crate) fn gemv_dense_c4(
         &self,
         w: &DenseWeight,
         x: CUdeviceptr,
@@ -309,7 +309,7 @@ impl Qwen4GpuEngine {
         low_ir::ms_total_slots_1115_ir(self.extra_slots.len() as u64) as usize
     }
 
-    pub(super) fn swap_slot_state(&mut self, slot: usize) {
+    pub(crate) fn swap_slot_state(&mut self, slot: usize) {
         if !low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             return;
         }
@@ -443,7 +443,7 @@ impl Qwen4GpuEngine {
         self.prefill_slot_chunk_impl(slot, tokens, compute_last_logits, true)
     }
 
-    fn prefill_slot_chunk_impl(
+    pub(crate) fn prefill_slot_chunk_impl(
         &mut self,
         slot: usize,
         tokens: &[u32],
@@ -518,7 +518,7 @@ impl Qwen4GpuEngine {
         )
     }
 
-    pub(super) fn forward_batch_decode_slots_impl(
+    pub(crate) fn forward_batch_decode_slots_impl(
         &mut self,
         slots: &[usize],
         slot_toks: &[u32],
@@ -2319,7 +2319,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(super) fn capture_active_non_kv_state(
+    pub(crate) fn capture_active_non_kv_state(
         &self,
         mode: crate::sticky_slot::GdnRestQuantMode,
     ) -> Result<(Vec<u8>, Vec<f32>, usize, usize, Vec<u8>), String> {
@@ -2335,7 +2335,7 @@ impl Qwen4GpuEngine {
         Ok((ssm_blob, conv_f32, n_rows, cols, extra))
     }
 
-    pub(super) fn restore_active_non_kv_state(
+    pub(crate) fn restore_active_non_kv_state(
         &mut self,
         ssm_blob: &[u8],
         conv_f32: &[f32],
@@ -2593,7 +2593,7 @@ impl Qwen4GpuEngine {
         )
     }
 
-    fn save_slot_checkpoint_with_bucket(
+    pub(crate) fn save_slot_checkpoint_with_bucket(
         &mut self,
         slot: usize,
         prompt: &[u32],
@@ -2696,7 +2696,7 @@ impl Qwen4GpuEngine {
     }
 
     #[inline]
-    fn kv_slice_byte_bounds(
+    pub(crate) fn kv_slice_byte_bounds(
         &self,
         start_pos: usize,
         end_pos: usize,
@@ -2749,7 +2749,7 @@ impl Qwen4GpuEngine {
 
     /// Issue #808: Ensures VMM CoW QSA KV granules covering `[start_pos, end_pos)` on `slot`
     /// (`0..num_slots()`) are mapped RW without swapping slot state.
-    pub(super) fn ensure_slot_kv_rw(
+    pub(crate) fn ensure_slot_kv_rw(
         &mut self,
         slot: usize,
         start_pos: usize,
@@ -2780,7 +2780,7 @@ impl Qwen4GpuEngine {
 
     /// Issue #808: CoW-privatizes any shared RO VMM QSA KV granules at or after `pos` on the
     /// currently swapped-in active slot (preserving `[0, pos)` bit-identically).
-    pub(super) fn privatize_active_slot_kv_from(&mut self, pos: usize) -> Result<usize, String> {
+    pub(crate) fn privatize_active_slot_kv_from(&mut self, pos: usize) -> Result<usize, String> {
         let (ks0, _, ss0, _, bs0, _) = self.kv_slice_byte_bounds(pos, pos);
         let mut total = 0usize;
         for layer in &mut self.layers {
@@ -2809,7 +2809,7 @@ impl Qwen4GpuEngine {
 
     /// Issue #808: Releases shared RO VMM QSA KV granules on `pos = 0` reset (zero CoW copies),
     /// and when `release_private` is true (idle extra slots) also returns private RW granules.
-    pub(super) fn reset_vmm_kv_on_active_slot(
+    pub(crate) fn reset_vmm_kv_on_active_slot(
         &mut self,
         release_private: bool,
     ) -> Result<usize, String> {

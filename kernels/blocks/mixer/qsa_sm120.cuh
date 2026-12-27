@@ -39,4 +39,45 @@ __device__ __forceinline__ uint64_t qsa_lex_block_key(float score, uint32_t bloc
     return leansonic::common::pack_lex_key(score, block_idx);
 }
 
+/// Issue `#1555` (Wave 2B): Shared Blackwell `sm_120` QSA Tensor Core packing & MMA helpers.
+static_assert(
+    leansonic::verified::kBlueprintQsaSmemMax1555 <= leansonic::verified::kBlueprintSm120Smem2Cta1555,
+    "QSA block SMEM must respect Blackwell 2-CTA cliff (<= 31,744 B)");
+
+__device__ __forceinline__ uint32_t qsa_pack_f16x2(float lo, float hi) {
+    uint32_t out;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;\n" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t qsa_pack_bf16x2(float lo, float hi) {
+    uint32_t out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;\n" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+__device__ __forceinline__ void qsa_mma_m16n8k16_bf16(
+    float (&d)[4],
+    const uint32_t (&a)[4],
+    uint32_t b0,
+    uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void qsa_mma_m16n8k16_f16(
+    float (&d)[4],
+    const uint32_t (&a)[4],
+    uint32_t b0,
+    uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 } // namespace leansonic::blocks::qsa

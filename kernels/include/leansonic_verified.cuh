@@ -347,6 +347,18 @@ static_assert(kQ4RadixSmemCap1544 * 4 <= 65536, "Qwen4 radix static SMEM <= 64Ki
 #define Q4_CH_SSOT_SM120_BLOCKSCALE_ON_1544 1
 #define Q4_CH_SSOT_SM120_BLOCKSCALE_OFF_1544 0
 #define Q4_SSOT_BKV_ENABLE_1544 1
+// Issue `#1555` (Wave 2B): Composable CUDA Block SMEM & Grid-Y SSOT Contracts
+static constexpr int kBlueprintSm120Smem2Cta1555   = 31744;
+static constexpr int kBlueprintSm120Smem64k1555    = 65536;
+static constexpr int kBlueprintCudaMaxGridY1555    = 65535;
+static constexpr int kBlueprintGdnSmemMax1555      = 16384;
+static constexpr int kBlueprintQsaSmemMax1555      = 24576;
+static constexpr int kBlueprintMoeSmemMax1555      = 31744;
+static constexpr int kBlueprintGdnMaxGridY1555     = 16;
+static constexpr int kBlueprintQsaMaxGridY1555     = 66;
+static constexpr int kBlueprintMoeMaxGridY1555     = 64;
+static_assert(kBlueprintGdnSmemMax1555 <= kBlueprintSm120Smem2Cta1555 && kBlueprintQsaSmemMax1555 <= kBlueprintSm120Smem2Cta1555 && kBlueprintMoeSmemMax1555 <= kBlueprintSm120Smem2Cta1555, "Wave 2B CUDA block SMEM <= 2-CTA cliff");
+static_assert(kBlueprintGdnMaxGridY1555 <= kBlueprintCudaMaxGridY1555 && kBlueprintQsaMaxGridY1555 <= kBlueprintCudaMaxGridY1555 && kBlueprintMoeMaxGridY1555 <= kBlueprintCudaMaxGridY1555, "Wave 2B CUDA block grid.y <= 65535");
 
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");

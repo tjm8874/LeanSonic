@@ -27,11 +27,11 @@ use crate::generated_spec::{
 
 use super::{Q4_D, Q4_VOCAB};
 
-const Q4_CH_MAX_M: usize = Q4_CH_MAX_M_SSOT;
-const Q4_CH_MAX_M_WIDE: usize = Q4_CH_MAX_M_WIDE_SSOT;
-const Q4_CH_MAX_SUSPECTS: usize = Q4_CH_MAX_SUSPECTS_SSOT;
+pub(crate) const Q4_CH_MAX_M: usize = Q4_CH_MAX_M_SSOT;
+pub(crate) const Q4_CH_MAX_M_WIDE: usize = Q4_CH_MAX_M_WIDE_SSOT;
+pub(crate) const Q4_CH_MAX_SUSPECTS: usize = Q4_CH_MAX_SUSPECTS_SSOT;
 pub(crate) const Q4_CH_TOPK_MAX: usize = Q4_CH_TOPK_MAX_SSOT;
-const Q4_CH_TOPK_VERIFY_CTAS: usize = Q4_CH_TOPK_VERIFY_CTAS_SSOT;
+pub(crate) const Q4_CH_TOPK_VERIFY_CTAS: usize = Q4_CH_TOPK_VERIFY_CTAS_SSOT;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Q4CertHeadFns {
@@ -100,27 +100,27 @@ impl Q4CertHeadFns {
 }
 
 pub(crate) struct Q4CertHeadGpu {
-    fns: Q4CertHeadFns,
-    _d_chan_scale: DeviceBuf,
-    d_inv_chan_scale: DeviceBuf,
-    d_proxy_w: DeviceBuf,
-    d_proxy_sc: DeviceBuf,
-    d_row_scale: DeviceBuf,
-    d_bounds: DeviceBuf,
-    d_x_codes: DeviceBuf,
-    d_x_sc: DeviceBuf,
-    d_x_gs: DeviceBuf,
-    d_nu_delta: DeviceBuf,
-    d_hat_d: DeviceBuf,
-    d_proxy_best: DeviceBuf,
-    d_seed_base: DeviceBuf,
-    d_tau: DeviceBuf,
-    d_final_best: DeviceBuf,
-    d_suspect_rows: DeviceBuf,
-    d_suspect_count: DeviceBuf,
-    d_retired_ctas: DeviceBuf,
-    d_topk_cta: DeviceBuf,
-    max_m: usize,
+    pub(crate) fns: Q4CertHeadFns,
+    pub(crate) _d_chan_scale: DeviceBuf,
+    pub(crate) d_inv_chan_scale: DeviceBuf,
+    pub(crate) d_proxy_w: DeviceBuf,
+    pub(crate) d_proxy_sc: DeviceBuf,
+    pub(crate) d_row_scale: DeviceBuf,
+    pub(crate) d_bounds: DeviceBuf,
+    pub(crate) d_x_codes: DeviceBuf,
+    pub(crate) d_x_sc: DeviceBuf,
+    pub(crate) d_x_gs: DeviceBuf,
+    pub(crate) d_nu_delta: DeviceBuf,
+    pub(crate) d_hat_d: DeviceBuf,
+    pub(crate) d_proxy_best: DeviceBuf,
+    pub(crate) d_seed_base: DeviceBuf,
+    pub(crate) d_tau: DeviceBuf,
+    pub(crate) d_final_best: DeviceBuf,
+    pub(crate) d_suspect_rows: DeviceBuf,
+    pub(crate) d_suspect_count: DeviceBuf,
+    pub(crate) d_retired_ctas: DeviceBuf,
+    pub(crate) d_topk_cta: DeviceBuf,
+    pub(crate) max_m: usize,
 }
 
 impl Q4CertHeadGpu {
@@ -375,7 +375,7 @@ impl Q4CertHeadGpu {
     }
 
     #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
-    fn enqueue_proxy_logits_grid(
+    pub(crate) fn enqueue_proxy_logits_grid(
         &self,
         ctx: &CudaContextHandle,
         stream: CUstream,
@@ -1274,7 +1274,7 @@ impl Q4CertHeadGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_raw(
+    pub(crate) fn launch_raw(
         ctx: &CudaContextHandle,
         stream: CUstream,
         pdl: bool,

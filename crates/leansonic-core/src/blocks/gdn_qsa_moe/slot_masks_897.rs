@@ -18,7 +18,7 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr, DeviceBuf};
 use core::ffi::c_void;
 
 /// Maximum concurrent physical Qwen4 serving slots supported by per-slot mask isolation (`#897`).
-pub(super) const MAX_MASK_SLOTS_897: usize = 32;
+pub(crate) const MAX_MASK_SLOTS_897: usize = 32;
 
 /// Per-slot mask state bank for physical slots `0..32` (`#897`).
 ///
@@ -26,28 +26,28 @@ pub(super) const MAX_MASK_SLOTS_897: usize = 32;
 /// d_allow_bitset}` so single-slot CUDA Graph decode and existing tests remain 100% untouched.
 /// Extra slots (`1..32`) allocate their `31,040 B` `AllowBitset` device buffer lazily ONLY when
 /// `set_slot_allow_bitset` is actually called (`0 B` extra VRAM when unused).
-pub(super) struct Q4SlotMaskBank {
-    pub(super) forbid_thinking: [bool; MAX_MASK_SLOTS_897],
-    pub(super) allow_active: [bool; MAX_MASK_SLOTS_897],
-    pub(super) d_allow_bitsets: [Option<DeviceBuf>; MAX_MASK_SLOTS_897],
+pub(crate) struct Q4SlotMaskBank {
+    pub(crate) forbid_thinking: [bool; MAX_MASK_SLOTS_897],
+    pub(crate) allow_active: [bool; MAX_MASK_SLOTS_897],
+    pub(crate) d_allow_bitsets: [Option<DeviceBuf>; MAX_MASK_SLOTS_897],
     /// `#911`: Lazy `256 KiB` (`32 * Q4_D * 4 B`) buffer holding collected final-step FP32 hidden
     /// rows across variable-length shared-prefix suffixes (allocated once on demand, 0 B unused).
-    pub(super) suffix_tail_buf_911: Option<DeviceBuf>,
+    pub(crate) suffix_tail_buf_911: Option<DeviceBuf>,
     /// `#911` arm selector: `0 = Arm A (baseline)`, `1 = Arm B (per-step finishing only)`,
     /// `2 = Arm C (deferred single batched LM head, default if ABBA passes)`.
-    pub(super) suffix_lm_head_mode_911: u8,
+    pub(crate) suffix_lm_head_mode_911: u8,
     /// `#920` uniform `forbid_thinking` arm selector:
     /// `0 = Arm A (baseline per-slot eager)`, `1 = Arm B (batched CertHead only, default per #920 ABBA)`,
     /// `2 = Arm C (keyed CUDA Graph only)`, `3 = Arm D (batched CertHead + keyed Graph)`.
-    pub(super) uniform_think_mode_920: u8,
+    pub(crate) uniform_think_mode_920: u8,
     /// `#924` mixed `forbid_thinking` arm selector:
     /// `0 = Arm A (baseline per-slot)`, `1 = Arm B (contiguous identical-flag run coalescing)`,
     /// `2 = Arm C (64-bit per-row mask batched CertHead, Lean LowRustIR controlled)`.
-    pub(super) mixed_think_mode_924: u8,
+    pub(crate) mixed_think_mode_924: u8,
     /// `#923` partial suffix hit -> compact DFlash 2 drafter selector:
     /// `0 = Arm A (baseline full C draft)`, `1 = Arm B (compact whenever 2 <= U < C)`,
     /// `2 = Arm C (compact whenever 2 <= U <= C/2)`.
-    pub(super) partial_suffix_mode_923: u8,
+    pub(crate) partial_suffix_mode_923: u8,
     /// Guided verify body CUDA Graph + same-window mask overlap mode (`#958`):
     /// `0` = Arm A (eager before verify), `1` = Arm B (deferred before replay),
     /// `2` = Arm C (default: replay existing 40-layer Graph first, then build masks on CPU).
@@ -62,7 +62,7 @@ pub(super) struct Q4SlotMaskBank {
 }
 
 impl Q4SlotMaskBank {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             forbid_thinking: [false; MAX_MASK_SLOTS_897],
             allow_active: [false; MAX_MASK_SLOTS_897],
@@ -82,7 +82,7 @@ impl Q4SlotMaskBank {
 /// Wave-level slot-mask equivalence class (`#920` / `#924`), classified via Lean `LowRustIR`
 /// `crate::generated_low_ir::classify_batch_slot_masks_924_ir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BatchSlotMaskClass920 {
+pub(crate) enum BatchSlotMaskClass920 {
     /// Every slot in the wave has `forbid_thinking == false` and `allow_active == false` (`forbid_id = -1`).
     UniformUnmasked,
     /// Every slot in the wave has `forbid_thinking == true` and `allow_active == false`
@@ -95,7 +95,7 @@ pub(super) enum BatchSlotMaskClass920 {
 }
 
 /// Per-step LM head action for `forward_batch_decode_slots_impl` (`#911`).
-pub(super) enum SuffixLmHeadAction<'a> {
+pub(crate) enum SuffixLmHeadAction<'a> {
     /// Arm A / normal autoregressive decode: project all `c` rows and read back `c` token IDs.
     FullAll,
     /// Arm B (`#911`): project only `finishing` rows on this step (0 launches/D2H if empty).
@@ -232,7 +232,7 @@ impl Qwen4GpuEngine {
 
     /// Device pointer to physical `slot`'s active `AllowBitset` (or `None` if unmasked).
     #[inline]
-    pub(super) fn slot_allow_bitset_ptr(&self, slot: usize) -> Option<CUdeviceptr> {
+    pub(crate) fn slot_allow_bitset_ptr(&self, slot: usize) -> Option<CUdeviceptr> {
         if slot == 0 {
             if self.allow_bitset_active {
                 self.d_allow_bitset.as_ref().map(|b| b.ptr)
@@ -250,7 +250,7 @@ impl Qwen4GpuEngine {
 
     /// Returns `true` iff ANY slot in `slots` currently has `forbid_thinking` or `AllowBitset` active.
     #[inline]
-    pub(super) fn any_slot_mask_active(&self, slots: &[usize]) -> bool {
+    pub(crate) fn any_slot_mask_active(&self, slots: &[usize]) -> bool {
         slots
             .iter()
             .any(|&sl| self.slot_forbid_thinking(sl) || self.slot_allow_bitset_active(sl))
@@ -325,8 +325,8 @@ impl Qwen4GpuEngine {
     /// via Lean `LowRustIR` `dflash2_partial_suffix_dispatch_923_ir`, preserving physical slot IDs
     /// for KV ring & `pinned_out` and reconstructing `all_toks` + `max_drafted` identically to full `C`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draft_batch_with_partial_suffix_923(
-        df2: &mut crate::qwen4_dflash2::Qwen4DFlash2Drafter,
+    pub(crate) fn draft_batch_with_partial_suffix_923(
+        df2: &mut crate::blocks::spec::dflash2_w8_host::DFlash2W8Drafter,
         embed_ptr: CUdeviceptr,
         cert_ref: &cert_head::Q4CertHeadGpu,
         slots: &[usize],
@@ -413,7 +413,7 @@ impl Qwen4GpuEngine {
     }
 
     #[cfg(test)]
-    pub(super) fn reset_verify_graphs_for_test_920(&mut self) {
+    pub(crate) fn reset_verify_graphs_for_test_920(&mut self) {
         if let Some(vs) = self.ms_verify_snap.as_mut() {
             vs.verify_graphs.clear();
             vs.graph_failed = false;
@@ -422,7 +422,7 @@ impl Qwen4GpuEngine {
     }
 
     #[cfg(test)]
-    pub(super) fn verify_graph_stats_920(&self) -> (usize, bool, bool, usize) {
+    pub(crate) fn verify_graph_stats_920(&self) -> (usize, bool, bool, usize) {
         let max_m = self.cert_head.as_ref().map_or(0, |ch| ch.max_m());
         match self.ms_verify_snap.as_ref() {
             Some(vs) => (
@@ -438,7 +438,7 @@ impl Qwen4GpuEngine {
     /// Classifies participating physical `slots` strictly via Lean `LowRustIR`
     /// `classify_batch_slot_masks_924_ir` (`#920` / `#924`).
     #[inline]
-    pub(super) fn classify_batch_slot_masks_920(&self, slots: &[usize]) -> BatchSlotMaskClass920 {
+    pub(crate) fn classify_batch_slot_masks_920(&self, slots: &[usize]) -> BatchSlotMaskClass920 {
         let mut any_bitset = false;
         let mut forbid_count = 0u64;
         for &sl in slots {
@@ -465,7 +465,7 @@ impl Qwen4GpuEngine {
     /// Swaps slot `0`'s active mask state with `slot`'s stored mask state when `swap_slot_state`
     /// temporarily promotes a non-zero slot into slot `0` for `C = 1` solo decode/spec (`#897`).
     /// Preserves single-slot CUDA Graphs whenever both slots share identical unmasked state.
-    pub(super) fn swap_slot_mask_state(&mut self, slot: usize) {
+    pub(crate) fn swap_slot_mask_state(&mut self, slot: usize) {
         if slot == 0 || slot >= MAX_MASK_SLOTS_897 {
             return;
         }
@@ -495,7 +495,7 @@ impl Qwen4GpuEngine {
 
     /// Applies physical `slot`'s mask (`AllowBitset` and/or `forbid_thinking`) to `rows` contiguous
     /// `[rows, Q4_VOCAB]` logit rows starting at `logits_ptr` (`0-ULP` no-op when slot is unmasked).
-    fn mask_slot_logit_rows(
+    pub(crate) fn mask_slot_logit_rows(
         &self,
         slot: usize,
         logits_ptr: CUdeviceptr,
@@ -548,7 +548,7 @@ impl Qwen4GpuEngine {
     ///   `m_per` rows strictly with that slot's own `(forbid_id, allow_bitset_ptr)` via
     ///   `CertHead::enqueue_greedy_masked` / `CertHead::enqueue_greedy` (or dense BF16 fallback),
     ///   guaranteeing zero cross-slot mask bleed.
-    pub(super) fn enqueue_batch_slots_lm_head(
+    pub(crate) fn enqueue_batch_slots_lm_head(
         &self,
         slots: &[usize],
         m_per: usize,
@@ -809,7 +809,7 @@ impl Qwen4GpuEngine {
     }
 
     /// Lazily allocates the `256 KiB` (`32 * Q4_D * 4 B`) FP32 tail-row staging buffer (`#911`).
-    pub(super) fn ensure_suffix_tail_buf_911(&mut self) -> Result<CUdeviceptr, String> {
+    pub(crate) fn ensure_suffix_tail_buf_911(&mut self) -> Result<CUdeviceptr, String> {
         if self.slot_masks.suffix_tail_buf_911.is_none() {
             let bytes = MAX_MASK_SLOTS_897 * Q4_D * 4;
             self.slot_masks.suffix_tail_buf_911 = Some(DeviceBuf::alloc_zeroed(&self.ctx, bytes)?);
@@ -820,7 +820,7 @@ impl Qwen4GpuEngine {
     /// Copies each finishing row from `pf_x` into `suffix_tail_buf_911` (`#911`).
     /// When `use_compact_dst == true` (Arm C), places row `local_s` at `dst_idx * Q4_D * 4`;
     /// when `false` (Arm B), packs rows densely at `0..finishing.len()`.
-    pub(super) fn copy_finishing_rows_to_tail_buf_911(
+    pub(crate) fn copy_finishing_rows_to_tail_buf_911(
         &mut self,
         pf_x: CUdeviceptr,
         finishing: &[(usize, usize)],
@@ -847,7 +847,7 @@ impl Qwen4GpuEngine {
 
     /// Runs ONE batched LM Head + argmax + D2H over the `n_rows` collected final hidden rows
     /// stored in `suffix_tail_buf_911` (`#911` Arm C).
-    pub(super) fn run_deferred_suffix_lm_head_911(
+    pub(crate) fn run_deferred_suffix_lm_head_911(
         &mut self,
         tail_slots: &[usize],
     ) -> Result<Vec<u32>, String> {
@@ -886,7 +886,7 @@ impl Qwen4GpuEngine {
 
     /// Dispatches the LM Head / tail-row collection stage of `forward_batch_decode_slots_impl`
     /// (`#911`) and returns how many argmax token IDs to copy back from `argmax_c4`.
-    pub(super) fn dispatch_batch_decode_lm_head_911(
+    pub(crate) fn dispatch_batch_decode_lm_head_911(
         &mut self,
         slots: &[usize],
         pf_x: CUdeviceptr,
@@ -965,7 +965,7 @@ impl Qwen4GpuEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]

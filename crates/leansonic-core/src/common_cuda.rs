@@ -22,14 +22,26 @@ const COMMON_DFLASH2_CUH: &str = include_str!("../../../kernels/include/common/d
 const COMMON_BOUNDED_KV_CUH: &str =
     include_str!("../../../kernels/include/common/bounded_kv_merge.cuh");
 const BLOCK_GDN_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/gdn_sm120.cuh");
+const BLOCK_GDN_WY_KERNELS_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/mixer/gdn_wy_kernels_sm120.cuh");
+const BLOCK_GDN_QSA_PREFILL_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/mixer/gdn_qsa_prefill_sm120.cuh");
 const BLOCK_GDP_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/gdp_sm120.cuh");
 const BLOCK_QSA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/qsa_sm120.cuh");
+const BLOCK_QSA_KERNELS_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/mixer/qsa_kernels_sm120.cuh");
+const BLOCK_QSA_INDEX_NVFP4_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/mixer/qsa_index_nvfp4_sm120.cuh");
 const BLOCK_DSA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/dsa_sm120.cuh");
 const BLOCK_SWA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/swa_sm120.cuh");
 const BLOCK_GQA_FULL_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/mixer/gqa_full_sm120.cuh");
 const BLOCK_ROUTED_MOE_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/ffn/routed_moe_sm120.cuh");
+const BLOCK_ROUTED_MOE_NVFP4_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/ffn/routed_moe_nvfp4_sm120.cuh");
+const BLOCK_ROUTED_MOE_W8A8_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/ffn/routed_moe_w8a8_sm120.cuh");
 const BLOCK_DENSE_SWIGLU_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/ffn/dense_swiglu_sm120.cuh");
 const BLOCK_HC_SM120_CUH: &str = include_str!("../../../kernels/blocks/residual/hc_sm120.cuh");
@@ -98,11 +110,33 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
         "blocks/mixer/gdn_sm120.cuh" | "../blocks/mixer/gdn_sm120.cuh" => {
             Some(("blocks/mixer/gdn_sm120.cuh", BLOCK_GDN_SM120_CUH))
         }
+        "blocks/mixer/gdn_wy_kernels_sm120.cuh" | "../blocks/mixer/gdn_wy_kernels_sm120.cuh" => {
+            Some((
+                "blocks/mixer/gdn_wy_kernels_sm120.cuh",
+                BLOCK_GDN_WY_KERNELS_SM120_CUH,
+            ))
+        }
+        "blocks/mixer/gdn_qsa_prefill_sm120.cuh" | "../blocks/mixer/gdn_qsa_prefill_sm120.cuh" => {
+            Some((
+                "blocks/mixer/gdn_qsa_prefill_sm120.cuh",
+                BLOCK_GDN_QSA_PREFILL_SM120_CUH,
+            ))
+        }
         "blocks/mixer/gdp_sm120.cuh" | "../blocks/mixer/gdp_sm120.cuh" => {
             Some(("blocks/mixer/gdp_sm120.cuh", BLOCK_GDP_SM120_CUH))
         }
         "blocks/mixer/qsa_sm120.cuh" | "../blocks/mixer/qsa_sm120.cuh" => {
             Some(("blocks/mixer/qsa_sm120.cuh", BLOCK_QSA_SM120_CUH))
+        }
+        "blocks/mixer/qsa_kernels_sm120.cuh" | "../blocks/mixer/qsa_kernels_sm120.cuh" => Some((
+            "blocks/mixer/qsa_kernels_sm120.cuh",
+            BLOCK_QSA_KERNELS_SM120_CUH,
+        )),
+        "blocks/mixer/qsa_index_nvfp4_sm120.cuh" | "../blocks/mixer/qsa_index_nvfp4_sm120.cuh" => {
+            Some((
+                "blocks/mixer/qsa_index_nvfp4_sm120.cuh",
+                BLOCK_QSA_INDEX_NVFP4_SM120_CUH,
+            ))
         }
         "blocks/mixer/dsa_sm120.cuh" | "../blocks/mixer/dsa_sm120.cuh" => {
             Some(("blocks/mixer/dsa_sm120.cuh", BLOCK_DSA_SM120_CUH))
@@ -117,6 +151,18 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
             "blocks/ffn/routed_moe_sm120.cuh",
             BLOCK_ROUTED_MOE_SM120_CUH,
         )),
+        "blocks/ffn/routed_moe_nvfp4_sm120.cuh" | "../blocks/ffn/routed_moe_nvfp4_sm120.cuh" => {
+            Some((
+                "blocks/ffn/routed_moe_nvfp4_sm120.cuh",
+                BLOCK_ROUTED_MOE_NVFP4_SM120_CUH,
+            ))
+        }
+        "blocks/ffn/routed_moe_w8a8_sm120.cuh" | "../blocks/ffn/routed_moe_w8a8_sm120.cuh" => {
+            Some((
+                "blocks/ffn/routed_moe_w8a8_sm120.cuh",
+                BLOCK_ROUTED_MOE_W8A8_SM120_CUH,
+            ))
+        }
         "blocks/ffn/dense_swiglu_sm120.cuh" | "../blocks/ffn/dense_swiglu_sm120.cuh" => Some((
             "blocks/ffn/dense_swiglu_sm120.cuh",
             BLOCK_DENSE_SWIGLU_SM120_CUH,

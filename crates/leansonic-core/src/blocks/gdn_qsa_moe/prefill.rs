@@ -7,7 +7,7 @@ use super::spilled::{Q4SpilledPrefillStager, Q4_PF_STAGE_MIN_FREE_BYTES};
 use super::*;
 
 #[path = "prefill_helpers.rs"]
-mod prefill_helpers;
+pub(crate) mod prefill_helpers;
 use prefill_helpers::pf_down_storage;
 pub(crate) use prefill_helpers::pf_hc_bq_md_flags;
 
@@ -25,7 +25,7 @@ impl Qwen4GpuEngine {
         Ok(out.into_iter().next().unwrap_or(0))
     }
 
-    pub(super) fn forward_prefill_impl(
+    pub(crate) fn forward_prefill_impl(
         &mut self,
         tokens: &[u32],
         compute_last_logits: bool,
@@ -245,7 +245,7 @@ impl Qwen4GpuEngine {
             crate::generated_low_ir::q4_prefill_chunk_cap_1336_ir(
                 base_b as u64,
                 loop_on,
-                crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP as u64,
+                crate::loop_adapter::q4::Q4_LOOP_PF_CHUNK_CAP as u64,
                 self.is_flist || has_non_nvfp4_moe,
             ) as usize
         };
@@ -303,7 +303,7 @@ impl Qwen4GpuEngine {
         let total_chunks = chunks.len();
         let tail_start = tokens
             .len()
-            .saturating_sub(crate::qwen4_dflash2::Q4_DF2_WINDOW);
+            .saturating_sub(crate::blocks::spec::dflash2_w8_host::Q4_DF2_WINDOW);
         let mut chunk_tok_off = 0usize;
         let mut last_next = 0u32;
 
@@ -1283,8 +1283,11 @@ impl Qwen4GpuEngine {
             let mut prev_moe_fused = false;
             let mut prev_md_flags = 0;
             let mut prev_sh_out_bf16 = false;
-            let schedule =
-                crate::qwen4_loop::build_q4_loop_schedule(if loop_on { active_passes } else { 1 });
+            let schedule = crate::loop_adapter::q4::build_q4_loop_schedule(if loop_on {
+                active_passes
+            } else {
+                1
+            });
             let (lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_u, lp_mid128) = if loop_on {
                 let ps = self
                     .loop_adapter
@@ -1317,7 +1320,7 @@ impl Qwen4GpuEngine {
                         st.enqueue_dn(&self.layers[first_sp].moe, slot0)?;
                     }
                 }
-                if loop_on && p >= 1 && l == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                if loop_on && p >= 1 && l == crate::loop_adapter::q4::Q4_LOOP_CORE_START {
                     self.run_q4_loop_entry(
                         p, pf_hc, lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_mid128, b,
                     )?;
@@ -2825,7 +2828,7 @@ impl Qwen4GpuEngine {
                     } else {
                         (pf_branch, 0, 0, 0)
                     };
-                    if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                    if p == 0 && l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_START {
                         self.run_q4_loop_fold_branch(
                             pf_hc,
                             f_br,
@@ -2839,7 +2842,7 @@ impl Qwen4GpuEngine {
                         )?;
                         has_prev_branch = false;
                         prev_moe_fused = false;
-                    } else if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                    } else if p == 0 && l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_END {
                         self.run_q4_loop_fold_branch(
                             pf_hc,
                             f_br,
@@ -2854,7 +2857,7 @@ impl Qwen4GpuEngine {
                         has_prev_branch = false;
                         prev_moe_fused = false;
                     } else if p >= 1 {
-                        if let Some(mix_slot) = crate::qwen4_loop::q4_mixer_slot_index(l) {
+                        if let Some(mix_slot) = crate::loop_adapter::q4::q4_mixer_slot_index(l) {
                             self.run_q4_loop_fold_branch(
                                 pf_hc,
                                 f_br,
@@ -2866,7 +2869,7 @@ impl Qwen4GpuEngine {
                                 0,
                                 b,
                             )?;
-                            let copy_dst = if l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                            let copy_dst = if l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_END {
                                 lp_m_prev
                             } else {
                                 0
@@ -3181,4 +3184,4 @@ impl Qwen4GpuEngine {
 
 #[cfg(test)]
 #[path = "prefill_tests.rs"]
-mod tests;
+pub(crate) mod tests;

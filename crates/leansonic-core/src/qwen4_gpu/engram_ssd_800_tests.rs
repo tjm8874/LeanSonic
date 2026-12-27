@@ -1,4 +1,21 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
+#[allow(unused_imports)]
+use crate::generated_low_ir::*;
+#[allow(unused_imports)]
+use crate::generated_spec::*;
+#[allow(unused_imports)]
+use core::ffi::c_void;
+#[allow(unused_imports)]
+use std::path::Path;
+#[allow(unused_imports)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[allow(unused_imports)]
+use std::time::Instant;
 
 #[test]
 #[ignore = "requires Blackwell GPU and Qwen4 weights via Q4_TEST_MODEL_DIR"]
@@ -1112,11 +1129,11 @@ fn gdn_fp32_state_strict_precision_audit_840() {
         .to_path_buf();
     let active_kernel_files = [
         "kernels/include/qwen4/01_helpers_and_decode.cuh",
-        "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh",
-        "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh",
+        "kernels/blocks/mixer/gdn_qsa_prefill_sm120.cuh",
+        "kernels/blocks/ffn/routed_moe_nvfp4_sm120.cuh",
         "kernels/include/qwen4/05_spec_verify_and_mask.cuh",
         "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh",
-        "kernels/qwen38_gdn_wy_sm120.cu",
+        "kernels/blocks/mixer/gdn_wy_kernels_sm120.cuh",
         "kernels/qwen38_sm120.cu",
     ];
     let mut audited_fp32_sites = 0usize;

@@ -16,7 +16,7 @@ use crate::generated_low_ir as low_ir;
 /// attached slots in `attached_mask` (`100%` L2 cache hit, `0 B` KV duplication). Slot-private
 /// writes strictly target `pos >= prefix_len`, preserving `100% 0-ULP` bit-exact parity.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Q4SharedPrefixState {
+pub(crate) struct Q4SharedPrefixState {
     pub owner_slot: usize,
     pub prefix_len: usize,
     pub ref_count: usize,
@@ -24,7 +24,7 @@ pub(super) struct Q4SharedPrefixState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrefixDetachAction {
+pub(crate) enum PrefixDetachAction {
     NotAttached,
     DetachedKeepOwner,
     PromoteOwner {
@@ -36,7 +36,7 @@ pub(super) enum PrefixDetachAction {
 }
 
 impl Q4SharedPrefixState {
-    pub(super) fn new(owner_slot: usize, prefix_len: usize, slots: &[usize]) -> Option<Self> {
+    pub(crate) fn new(owner_slot: usize, prefix_len: usize, slots: &[usize]) -> Option<Self> {
         if !low_ir::ms_shared_prefix_init_ok_1115_ir(
             prefix_len as u64,
             slots.len() as u64,
@@ -68,12 +68,12 @@ impl Q4SharedPrefixState {
     }
 
     #[inline]
-    pub(super) fn is_attached(&self, slot: usize) -> bool {
+    pub(crate) fn is_attached(&self, slot: usize) -> bool {
         low_ir::ms_shared_prefix_is_attached_1115_ir(slot as u64, self.attached_mask)
     }
 
     #[inline]
-    pub(super) fn applies_to_slots(&self, slots: &[usize]) -> bool {
+    pub(crate) fn applies_to_slots(&self, slots: &[usize]) -> bool {
         let all_attached = slots.iter().all(|&s| self.is_attached(s));
         low_ir::ms_shared_prefix_applies_1115_ir(
             self.prefix_len as u64,
@@ -86,7 +86,7 @@ impl Q4SharedPrefixState {
     /// (`(self.attached_mask & !reset_mask) == 0`) including `owner_slot`, so detaching
     /// non-owners before `owner_slot` releases the old prefix with zero QSA KV promotions (`#883`).
     #[inline]
-    pub(super) fn full_replace_old_owner(&self, reset_mask: u64) -> Option<usize> {
+    pub(crate) fn full_replace_old_owner(&self, reset_mask: u64) -> Option<usize> {
         if low_ir::ms_shared_prefix_full_replace_ok_1115_ir(
             self.attached_mask,
             reset_mask,
@@ -98,7 +98,7 @@ impl Q4SharedPrefixState {
         }
     }
 
-    pub(super) fn detach(&mut self, slot: usize) -> PrefixDetachAction {
+    pub(crate) fn detach(&mut self, slot: usize) -> PrefixDetachAction {
         let attached = self.is_attached(slot);
         let rc_after = if attached {
             self.attached_mask &= !(1u64 << slot);
@@ -129,7 +129,7 @@ impl Q4SharedPrefixState {
     }
 }
 
-fn async_gdn_commit_enabled() -> bool {
+pub(crate) fn async_gdn_commit_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("LEANSONIC_ASYNC_GDN_COMMIT")
@@ -138,7 +138,7 @@ fn async_gdn_commit_enabled() -> bool {
     })
 }
 
-fn gdn_commit_persist_ctas(_c: usize) -> u32 {
+pub(crate) fn gdn_commit_persist_ctas(_c: usize) -> u32 {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         std::env::var("LEANSONIC_GDN_COMMIT_CTAS")
@@ -152,7 +152,7 @@ impl Qwen4GpuEngine {
     /// Returns `(owner_slot, prefix_len)` when every slot in `slots` is attached to the active
     /// Read-Only shared prefix (`Issue #770`).
     #[inline]
-    pub(super) fn shared_prefix_for_slots(&self, slots: &[usize]) -> Option<(usize, usize)> {
+    pub(crate) fn shared_prefix_for_slots(&self, slots: &[usize]) -> Option<(usize, usize)> {
         self.shared_prefix
             .as_ref()
             .filter(|sp| sp.applies_to_slots(slots))
@@ -167,7 +167,7 @@ impl Qwen4GpuEngine {
 
     /// Returns device pointers `(k_cache, v_cache, k_scales, v_scales, idx_block_k)` for QSA layer
     /// index `qi` (`0..10`) of `owner_slot`.
-    pub(super) fn qsa_prefix_ptrs(
+    pub(crate) fn qsa_prefix_ptrs(
         &self,
         owner_slot: usize,
         qi: usize,
@@ -217,7 +217,7 @@ impl Qwen4GpuEngine {
 
     /// Copies QSA prefix KV (`0..prefix_len`) and finalized `idx_block_k` (`0..prefix_len/4`)
     /// from `src_slot` to `dst_slot` via async GPU D2D (ensuring VMM COW RW backing first).
-    fn copy_slot_qsa_prefix_d2d(
+    pub(crate) fn copy_slot_qsa_prefix_d2d(
         &mut self,
         src_slot: usize,
         dst_slot: usize,
@@ -306,7 +306,7 @@ impl Qwen4GpuEngine {
     /// If `slot` was `owner_slot` while other slots remain attached (`ref_count > 0`), safely
     /// promotes the lowest remaining attached slot by copying `[0..prefix_len)` QSA KV via async
     /// GPU D2D BEFORE returning (refcount safety invariant).
-    pub(super) fn detach_slot_shared_prefix(&mut self, slot: usize) -> Result<(), String> {
+    pub(crate) fn detach_slot_shared_prefix(&mut self, slot: usize) -> Result<(), String> {
         let action = match self.shared_prefix.as_mut() {
             Some(sp) => sp.detach(slot),
             None => return Ok(()),
@@ -674,7 +674,7 @@ impl Qwen4GpuEngine {
 
     /// Non-blocking GPU-side barrier: orders `compute_stream` after any in-flight async GDN/PLE
     /// commit on `commit_stream` (Issue #648). Zero-cost no-op when no commit is pending.
-    pub(super) fn wait_pending_gdn_commit(&self) -> Result<(), String> {
+    pub(crate) fn wait_pending_gdn_commit(&self) -> Result<(), String> {
         let pending = self
             .ms_verify_snap
             .as_ref()
@@ -699,7 +699,7 @@ impl Qwen4GpuEngine {
 
     /// Host-blocking drain of any in-flight async GDN/PLE commit on `commit_stream` (used before
     /// default-stream `cuMemsetD8_v2` in `reset()` or `cuMemcpyDtoH_v2` in StateTier park/restore).
-    pub(super) fn sync_pending_gdn_commit(&self) -> Result<(), String> {
+    pub(crate) fn sync_pending_gdn_commit(&self) -> Result<(), String> {
         let pending = self
             .ms_verify_snap
             .as_ref()
@@ -718,7 +718,7 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    fn ensure_ms_verify_snap(&mut self) -> Result<(), String> {
+    pub(crate) fn ensure_ms_verify_snap(&mut self) -> Result<(), String> {
         if self.ms_verify_snap.is_some() {
             return Ok(());
         }
@@ -1269,7 +1269,7 @@ impl Qwen4GpuEngine {
             if low_ir::ms_multi_slot_active_1403_ir(c as u64)
                 && low_ir::ms_eq_u64_1403_ir(
                     m_per as u64,
-                    crate::qwen4_dflash2::Q4_DF2_BLOCK as u64,
+                    crate::blocks::spec::dflash2_w8_host::Q4_DF2_BLOCK as u64,
                 )
             {
                 df2.ensure_batch_scratch()?;
@@ -2967,11 +2967,15 @@ impl Qwen4GpuEngine {
             return Ok(next.into_iter().map(|t| (vec![t], 0, 0)).collect());
         }
         let target_head = match &self.lm_head {
-            DenseWeight::Bf16(b) => crate::qwen4_dflash2::Q4TargetHeadRef::Bf16 { ptr: b.ptr },
-            DenseWeight::Q8 { data, scales } => crate::qwen4_dflash2::Q4TargetHeadRef::Q8Row {
-                data: data.ptr,
-                scales: scales.ptr,
-            },
+            DenseWeight::Bf16(b) => {
+                crate::blocks::spec::dflash2_w8_host::Q4TargetHeadRef::Bf16 { ptr: b.ptr }
+            }
+            DenseWeight::Q8 { data, scales } => {
+                crate::blocks::spec::dflash2_w8_host::Q4TargetHeadRef::Q8Row {
+                    data: data.ptr,
+                    scales: scales.ptr,
+                }
+            }
             DenseWeight::BlockQuant(_) => {
                 let next = self.forward_batch_decode_slots(slots, cur_toks)?;
                 return Ok(next.into_iter().map(|t| (vec![t], 0, 0)).collect());
@@ -3045,7 +3049,7 @@ impl Qwen4GpuEngine {
                     ns[si] = df2.enqueue_draft_nosync(
                         embed_ptr,
                         target_head,
-                        None::<&crate::qwen4_gpu::cert_head::Q4CertHeadGpu>,
+                        None::<&crate::blocks::gdn_qsa_moe::cert_head::Q4CertHeadGpu>,
                         cur_toks[si],
                         k,
                         false,
@@ -3095,4 +3099,4 @@ impl Qwen4GpuEngine {
 
 #[cfg(test)]
 #[path = "prefix_state_tests_770.rs"]
-mod prefix_state_tests;
+pub(crate) mod prefix_state_tests;

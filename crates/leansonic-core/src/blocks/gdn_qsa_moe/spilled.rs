@@ -9,14 +9,14 @@ use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint};
 
 use super::{MoeWeightsGpu, Q4_D, Q4_EXP, Q4_LAYERS, Q4_MOE_FF};
 
-pub(super) enum TierBuf {
+pub(crate) enum TierBuf {
     Vram(DeviceBuf),
     HostPinned(PinnedHostBuf),
 }
 
 impl TierBuf {
     #[inline]
-    pub(super) fn dev_ptr(&self) -> CUdeviceptr {
+    pub(crate) fn dev_ptr(&self) -> CUdeviceptr {
         match self {
             Self::Vram(b) => b.ptr,
             Self::HostPinned(b) => b.dev_ptr,
@@ -24,7 +24,7 @@ impl TierBuf {
     }
 
     #[inline]
-    pub(super) fn is_vram(&self) -> bool {
+    pub(crate) fn is_vram(&self) -> bool {
         matches!(self, Self::Vram(_))
     }
 }
@@ -32,7 +32,7 @@ impl TierBuf {
 impl MoeWeightsGpu {
     /// Returns `true` when this layer's routed MoE expert weights reside in GDDR7 VRAM.
     #[inline]
-    pub(super) fn is_resident(&self) -> bool {
+    pub(crate) fn is_resident(&self) -> bool {
         match self {
             Self::Bf16 { gate_up, .. }
             | Self::Fp8 { gate_up, .. }
@@ -42,7 +42,7 @@ impl MoeWeightsGpu {
     }
 }
 
-pub(super) fn load_tier_buf(
+pub(crate) fn load_tier_buf(
     ctx: &Arc<CudaContextHandle>,
     bytes: &[u8],
     use_vram: bool,
@@ -58,7 +58,7 @@ pub(super) fn load_tier_buf(
     }
 }
 
-pub(super) fn solve_qwen4_moe_residency(
+pub(crate) fn solve_qwen4_moe_residency(
     free_vram: usize,
     reserve_bytes: usize,
     l0_moe_bytes: usize,
@@ -100,29 +100,29 @@ pub(super) fn solve_qwen4_moe_residency(
 /// Overlaps `L(l+1).gate_up` H2D on `ctx.h2d_stream` behind `MoE Down(l) + Dense/GDN/QSA(l+1)` and
 /// `L(l+1).down` H2D behind `Dense/GDN/QSA(l+1) + MoE Up(l+1)` using a strict acyclic 2-slot event
 /// DAG (`ev_gu_ready/free`, `ev_dn_ready/free`), then drops at prefill exit (`0 B` decode VRAM).
-pub(super) struct Q4SpilledPrefillStager {
-    ctx: Arc<CudaContextHandle>,
-    pub(super) gu: DeviceBuf,
-    pub(super) gu_sc: DeviceBuf,
-    pub(super) gu_sc2: DeviceBuf,
-    pub(super) dn: DeviceBuf,
-    pub(super) dn_sc: DeviceBuf,
-    pub(super) dn_sc2: DeviceBuf,
-    ev_gu_ready: [CUevent; 2],
-    ev_gu_free: [CUevent; 2],
-    ev_dn_ready: [CUevent; 2],
-    ev_dn_free: [CUevent; 2],
-    last_gu_slot: Option<usize>,
-    last_dn_slot: Option<usize>,
+pub(crate) struct Q4SpilledPrefillStager {
+    pub(crate) ctx: Arc<CudaContextHandle>,
+    pub(crate) gu: DeviceBuf,
+    pub(crate) gu_sc: DeviceBuf,
+    pub(crate) gu_sc2: DeviceBuf,
+    pub(crate) dn: DeviceBuf,
+    pub(crate) dn_sc: DeviceBuf,
+    pub(crate) dn_sc2: DeviceBuf,
+    pub(crate) ev_gu_ready: [CUevent; 2],
+    pub(crate) ev_gu_free: [CUevent; 2],
+    pub(crate) ev_dn_ready: [CUevent; 2],
+    pub(crate) ev_dn_free: [CUevent; 2],
+    pub(crate) last_gu_slot: Option<usize>,
+    pub(crate) last_dn_slot: Option<usize>,
 }
 
-pub(super) const Q4_NVFP4_LAYER_GU_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2); // 256 MiB
-pub(super) const Q4_NVFP4_LAYER_GUSC_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16); // 32 MiB
-pub(super) const Q4_NVFP4_LAYER_GUSC2_BYTES: usize = Q4_EXP * 2 * 4; // 2 KiB
-pub(super) const Q4_NVFP4_LAYER_DN_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 2); // 128 MiB
-pub(super) const Q4_NVFP4_LAYER_DNSC_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 16); // 16 MiB
-pub(super) const Q4_NVFP4_LAYER_DNSC2_BYTES: usize = Q4_EXP * 4; // 1 KiB
-pub(super) const Q4_PF_STAGE_MIN_FREE_BYTES: usize = 460 * 1024 * 1024;
+pub(crate) const Q4_NVFP4_LAYER_GU_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2); // 256 MiB
+pub(crate) const Q4_NVFP4_LAYER_GUSC_BYTES: usize = Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 16); // 32 MiB
+pub(crate) const Q4_NVFP4_LAYER_GUSC2_BYTES: usize = Q4_EXP * 2 * 4; // 2 KiB
+pub(crate) const Q4_NVFP4_LAYER_DN_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 2); // 128 MiB
+pub(crate) const Q4_NVFP4_LAYER_DNSC_BYTES: usize = Q4_EXP * Q4_D * (Q4_MOE_FF / 16); // 16 MiB
+pub(crate) const Q4_NVFP4_LAYER_DNSC2_BYTES: usize = Q4_EXP * 4; // 1 KiB
+pub(crate) const Q4_PF_STAGE_MIN_FREE_BYTES: usize = 460 * 1024 * 1024;
 
 impl Drop for Q4SpilledPrefillStager {
     fn drop(&mut self) {
@@ -145,7 +145,7 @@ impl Drop for Q4SpilledPrefillStager {
 }
 
 impl Q4SpilledPrefillStager {
-    pub(super) fn try_alloc(ctx: &Arc<CudaContextHandle>) -> Result<Option<Self>, String> {
+    pub(crate) fn try_alloc(ctx: &Arc<CudaContextHandle>) -> Result<Option<Self>, String> {
         if std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() == Some("0") {
             return Ok(None);
         }
@@ -195,7 +195,7 @@ impl Q4SpilledPrefillStager {
         }))
     }
 
-    pub(super) fn enqueue_gu(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
+    pub(crate) fn enqueue_gu(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
         let (h_gu, h_gusc, h_gusc2) = match moe {
             MoeWeightsGpu::Nvfp4 {
                 gate_up: TierBuf::HostPinned(gu),
@@ -248,7 +248,7 @@ impl Q4SpilledPrefillStager {
         Ok(())
     }
 
-    pub(super) fn enqueue_dn(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
+    pub(crate) fn enqueue_dn(&mut self, moe: &MoeWeightsGpu, slot: usize) -> Result<(), String> {
         let (h_dn, h_dnsc, h_dnsc2) = match moe {
             MoeWeightsGpu::Nvfp4 {
                 down: TierBuf::HostPinned(dn),
@@ -301,7 +301,7 @@ impl Q4SpilledPrefillStager {
         Ok(())
     }
 
-    pub(super) fn wait_gu_ready(&self, slot: usize) -> Result<(), String> {
+    pub(crate) fn wait_gu_ready(&self, slot: usize) -> Result<(), String> {
         unsafe {
             check_cu(
                 (self.ctx.api.cuStreamWaitEvent)(
@@ -314,7 +314,7 @@ impl Q4SpilledPrefillStager {
         }
     }
 
-    pub(super) fn record_gu_free(&self, slot: usize) -> Result<(), String> {
+    pub(crate) fn record_gu_free(&self, slot: usize) -> Result<(), String> {
         unsafe {
             check_cu(
                 (self.ctx.api.cuEventRecord)(self.ev_gu_free[slot], self.ctx.compute_stream),
@@ -323,7 +323,7 @@ impl Q4SpilledPrefillStager {
         }
     }
 
-    pub(super) fn wait_dn_ready(&self, slot: usize) -> Result<(), String> {
+    pub(crate) fn wait_dn_ready(&self, slot: usize) -> Result<(), String> {
         unsafe {
             check_cu(
                 (self.ctx.api.cuStreamWaitEvent)(
@@ -336,7 +336,7 @@ impl Q4SpilledPrefillStager {
         }
     }
 
-    pub(super) fn record_dn_free(&self, slot: usize) -> Result<(), String> {
+    pub(crate) fn record_dn_free(&self, slot: usize) -> Result<(), String> {
         unsafe {
             check_cu(
                 (self.ctx.api.cuEventRecord)(self.ev_dn_free[slot], self.ctx.compute_stream),

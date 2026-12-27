@@ -25,6 +25,9 @@ impl Qwen38GpuEngine {
         enable_cuda_graph: bool,
         reserve_for_mtp: bool,
     ) -> Result<Self, String> {
+        let bp_desc = crate::blueprint_engine::qwen38_blueprint_descriptor(1, max_ctx.max(1))?;
+        let _bp_validated =
+            crate::blueprint_engine::BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;
         let dir = dir.as_ref();
         let t0 = Instant::now();
         let ctx = CudaContextHandle::init(0)?;

@@ -21,6 +21,15 @@ impl PleEngramSpec {
         }
     }
 
+    pub const fn qwen38() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+            num_shards: 128,
+            conv_kernel: 4,
+            storage_format: QuantFormat::Bf16,
+        }
+    }
+
     #[inline]
     pub const fn per_slot_state_bytes(&self) -> usize {
         self.conv_kernel.saturating_sub(1) * self.hidden_dim * 4
