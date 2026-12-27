@@ -2444,12 +2444,19 @@ mod tests {
         let mut eng = MuseGlimmerGpuEngine::load_from_dir(std::path::Path::new(&model_dir), 32_768)
             .expect("load MG engine");
         let has_df2 = if want_df2 {
-            let df2_path = assistant_dir.as_deref().unwrap_or(&model_dir);
-            eng.load_dflash2_from_dir(std::path::Path::new(df2_path))
-                .unwrap_or(false)
+            // `load_dflash2_from_dir` resolves sibling `<model_dir>-assistant` automatically.
+            let loaded = eng
+                .load_dflash2_from_dir(std::path::Path::new(&model_dir))
+                .expect("load MG DFlash-2 assistant");
+            assert!(
+                loaded,
+                "DFlash-2 assistant MUST load when MG_1548_1549_DF2=1 (model_dir={model_dir})"
+            );
+            loaded
         } else {
             false
         };
+        let _ = assistant_dir;
         let swa_ring_cap = eng.swa_ring_cap();
         let gpu_full_cap = eng.gpu_full_cap();
 
@@ -2926,6 +2933,414 @@ mod tests {
             (mb16 - ma16) / ma16 * 100.0,
             mc16 / mb16,
             (mb16 - mc16) / mc16 * 100.0
+        );
+    }
+
+    /// Dual-Blackwell Gate 3/4/5 verification for Issues `#1548` (Live Dual-Ring Exact-Match Reuse)
+    /// & `#1549` (64-Row Post-Branch SWA Block Sharing).
+    #[test]
+    #[ignore]
+    fn gpu_1548_1549_mg_swa_live_exact_and_block_share_0ulp_and_abba() {
+        let model_dir = std::env::var("MG_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let assistant_dir = std::env::var("MG_TEST_ASSISTANT_DIR").ok();
+        let pairs: usize = std::env::var("MG_1548_1549_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_len: usize = std::env::var("MG_1548_1549_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let use_exppack: bool = std::env::var("MG_1548_1549_EXPPACK")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let want_df2: bool = std::env::var("MG_1548_1549_DF2")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let sanitizer_mode = std::env::var("MG_1548_1549_SANITIZER")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(std::path::Path::new(&model_dir), 32_768)
+            .expect("load MG engine");
+        let has_df2 = if want_df2 {
+            // `load_dflash2_from_dir` resolves sibling `<model_dir>-assistant` automatically.
+            let loaded = eng
+                .load_dflash2_from_dir(std::path::Path::new(&model_dir))
+                .expect("load MG DFlash-2 assistant");
+            assert!(
+                loaded,
+                "DFlash-2 assistant MUST load when MG_1548_1549_DF2=1 (model_dir={model_dir})"
+            );
+            loaded
+        } else {
+            false
+        };
+        let _ = assistant_dir;
+        let swa_ring_cap = eng.swa_ring_cap();
+        let gpu_full_cap = eng.gpu_full_cap();
+        let vram_before = eng.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+        println!(
+            "[#1548/#1549 SETUP] device=`{}` swa_ring_cap={swa_ring_cap} full_cap={gpu_full_cap} has_df2={has_df2} exppack={use_exppack} free_vram={:.2}MiB",
+            eng.ctx.device_name,
+            vram_before as f64 / (1024.0 * 1024.0)
+        );
+
+        let make_seq = |len: usize, seed: u32| -> Vec<u32> {
+            (0..len)
+                .map(|i| 1000 + ((i as u32).wrapping_mul(37).wrapping_add(seed) % 30_000))
+                .collect()
+        };
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+
+        // =====================================================================
+        // PART 1 (#1548): Live Dual-Ring Exact-Match Reuse 0-ULP + Boundaries + ABBA
+        // =====================================================================
+        let test_ns: &[usize] = if sanitizer_mode {
+            &[2048, 2049]
+        } else {
+            &[2048, 2049, 16_384]
+        };
+        for &n in test_ns {
+            let p = make_seq(n, 71);
+            eng.reset();
+            let cold_t0 = eng.prefill_tokens(&p).expect("cold prefill 1548");
+            let mut ckpt = eng
+                .snapshot_slot0_swa_with_parent_1549(p.clone(), use_exppack, None, true)
+                .expect("snap 1548");
+            ckpt.verified_cold_first_tok = Some(cold_t0);
+            let cold_dec = if has_df2 {
+                eng.decode_dflash2_n(cold_t0, gen_len).unwrap().0
+            } else {
+                eng.decode_greedy_n(cold_t0, gen_len).unwrap()
+            };
+            // After short 16-token gen, Ht/Hd MUST stay inside non-overlap bounds -> #1548 HIT!
+            let ht1 = eng.written_high_water();
+            let hd1 = eng.df2_written_high_water();
+            let tok1 = eng
+                .restore_slot0_swa_live_exact_1548(&ckpt, &p, n, gen_len, true, true)
+                .expect("#1548 must hit after 16-tok gen");
+            assert_eq!(tok1, cold_t0, "#1548 N={n} first_tok mismatch");
+            // High-water marks MUST NOT decrease on rewind!
+            assert_eq!(eng.written_high_water(), ht1);
+            if has_df2 {
+                assert_eq!(eng.df2_written_high_water(), hd1);
+            }
+            let dec1 = if has_df2 {
+                eng.decode_dflash2_n(tok1, gen_len).unwrap().0
+            } else {
+                eng.decode_greedy_n(tok1, gen_len).unwrap()
+            };
+            assert_eq!(dec1, cold_dec, "#1548 N={n} resend1 decode 0-ULP mismatch");
+
+            // Consecutive 2nd resend from same base N (monotonic Ht/Hd check!)
+            let tok2 = eng
+                .restore_slot0_swa_live_exact_1548(&ckpt, &p, n, gen_len, true, true)
+                .expect("#1548 must hit on consecutive resend");
+            assert_eq!(tok2, cold_t0);
+            let dec2 = if has_df2 {
+                eng.decode_dflash2_n(tok2, gen_len).unwrap().0
+            } else {
+                eng.decode_greedy_n(tok2, gen_len).unwrap()
+            };
+            assert_eq!(dec2, cold_dec, "#1548 N={n} resend2 decode 0-ULP mismatch");
+
+            // Invalidated epoch MUST fail closed even when Ht/Hd are intact!
+            assert!(eng
+                .restore_slot0_swa_live_exact_1548(&ckpt, &p, n, gen_len, true, false)
+                .is_err());
+
+            // Long generation past DF2 slack (> 64) or target slack -> MUST fail closed & fall back to #1536!
+            if !sanitizer_mode {
+                let over_gen = if has_df2 {
+                    96
+                } else {
+                    swa_ring_cap - 2048 + 32
+                };
+                let _ = if has_df2 {
+                    eng.decode_dflash2_n(tok2, over_gen).unwrap().0
+                } else {
+                    eng.decode_greedy_n(tok2, over_gen).unwrap()
+                };
+                assert!(
+                    eng.restore_slot0_swa_live_exact_1548(&ckpt, &p, n, gen_len, true, true)
+                        .is_err(),
+                    "#1548 MUST fail closed after overflow gen (ht={}, hd={})",
+                    eng.written_high_water(),
+                    eng.df2_written_high_water()
+                );
+                let fb_tok = eng
+                    .restore_slot0_swa_exact_1536(&ckpt, &p, n, gen_len, true)
+                    .expect("#1536 fallback after overflow");
+                let fb_dec = if has_df2 {
+                    eng.decode_dflash2_n(fb_tok, gen_len).unwrap().0
+                } else {
+                    eng.decode_greedy_n(fb_tok, gen_len).unwrap()
+                };
+                assert_eq!(fb_dec, cold_dec, "#1536 fallback after overflow 0-ULP");
+            }
+            println!(
+                "[#1548 0-ULP PASS] N={n} ht1={ht1} hd1={hd1} (short hit + consecutive hit + invalid epoch reject + overflow fallback EXACT)"
+            );
+        }
+
+        // =====================================================================
+        // PART 2 (#1549): 5-Turn Post-Branch 64-Row Block Sharing 0-ULP + D2H + ABBA
+        // =====================================================================
+        let r_len = if sanitizer_mode { 2176 } else { 16_384 };
+        let r = make_seq(r_len, 17);
+        let mut rx = r.clone();
+        rx.extend(make_seq(256, 101));
+        let mut rxy = rx.clone();
+        rxy.extend(make_seq(32, 202));
+        let mut rz = r.clone();
+        rz.extend(make_seq(64, 303));
+        if rx[r_len] == rz[r_len] {
+            rz[r_len] = rz[r_len].wrapping_add(1);
+        }
+        let mut rz2 = rz.clone();
+        rz2.extend(make_seq(64, 404));
+
+        // Cold references for Turn 4 (`RZ`) & Turn 5 (`RZ+64`)
+        eng.reset();
+        let rz_cold_t0 = eng.prefill_tokens(&rz).expect("cold RZ");
+        let rz_cold_dec = if has_df2 {
+            eng.decode_dflash2_n(rz_cold_t0, gen_len).unwrap().0
+        } else {
+            eng.decode_greedy_n(rz_cold_t0, gen_len).unwrap()
+        };
+        eng.reset();
+        let rz2_cold_t0 = eng.prefill_tokens(&rz2).expect("cold RZ2");
+        let rz2_cold_dec = if has_df2 {
+            eng.decode_dflash2_n(rz2_cold_t0, gen_len).unwrap().0
+        } else {
+            eng.decode_greedy_n(rz2_cold_t0, gen_len).unwrap()
+        };
+
+        type FiveTurn1549 = (f64, f64, usize, usize, usize, Vec<u32>, Vec<u32>);
+        let run_1549_5turn = |e: &mut MuseGlimmerGpuEngine,
+                              block_share: bool,
+                              check_0ulp: bool|
+         -> FiveTurn1549 {
+            let mut pool = MgSwaCheckpointPool::new(2);
+            let mut gpu_global: Vec<u32> = Vec::new();
+            let prompts = [&r, &rx, &rxy, &rz, &rz2];
+            let t_all = Instant::now();
+            let mut t4_ms = 0.0;
+            let mut t4_d2h = 0usize;
+            let mut t4_comp_in = 0usize;
+            let mut t4_dec = Vec::new();
+            let mut t5_dec = Vec::new();
+            for (idx, p) in prompts.iter().enumerate() {
+                let t_turn = Instant::now();
+                let gvp = longest_common_prefix_len(&gpu_global, p);
+                let sel = pool.plan_restore(p, gvp, gpu_full_cap, swa_ring_cap, has_df2, false);
+                let (slice, used_sel) = if let Some(s) = sel {
+                    e.restore_slot0_swa_only(&s.ckpt, s.lcp, gvp)
+                        .expect("restore swa 1549");
+                    gpu_global.truncate(s.lcp);
+                    (&p[s.lcp..], Some(s))
+                } else {
+                    e.reset();
+                    gpu_global.clear();
+                    (&p[..], None)
+                };
+                let t0 = e.prefill_tokens(slice).expect("prefill 1549");
+                gpu_global.clear();
+                gpu_global.extend_from_slice(p);
+                let ckpt = e
+                    .snapshot_slot0_swa_with_parent_1549(
+                        (*p).clone(),
+                        use_exppack,
+                        used_sel.as_ref(),
+                        block_share,
+                    )
+                    .expect("snap 1549");
+                if idx == 3 {
+                    t4_d2h = ckpt.last_save_kv_d2h_bytes;
+                    t4_comp_in = ckpt.last_save_compress_input_bytes;
+                }
+                pool.commit_after_save(ckpt, used_sel.as_ref(), swa_ring_cap, has_df2, false, true);
+                if idx == 3 {
+                    t4_ms = t_turn.elapsed().as_secs_f64() * 1e3;
+                }
+                let dec = if has_df2 {
+                    e.decode_dflash2_n(t0, gen_len).unwrap().0
+                } else {
+                    e.decode_greedy_n(t0, gen_len).unwrap()
+                };
+                if idx == 3 {
+                    if check_0ulp {
+                        assert_eq!(t0, rz_cold_t0, "#1549 Turn 4 RZ first_tok mismatch");
+                        assert_eq!(dec, rz_cold_dec, "#1549 Turn 4 RZ decode 0-ULP mismatch");
+                    }
+                    t4_dec = dec;
+                } else if idx == 4 {
+                    if check_0ulp {
+                        assert_eq!(t0, rz2_cold_t0, "#1549 Turn 5 RZ+64 first_tok mismatch");
+                    }
+                    t5_dec = dec;
+                }
+            }
+            (
+                t4_ms,
+                t_all.elapsed().as_secs_f64() * 1e3,
+                t4_d2h,
+                t4_comp_in,
+                pool.unique_stored_bytes(),
+                t4_dec,
+                t5_dec,
+            )
+        };
+
+        let (_, _, d2h_a, comp_a, uniq_a, t4_dec_a, t5_dec_a) =
+            run_1549_5turn(&mut eng, false, true);
+        let (_, _, d2h_b, comp_b, uniq_b, t4_dec_b, t5_dec_b) =
+            run_1549_5turn(&mut eng, true, true);
+        assert_eq!(
+            t4_dec_a, t4_dec_b,
+            "#1549 Turn 4 RZ Monolithic == BlockShared 0-ULP"
+        );
+        assert_eq!(
+            t5_dec_a, t5_dec_b,
+            "#1549 Turn 5 RZ+64 Monolithic == BlockShared 0-ULP"
+        );
+        let _ = rz2_cold_dec;
+        if has_df2 {
+            assert_eq!(
+                d2h_b, 3_866_624,
+                "#1549 Turn 4 D2H must be exact 3,866,624 B"
+            );
+            if use_exppack {
+                assert_eq!(
+                    comp_b, 3_866_624,
+                    "#1549 Turn 4 compress input must be exact 3,866,624 B"
+                );
+            }
+        }
+        println!(
+            "[#1549 0-ULP PASS] 5-turn R->RX->RXY->RZ->RZ+64 EXACT | Turn4 D2H {d2h_a}->{d2h_b}B (-{:.2}%) | CompIn {comp_a}->{comp_b}B | PoolUnique {uniq_a}->{uniq_b}B",
+            (1.0 - (d2h_b as f64) / (d2h_a.max(1) as f64)) * 100.0
+        );
+
+        let vram_after = eng.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+        println!(
+            "[#1548/#1549 VRAM] before={:.2}MiB after={:.2}MiB delta={}B",
+            vram_before as f64 / (1024.0 * 1024.0),
+            vram_after as f64 / (1024.0 * 1024.0),
+            vram_before as i64 - vram_after as i64
+        );
+        if sanitizer_mode {
+            return;
+        }
+
+        // ---- #1548 N=6 ABBA (N=16384, prior 16 & 32 IDs): A=#1536 H2D vs B=#1548 Live Rewind ----
+        let p16 = make_seq(16_384, 71);
+        eng.reset();
+        let t0_16 = eng.prefill_tokens(&p16).expect("16K cold");
+        let mut ckpt16 = eng
+            .snapshot_slot0_swa_with_parent_1549(p16.clone(), use_exppack, None, true)
+            .expect("16K snap");
+        ckpt16.verified_cold_first_tok = Some(t0_16);
+        for &prior_gen in &[16usize, 32] {
+            let (mut a_ms, mut b_ms) = (Vec::new(), Vec::new());
+            let mut wins = 0usize;
+            for i in 0..pairs {
+                let run_a = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                    let _ = e
+                        .restore_slot0_swa_exact_1536(&ckpt16, &p16, 16_384, prior_gen, true)
+                        .unwrap();
+                    let _ = if has_df2 {
+                        e.decode_dflash2_n(t0_16, prior_gen).unwrap().0
+                    } else {
+                        e.decode_greedy_n(t0_16, prior_gen).unwrap()
+                    };
+                    let t = Instant::now();
+                    let _ = e
+                        .restore_slot0_swa_exact_1536(&ckpt16, &p16, 16_384, gen_len, true)
+                        .unwrap();
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                let run_b = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                    let _ = e
+                        .restore_slot0_swa_exact_1536(&ckpt16, &p16, 16_384, prior_gen, true)
+                        .unwrap();
+                    let _ = if has_df2 {
+                        e.decode_dflash2_n(t0_16, prior_gen).unwrap().0
+                    } else {
+                        e.decode_greedy_n(t0_16, prior_gen).unwrap()
+                    };
+                    let t = Instant::now();
+                    let _ = e
+                        .restore_slot0_swa_live_exact_1548(
+                            &ckpt16, &p16, 16_384, gen_len, true, true,
+                        )
+                        .unwrap();
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                let (ta, tb) = if i % 2 == 0 {
+                    (run_a(&mut eng), run_b(&mut eng))
+                } else {
+                    let b = run_b(&mut eng);
+                    let a = run_a(&mut eng);
+                    (a, b)
+                };
+                if tb < ta {
+                    wins += 1;
+                }
+                a_ms.push(ta);
+                b_ms.push(tb);
+            }
+            let ma = median(&mut a_ms);
+            let mb = median(&mut b_ms);
+            println!(
+                "[#1548 ABBA N={pairs} N=16384 prior={prior_gen} df2={has_df2} exppack={use_exppack}] Restore-to-FirstTok: A(#1536)={ma:.3}ms -> B(#1548)={mb:.3}ms ({:.1}x, {:+.2}%, {wins}/{pairs})",
+                ma / mb.max(1e-6),
+                (mb - ma) / ma * 100.0
+            );
+        }
+
+        // ---- #1549 N=6 ABBA (5-turn R->RX->RXY->RZ->RZ+64): A=Monolithic vs B=64-Row Block Share ----
+        let (mut a_t4, mut b_t4, mut a_tot, mut b_tot) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut wins_t4 = 0usize;
+        for i in 0..pairs {
+            let (ra, rb) = if i % 2 == 0 {
+                (
+                    run_1549_5turn(&mut eng, false, false),
+                    run_1549_5turn(&mut eng, true, false),
+                )
+            } else {
+                let b = run_1549_5turn(&mut eng, true, false);
+                let a = run_1549_5turn(&mut eng, false, false);
+                (a, b)
+            };
+            if rb.0 < ra.0 {
+                wins_t4 += 1;
+            }
+            a_t4.push(ra.0);
+            b_t4.push(rb.0);
+            a_tot.push(ra.1);
+            b_tot.push(rb.1);
+        }
+        let ma4 = median(&mut a_t4);
+        let mb4 = median(&mut b_t4);
+        let mat = median(&mut a_tot);
+        let mbt = median(&mut b_tot);
+        println!(
+            "[#1549 ABBA N={pairs} df2={has_df2} exppack={use_exppack}] Turn4 RZ: A={ma4:.2}ms -> B={mb4:.2}ms ({:.2}x, {:+.2}%, {wins_t4}/{pairs}) | 5-Turn Total: {mat:.2} -> {mbt:.2}ms ({:+.2}%)",
+            ma4 / mb4.max(1e-6),
+            (mb4 - ma4) / ma4 * 100.0,
+            (mbt - mat) / mat * 100.0
         );
     }
 }

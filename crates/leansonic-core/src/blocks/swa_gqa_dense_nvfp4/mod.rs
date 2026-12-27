@@ -41,11 +41,13 @@ use crate::generated_low_ir::{
     mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
     mg_solo_adaptive_select_bucket_1260_ir, mg_solo_splitkv_splits_1342_ir,
     mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
-    mg_splitkv_splits_1236_ir, mg_swa_ckpt_exact_match_plan_1536_ir, mg_swa_ckpt_match_plan_ir,
-    mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir,
-    mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
-    mg_use_solo_w4a4_fused_1260_ir, mg_wide_lm_head_tile_rows_1328_ir,
-    mg_wide_lm_head_uses_mlp_gu_1328_ir, mg_wide_verify_bucket_width_1311_ir,
+    mg_splitkv_splits_1236_ir, mg_swa_block_share_eligible_1549_ir,
+    mg_swa_block_share_new_blocks_1549_ir, mg_swa_ckpt_exact_match_plan_1536_ir,
+    mg_swa_ckpt_match_plan_ir, mg_swa_live_exact_reuse_ok_1548_ir, mg_use_b16_splitk2_v370_ir,
+    mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir,
+    mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_wide_lm_head_tile_rows_1328_ir, mg_wide_lm_head_uses_mlp_gu_1328_ir,
+    mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
     MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
@@ -68,7 +70,8 @@ use crate::safetensors::ShardedSafeTensors;
 pub mod dflash2_nvfp4;
 use crate::cublaslt_nvfp4::{swizzle_nvfp4_scales_host, CublasLtNvfp4};
 pub use crate::swa_checkpoints::{
-    longest_common_prefix_len, MgSwaCheckpointPool, MuseGlimmerSwaCheckpoint, SwaMatchSelection,
+    longest_common_prefix_len, MgSwaCheckpointPool, MuseGlimmerSwaCheckpoint, SwaCheckpointStorage,
+    SwaHostBlock, SwaMatchSelection,
 };
 use dflash2_nvfp4::{
     find_muse_glimmer_assistant_dir, MuseGlimmerDflash2Gpu, DF2_BLOCK, DF2_TARGET_LAYERS,
@@ -2800,6 +2803,13 @@ impl SwaGqaDenseNvfp4Engine {
         self.df2.as_ref().map_or(0, |d| d.ctx_len())
     }
 
+    /// Issue `#1548`: Exclusive monotonic high-water write position on slot-0 DFlash-2 SWA ring.
+    pub fn df2_written_high_water(&self) -> usize {
+        self.df2
+            .as_ref()
+            .map_or(0, |d| d.written_high_water_slot0())
+    }
+
     pub fn basin_enabled(&self) -> bool {
         self.basin_cfg.is_some()
     }
@@ -2966,6 +2976,26 @@ impl SwaGqaDenseNvfp4Engine {
         prompt_ids: Vec<u32>,
         use_exppack: bool,
     ) -> Result<MuseGlimmerSwaCheckpoint, String> {
+        self.snapshot_slot0_swa_with_parent_1549(prompt_ids, use_exppack, None, false)
+    }
+
+    /// Issue `#1549`: Capture slot-0 SWA (+ optional DF2) checkpoint with 64-row immutable host
+    /// block sharing (`enable_block_share`):
+    /// - When `parent_sel` was restored cleanly at `P >= 2,176` (`64 | P`) and the new prompt
+    ///   appends `d ∈ {64, 128, 192, 256}` aligned rows (`mg_swa_block_share_eligible_1549_ir`),
+    ///   D2H-transfers and compresses ONLY `[P, P + d)` (`3,866,624 B` for `d = 64`, `-97.03%`)
+    ///   and shares `[P + d - w, P)` directly via `Arc<Vec<u8>>` with zero parent-object chain.
+    /// - When `enable_block_share` is true on a 64-aligned full save (`P >= 2,176`, `64 | P`,
+    ///   `win_rows == 2,176`, DF2 aligned if enabled), partitions the full save into `34` target
+    ///   and `33` DF2 64-row blocks compressed in ONE flat parallel batch so future children share.
+    /// - Otherwise falls back to monolithic `#1522` full save.
+    pub fn snapshot_slot0_swa_with_parent_1549(
+        &self,
+        prompt_ids: Vec<u32>,
+        use_exppack: bool,
+        parent_sel: Option<&SwaMatchSelection>,
+        enable_block_share: bool,
+    ) -> Result<MuseGlimmerSwaCheckpoint, String> {
         if self.basin_cfg.is_some() {
             return Err("snapshot_slot0_swa_only unsupported when BasinKV is active".to_string());
         }
@@ -2979,9 +3009,193 @@ impl SwaGqaDenseNvfp4Engine {
             ));
         }
         let win_rows = MuseGlimmerSwaCheckpoint::compute_win_rows(snap_pos, self.swa_ring_cap);
+        let row_bytes = MG_KV_DIM * 2;
+        const BLK_ROWS: usize = 64;
+        const TGT_WIN: usize = 2176;
+        const TGT_BLKS: usize = 34;
+        const DF2_WIN: usize = dflash2_nvfp4::DF2_SWA_RING;
+        const DF2_BLKS: usize = 33;
+        let df2_row_bytes = dflash2_nvfp4::DF2_KV_DIM * 2;
+        let tgt_blk_raw_bytes = MG_SWA_LAYERS * 2 * BLK_ROWS * row_bytes;
+        let df2_blk_raw_bytes = dflash2_nvfp4::DF2_LAYERS * 2 * BLK_ROWS * df2_row_bytes;
+
+        // ---- Fast Path A (`#1549`): Incremental 64-row post-branch share with restored parent ----
+        if enable_block_share {
+            if let Some(sel) = parent_sel {
+                let parent = &sel.ckpt;
+                let (p_tgt_blks, p_df2_blks) = parent.block_counts();
+                let append_len = snap_pos.saturating_sub(parent.snap_pos);
+                let new_df2_ctx_len = self.df2.as_ref().map_or(0, |d| d.ctx_len());
+                let prompt_prefix_eq = parent.prompt_ids.len() == parent.snap_pos
+                    && prompt_ids.len() >= parent.snap_pos
+                    && prompt_ids[..parent.snap_pos] == parent.prompt_ids[..];
+                if mg_swa_block_share_eligible_1549_ir(
+                    parent.snap_pos as u64,
+                    sel.lcp as u64,
+                    append_len as u64,
+                    parent.win_rows as u64,
+                    win_rows as u64,
+                    parent.swa_ring_cap as u64,
+                    self.swa_ring_cap as u64,
+                    p_tgt_blks as u64,
+                    p_df2_blks as u64,
+                    parent.df2_ctx_len.unwrap_or(0) as u64,
+                    new_df2_ctx_len as u64,
+                    parent.df2_ctx_len.is_some(),
+                    self.df2.is_some(),
+                    self.basin_cfg.is_some(),
+                    parent.compressed == use_exppack,
+                    prompt_prefix_eq,
+                ) {
+                    if let SwaCheckpointStorage::BlockShared {
+                        target_blocks: ref parent_t,
+                        df2_blocks: ref parent_d,
+                    } = parent.storage
+                    {
+                        let k = mg_swa_block_share_new_blocks_1549_ir(append_len as u64) as usize;
+                        let p_pos = parent.snap_pos;
+                        let (start_slot, first_rows, second_rows) =
+                            MuseGlimmerSwaCheckpoint::physical_ring_spans(
+                                snap_pos,
+                                append_len,
+                                self.swa_ring_cap,
+                            );
+                        let start_byte = start_slot * row_bytes;
+                        let first_bytes = first_rows * row_bytes;
+                        let second_bytes = second_rows * row_bytes;
+                        let tgt_d2h_bytes = MG_SWA_LAYERS * 2 * append_len * row_bytes;
+                        let mut tgt_delta = vec![0u8; tgt_d2h_bytes];
+                        let _ = self.ctx.bind_current();
+                        self.ctx.sync_compute()?;
+                        let mut off = 0usize;
+                        for l in 0..MG_SWA_LAYERS {
+                            for buf in [&self.swa_k[l], &self.swa_v[l]] {
+                                if first_bytes > 0 {
+                                    buf.copy_to_host_bytes_at_compute_async(
+                                        start_byte,
+                                        &mut tgt_delta[off..off + first_bytes],
+                                    )?;
+                                    off += first_bytes;
+                                }
+                                if second_bytes > 0 {
+                                    buf.copy_to_host_bytes_at_compute_async(
+                                        0,
+                                        &mut tgt_delta[off..off + second_bytes],
+                                    )?;
+                                    off += second_bytes;
+                                }
+                            }
+                        }
+                        let df2_delta = if let Some(ref df2) = self.df2 {
+                            df2.snapshot_slot0_kv_range_raw(p_pos, append_len)?
+                        } else {
+                            Vec::new()
+                        };
+                        self.ctx.sync_compute()?;
+
+                        let total_d2h = tgt_d2h_bytes + df2_delta.len();
+                        // Reorder `[layer][kv][append_len]` into `k` 64-row blocks.
+                        let mut raw_blocks: Vec<Vec<u8>> =
+                            Vec::with_capacity(if self.df2.is_some() { 2 * k } else { k });
+                        let tgt_plane_stride = append_len * row_bytes;
+                        let tgt_blk_plane = BLK_ROWS * row_bytes;
+                        for j in 0..k {
+                            let mut blk = vec![0u8; tgt_blk_raw_bytes];
+                            let mut dst_off = 0usize;
+                            for p_idx in 0..(MG_SWA_LAYERS * 2) {
+                                let src_off = p_idx * tgt_plane_stride + j * tgt_blk_plane;
+                                blk[dst_off..dst_off + tgt_blk_plane]
+                                    .copy_from_slice(&tgt_delta[src_off..src_off + tgt_blk_plane]);
+                                dst_off += tgt_blk_plane;
+                            }
+                            raw_blocks.push(blk);
+                        }
+                        if self.df2.is_some() {
+                            let df2_plane_stride = append_len * df2_row_bytes;
+                            let df2_blk_plane = BLK_ROWS * df2_row_bytes;
+                            for j in 0..k {
+                                let mut blk = vec![0u8; df2_blk_raw_bytes];
+                                let mut dst_off = 0usize;
+                                for p_idx in 0..(dflash2_nvfp4::DF2_LAYERS * 2) {
+                                    let src_off = p_idx * df2_plane_stride + j * df2_blk_plane;
+                                    blk[dst_off..dst_off + df2_blk_plane].copy_from_slice(
+                                        &df2_delta[src_off..src_off + df2_blk_plane],
+                                    );
+                                    dst_off += df2_blk_plane;
+                                }
+                                raw_blocks.push(blk);
+                            }
+                        }
+
+                        let encoded_blocks: Vec<Vec<u8>> = if use_exppack {
+                            let refs: Vec<&[u8]> = raw_blocks.iter().map(Vec::as_slice).collect();
+                            crate::exppack::exppack_compress_bf16_batch(&refs)?
+                        } else {
+                            raw_blocks
+                        };
+                        let mut enc_iter = encoded_blocks.into_iter();
+                        let mut child_t: Vec<SwaHostBlock> = Vec::with_capacity(TGT_BLKS);
+                        child_t.extend(parent_t[k..TGT_BLKS].iter().cloned());
+                        for j in 0..k {
+                            let data = enc_iter.next().expect("target encoded block");
+                            child_t.push(SwaHostBlock {
+                                abs_start: p_pos + j * BLK_ROWS,
+                                raw_bytes: tgt_blk_raw_bytes,
+                                compressed: use_exppack,
+                                data: Arc::new(data),
+                            });
+                        }
+                        let mut child_d: Vec<SwaHostBlock> = Vec::new();
+                        if self.df2.is_some() {
+                            child_d.reserve(DF2_BLKS);
+                            child_d.extend(parent_d[k..DF2_BLKS].iter().cloned());
+                            for j in 0..k {
+                                let data = enc_iter.next().expect("df2 encoded block");
+                                child_d.push(SwaHostBlock {
+                                    abs_start: p_pos + j * BLK_ROWS,
+                                    raw_bytes: df2_blk_raw_bytes,
+                                    compressed: use_exppack,
+                                    data: Arc::new(data),
+                                });
+                            }
+                        }
+                        let stored_bytes: usize = child_t
+                            .iter()
+                            .chain(child_d.iter())
+                            .map(|b| b.data.len())
+                            .sum();
+                        let raw_bytes = TGT_BLKS * tgt_blk_raw_bytes
+                            + if self.df2.is_some() {
+                                DF2_BLKS * df2_blk_raw_bytes
+                            } else {
+                                0
+                            };
+                        return Ok(MuseGlimmerSwaCheckpoint {
+                            prompt_ids,
+                            snap_pos,
+                            swa_ring_cap: self.swa_ring_cap,
+                            win_rows,
+                            df2_ctx_len: self.df2.as_ref().map(|d| d.ctx_len()),
+                            df2_active_rows: if self.df2.is_some() { DF2_WIN } else { 0 },
+                            compressed: use_exppack,
+                            raw_bytes,
+                            stored_bytes,
+                            storage: SwaCheckpointStorage::BlockShared {
+                                target_blocks: child_t,
+                                df2_blocks: child_d,
+                            },
+                            last_save_kv_d2h_bytes: total_d2h,
+                            last_save_compress_input_bytes: if use_exppack { total_d2h } else { 0 },
+                            verified_cold_first_tok: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // ---- Full Window D2H Capture (partitioned into 64-row blocks if aligned & enabled) ----
         let (start_slot, first_rows, second_rows) =
             MuseGlimmerSwaCheckpoint::physical_ring_spans(snap_pos, win_rows, self.swa_ring_cap);
-        let row_bytes = MG_KV_DIM * 2;
         let first_bytes = first_rows * row_bytes;
         let second_bytes = second_rows * row_bytes;
         let start_byte = start_slot * row_bytes;
@@ -3014,6 +3228,126 @@ impl SwaGqaDenseNvfp4Engine {
             }
         }
         self.ctx.sync_compute()?;
+
+        let aligned_block_full = enable_block_share
+            && snap_pos >= TGT_WIN
+            && snap_pos.is_multiple_of(BLK_ROWS)
+            && win_rows == TGT_WIN
+            && (df2_ctx_len.is_none()
+                || (df2_ctx_len == Some(snap_pos) && df2_active_rows == DF2_WIN));
+
+        if aligned_block_full {
+            let n_total_blks = TGT_BLKS + if df2_ctx_len.is_some() { DF2_BLKS } else { 0 };
+            let mut raw_blocks: Vec<Vec<u8>> = (0..n_total_blks)
+                .map(|i| {
+                    if i < TGT_BLKS {
+                        vec![0u8; tgt_blk_raw_bytes]
+                    } else {
+                        vec![0u8; df2_blk_raw_bytes]
+                    }
+                })
+                .collect();
+            let tgt_plane_stride = TGT_WIN * row_bytes;
+            let tgt_blk_plane = BLK_ROWS * row_bytes;
+            let df2_plane_stride = DF2_WIN * df2_row_bytes;
+            let df2_blk_plane = BLK_ROWS * df2_row_bytes;
+            let raw_ref = raw.as_slice();
+            let df2_ref = df2_raw.as_slice();
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 16)
+                .min(n_total_blks);
+            let per_worker = n_total_blks.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (chunk_idx, blk_chunk) in raw_blocks.chunks_mut(per_worker).enumerate() {
+                    let base_idx = chunk_idx * per_worker;
+                    s.spawn(move || {
+                        for (local_i, blk) in blk_chunk.iter_mut().enumerate() {
+                            let idx = base_idx + local_i;
+                            if idx < TGT_BLKS {
+                                let b = idx;
+                                let mut dst_off = 0usize;
+                                for p_idx in 0..(MG_SWA_LAYERS * 2) {
+                                    let src_off = p_idx * tgt_plane_stride + b * tgt_blk_plane;
+                                    blk[dst_off..dst_off + tgt_blk_plane].copy_from_slice(
+                                        &raw_ref[src_off..src_off + tgt_blk_plane],
+                                    );
+                                    dst_off += tgt_blk_plane;
+                                }
+                            } else {
+                                let b = idx - TGT_BLKS;
+                                let abs_start = snap_pos - DF2_WIN + b * BLK_ROWS;
+                                let phys_slot = abs_start % DF2_WIN;
+                                let mut dst_off = 0usize;
+                                for p_idx in 0..(dflash2_nvfp4::DF2_LAYERS * 2) {
+                                    let src_off =
+                                        p_idx * df2_plane_stride + phys_slot * df2_row_bytes;
+                                    blk[dst_off..dst_off + df2_blk_plane].copy_from_slice(
+                                        &df2_ref[src_off..src_off + df2_blk_plane],
+                                    );
+                                    dst_off += df2_blk_plane;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            let encoded_blocks: Vec<Vec<u8>> = if use_exppack {
+                let refs: Vec<&[u8]> = raw_blocks.iter().map(Vec::as_slice).collect();
+                crate::exppack::exppack_compress_bf16_batch(&refs)?
+            } else {
+                raw_blocks
+            };
+            let mut enc_iter = encoded_blocks.into_iter();
+            let mut target_blocks = Vec::with_capacity(TGT_BLKS);
+            for b in 0..TGT_BLKS {
+                let data = enc_iter.next().expect("full target block");
+                target_blocks.push(SwaHostBlock {
+                    abs_start: snap_pos - TGT_WIN + b * BLK_ROWS,
+                    raw_bytes: tgt_blk_raw_bytes,
+                    compressed: use_exppack,
+                    data: Arc::new(data),
+                });
+            }
+            let mut df2_blocks = Vec::new();
+            if df2_ctx_len.is_some() {
+                df2_blocks.reserve(DF2_BLKS);
+                for b in 0..DF2_BLKS {
+                    let data = enc_iter.next().expect("full df2 block");
+                    df2_blocks.push(SwaHostBlock {
+                        abs_start: snap_pos - DF2_WIN + b * BLK_ROWS,
+                        raw_bytes: df2_blk_raw_bytes,
+                        compressed: use_exppack,
+                        data: Arc::new(data),
+                    });
+                }
+            }
+            let stored_bytes: usize = target_blocks
+                .iter()
+                .chain(df2_blocks.iter())
+                .map(|b| b.data.len())
+                .sum();
+            return Ok(MuseGlimmerSwaCheckpoint {
+                prompt_ids,
+                snap_pos,
+                swa_ring_cap: self.swa_ring_cap,
+                win_rows,
+                df2_ctx_len,
+                df2_active_rows,
+                compressed: use_exppack,
+                raw_bytes,
+                stored_bytes,
+                storage: SwaCheckpointStorage::BlockShared {
+                    target_blocks,
+                    df2_blocks,
+                },
+                last_save_kv_d2h_bytes: raw_bytes,
+                last_save_compress_input_bytes: if use_exppack { raw_bytes } else { 0 },
+                verified_cold_first_tok: None,
+            });
+        }
+
         if !df2_raw.is_empty() {
             raw[off..off + df2_raw.len()].copy_from_slice(&df2_raw);
         }
@@ -3033,9 +3367,82 @@ impl SwaGqaDenseNvfp4Engine {
             compressed: use_exppack,
             raw_bytes,
             stored_bytes,
-            payload: Arc::new(payload_vec),
+            storage: SwaCheckpointStorage::Monolithic(Arc::new(payload_vec)),
+            last_save_kv_d2h_bytes: raw_bytes,
+            last_save_compress_input_bytes: if use_exppack { raw_bytes } else { 0 },
             verified_cold_first_tok: None,
         })
+    }
+
+    /// Issue `#1548`: Zero-H2D, zero-decompression exact-match rewind when BOTH live GPU SWA rings
+    /// (target `Ht <= N + Ct - 2048` and DF2 `Hd <= N + 64`) remain non-overlapping after a short
+    /// generation. Never lowers monotonic high-water marks `Ht`/`Hd`. Falls back cleanly via `Err`
+    /// to `#1536` H2D restore whenever any fail-closed invariant is unmet.
+    pub fn restore_slot0_swa_live_exact_1548(
+        &mut self,
+        ckpt: &MuseGlimmerSwaCheckpoint,
+        prompt_ids: &[u32],
+        global_valid_prefix: usize,
+        max_new: usize,
+        is_plain_greedy_eligible: bool,
+        live_epoch_valid: bool,
+    ) -> Result<u32, String> {
+        let first_tok = ckpt.verified_cold_first_tok.ok_or_else(|| {
+            "restore_slot0_swa_live_exact_1548: missing verified_cold_first_tok".to_string()
+        })?;
+        let n = prompt_ids.len();
+        if ckpt.prompt_ids.len() != n {
+            return Err("restore_slot0_swa_live_exact_1548: prompt length mismatch".to_string());
+        }
+        let lcp = longest_common_prefix_len(&ckpt.prompt_ids, prompt_ids);
+        let verified_n = mg_swa_ckpt_exact_match_plan_1536_ir(
+            ckpt.snap_pos as u64,
+            n as u64,
+            lcp as u64,
+            global_valid_prefix as u64,
+            self.gpu_full_cap as u64,
+            ckpt.swa_ring_cap as u64,
+            self.swa_ring_cap as u64,
+            ckpt.win_rows as u64,
+            ckpt.df2_ctx_len.unwrap_or(0) as u64,
+            ckpt.df2_active_rows as u64,
+            max_new as u64,
+            ckpt.df2_ctx_len.is_some(),
+            self.df2.is_some(),
+            self.basin_cfg.is_some(),
+            true,
+            is_plain_greedy_eligible,
+        ) as usize;
+        let exact_plan_ok = verified_n == n && n > 0;
+        let target_hw = self.written_high_water;
+        let df2_hw = self.df2_written_high_water();
+        if !mg_swa_live_exact_reuse_ok_1548_ir(
+            n as u64,
+            target_hw as u64,
+            df2_hw as u64,
+            self.swa_ring_cap as u64,
+            live_epoch_valid,
+            exact_plan_ok,
+            self.df2.is_some(),
+            self.basin_cfg.is_some(),
+        ) {
+            return Err(format!(
+                "restore_slot0_swa_live_exact_1548: ring high-water exceeded or epoch invalid (n={n}, ht={target_hw}, hd={df2_hw}, cap={})",
+                self.swa_ring_cap
+            ));
+        }
+        let _ = self.ctx.bind_current();
+        self.ctx.sync_compute()?;
+        // Rewinds pos/full_pos/df2.ctx_len & calibration while preserving Ht/Hd monotonically!
+        self.restore_prefix_pos_slot0(n);
+        self.push_recent_tokens(prompt_ids);
+        let seed = [first_tok as i32, self.pos as i32];
+        let seed_bytes = unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
+        if let Err(err) = self.step_meta.copy_from_host_bytes_fenced(seed_bytes) {
+            self.reset();
+            return Err(err);
+        }
+        Ok(first_tok)
     }
 
     /// Issue `#1536`: Fail-closed exact-match H2D restore of ONLY the 39 SWA rings (+ optional
@@ -3109,26 +3516,7 @@ impl SwaGqaDenseNvfp4Engine {
         ckpt: &MuseGlimmerSwaCheckpoint,
         target_pos: usize,
     ) -> Result<(), String> {
-        let raw_owned: Vec<u8>;
-        let raw: &[u8] = if ckpt.compressed {
-            raw_owned = crate::exppack::exppack_decompress_bf16_bytes(&ckpt.payload)?;
-            &raw_owned
-        } else {
-            &ckpt.payload
-        };
         let row_bytes = MG_KV_DIM * 2;
-        let df2_bytes = if ckpt.df2_ctx_len.is_some() {
-            dflash2_nvfp4::DF2_LAYERS * 2 * ckpt.df2_active_rows * dflash2_nvfp4::DF2_KV_DIM * 2
-        } else {
-            0
-        };
-        let expected_raw = MG_SWA_LAYERS * 2 * ckpt.win_rows * row_bytes + df2_bytes;
-        if raw.len() != expected_raw || raw.len() != ckpt.raw_bytes {
-            return Err(format!(
-                "restore_slot0_swa_only: payload bytes {} != expected {expected_raw}",
-                raw.len()
-            ));
-        }
         let (start_slot, first_rows, second_rows) = MuseGlimmerSwaCheckpoint::physical_ring_spans(
             ckpt.snap_pos,
             ckpt.win_rows,
@@ -3138,23 +3526,201 @@ impl SwaGqaDenseNvfp4Engine {
         let second_bytes = second_rows * row_bytes;
         let start_byte = start_slot * row_bytes;
 
-        let _ = self.ctx.bind_current();
-        self.ctx.sync_compute()?;
-        let mut off = 0usize;
-        for l in 0..MG_SWA_LAYERS {
-            for buf in [&self.swa_k[l], &self.swa_v[l]] {
-                if first_bytes > 0 {
-                    buf.copy_from_host_at_compute_async(start_byte, &raw[off..off + first_bytes])?;
-                    off += first_bytes;
+        match &ckpt.storage {
+            SwaCheckpointStorage::Monolithic(payload) => {
+                let raw_owned: Vec<u8>;
+                let raw: &[u8] = if ckpt.compressed {
+                    raw_owned = crate::exppack::exppack_decompress_bf16_bytes(payload)?;
+                    &raw_owned
+                } else {
+                    payload
+                };
+                let df2_bytes = if ckpt.df2_ctx_len.is_some() {
+                    dflash2_nvfp4::DF2_LAYERS
+                        * 2
+                        * ckpt.df2_active_rows
+                        * dflash2_nvfp4::DF2_KV_DIM
+                        * 2
+                } else {
+                    0
+                };
+                let expected_raw = MG_SWA_LAYERS * 2 * ckpt.win_rows * row_bytes + df2_bytes;
+                if raw.len() != expected_raw || raw.len() != ckpt.raw_bytes {
+                    return Err(format!(
+                        "restore_slot0_swa_only: payload bytes {} != expected {expected_raw}",
+                        raw.len()
+                    ));
                 }
-                if second_bytes > 0 {
-                    buf.copy_from_host_at_compute_async(0, &raw[off..off + second_bytes])?;
-                    off += second_bytes;
+                let _ = self.ctx.bind_current();
+                self.ctx.sync_compute()?;
+                let mut off = 0usize;
+                for l in 0..MG_SWA_LAYERS {
+                    for buf in [&self.swa_k[l], &self.swa_v[l]] {
+                        if first_bytes > 0 {
+                            buf.copy_from_host_at_compute_async(
+                                start_byte,
+                                &raw[off..off + first_bytes],
+                            )?;
+                            off += first_bytes;
+                        }
+                        if second_bytes > 0 {
+                            buf.copy_from_host_at_compute_async(0, &raw[off..off + second_bytes])?;
+                            off += second_bytes;
+                        }
+                    }
+                }
+                if let (Some(ref mut df2), Some(_)) = (&mut self.df2, ckpt.df2_ctx_len) {
+                    df2.restore_slot0_kv_raw(
+                        target_pos,
+                        ckpt.df2_active_rows,
+                        &raw[off..off + df2_bytes],
+                    )?;
                 }
             }
-        }
-        if let (Some(ref mut df2), Some(_)) = (&mut self.df2, ckpt.df2_ctx_len) {
-            df2.restore_slot0_kv_raw(target_pos, ckpt.df2_active_rows, &raw[off..off + df2_bytes])?;
+            SwaCheckpointStorage::BlockShared {
+                target_blocks,
+                df2_blocks,
+            } => {
+                const BLK_ROWS: usize = 64;
+                const TGT_WIN: usize = 2176;
+                const TGT_BLKS: usize = 34;
+                const DF2_WIN: usize = dflash2_nvfp4::DF2_SWA_RING;
+                const DF2_BLKS: usize = 33;
+                let df2_row_bytes = dflash2_nvfp4::DF2_KV_DIM * 2;
+                let tgt_blk_raw_bytes = MG_SWA_LAYERS * 2 * BLK_ROWS * row_bytes;
+                let df2_blk_raw_bytes = dflash2_nvfp4::DF2_LAYERS * 2 * BLK_ROWS * df2_row_bytes;
+                if ckpt.win_rows != TGT_WIN
+                    || ckpt.snap_pos < TGT_WIN
+                    || !ckpt.snap_pos.is_multiple_of(BLK_ROWS)
+                    || target_blocks.len() != TGT_BLKS
+                {
+                    return Err("restore_slot0_swa_only: invalid BlockShared target layout".into());
+                }
+                let want_df2_blks = if ckpt.df2_ctx_len.is_some() {
+                    DF2_BLKS
+                } else {
+                    0
+                };
+                if df2_blocks.len() != want_df2_blks {
+                    return Err("restore_slot0_swa_only: invalid BlockShared DF2 layout".into());
+                }
+                for (b, blk) in target_blocks.iter().enumerate() {
+                    let exp_start = ckpt.snap_pos - TGT_WIN + b * BLK_ROWS;
+                    if blk.abs_start != exp_start
+                        || blk.raw_bytes != tgt_blk_raw_bytes
+                        || blk.compressed != ckpt.compressed
+                    {
+                        return Err(format!(
+                            "restore_slot0_swa_only: target block {b} metadata mismatch"
+                        ));
+                    }
+                }
+                for (b, blk) in df2_blocks.iter().enumerate() {
+                    let exp_start = ckpt.snap_pos - DF2_WIN + b * BLK_ROWS;
+                    if blk.abs_start != exp_start
+                        || blk.raw_bytes != df2_blk_raw_bytes
+                        || blk.compressed != ckpt.compressed
+                    {
+                        return Err(format!(
+                            "restore_slot0_swa_only: df2 block {b} metadata mismatch"
+                        ));
+                    }
+                }
+                let decoded_owned: Vec<Vec<u8>> = if ckpt.compressed {
+                    let refs: Vec<&[u8]> = target_blocks
+                        .iter()
+                        .chain(df2_blocks.iter())
+                        .map(|b| b.data.as_slice())
+                        .collect();
+                    crate::exppack::exppack_decompress_bf16_batch(&refs)?
+                } else {
+                    Vec::new()
+                };
+                let all_slices: Vec<&[u8]> = if ckpt.compressed {
+                    decoded_owned.iter().map(Vec::as_slice).collect()
+                } else {
+                    target_blocks
+                        .iter()
+                        .chain(df2_blocks.iter())
+                        .map(|b| b.data.as_slice())
+                        .collect()
+                };
+                if all_slices.len() != TGT_BLKS + want_df2_blks {
+                    return Err("restore_slot0_swa_only: decoded block count mismatch".into());
+                }
+                for (b, blk_raw) in all_slices[..TGT_BLKS].iter().enumerate() {
+                    if blk_raw.len() != tgt_blk_raw_bytes {
+                        return Err(format!(
+                            "restore_slot0_swa_only: target block {b} decoded len {} != {tgt_blk_raw_bytes}",
+                            blk_raw.len()
+                        ));
+                    }
+                }
+                // Parallel plane-wise scatter into target chronological `[39*2][2176][512 B]`
+                let tgt_plane_stride = TGT_WIN * row_bytes;
+                let tgt_blk_plane = BLK_ROWS * row_bytes;
+                let n_planes = MG_SWA_LAYERS * 2;
+                let mut tgt_raw = vec![0u8; n_planes * tgt_plane_stride];
+                let tgt_slices = &all_slices[..TGT_BLKS];
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 16)
+                    .min(n_planes);
+                let planes_per_worker = n_planes.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (w_idx, plane_chunk) in tgt_raw
+                        .chunks_mut(planes_per_worker * tgt_plane_stride)
+                        .enumerate()
+                    {
+                        let p0 = w_idx * planes_per_worker;
+                        s.spawn(move || {
+                            let local_planes = plane_chunk.len() / tgt_plane_stride;
+                            for lp in 0..local_planes {
+                                let p_idx = p0 + lp;
+                                let plane_dst = &mut plane_chunk
+                                    [lp * tgt_plane_stride..(lp + 1) * tgt_plane_stride];
+                                let src_off = p_idx * tgt_blk_plane;
+                                for (b, blk_raw) in tgt_slices.iter().enumerate() {
+                                    let dst_off = b * tgt_blk_plane;
+                                    plane_dst[dst_off..dst_off + tgt_blk_plane].copy_from_slice(
+                                        &blk_raw[src_off..src_off + tgt_blk_plane],
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+                let _ = self.ctx.bind_current();
+                self.ctx.sync_compute()?;
+                let mut off = 0usize;
+                for l in 0..MG_SWA_LAYERS {
+                    for buf in [&self.swa_k[l], &self.swa_v[l]] {
+                        if first_bytes > 0 {
+                            buf.copy_from_host_at_compute_async(
+                                start_byte,
+                                &tgt_raw[off..off + first_bytes],
+                            )?;
+                            off += first_bytes;
+                        }
+                        if second_bytes > 0 {
+                            buf.copy_from_host_at_compute_async(
+                                0,
+                                &tgt_raw[off..off + second_bytes],
+                            )?;
+                            off += second_bytes;
+                        }
+                    }
+                }
+                if let (Some(ref mut df2), Some(_)) = (&mut self.df2, ckpt.df2_ctx_len) {
+                    let df2_pairs: Vec<(usize, &[u8])> = df2_blocks
+                        .iter()
+                        .zip(all_slices[TGT_BLKS..].iter().copied())
+                        .map(|(meta, bytes)| (meta.abs_start, bytes))
+                        .collect();
+                    df2.restore_slot0_kv_from_blocks_raw(target_pos, &df2_pairs)?;
+                }
+            }
         }
         self.pos = target_pos;
         self.full_pos = target_pos;
