@@ -5,8 +5,8 @@
 
 namespace leansonic::qwen38_mtp {
 
-constexpr int kD = 2560;
-constexpr int kHcD = 10240;
+constexpr int kD = leansonic::verified::kQ38MtpD1565;
+constexpr int kHcD = leansonic::verified::kQ38MtpHcD1565;
 
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
@@ -69,7 +69,7 @@ extern "C" __global__ void q38_mtp_add_bcast4(
 // the drafter's top-1 probability, in one online-softmax pass over the `248,320` logits.
 // The probability only steers how many tokens are drafted; the target's verify decides.
 // Grid: `(1, 1)`, Block: `1024`
-constexpr int kVocab4 = 248320 / 4;
+constexpr int kVocab4 = leansonic::verified::kQ38MtpVocab4_1565;
 
 extern "C" __global__ void q38_mtp_argmax_conf(
     const float4* __restrict__ logits4,  // [62080] (`248,320` floats)
@@ -198,7 +198,7 @@ extern "C" __global__ void q38_mtp_q4_gemv_rows(
     const int32_t* __restrict__ row_ids,   // [n_rows]
     int32_t n_rows,
     float* __restrict__ y) {               // [n_rows]
-    constexpr int kGroups = kD / 32;       // 80
+    constexpr int kGroups = leansonic::verified::kQ38MtpGroups32_1565;       // 80
     // `x` staged at a stride of 9 `float4`s per group (the 9th holds the group sum), so the 32
     // lanes of a warp, one group each, read distinct banks.
     __shared__ float4 smem_x9[kGroups * 9];  // 11,520 B

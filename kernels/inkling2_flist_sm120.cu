@@ -14,7 +14,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -24,10 +23,11 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace leansonic::inkling2_flist {
 
-static constexpr uint32_t kWeylMult = 0x61C88647u;
+static constexpr uint32_t kWeylMult = leansonic::verified::kFlistWeylMult1565;
 
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)

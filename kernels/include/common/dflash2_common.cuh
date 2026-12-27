@@ -4579,17 +4579,17 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_qk_prep_commit_batch
 
 #ifdef LS_DF2_ENABLE_QWEN38_DMTP
 namespace leansonic::qwen38_dmtp {
-static constexpr int kD = 2560;
-static constexpr int kBlock = 8;
-static constexpr int kQ = 4096;
-static constexpr int kKv = 1024;
-static constexpr int kFf = 7680;
-static constexpr int kGroups = kD / 16;
-static constexpr int kDyn = 4 * kGroups;
-static constexpr int kRank = 256;
-static constexpr int kTop = 16;
-static constexpr int kTaps = 5;
-static constexpr int kVocab = 248320;
+static constexpr int kD = leansonic::verified::kQ38DmtpD1565;
+static constexpr int kBlock = leansonic::verified::kQ38DmtpBlock1565;
+static constexpr int kQ = leansonic::verified::kQ38DmtpQ1565;
+static constexpr int kKv = leansonic::verified::kQ38DmtpKv1565;
+static constexpr int kFf = leansonic::verified::kQ38DmtpFf1565;
+static constexpr int kGroups = leansonic::verified::kQ38DmtpGroups1565;
+static constexpr int kDyn = leansonic::verified::kQ38DmtpDyn1565;
+static constexpr int kRank = leansonic::verified::kQ38DmtpRank1565;
+static constexpr int kTop = leansonic::verified::kQ38DmtpTop1565;
+static constexpr int kTaps = leansonic::verified::kQ38DmtpTaps1565;
+static constexpr int kVocab = leansonic::verified::kQ38DmtpVocab1565;
 using leansonic::common::ptx_tanh;
 using leansonic::common::ptx_exp;
 using leansonic::common::ptx_rcp;
@@ -5209,8 +5209,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) q38_dmtp_attn_gqa4x8_split(
     pdl_trigger();
     const int32_t lo = (step_meta != nullptr) ? step_meta[3] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[4] : hi_arg;
-    constexpr int kSplits = 8;
-    constexpr int kTile = 8;
+    constexpr int kSplits = leansonic::verified::kQ38DmtpSplits1565;
+    constexpr int kTile = leansonic::verified::kQ38DmtpTile1565;
     __shared__ float4 s_k[kTile][32];      // 4,096 B
     __shared__ float4 s_v[kTile][32];      // 4,096 B
 
@@ -5314,7 +5314,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) q38_dmtp_attn_gqa4x8_merge(
     float* __restrict__ xs) {            // [8, 64]
     pdl_wait();
     pdl_trigger();
-    constexpr int kSplits = 8;
+    constexpr int kSplits = leansonic::verified::kQ38DmtpSplits1565;
     __shared__ float smem_out[128];
     const int h = blockIdx.x;            // 0..31
     const int t = blockIdx.y;            // 0..7

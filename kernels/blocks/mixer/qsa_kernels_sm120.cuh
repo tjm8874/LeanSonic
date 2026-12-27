@@ -98,8 +98,8 @@ __device__ __forceinline__ void quantize_store_kv_head_i8(
 // (fusing global load + Pass 0 into a single DRAM sweep), exits early as soon as `chosen_cnt == rem`,
 // and produces strictly ascending `out_sel_blocks[0 .. min(n_blocks, 512) - 1]` with
 // exact smallest-index tie-breaking (`0-ULP` match to greedy 512-pass selector).
-constexpr int kQsaAttnSplits = 66;
-constexpr int kRadixSmemCap = 8192;
+constexpr int kQsaAttnSplits = leansonic::verified::kQ38QsaAttnSplits1565;
+constexpr int kRadixSmemCap = leansonic::verified::kQ38QsaRadixSmemCap1565;
 
 __device__ __forceinline__ void select_top512_radix_cta(
     const float* scores,

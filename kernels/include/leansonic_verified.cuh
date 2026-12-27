@@ -360,6 +360,31 @@ static constexpr int kBlueprintMoeMaxGridY1555     = 64;
 static_assert(kBlueprintGdnSmemMax1555 <= kBlueprintSm120Smem2Cta1555 && kBlueprintQsaSmemMax1555 <= kBlueprintSm120Smem2Cta1555 && kBlueprintMoeSmemMax1555 <= kBlueprintSm120Smem2Cta1555, "Wave 2B CUDA block SMEM <= 2-CTA cliff");
 static_assert(kBlueprintGdnMaxGridY1555 <= kBlueprintCudaMaxGridY1555 && kBlueprintQsaMaxGridY1555 <= kBlueprintCudaMaxGridY1555 && kBlueprintMoeMaxGridY1555 <= kBlueprintCudaMaxGridY1555, "Wave 2B CUDA block grid.y <= 65535");
 
+// Self-SSOT % Audit #26 (`#1565`): Shared Common CUDA Headers (`dflash2_common.cuh`, `cert_head_common.cuh`, `qsa_kernels_sm120.cuh`, `qwen38_mtp_sm120.cu`, FLIST)
+static constexpr int kQ38DmtpD1565                 = 2560;
+static constexpr int kQ38DmtpBlock1565             = 8;
+static constexpr int kQ38DmtpQ1565                 = 4096;
+static constexpr int kQ38DmtpKv1565                = 1024;
+static constexpr int kQ38DmtpFf1565                = 7680;
+static constexpr int kQ38DmtpGroups1565            = 160;
+static constexpr int kQ38DmtpDyn1565               = 640;
+static constexpr int kQ38DmtpRank1565              = 256;
+static constexpr int kQ38DmtpTop1565               = 16;
+static constexpr int kQ38DmtpTaps1565              = 5;
+static constexpr int kQ38DmtpVocab1565             = 248320;
+static constexpr int kQ38DmtpSplits1565            = 8;
+static constexpr int kQ38DmtpTile1565              = 8;
+static constexpr unsigned short kCertHeadMmaScaleId1565 = 0u;
+static constexpr int kQ38QsaAttnSplits1565         = 66;
+static constexpr int kQ38QsaRadixSmemCap1565       = 8192;
+static constexpr int kQ38MtpD1565                  = 2560;
+static constexpr int kQ38MtpHcD1565                = 10240;
+static constexpr int kQ38MtpVocab4_1565            = 62080;
+static constexpr int kQ38MtpGroups32_1565          = 80;
+static constexpr uint32_t kFlistWeylMult1565       = 1640531527u;
+static_assert(kQ38DmtpD1565 == kQ38DmtpGroups1565 * 16 && kQ38DmtpDyn1565 == 4 * kQ38DmtpGroups1565, "#1565 qwen38_dmtp group/dyn SSOT");
+static_assert(kQ38MtpHcD1565 == 4 * kQ38MtpD1565 && kQ38MtpVocab4_1565 * 4 == kQ38DmtpVocab1565, "#1565 qwen38_mtp SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

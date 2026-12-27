@@ -132,8 +132,9 @@ impl FlistGpuQuantizer {
         let image: Vec<u8> = if let Ok(p) = std::env::var("LEANSONIC_FLIST_QUANT_CUBIN") {
             std::fs::read(&p).map_err(|e| format!("read {p}: {e}"))?
         } else {
-            compile_cuda_to_ptx_nvrtc(FLIST_QUANT_KERNEL_SRC, "compute_120")
-                .or_else(|_| compile_cuda_to_ptx_nvrtc(FLIST_QUANT_KERNEL_SRC, "compute_86"))?
+            let expanded = crate::common_cuda::inline_common_cuda(FLIST_QUANT_KERNEL_SRC);
+            compile_cuda_to_ptx_nvrtc(&expanded, "compute_120")
+                .or_else(|_| compile_cuda_to_ptx_nvrtc(&expanded, "compute_86"))?
         };
 
         let mut module: CUmodule = core::ptr::null_mut();

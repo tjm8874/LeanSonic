@@ -127,12 +127,8 @@ __device__ __forceinline__ float f16_to_f32(uint32_t h16) {
 #ifdef LS_CERT_HEAD_ENABLE_GENERIC
 namespace leansonic::cert_head {
 
-#ifdef __CUDACC_RTC__
-static constexpr uint32_t kMaxSuspects = 16384u;
-#else
 static constexpr uint32_t kMaxSuspects = leansonic::verified::kCertHeadMaxSuspectRows;
 static_assert(kMaxSuspects == 16384u, "CERT_HEAD_MAX_SUSPECT_ROWS mismatch with Lean 4 spec");
-#endif
 
 __device__ __forceinline__ float ch_add_ru(float a, float b) { return leansonic::common::add_ru(a, b); }
 __device__ __forceinline__ float ch_sub_ru(float a, float b) { return leansonic::common::cert_head::sub_ru(a, b); }
@@ -182,7 +178,7 @@ __device__ __forceinline__ void ch_mma_nvfp4_m16n8k64(
     int lane) {
 #if CERT_HEAD_HAS_SM120_BLOCKSCALE
     (void)sm_x_stage_u32; (void)sm_x_sc_stage; (void)nt; (void)u; (void)lane;
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kCertHeadMmaScaleId1565;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
