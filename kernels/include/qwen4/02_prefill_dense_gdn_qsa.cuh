@@ -73,7 +73,7 @@ __device__ __forceinline__ void q4_mma_m16n8k32_fp8(
     const uint32_t* sb_c0, const uint32_t* sb_c1) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     (void)sa_r0; (void)sa_r1; (void)sb_c0; (void)sb_c1;
-    constexpr unsigned short z = 0;
+    constexpr unsigned short z = leansonic::verified::kQ4ZeroU16_1544;
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"

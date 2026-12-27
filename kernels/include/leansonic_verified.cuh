@@ -303,6 +303,51 @@ static_assert((kInk2MemHd1520 * (kInk2MemHd1520 + 1) + kInk2MemHd1520 * 3 + 4) *
 #define INK2_SSOT_SM120_BLOCKSCALE_ON_1520 1
 #define INK2_SSOT_SM120_BLOCKSCALE_OFF_1520 0
 
+// Self-SSOT % Audit #25 (`#1544`): Qwen4 Core CUDA Header Cluster (01..06, 09)
+static constexpr int kQ4D1544                      = 2048;
+static constexpr int kQ4HcD1544                    = 8192;
+static constexpr int kQ4TopK1544                   = 8;
+static constexpr int kQ4MoeFf1544                  = 512;
+static constexpr int kQ4Vocab1544                  = 248320;
+static constexpr int kQ4QsaNQ1544                  = 16;
+static constexpr int kQ4QsaNKV1544                 = 2;
+static constexpr int kQ4RopeD1544                  = 64;
+static constexpr uint32_t kQ4WeylMult1544          = 1640531527u;
+static constexpr int kQ4KvFlagIntBase2Max1544      = 256;
+static constexpr int kQ4KvFlagPrefetchU41544       = 512;
+static constexpr float kQ4Log2E1544                = 1.44269504088896340736f;
+static constexpr uint64_t kQ4Bf16RoundHalf1544     = 1ULL << 44;
+static constexpr int kQ4FlistK3_1544               = 3;
+static constexpr int kQ4FlistK5_1544               = 5;
+static constexpr int kQ4QsaSplits1544              = 32;
+static constexpr unsigned short kQ4ZeroU16_1544    = 0u;
+static constexpr int kQ4DownSteps1544              = 4;
+static constexpr int kQ4DownPairR1544              = 2;
+static constexpr int kQ4DownSingleR1544            = 4;
+static constexpr int kQ4MoeStages32_1544           = 16;
+static constexpr int kQ4DStages64_1544             = 32;
+static constexpr int kQ4MoeStages64_1544           = 8;
+static constexpr int kQ4RadixSmemCap1544           = 8192;
+static constexpr uint32_t kQ4ChMaxSuspects1544     = 16384u;
+static constexpr int kQ4ChNb16_1544                = 128;
+static constexpr int kQ4ChN64_1544                 = 32;
+static constexpr int kQ4ChVTiles16_1544            = 15520;
+static constexpr int kQ4ChXRowU128_1544            = 128;
+static constexpr int kQ4ChChunk4_1544              = 970;
+static constexpr int kQ4FmtQ8_1544                 = 0;
+static constexpr int kQ4FmtQ6_1544                 = 1;
+static constexpr int kQ4FmtQ4_1544                 = 2;
+static constexpr int kQ4FmtFp8_1544                = 3;
+static constexpr int kQ4HcStride4_1544             = 2048;
+static constexpr int kQ4HcStride8_1544             = 1024;
+static constexpr int kQ4HcNCb128_1544              = 64;
+static_assert(kQ4Vocab1544 == kQ4ChVTiles16_1544 * 16 && kQ4Vocab1544 == 64 * 4 * kQ4ChChunk4_1544, "Qwen4 vocab tile divisibility SSOT");
+static_assert(kQ4D1544 == kQ4ChNb16_1544 * 16 && kQ4D1544 == kQ4ChN64_1544 * 64 && kQ4HcD1544 == 4 * kQ4D1544, "Qwen4 dim divisibility SSOT");
+static_assert(kQ4RadixSmemCap1544 * 4 <= 65536, "Qwen4 radix static SMEM <= 64KiB");
+#define Q4_CH_SSOT_SM120_BLOCKSCALE_ON_1544 1
+#define Q4_CH_SSOT_SM120_BLOCKSCALE_OFF_1544 0
+#define Q4_SSOT_BKV_ENABLE_1544 1
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

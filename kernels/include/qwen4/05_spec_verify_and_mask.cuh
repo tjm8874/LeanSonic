@@ -1307,17 +1307,17 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_mask_logits_allow_bitset
 // surviving rows with the exact `q4_bf16_gemv` warp reduction (`0-ULP` bit-for-bit identical).
 
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)) || (__CUDA_ARCH__ == 1210 && (defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL))))
-#define Q4_CH_HAS_SM120_BLOCKSCALE 1
+#define Q4_CH_HAS_SM120_BLOCKSCALE Q4_CH_SSOT_SM120_BLOCKSCALE_ON_1544
 #else
-#define Q4_CH_HAS_SM120_BLOCKSCALE 0
+#define Q4_CH_HAS_SM120_BLOCKSCALE Q4_CH_SSOT_SM120_BLOCKSCALE_OFF_1544
 #endif
 
 namespace q4_cert_head {
 
-static constexpr uint32_t kQ4ChMaxSuspects = 16384u;
-static constexpr int kQ4ChNb16 = kQ4D >> 4;       // 128
-static constexpr int kQ4ChN64  = kQ4D >> 6;       // 32
-static constexpr int kQ4ChVTiles16 = kQ4Vocab >> 4; // 15520 (exact: 15520 * 16 == 248320)
+static constexpr uint32_t kQ4ChMaxSuspects = leansonic::verified::kQ4ChMaxSuspects1544;
+static constexpr int kQ4ChNb16 = leansonic::verified::kQ4ChNb16_1544;       // 128
+static constexpr int kQ4ChN64  = leansonic::verified::kQ4ChN64_1544;        // 32
+static constexpr int kQ4ChVTiles16 = leansonic::verified::kQ4ChVTiles16_1544; // 15520 (exact: 15520 * 16 == 248320)
 
 __device__ __forceinline__ float add_ru(float a, float b) {
     float r;
@@ -1506,7 +1506,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     int lane) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     (void)sm_x_stage_u32; (void)sm_x_sc_stage; (void)nt; (void)u; (void)lane;
-    constexpr unsigned short kId = 0;
+    constexpr unsigned short kId = leansonic::verified::kQ4ZeroU16_1544;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -1999,7 +1999,7 @@ extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf
         blk_x = 1940 - (static_cast<int>(gridDim.x) - blk_x);
     }
     const int tile16 = blk_x * 8 + warp_id;
-    constexpr int x_row_u128 = kQ4ChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kQ4ChXRowU128_1544;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
@@ -2184,7 +2184,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_proxy_scan_mxf
         blk_x = 1940 - (static_cast<int>(gridDim.x) - blk_x);
     }
     const int tile16 = blk_x * 8 + warp_id;
-    constexpr int x_row_u128 = kQ4ChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kQ4ChXRowU128_1544;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[64ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
@@ -2591,7 +2591,7 @@ extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf
         blk_x = 1940 - (static_cast<int>(gridDim.x) - blk_x);
     }
     const int tile16 = blk_x * 8 + warp_id;
-    constexpr int x_row_u128 = kQ4ChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kQ4ChXRowU128_1544;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
@@ -2775,7 +2775,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_proxy_scan_mxf
         blk_x = 1940 - (static_cast<int>(gridDim.x) - blk_x);
     }
     const int tile16 = blk_x * 8 + warp_id;
-    constexpr int x_row_u128 = kQ4ChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kQ4ChXRowU128_1544;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[64ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
@@ -3188,7 +3188,7 @@ extern "C" __global__ void __launch_bounds__(256, 5) q4_cert_head_proxy_scan_mxf
     const int sfa_row = ((lane & 1) << 3) | g;
     const int blk_x = static_cast<int>(blockIdx.x);
     const int tile16 = blk_x * 8 + warp_id;
-    constexpr int x_row_u128 = kQ4ChN64 * 4;
+    constexpr int x_row_u128 = leansonic::verified::kQ4ChXRowU128_1544;
 
     if (fault_mode == 3 && blockIdx.x == 0) {
         if (tid == 0) out_hat_d[16ULL * static_cast<size_t>(kQ4Vocab) + 16384u] = 1.0f;
@@ -4497,7 +4497,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_sample_top64_part(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    constexpr int kChunk4 = 970; // 970 * 4 = 3,880; 64 * 3,880 = 248,320 exact!
+    constexpr int kChunk4 = leansonic::verified::kQ4ChChunk4_1544; // 970 * 4 = 3,880; 64 * 3,880 = 248,320 exact!
     const float4* row4 = reinterpret_cast<const float4*>(logits + static_cast<size_t>(r) * kQ4Vocab) + ch * kChunk4;
     const int base_ch = ch * (kChunk4 * 4);
 

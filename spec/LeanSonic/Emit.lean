@@ -91,6 +91,7 @@ import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
 import LeanSonic.Proofs.SelfSsotAudit23_1501
 import LeanSonic.Proofs.SelfSsotAudit24_1520
+import LeanSonic.Proofs.SelfSsotAudit25_1544
 import LeanSonic.Proofs.LowRustIrCodeGenSound1488
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
@@ -2356,6 +2357,51 @@ def emitCudaHeader : String :=
     , "#define INK2_SSOT_SM120_BLOCKSCALE_ON_1520 " ++ toString LeanSonic.Proofs.SelfSsotAudit24_1520.ink2Sm120BlockscaleOn1520
     , "#define INK2_SSOT_SM120_BLOCKSCALE_OFF_1520 " ++ toString LeanSonic.Proofs.SelfSsotAudit24_1520.ink2Sm120BlockscaleOff1520
     , ""
+    , "// Self-SSOT % Audit #25 (`#1544`): Qwen4 Core CUDA Header Cluster (01..06, 09)"
+    , "static constexpr int kQ4D1544                      = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4D1544 ++ ";"
+    , "static constexpr int kQ4HcD1544                    = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4HcD1544 ++ ";"
+    , "static constexpr int kQ4TopK1544                   = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4TopK1544 ++ ";"
+    , "static constexpr int kQ4MoeFf1544                  = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4MoeFf1544 ++ ";"
+    , "static constexpr int kQ4Vocab1544                  = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4Vocab1544 ++ ";"
+    , "static constexpr int kQ4QsaNQ1544                  = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4QsaNQ1544 ++ ";"
+    , "static constexpr int kQ4QsaNKV1544                 = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4QsaNKV1544 ++ ";"
+    , "static constexpr int kQ4RopeD1544                  = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4RopeD1544 ++ ";"
+    , "static constexpr uint32_t kQ4WeylMult1544          = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4WeylMult1544 ++ "u;"
+    , "static constexpr int kQ4KvFlagIntBase2Max1544      = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4KvFlagIntBase2Max1544 ++ ";"
+    , "static constexpr int kQ4KvFlagPrefetchU41544       = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4KvFlagPrefetchU41544 ++ ";"
+    , "static constexpr float kQ4Log2E1544                = " ++ LeanSonic.Proofs.SelfSsotAudit25_1544.q4Log2ELit1544 ++ ";"
+    , "static constexpr uint64_t kQ4Bf16RoundHalf1544     = 1ULL << " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4Bf16RoundHalfShift1544 ++ ";"
+    , "static constexpr int kQ4FlistK3_1544               = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FlistK3_1544 ++ ";"
+    , "static constexpr int kQ4FlistK5_1544               = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FlistK5_1544 ++ ";"
+    , "static constexpr int kQ4QsaSplits1544              = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4QsaSplits1544 ++ ";"
+    , "static constexpr unsigned short kQ4ZeroU16_1544    = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ZeroU16_1544 ++ "u;"
+    , "static constexpr int kQ4DownSteps1544              = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4DownSteps1544 ++ ";"
+    , "static constexpr int kQ4DownPairR1544              = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4DownPairR1544 ++ ";"
+    , "static constexpr int kQ4DownSingleR1544            = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4DownSingleR1544 ++ ";"
+    , "static constexpr int kQ4MoeStages32_1544           = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4MoeStages32_1544 ++ ";"
+    , "static constexpr int kQ4DStages64_1544             = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4DStages64_1544 ++ ";"
+    , "static constexpr int kQ4MoeStages64_1544           = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4MoeStages64_1544 ++ ";"
+    , "static constexpr int kQ4RadixSmemCap1544           = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4RadixSmemCap1544 ++ ";"
+    , "static constexpr uint32_t kQ4ChMaxSuspects1544     = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChMaxSuspects1544 ++ "u;"
+    , "static constexpr int kQ4ChNb16_1544                = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChNb16_1544 ++ ";"
+    , "static constexpr int kQ4ChN64_1544                 = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChN64_1544 ++ ";"
+    , "static constexpr int kQ4ChVTiles16_1544            = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChVTiles16_1544 ++ ";"
+    , "static constexpr int kQ4ChXRowU128_1544            = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChXRowU128_1544 ++ ";"
+    , "static constexpr int kQ4ChChunk4_1544              = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChChunk4_1544 ++ ";"
+    , "static constexpr int kQ4FmtQ8_1544                 = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FmtQ8_1544 ++ ";"
+    , "static constexpr int kQ4FmtQ6_1544                 = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FmtQ6_1544 ++ ";"
+    , "static constexpr int kQ4FmtQ4_1544                 = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FmtQ4_1544 ++ ";"
+    , "static constexpr int kQ4FmtFp8_1544                = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4FmtFp8_1544 ++ ";"
+    , "static constexpr int kQ4HcStride4_1544             = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4HcStride4_1544 ++ ";"
+    , "static constexpr int kQ4HcStride8_1544             = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4HcStride8_1544 ++ ";"
+    , "static constexpr int kQ4HcNCb128_1544              = " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4HcNCb128_1544 ++ ";"
+    , "static_assert(kQ4Vocab1544 == kQ4ChVTiles16_1544 * 16 && kQ4Vocab1544 == 64 * 4 * kQ4ChChunk4_1544, \"Qwen4 vocab tile divisibility SSOT\");"
+    , "static_assert(kQ4D1544 == kQ4ChNb16_1544 * 16 && kQ4D1544 == kQ4ChN64_1544 * 64 && kQ4HcD1544 == 4 * kQ4D1544, \"Qwen4 dim divisibility SSOT\");"
+    , "static_assert(kQ4RadixSmemCap1544 * 4 <= 65536, \"Qwen4 radix static SMEM <= 64KiB\");"
+    , "#define Q4_CH_SSOT_SM120_BLOCKSCALE_ON_1544 " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChSm120BlockscaleOn1544
+    , "#define Q4_CH_SSOT_SM120_BLOCKSCALE_OFF_1544 " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4ChSm120BlockscaleOff1544
+    , "#define Q4_SSOT_BKV_ENABLE_1544 " ++ toString LeanSonic.Proofs.SelfSsotAudit25_1544.q4BkvEnable1544
+    , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
     , "static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), \"GDN slot pool no-clobber\");"
@@ -3297,6 +3343,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ModelOptSynthesis.modelOptSynthesis1374Fns ++
         LeanSonic.Proofs.ModelBlueprint.modelBlueprint1529Fns ++
         LeanSonic.Proofs.HardeningAudit1545_1546.hardeningAudit1545_1546Fns ++
+        LeanSonic.Proofs.SelfSsotAudit25_1544.selfSsotAudit25_1544Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

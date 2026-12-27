@@ -10353,6 +10353,30 @@ pub const fn spec_sampled_should_draw_draft_1546_ir(within_cap: bool, policy_kee
     (within_cap && policy_keep)
 }
 
+/// SSOT #1544: verify dense/HC quant format tag lies in closed enum {Q8=0, Q6=1, Q4=2, Fp8=3}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_fmt_tag_valid_1544_ir(fmt_tag: u64) -> bool {
+    ((fmt_tag) <= (3u64))
+}
+
+/// SSOT #1544: verify QSA top-512 radix static 32,768 B + dynamic SMEM fits Blackwell 99 KiB ceiling.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_radix_smem_fits_1544_ir(dyn_smem_bytes: u64) -> bool {
+    (((32768u64).saturating_add(dyn_smem_bytes)) <= (101376u64))
+}
+
+/// SSOT #1544: verify CertHead 16-row vocab tile index lies within [0, 15520).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ch_tile_idx_valid_1544_ir(tile16: u64) -> bool {
+    ((tile16) < (15520u64))
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]
