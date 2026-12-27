@@ -10377,6 +10377,54 @@ pub const fn q4_ch_tile_idx_valid_1544_ir(tile16: u64) -> bool {
     ((tile16) < (15520u64))
 }
 
+/// SSOT #1540: eligible for forced-prefix spare-row batching iff enabled && NamedFunction mode 4 && post-thinking && no thinking budget && no normal chat slot contending in round.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_forced_prefix_batch_eligible_1540_ir(enabled: bool, forcing_active: bool, in_thinking: bool, has_budget: bool, no_normal_contender: bool, step_mode: u64) -> bool {
+    (enabled && (forcing_active && ((!(in_thinking)) && ((!(has_budget)) && (no_normal_contender && ((step_mode) == (4u64)))))))
+}
+
+/// SSOT #1540: compute bounded forced-prefix verify width w in {1, 3..7}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_forced_prefix_batch_width_1540_ir(f_len: u64, rem_out: u64, rem_ctx: u64, extra_rows: u64) -> u64 {
+    ({ let raw: u64 = ({ let _a = 7u64; let _b = ({ let _a = f_len; let _b = ({ let _a = rem_out; let _b = ({ let _a = rem_ctx; let _b = (1u64).saturating_add(extra_rows); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); (if ((3u64) <= (raw)) { raw } else { 1u64 }) })
+}
+
+/// SSOT #1540: continue forced-prefix verify consumption to row r+1 iff live, non-control pred, post-replace cur == run[r+1], still mode 4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_forced_prefix_continue_next_row_1540_ir(still_live: bool, next_row_exists: bool, raw_is_ctrl: bool, cur_matches_next: bool, still_mode4: bool, same_forbid: bool, in_thinking: bool) -> bool {
+    (still_live && (next_row_exists && ((!(raw_is_ctrl)) && (cur_matches_next && (still_mode4 && (same_forbid && (!(in_thinking))))))))
+}
+
+/// SSOT #1540: exact committed row count clamped to [1, width] for commit_verify_round.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_forced_prefix_keep_rows_1540_ir(consumed: u64, width: u64) -> u64 {
+    ({ let _a = ({ let _a = 1u64; let _b = consumed; if _a >= _b { _a } else { _b } }); let _b = width; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1541: 8-row block-aligned fractional DFlash-2 prefill keep_tail skipping strictly out-of-window rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_prefill_df2_keep_tail_1541_ir(m: u64, i: u64, o: u64, use_b2: bool, enable_frac: bool) -> u64 {
+    ({ let keep0: u64 = (if (use_b2 && ((2048u64) <= (o))) { 0u64 } else { ({ let _a = m; let _b = (2048u64).saturating_sub(i); if _a <= _b { _a } else { _b } }) }); ({ let s0: u64 = (m).saturating_sub(keep0); ({ let u: u64 = ({ let _a = m; let _b = (((m).saturating_add(i)).saturating_add(o)).saturating_sub(2048u64); if _a <= _b { _a } else { _b } }); (if (use_b2 && (enable_frac && (((0u64) < (o)) && ((o) < (2048u64))))) { (if ((u) == (m)) { 0u64 } else { (if ((s0) < (u)) { (m).saturating_sub((s0).saturating_add((8u64).saturating_mul((match ((u).saturating_sub(s0)).checked_div(8u64) { Some(v) => v, None => 0u64 })))) } else { keep0 }) }) } else { keep0 }) }) }) })
+}
+
+/// SSOT #1541: authorize partial-ring sticky-slot resume iff gpu_pos==ctx_end==reuse_len, lo<=ctx_end, and lo<=new_prompt_len-2048.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_incomplete_reuse_ok_1541_ir(ring_complete: bool, gpu_pos: u64, df2_ctx_end: u64, df2_lo: u64, reuse_len: u64, new_prompt_len: u64) -> bool {
+    (((0u64) < (reuse_len)) && (((reuse_len) < (new_prompt_len)) && (((gpu_pos) == (reuse_len)) && (((df2_ctx_end) == (reuse_len)) && (((df2_lo) <= (df2_ctx_end)) && (ring_complete || ((df2_lo) <= ((new_prompt_len).saturating_sub(2048u64)))))))))
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

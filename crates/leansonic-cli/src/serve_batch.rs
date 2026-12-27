@@ -18,12 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use leansonic_core::generated_low_ir::{
-    ink2_df2_incomplete_reuse_ok_1524_ir, ink2_df2_ring_complete_1524_ir,
+    ink2_df2_incomplete_reuse_ok_1541_ir, ink2_df2_ring_complete_1524_ir,
+    ink2_forced_prefix_batch_eligible_1540_ir, ink2_forced_prefix_batch_width_1540_ir,
+    ink2_forced_prefix_continue_next_row_1540_ir, ink2_forced_prefix_keep_rows_1540_ir,
     ink2_tool_force_allow_thinking_spec_1523_ir, ink2_tool_force_need_think_trunc_1523_ir,
     ink2_tool_force_stop_on_natural_close_1523_ir, spec_effective_draft_cap_1210_ir,
     spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
 };
-use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
+use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS, MAX_SPEC_TOKENS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
     eff_rem_at_admission, select_next_pending_prefill, FinishReason, GenerationOutput,
@@ -415,18 +417,20 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             }
             let acq = slots.acquire(&job.prompt).expect("available slot");
             let seq = acq.slot_id;
-            // Issue `#1524`: Guard sticky-slot reuse when DFlash-2 ring is incomplete after an
-            // earlier B2 skip + disconnect: only continue without reset when GPU pos == df2_ctx_end
-            // == reuse_len AND remaining suffix >= DF2_WINDOW (2048); otherwise safely reset!
+            // Issue `#1524` / `#1541`: Guard sticky-slot reuse when DFlash-2 ring is incomplete
+            // after an earlier B2/fractional skip + disconnect: only continue without reset when
+            // GPU pos == df2_ctx_end == reuse_len, df2_lo <= df2_ctx_end, AND remaining window
+            // satisfies `ring_complete || df2_lo <= new_prompt_len - DF2_WINDOW (2048)`.
             let effective_reuse = if acq.reuse_len > 0 {
                 if let Some((df2_ctx_end, df2_lo)) = gpu.seq_df2_ring_state_1524(seq) {
                     let ring_complete =
                         ink2_df2_ring_complete_1524_ir(df2_ctx_end as u64, df2_lo as u64);
                     let gpu_pos = gpu.seq_host_pos_1524(seq);
-                    if ink2_df2_incomplete_reuse_ok_1524_ir(
+                    if ink2_df2_incomplete_reuse_ok_1541_ir(
                         ring_complete,
                         gpu_pos as u64,
                         df2_ctx_end as u64,
+                        df2_lo as u64,
                         acq.reuse_len as u64,
                         job.prompt.len() as u64,
                     ) {
@@ -510,10 +514,11 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                 let (b1_en, b2_en) = (true, gpu.has_dflash2_1524());
                 gpu.set_seq_forbid_thinking(p.seq, p.forbid_thinking);
                 let step = gpu.select_seq(p.seq).and_then(|_| {
-                    gpu.prefill_tokens_with_outer_remaining_1524(
+                    gpu.prefill_tokens_with_outer_remaining_1541(
                         slice,
                         outer_remaining,
                         b1_en,
+                        b2_en,
                         b2_en,
                     )
                     .map(|(t, _)| t)
@@ -710,24 +715,133 @@ fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usiz
 pub(crate) const BUSY_COPY_MIN_ROWS: usize =
     leansonic_core::generated_spec::SB_BUSY_COPY_MIN_ROWS_1424_SSOT;
 
+/// Issue `#1540`: Leading prefix slice of `remaining_forced_prefix()` free of Inkling-2 control
+/// IDs (`TOK_END_SAMPLING`, `TOK_CONTENT_THINKING`, `TOK_CONTENT_TEXT`) and representable as `u32`.
+fn forced_prefix_non_ctrl_slice_1540(a: &Active) -> &[usize] {
+    let Some(enf) = a.tool_enforcer.as_ref() else {
+        return &[];
+    };
+    let rem = enf.remaining_forced_prefix();
+    let len = rem
+        .iter()
+        .take_while(|&&id| {
+            id <= u32::MAX as usize
+                && id != TOK_END_SAMPLING as usize
+                && id != TOK_CONTENT_THINKING as usize
+                && id != TOK_CONTENT_TEXT as usize
+        })
+        .count();
+    &rem[..len]
+}
+
+/// Issue `#1540`: Fair spare-row allocator for eligible forced-prefix slots.
+/// `wants[i]` is the maximum feasible forced width (`<= 7`) for slot `i` (`0` if ineligible).
+/// Returns per-slot extra rows (`extra[i]`) such that `sum(extra) <= spare_rows` and every
+/// allocated slot either reaches `w >= 3` (`extra >= 2`) or keeps `0` spare rows (`w == 1`).
+fn allocate_forced_prefix_extra_rows_1540(wants: &[usize], spare_rows: usize) -> Vec<usize> {
+    let mut extra = vec![0usize; wants.len()];
+    let mut rem_spare = spare_rows;
+    // Pass 1: elevate as many eligible slots (`want >= 3`) as possible to the `w = 3` threshold.
+    for (i, &want) in wants.iter().enumerate() {
+        if want >= 3 && rem_spare >= 2 {
+            extra[i] = 2;
+            rem_spare -= 2;
+        }
+    }
+    // Pass 2: round-robin remaining spare rows across promoted slots up to `want - 1`.
+    while rem_spare > 0 {
+        let mut progressed = false;
+        for (i, &want) in wants.iter().enumerate() {
+            if extra[i] >= 2 && 1 + extra[i] < want && rem_spare > 0 {
+                extra[i] += 1;
+                rem_spare -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    extra
+}
+
+/// Issue `#1540`: Consume verified rows of a forced-prefix batched slot strictly in order via
+/// `advance(raw_pred) -> emit(a)` without pre-overwriting raw target predictions, halting on
+/// EOS/cancel/max_new/thinking-ID/control-ID/post-replacement mismatch/leaving mode 4.
+fn consume_forced_prefix_verify_slot_1540(
+    a: &mut Active,
+    run: &[u32],
+    p: &[u32],
+) -> (usize, bool) {
+    let w = run.len().min(p.len());
+    let mut consumed = 0usize;
+    let mut done_i = false;
+    for r in 0..w {
+        let raw_t = p[r];
+        let raw_is_ctrl = raw_t == TOK_END_SAMPLING
+            || raw_t == TOK_CONTENT_THINKING
+            || raw_t == TOK_CONTENT_TEXT;
+        let prev_forbid = a.forbid_thinking;
+        consumed += 1;
+        a.advance(raw_t);
+        if !emit(a) {
+            done_i = true;
+            break;
+        }
+        let next_row_exists = r + 1 < w;
+        let cur_matches_next = next_row_exists && a.cur == run[r + 1];
+        let still_mode4 = a
+            .tool_enforcer
+            .as_ref()
+            .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4);
+        let same_forbid = a.forbid_thinking == prev_forbid;
+        if !ink2_forced_prefix_continue_next_row_1540_ir(
+            true,
+            next_row_exists,
+            raw_is_ctrl,
+            cur_matches_next,
+            still_mode4,
+            same_forbid,
+            a.in_thinking,
+        ) {
+            break;
+        }
+    }
+    let keep_len = ink2_forced_prefix_keep_rows_1540_ir(consumed as u64, w as u64) as usize;
+    (keep_len, done_i)
+}
+
 /// One speculative round: every active sequence (up to `MAX_MS_ROWS` rows in all) verifies
-/// its pending token plus its own DSpark drafts; accepted tokens are emitted in order, exactly
-/// as `emit` would emit the greedy tokens one by one.
+/// its pending token plus its own DSpark/DFlash-2 drafts (and spare-row forced-prefix batches
+/// for `NamedFunction` post-thinking JSON prefixes, `#1540`); accepted tokens are emitted in
+/// order, exactly as `emit` would emit the greedy tokens one by one.
 fn spec_round(
     gpu: &mut Inkling2GpuEngine,
     active: &mut Vec<Active>,
     slots: &mut StickySlotTable,
     spec_k: usize,
 ) -> Result<(), String> {
-    spec_round_with_mode_1523(gpu, active, slots, spec_k, true)
+    spec_round_with_modes_1540(gpu, active, slots, spec_k, true, true)
 }
 
+#[cfg(test)]
 fn spec_round_with_mode_1523(
     gpu: &mut Inkling2GpuEngine,
     active: &mut Vec<Active>,
     slots: &mut StickySlotTable,
     spec_k: usize,
     allow_tool_think_spec: bool,
+) -> Result<(), String> {
+    spec_round_with_modes_1540(gpu, active, slots, spec_k, allow_tool_think_spec, false)
+}
+
+fn spec_round_with_modes_1540(
+    gpu: &mut Inkling2GpuEngine,
+    active: &mut Vec<Active>,
+    slots: &mut StickySlotTable,
+    spec_k: usize,
+    allow_tool_think_spec: bool,
+    allow_forced_prefix_batch: bool,
 ) -> Result<(), String> {
     let n = active.len().min(MAX_MS_ROWS);
     // Drafting runs per sequence, so it pays off only for a few concurrent sequences
@@ -797,6 +911,77 @@ fn spec_round_with_mode_1523(
             drafts[i] = d;
         }
     }
+    // Issue `#1540`: Protect normal sequences' p95 ITL (MoE Coupon-Collector cliff) and stay
+    // inside `MAX_SPEC_TOKENS (8)` (`verify_moe` fast kernel): expand forced-prefix slots only
+    // when no normal (non-mode-4) sequence is contending in this round.
+    let mut is_forced_batch = vec![false; n];
+    if allow_forced_prefix_batch {
+        let total_cap = MAX_SPEC_TOKENS.min(gpu.verify_row_capacity_1540());
+        let used_rows: usize = drafts.iter().map(|d| 1 + d.len()).sum();
+        let spare_rows = total_cap.saturating_sub(used_rows);
+        let no_normal_contender = active[..n].iter().all(|a| {
+            !a.in_thinking
+                && a.budget_guard.remaining_thinking().is_none()
+                && a.tool_enforcer
+                    .as_ref()
+                    .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4)
+        });
+        if spare_rows >= 2 && no_normal_contender {
+            let mut wants = vec![0usize; n];
+            let mut rem_outs = vec![0usize; n];
+            let mut rem_ctxs = vec![0usize; n];
+            for (i, a) in active[..n].iter().enumerate() {
+                if !drafts[i].is_empty() {
+                    continue;
+                }
+                let (forcing_active, step_mode) = match a.tool_enforcer.as_ref() {
+                    Some(e) => (e.is_forcing_active(), e.step_mode()),
+                    None => (false, 0),
+                };
+                if !ink2_forced_prefix_batch_eligible_1540_ir(
+                    allow_forced_prefix_batch,
+                    forcing_active,
+                    a.in_thinking,
+                    a.budget_guard.remaining_thinking().is_some(),
+                    no_normal_contender,
+                    step_mode,
+                ) {
+                    continue;
+                }
+                let f_len = forced_prefix_non_ctrl_slice_1540(a).len();
+                let rem_out = a.max_new.saturating_sub(a.emitted);
+                let rem_ctx = gpu.seq_rem_ctx_1540(a.seq);
+                rem_outs[i] = rem_out;
+                rem_ctxs[i] = rem_ctx;
+                let max_w = ink2_forced_prefix_batch_width_1540_ir(
+                    f_len as u64,
+                    rem_out as u64,
+                    rem_ctx as u64,
+                    spare_rows as u64,
+                ) as usize;
+                if max_w >= 3 {
+                    wants[i] = max_w;
+                }
+            }
+            let alloc_extra = allocate_forced_prefix_extra_rows_1540(&wants, spare_rows);
+            for (i, a) in active[..n].iter().enumerate() {
+                if alloc_extra[i] < 2 {
+                    continue;
+                }
+                let f_slice = forced_prefix_non_ctrl_slice_1540(a);
+                let w = ink2_forced_prefix_batch_width_1540_ir(
+                    f_slice.len() as u64,
+                    rem_outs[i] as u64,
+                    rem_ctxs[i] as u64,
+                    alloc_extra[i] as u64,
+                ) as usize;
+                if w >= 3 {
+                    drafts[i] = f_slice[..w - 1].iter().map(|&id| id as u32).collect();
+                    is_forced_batch[i] = true;
+                }
+            }
+        }
+    }
     let runs: Vec<(usize, Vec<u32>)> = active[..n]
         .iter()
         .zip(drafts)
@@ -812,6 +997,14 @@ fn spec_round_with_mode_1523(
     let mut done = vec![false; n];
     let mut cache_ok = vec![true; n];
     for (i, ((_, run), p)) in runs.iter().zip(&preds).enumerate() {
+        if is_forced_batch[i] {
+            let (keep_len, done_i) =
+                consume_forced_prefix_verify_slot_1540(&mut active[i], run, p);
+            keep.push(keep_len);
+            done[i] = done_i;
+            cache_ok[i] = true;
+            continue;
+        }
         let mut acc = 0;
         while acc + 1 < run.len() && p[acc] == run[acc + 1] {
             acc += 1;
@@ -1675,12 +1868,829 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_1540_1541_forced_prefix_batch_and_frac_prefill_ssot() {
+        use leansonic_core::generated_low_ir::{
+            ink2_df2_incomplete_reuse_ok_1541_ir, ink2_forced_prefix_batch_eligible_1540_ir,
+            ink2_forced_prefix_batch_width_1540_ir, ink2_prefill_df2_keep_tail_1541_ir,
+        };
+        use leansonic_core::serving::{ToolChoice, ToolChoiceEnforcer};
+
+        // ---- 1. #1540 Eligibility, Width Bounds & Fair Spare-Row Allocation ----
+        assert!(ink2_forced_prefix_batch_eligible_1540_ir(
+            true, true, false, false, true, 4
+        ));
+        assert!(!ink2_forced_prefix_batch_eligible_1540_ir(
+            false, true, false, false, true, 4
+        ));
+        assert!(!ink2_forced_prefix_batch_eligible_1540_ir(
+            true, true, true, false, true, 4
+        ));
+        assert!(!ink2_forced_prefix_batch_eligible_1540_ir(
+            true, true, false, true, true, 4
+        ));
+        assert!(!ink2_forced_prefix_batch_eligible_1540_ir(
+            true, true, false, false, false, 4
+        ));
+        assert!(!ink2_forced_prefix_batch_eligible_1540_ir(
+            true, true, false, false, true, 2
+        ));
+        assert_eq!(ink2_forced_prefix_batch_width_1540_ir(2, 100, 100, 6), 1);
+        for w in 3..=7u64 {
+            assert_eq!(ink2_forced_prefix_batch_width_1540_ir(w, 100, 100, 6), w);
+        }
+        assert_eq!(ink2_forced_prefix_batch_width_1540_ir(24, 100, 100, 6), 7);
+        assert_eq!(ink2_forced_prefix_batch_width_1540_ir(24, 4, 100, 6), 4);
+        assert_eq!(ink2_forced_prefix_batch_width_1540_ir(24, 100, 5, 6), 5);
+        assert_eq!(ink2_forced_prefix_batch_width_1540_ir(24, 100, 100, 1), 1);
+        assert_eq!(allocate_forced_prefix_extra_rows_1540(&[7, 7], 3), vec![3, 0]);
+        assert_eq!(allocate_forced_prefix_extra_rows_1540(&[7, 7], 5), vec![3, 2]);
+        assert_eq!(
+            allocate_forced_prefix_extra_rows_1540(&[0, 7, 5], 12),
+            vec![0, 6, 4]
+        );
+
+        // ---- 2. #1540 Sequential vs Batched Consumption Equivalence under Fault Injections ----
+        let make_slot = |forced: Vec<usize>, max_new: usize| -> (Active, Receiver<Event>) {
+            let (tx, rx) = mpsc::channel();
+            let enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction("calc".to_string())),
+                vec![forced[0]],
+                false,
+                Some(TOK_CONTENT_TEXT as usize),
+                forced,
+            )
+            .with_thinking_guard(true, vec![TOK_CONTENT_THINKING as usize]);
+            let mut a = Active {
+                seq: 0,
+                cur: 42,
+                emitted: 0,
+                max_new,
+                events: tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: vec![1, 2, 3],
+                copy: ContextCopyIndex::new(0),
+                accept_ema: 0.72,
+                in_thinking: false,
+                budget_guard: ReasoningBudgetGuard::new(None),
+                forbid_thinking: true,
+                tool_enforcer: Some(enf),
+            };
+            // First token (`cur = 42`) replaced with `forced[0]` by initial `emit`
+            assert!(emit(&mut a));
+            (a, rx)
+        };
+        let drain_evs = |rx: &Receiver<Event>| -> Vec<(u8, u32)> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Event::Token(t) => out.push((0, t)),
+                    Event::Done(eos) => out.push((1, u32::from(eos))),
+                    Event::Error(_) => out.push((2, 0)),
+                }
+            }
+            out
+        };
+
+        let forced_full: Vec<usize> = (100..112).collect();
+        // Test normal full 7-row batch, EOS on row 2, THINK on row 3, TEXT on row 1, max_new=4,
+        // and cancel on row 0 — every single case must match sequential `advance + emit`!
+        let fault_cases: &[(&str, usize, [u32; 7], usize, bool)] = &[
+            ("full_7", 20, [500, 501, 502, 503, 504, 505, 506], 7, false),
+            (
+                "eos_row2",
+                20,
+                [500, 501, TOK_END_SAMPLING, 503, 504, 505, 506],
+                3,
+                false,
+            ),
+            (
+                "think_row3",
+                20,
+                [500, 501, 502, TOK_CONTENT_THINKING, 504, 505, 506],
+                4,
+                false,
+            ),
+            (
+                "text_row1",
+                20,
+                [500, TOK_CONTENT_TEXT, 502, 503, 504, 505, 506],
+                2,
+                false,
+            ),
+            ("max_new_4", 4, [500, 501, 502, 503, 504, 505, 506], 3, false),
+            ("cancel_row0", 20, [500, 501, 502, 503, 504, 505, 506], 1, true),
+        ];
+        for &(label, max_new, preds, exp_keep, do_cancel) in fault_cases {
+            let (mut a_bat, rx_bat) = make_slot(forced_full.clone(), max_new);
+            let (mut a_seq, rx_seq) = make_slot(forced_full.clone(), max_new);
+            let f_slice = forced_prefix_non_ctrl_slice_1540(&a_bat);
+            let w = ink2_forced_prefix_batch_width_1540_ir(
+                f_slice.len() as u64,
+                a_bat.max_new.saturating_sub(a_bat.emitted) as u64,
+                100,
+                6,
+            ) as usize;
+            let mut run = vec![a_bat.cur];
+            run.extend(f_slice[..w - 1].iter().map(|&x| x as u32));
+            if do_cancel {
+                a_bat.cancel.store(true, Ordering::Relaxed);
+                a_seq.cancel.store(true, Ordering::Relaxed);
+            }
+            let (keep_bat, done_bat) =
+                consume_forced_prefix_verify_slot_1540(&mut a_bat, &run, &preds[..w]);
+            assert_eq!(keep_bat, exp_keep, "case={label} keep mismatch");
+            // Replay exact same `keep_bat` predictions sequentially
+            let mut done_seq = false;
+            for &raw_t in &preds[..keep_bat] {
+                a_seq.advance(raw_t);
+                if !emit(&mut a_seq) {
+                    done_seq = true;
+                    break;
+                }
+            }
+            assert_eq!(done_bat, done_seq, "case={label} done mismatch");
+            assert_eq!(a_bat.cur, a_seq.cur, "case={label} cur mismatch");
+            assert_eq!(a_bat.hist, a_seq.hist, "case={label} hist mismatch");
+            assert_eq!(a_bat.emitted, a_seq.emitted, "case={label} emitted mismatch");
+            assert_eq!(
+                a_bat.accept_ema, 0.72,
+                "case={label} accept_ema must stay untouched"
+            );
+            assert_eq!(
+                drain_evs(&rx_bat),
+                drain_evs(&rx_seq),
+                "case={label} emitted stream mismatch"
+            );
+        }
+
+        // ---- 3. #1541 Fractional DF2 Skip Exhaustive 163,845-case Ring Parity & Retry Matrix ----
+        assert_eq!(ink2_prefill_df2_keep_tail_1541_ir(2048, 0, 1024, true, true), 1024);
+        assert_eq!(ink2_prefill_df2_keep_tail_1541_ir(2048, 0, 2047, true, true), 8);
+        assert_eq!(ink2_prefill_df2_keep_tail_1541_ir(2048, 0, 2048, true, true), 0);
+        let w = 2048usize;
+        for &start_pos in &[0usize, 1, 2047, 2048, 8193] {
+            for add_len in 1usize..=32_769 {
+                let mut ctx_end = start_pos;
+                let mut lo = start_pos.saturating_sub(w);
+                let mut cursor = 0usize;
+                while cursor < add_len {
+                    let end = (cursor + w).min(add_len);
+                    let chunk = end - cursor;
+                    let outer_rem = add_len - end;
+                    let keep = ink2_prefill_df2_keep_tail_1541_ir(
+                        chunk as u64,
+                        0,
+                        outer_rem as u64,
+                        true,
+                        true,
+                    ) as usize;
+                    let skip = chunk.saturating_sub(keep);
+                    if skip > 0 {
+                        lo = ctx_end + skip;
+                    }
+                    ctx_end += chunk;
+                    lo = lo.max(ctx_end.saturating_sub(w));
+                    cursor = end;
+                }
+                let final_pos = start_pos + add_len;
+                assert_eq!(ctx_end, final_pos);
+                assert_eq!(lo, final_pos.saturating_sub(w));
+                assert!(ink2_df2_ring_complete_1524_ir(ctx_end as u64, lo as u64));
+            }
+        }
+        // Retry resume matrix after 4095 chunk-1 disconnect (`ctx_end = 2048, lo = 2040`):
+        assert!(ink2_df2_incomplete_reuse_ok_1541_ir(false, 2048, 2048, 2040, 2048, 4095));
+        assert!(ink2_df2_incomplete_reuse_ok_1541_ir(false, 2048, 2048, 2040, 2048, 4088));
+        assert!(!ink2_df2_incomplete_reuse_ok_1541_ir(false, 2048, 2048, 2040, 2048, 4087));
+        assert!(ink2_df2_incomplete_reuse_ok_1541_ir(false, 2048, 2048, 2048, 2048, 4096));
+        assert!(!ink2_df2_incomplete_reuse_ok_1541_ir(false, 2048, 2048, 2048, 2048, 4095));
+    }
+
+    /// Physical RTX PRO 5000 72 GB Blackwell Gate 3/4/5 verification for Issues `#1540` & `#1541`.
+    /// Run with:
+    /// `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_SEQS=2 LEANSONIC_CTX=40960 LEANSONIC_DRAFTER=dflash2`
+    #[test]
+    #[ignore]
+    fn gpu_1540_1541_inkling2_forced_prefix_and_frac_prefill_pro5000() {
+        use leansonic_core::generated_low_ir::ink2_df2_incomplete_reuse_ok_1541_ir;
+        use leansonic_core::serving::{ToolChoice, ToolChoiceEnforcer};
+
+        let model_dir = std::env::var("INK2_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
+        let mode = std::env::var("INK2_1540_1541_MODE").unwrap_or_else(|_| "all".to_string());
+        let pairs: usize = std::env::var("INK2_1540_1541_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let max_ctx: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(40_960);
+
+        let dir = std::path::Path::new(&model_dir);
+        let tok = TiktokenBpe::from_model_dir(dir).expect("load inkling2 tiktoken");
+        let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, 7)
+            .expect("load Inkling2GpuEngine (SEQS=2, DFlash2, spec=7)");
+        assert!(gpu.n_seqs >= 2, "must run with LEANSONIC_SEQS>=2");
+        assert!(gpu.has_dflash2_1524(), "must run with LEANSONIC_DRAFTER=dflash2");
+        let vram_before = gpu.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+
+        eprintln!(
+            "[#1540/#1541 SETUP] device=`{}` n_seqs={} max_ctx={} dflash2={} free_vram={:.2}MiB",
+            gpu.ctx.device_name,
+            gpu.n_seqs,
+            gpu.max_ctx,
+            gpu.has_dflash2_1524(),
+            vram_before as f64 / (1024.0 * 1024.0)
+        );
+
+        let chunk_len = PREFILL_CHUNK_TOKENS.max(1);
+        let base_ids = tok.encode_ordinary(
+            "In Blackwell sm_120 inference engines, fractional DFlash-2 chunk skipping avoids \
+             computing out-of-window rows while keeping exact 8-row block alignment and preserving \
+             0-ULP parity across target logits, DFlash-2 drafts, and multi-turn sticky slots. ",
+        );
+        let make_prompt = |len: usize| -> Vec<u32> {
+            let mut p = Vec::with_capacity(len);
+            while p.len() < len {
+                p.extend_from_slice(&base_ids);
+            }
+            p.truncate(len);
+            p
+        };
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n.is_multiple_of(2) {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            } else {
+                v[n / 2]
+            }
+        };
+
+        type PrefillParity1541 = (
+            u32,
+            f64,
+            Option<(usize, usize)>,
+            Vec<u32>,
+            Vec<u32>,
+            Vec<u32>,
+        );
+        // ---- PART 1 (#1541): 0-ULP Parity, Disconnect Retry (+2040 resume vs +2039 reset), ABBA ----
+        let run_prefill_1541 = |g: &mut Inkling2GpuEngine,
+                                seq: usize,
+                                prompt: &[u32],
+                                frac: bool,
+                                collect_parity: bool|
+         -> PrefillParity1541 {
+            g.select_seq(seq).expect("select");
+            g.reset().expect("reset");
+            let t0 = Instant::now();
+            let mut cur = 0usize;
+            let mut first_tok = 0u32;
+            while cur < prompt.len() {
+                let end = (cur + chunk_len).min(prompt.len());
+                let outer_rem = prompt.len() - end;
+                let (to, _) = g
+                    .prefill_tokens_with_outer_remaining_1541(
+                        &prompt[cur..end],
+                        outer_rem,
+                        true,
+                        true,
+                        frac,
+                    )
+                    .expect("prefill 1541");
+                if outer_rem == 0 {
+                    first_tok = to.expect("final tok");
+                }
+                cur = end;
+            }
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            if !collect_parity {
+                return (first_tok, ttft_ms, g.seq_df2_ring_state_1524(seq), Vec::new(), Vec::new(), Vec::new());
+            }
+            let df_st = g.seq_df2_ring_state_1524(seq);
+            let lg: Vec<u32> = g.read_last_logits().expect("logits").into_iter().map(f32::to_bits).collect();
+            let dr = g.draft_for_seqs(&[(seq, first_tok, 7)]).expect("draft").pop().unwrap_or_default();
+            let mut gen16 = vec![first_tok];
+            let mut c = first_tok;
+            for _ in 0..15 {
+                c = g.decode_round(&[seq], &[c]).expect("dec")[0];
+                gen16.push(c);
+            }
+            (first_tok, ttft_ms, df_st, dr, lg, gen16)
+        };
+
+        let lengths_1541: &[usize] = if mode == "sanitizer" {
+            &[3072, 4095]
+        } else {
+            &[3072, 4095, 4096, 18_431]
+        };
+        for &plen in lengths_1541 {
+            let prompt = make_prompt(plen);
+            let (ta, _, dfa, dra, lga, ga) = run_prefill_1541(&mut gpu, 0, &prompt, false, true);
+            let (tb, _, dfb, drb, lgb, gb) = run_prefill_1541(&mut gpu, 0, &prompt, true, true);
+            if mode != "sanitizer" {
+                assert_eq!(ta, tb, "#1541 first_tok mismatch len={plen}");
+                assert_eq!(dra, drb, "#1541 draft mismatch len={plen}");
+                assert_eq!(lga, lgb, "#1541 logits 0-ULP mismatch len={plen}");
+                assert_eq!(ga, gb, "#1541 gen16 mismatch len={plen}");
+            }
+            let eff_df = |st: Option<(usize, usize)>| {
+                st.map(|(ce, lo)| (ce, lo.max(ce.saturating_sub(2048))))
+            };
+            assert_eq!(
+                eff_df(dfa),
+                eff_df(dfb),
+                "#1541 effective df2 window mismatch len={plen}"
+            );
+            if let Some((ce, lo)) = dfb {
+                assert!(ink2_df2_ring_complete_1524_ir(ce as u64, lo as u64));
+            }
+        }
+        eprintln!("[#1541 0-ULP PASS] lengths={lengths_1541:?} baseline==frac (logits+draft+ring+gen16 EXACT)");
+
+        // Disconnect retry after chunk 1 of 4095 (`ctx_end=2048, lo=2040`):
+        // retry 4095 (+2047) & 4088 (+2040) MUST resume without reset and match 0-ULP;
+        // retry 4087 (+2039) MUST reset and match 0-ULP!
+        for &(retry_len, expect_reuse) in &[(4095usize, true), (4088, true), (4087, false)] {
+            let p_orig = make_prompt(4095);
+            let p_retry = make_prompt(retry_len);
+            let (ref_t, _, ref_df, ref_dr, ref_lg, ref_g) =
+                run_prefill_1541(&mut gpu, 0, &p_retry, false, true);
+            gpu.select_seq(0).expect("sel");
+            gpu.reset().expect("rst");
+            let (t_mid, _) = gpu
+                .prefill_tokens_with_outer_remaining_1541(&p_orig[..2048], 4095 - 2048, true, true, true)
+                .expect("chunk1 4095");
+            assert!(t_mid.is_none());
+            let (df_end, df_lo) = gpu.seq_df2_ring_state_1524(0).expect("df2 state");
+            assert_eq!((df_end, df_lo), (2048, 2040));
+            let reuse_ok = ink2_df2_incomplete_reuse_ok_1541_ir(
+                false,
+                gpu.seq_host_pos_1524(0) as u64,
+                df_end as u64,
+                df_lo as u64,
+                2048,
+                retry_len as u64,
+            );
+            assert_eq!(reuse_ok, expect_reuse, "retry_len={retry_len}");
+            let mut cur = if reuse_ok {
+                2048
+            } else {
+                gpu.reset().expect("cold reset on 4087");
+                0
+            };
+            let mut got_t = 0u32;
+            while cur < p_retry.len() {
+                let end = (cur + chunk_len).min(p_retry.len());
+                let outer_rem = p_retry.len() - end;
+                let (to, _) = gpu
+                    .prefill_tokens_with_outer_remaining_1541(
+                        &p_retry[cur..end],
+                        outer_rem,
+                        true,
+                        true,
+                        true,
+                    )
+                    .expect("retry chunk");
+                if outer_rem == 0 {
+                    got_t = to.expect("retry tok");
+                }
+                cur = end;
+            }
+            if mode != "sanitizer" {
+                let got_lg: Vec<u32> = gpu.read_last_logits().expect("lg").into_iter().map(f32::to_bits).collect();
+                let got_dr = gpu.draft_for_seqs(&[(0, got_t, 7)]).expect("dr").pop().unwrap_or_default();
+                let mut got_g = vec![got_t];
+                let mut c = got_t;
+                for _ in 0..15 {
+                    c = gpu.decode_round(&[0], &[c]).expect("dec")[0];
+                    got_g.push(c);
+                }
+                assert_eq!(got_t, ref_t, "retry {retry_len} tok");
+                assert_eq!(got_dr, ref_dr, "retry {retry_len} draft");
+                assert_eq!(got_lg, ref_lg, "retry {retry_len} logits");
+                assert_eq!(got_g, ref_g, "retry {retry_len} gen16");
+                let eff_df = |st: Option<(usize, usize)>| {
+                    st.map(|(ce, lo)| (ce, lo.max(ce.saturating_sub(2048))))
+                };
+                assert_eq!(
+                    eff_df(gpu.seq_df2_ring_state_1524(0)),
+                    eff_df(ref_df),
+                    "retry {retry_len} effective df2 window"
+                );
+                if let Some((ce, lo)) = gpu.seq_df2_ring_state_1524(0) {
+                    assert!(ink2_df2_ring_complete_1524_ir(ce as u64, lo as u64));
+                }
+            }
+        }
+        eprintln!("[#1541 RETRY 0-ULP PASS] 4095(resume), 4088(resume), 4087(reset) ALL EXACT");
+
+        // ---- PART 2 (#1540): Forced-Prefix Batched Verify 0-ULP & C=1 / C=2 ABBA ----
+        let make_forced_prefix_len = |target_len: usize| -> Vec<usize> {
+            let mut s = String::from("{\"name\":\"calculate_blackwell_metrics_v2\",\"arguments\":{\"");
+            while tok.encode_ordinary(&s).len() < target_len {
+                s.push_str("metric_alpha_beta_gamma_");
+            }
+            tok.encode_ordinary(&s)
+                .into_iter()
+                .take(target_len)
+                .map(|id| id as usize)
+                .collect()
+        };
+
+        let run_1540_c1 = |g: &mut Inkling2GpuEngine,
+                           prompt: &[u32],
+                           forced_prefix: &[usize],
+                           spec_k: usize,
+                           forced_batch: bool,
+                           max_new: usize|
+         -> (Vec<u32>, usize, f64, f64) {
+            g.select_seq(0).expect("sel");
+            g.reset().expect("rst");
+            g.set_seq_forbid_thinking(0, true);
+            let mut slots = StickySlotTable::new(g.n_seqs);
+            let _ = slots.acquire(prompt);
+            let enf = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction("calculate_blackwell_metrics_v2".to_string())),
+                vec![forced_prefix[0]],
+                false,
+                Some(TOK_CONTENT_TEXT as usize),
+                forced_prefix.to_vec(),
+            )
+            .with_thinking_guard(true, vec![TOK_CONTENT_THINKING as usize]);
+            let (first_tok, _) = g.prefill_tokens(prompt).expect("prefill 1540");
+            let (etx, erx) = mpsc::channel();
+            let mut a = Active {
+                seq: 0,
+                cur: first_tok,
+                emitted: 0,
+                max_new,
+                events: etx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: prompt.to_vec(),
+                copy: ContextCopyIndex::new(spec_copy_match()),
+                accept_ema: 0.65,
+                in_thinking: false,
+                budget_guard: ReasoningBudgetGuard::new(None),
+                forbid_thinking: true,
+                tool_enforcer: Some(enf),
+            };
+            let t0 = Instant::now();
+            let mut active = Vec::new();
+            let mut emitted_ids = Vec::new();
+            let mut prefix_done_ms: Option<f64> = None;
+            if emit(&mut a) {
+                active.push(a);
+            }
+            while let Ok(ev) = erx.try_recv() {
+                if let Event::Token(tid) = ev {
+                    emitted_ids.push(tid);
+                }
+            }
+            if emitted_ids.len() >= forced_prefix.len() {
+                prefix_done_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut rounds = 0usize;
+            while !active.is_empty() {
+                rounds += 1;
+                if spec_k > 0 {
+                    spec_round_with_modes_1540(g, &mut active, &mut slots, spec_k, true, forced_batch)
+                        .expect("spec_round 1540");
+                } else {
+                    let seqs: Vec<usize> = active.iter().map(|x| x.seq).collect();
+                    let toks: Vec<u32> = active.iter().map(|x| x.cur).collect();
+                    let nexts = g.decode_round(&seqs, &toks).expect("decode_round 1540");
+                    let mut still = Vec::new();
+                    for (mut x, n) in active.drain(..).zip(nexts) {
+                        x.advance(n);
+                        if emit(&mut x) {
+                            still.push(x);
+                        }
+                    }
+                    active = still;
+                }
+                while let Ok(ev) = erx.try_recv() {
+                    if let Event::Token(tid) = ev {
+                        emitted_ids.push(tid);
+                    }
+                }
+                if prefix_done_ms.is_none() && emitted_ids.len() >= forced_prefix.len() {
+                    prefix_done_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            (emitted_ids, rounds, prefix_done_ms.unwrap_or(total_ms), total_ms)
+        };
+
+        let prefix_lens_1540: &[usize] = if mode == "sanitizer" {
+            &[7, 12]
+        } else {
+            &[3, 7, 8, 12, 24]
+        };
+        let p_1k = make_prompt(1024);
+        for &flen in prefix_lens_1540 {
+            let fp = make_forced_prefix_len(flen);
+            let max_new = flen + 16;
+            let (ids_s0, _, _, _) = run_1540_c1(&mut gpu, &p_1k, &fp, 0, false, max_new);
+            let (ids_a, rnd_a, _, _) = run_1540_c1(&mut gpu, &p_1k, &fp, 7, false, max_new);
+            let (ids_b, rnd_b, _, _) = run_1540_c1(&mut gpu, &p_1k, &fp, 7, true, max_new);
+            if mode != "sanitizer" {
+                assert_eq!(ids_s0, ids_a, "#1540 flen={flen} spec=0 vs Arm A");
+                assert_eq!(ids_s0, ids_b, "#1540 flen={flen} spec=0 vs Arm B 0-ULP");
+            }
+            eprintln!("[#1540 0-ULP PASS] C=1 1K flen={flen}: len={} rounds A={rnd_a} -> B={rnd_b}", ids_b.len());
+        }
+
+        // C=2 mixed normal-chat (slot 0) + forced-prefix (slot 1) parity & ITL measurement
+        let run_1540_c2_mixed = |g: &mut Inkling2GpuEngine,
+                                 p_chat: &[u32],
+                                 p_tool: &[u32],
+                                 fp: &[usize],
+                                 forced_batch: bool|
+         -> (Vec<u32>, Vec<u32>, f64, f64) {
+            let mut slots = StickySlotTable::new(g.n_seqs);
+            let _ = slots.acquire(p_chat);
+            let _ = slots.acquire(p_tool);
+            g.select_seq(0).expect("s0");
+            g.reset().expect("r0");
+            g.set_seq_forbid_thinking(0, true);
+            let (t0_tok, _) = g.prefill_tokens(p_chat).expect("pf0");
+            g.select_seq(1).expect("s1");
+            g.reset().expect("r1");
+            g.set_seq_forbid_thinking(1, true);
+            let (t1_tok, _) = g.prefill_tokens(p_tool).expect("pf1");
+
+            let (tx0, rx0) = mpsc::channel();
+            let (tx1, rx1) = mpsc::channel();
+            let enf1 = ToolChoiceEnforcer::new(
+                Some(ToolChoice::NamedFunction("calculate_blackwell_metrics_v2".to_string())),
+                vec![fp[0]],
+                false,
+                Some(TOK_CONTENT_TEXT as usize),
+                fp.to_vec(),
+            )
+            .with_thinking_guard(true, vec![TOK_CONTENT_THINKING as usize]);
+            let mut a0 = Active {
+                seq: 0,
+                cur: t0_tok,
+                emitted: 0,
+                max_new: 48,
+                events: tx0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: p_chat.to_vec(),
+                copy: ContextCopyIndex::new(spec_copy_match()),
+                accept_ema: 0.65,
+                in_thinking: false,
+                budget_guard: ReasoningBudgetGuard::new(None),
+                forbid_thinking: true,
+                tool_enforcer: None,
+            };
+            let mut a1 = Active {
+                seq: 1,
+                cur: t1_tok,
+                emitted: 0,
+                max_new: fp.len() + 16,
+                events: tx1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                hist: p_tool.to_vec(),
+                copy: ContextCopyIndex::new(spec_copy_match()),
+                accept_ema: 0.65,
+                in_thinking: false,
+                budget_guard: ReasoningBudgetGuard::new(None),
+                forbid_thinking: true,
+                tool_enforcer: Some(enf1),
+            };
+            let t_start = Instant::now();
+            let mut active = Vec::new();
+            if emit(&mut a0) {
+                active.push(a0);
+            }
+            if emit(&mut a1) {
+                active.push(a1);
+            }
+            let mut out0 = Vec::new();
+            let mut out1 = Vec::new();
+            let mut chat_itls = Vec::new();
+            let mut chat_itls_during_forced = Vec::new();
+            let mut last_chat_ts = Instant::now();
+            let mut prefix_ms: Option<f64> = None;
+            let mut chat_done_ms: Option<f64> = None;
+            let mut round_idx = 0usize;
+            while let Ok(Event::Token(t)) = rx0.try_recv() {
+                out0.push(t);
+            }
+            while let Ok(Event::Token(t)) = rx1.try_recv() {
+                out1.push(t);
+            }
+            while !active.is_empty() {
+                round_idx += 1;
+                let slot1_forcing_before = active
+                    .iter()
+                    .find(|x| x.seq == 1)
+                    .and_then(|x| x.tool_enforcer.as_ref())
+                    .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4);
+                let rt0 = Instant::now();
+                spec_round_with_modes_1540(g, &mut active, &mut slots, 7, true, forced_batch)
+                    .expect("c2 spec_round");
+                let now = Instant::now();
+                let round_ms = now.duration_since(rt0).as_secs_f64() * 1e3;
+                let mut got_chat = 0usize;
+                while let Ok(ev) = rx0.try_recv() {
+                    if let Event::Token(t) = ev {
+                        out0.push(t);
+                        got_chat += 1;
+                    }
+                }
+                if got_chat > 0 {
+                    let dt = now.duration_since(last_chat_ts).as_secs_f64() * 1e3 / (got_chat as f64);
+                    for _ in 0..got_chat {
+                        chat_itls.push(dt);
+                        if slot1_forcing_before {
+                            chat_itls_during_forced.push(dt);
+                        }
+                    }
+                    last_chat_ts = now;
+                }
+                if chat_done_ms.is_none() && out0.len() >= 48 {
+                    chat_done_ms = Some(now.duration_since(t_start).as_secs_f64() * 1e3);
+                }
+                let mut got_tool = 0usize;
+                while let Ok(ev) = rx1.try_recv() {
+                    if let Event::Token(t) = ev {
+                        out1.push(t);
+                        got_tool += 1;
+                    }
+                }
+                if mode == "parity" {
+                    eprintln!(
+                        "  [C2 fb={forced_batch} r={round_idx:2}] forcing1={slot1_forcing_before:<5} +chat={got_chat} +tool={got_tool} round={round_ms:.2}ms"
+                    );
+                }
+                if prefix_ms.is_none() && out1.len() >= fp.len() {
+                    prefix_ms = Some(now.duration_since(t_start).as_secs_f64() * 1e3);
+                }
+            }
+            chat_itls.sort_by(|x, y| x.total_cmp(y));
+            chat_itls_during_forced.sort_by(|x, y| x.total_cmp(y));
+            let p95 = |v: &[f64]| -> f64 {
+                if v.is_empty() {
+                    0.0
+                } else {
+                    v[(v.len() * 95 / 100).min(v.len() - 1)]
+                }
+            };
+            let p95_itl = p95(&chat_itls_during_forced);
+            if mode == "parity" {
+                eprintln!(
+                    "  [C2 SUMMARY fb={forced_batch}] prefix={:.2}ms chat_done={:.2}ms p95_during_forced={:.2}ms p95_all={:.2}ms",
+                    prefix_ms.unwrap_or(0.0),
+                    chat_done_ms.unwrap_or(0.0),
+                    p95_itl,
+                    p95(&chat_itls)
+                );
+            }
+            (out0, out1, prefix_ms.unwrap_or(0.0), p95_itl)
+        };
+
+        let fp24 = make_forced_prefix_len(24);
+        let (c2_0a, c2_1a, _, _) = run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, false);
+        let (c2_0b, c2_1b, _, _) = run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, true);
+        if mode != "sanitizer" {
+            assert_eq!(c2_0a, c2_0b, "#1540 C=2 chat slot 0-ULP mismatch");
+            assert_eq!(c2_1a, c2_1b, "#1540 C=2 tool slot 0-ULP mismatch");
+        }
+        eprintln!("[#1540 C=2 MIXED 0-ULP PASS] chat_len={} tool_len={}", c2_0b.len(), c2_1b.len());
+
+        let vram_after = gpu.ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+        eprintln!(
+            "[#1540/#1541 VRAM] before={:.2}MiB after={:.2}MiB delta={}B",
+            vram_before as f64 / (1024.0 * 1024.0),
+            vram_after as f64 / (1024.0 * 1024.0),
+            vram_before as i64 - vram_after as i64
+        );
+
+        if mode == "sanitizer" || mode == "parity" {
+            return;
+        }
+
+        // ---- PART 1 ABBA (#1541): 3072, 4095, 4096, 18431 ----
+        for &plen in &[3072usize, 4095, 4096, 18_431] {
+            let prompt = make_prompt(plen);
+            let _ = run_prefill_1541(&mut gpu, 0, &prompt, false, false);
+            let _ = run_prefill_1541(&mut gpu, 0, &prompt, true, false);
+            let (mut a_ms, mut b_ms) = (Vec::new(), Vec::new());
+            let mut wins = 0usize;
+            for i in 0..pairs {
+                let (ta, tb) = if i % 2 == 0 {
+                    (
+                        run_prefill_1541(&mut gpu, 0, &prompt, false, false).1,
+                        run_prefill_1541(&mut gpu, 0, &prompt, true, false).1,
+                    )
+                } else {
+                    let b = run_prefill_1541(&mut gpu, 0, &prompt, true, false).1;
+                    let a = run_prefill_1541(&mut gpu, 0, &prompt, false, false).1;
+                    (a, b)
+                };
+                if tb < ta {
+                    wins += 1;
+                }
+                a_ms.push(ta);
+                b_ms.push(tb);
+            }
+            let ma = med(&mut a_ms);
+            let mb = med(&mut b_ms);
+            eprintln!(
+                "[#1541 ABBA N={pairs} P={plen}] A={ma:.2}ms -> B={mb:.2}ms ({:+.2}%, {wins}/{pairs})",
+                (mb - ma) / ma * 100.0
+            );
+        }
+
+        // ---- PART 2 ABBA (#1540): C=1 (1K & 16K, flen=3,7,8,12,24) + C=2 mixed ----
+        let p_16k = make_prompt(16_384);
+        for &(ctx_label, ref prompt) in &[("1K", p_1k.clone()), ("16K", p_16k)] {
+            for &flen in &[3usize, 7, 8, 12, 24] {
+                let fp = make_forced_prefix_len(flen);
+                let max_new = flen + 16;
+                let _ = run_1540_c1(&mut gpu, prompt, &fp, 7, false, max_new);
+                let _ = run_1540_c1(&mut gpu, prompt, &fp, 7, true, max_new);
+                let (mut pa, mut pb, mut ta, mut tb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut wins = 0usize;
+                for i in 0..pairs {
+                    let (ra, rb) = if i % 2 == 0 {
+                        (
+                            run_1540_c1(&mut gpu, prompt, &fp, 7, false, max_new),
+                            run_1540_c1(&mut gpu, prompt, &fp, 7, true, max_new),
+                        )
+                    } else {
+                        let b = run_1540_c1(&mut gpu, prompt, &fp, 7, true, max_new);
+                        let a = run_1540_c1(&mut gpu, prompt, &fp, 7, false, max_new);
+                        (a, b)
+                    };
+                    if rb.2 < ra.2 {
+                        wins += 1;
+                    }
+                    pa.push(ra.2);
+                    pb.push(rb.2);
+                    ta.push(ra.3);
+                    tb.push(rb.3);
+                }
+                let mpa = med(&mut pa);
+                let mpb = med(&mut pb);
+                let mta = med(&mut ta);
+                let mtb = med(&mut tb);
+                eprintln!(
+                    "[#1540 ABBA N={pairs} C=1 {ctx_label} flen={flen}] prefix {mpa:.2}->{mpb:.2}ms ({:+.2}%, {wins}/{pairs}) | total {mta:.2}->{mtb:.2}ms ({:+.2}%)",
+                    (mpb - mpa) / mpa * 100.0,
+                    (mtb - mta) / mta * 100.0
+                );
+            }
+        }
+
+        // C=2 mixed ABBA (normal chat p95 ITL protection + forced-prefix speedup)
+        let (mut pfx_a, mut pfx_b, mut itl_a, mut itl_b) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut wins_c2 = 0usize;
+        for i in 0..pairs {
+            let (ra, rb) = if i % 2 == 0 {
+                (
+                    run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, false),
+                    run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, true),
+                )
+            } else {
+                let b = run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, true);
+                let a = run_1540_c2_mixed(&mut gpu, &p_1k, &p_1k, &fp24, false);
+                (a, b)
+            };
+            if rb.2 < ra.2 {
+                wins_c2 += 1;
+            }
+            pfx_a.push(ra.2);
+            pfx_b.push(rb.2);
+            itl_a.push(ra.3);
+            itl_b.push(rb.3);
+        }
+        let mpa = med(&mut pfx_a);
+        let mpb = med(&mut pfx_b);
+        let mia = med(&mut itl_a);
+        let mib = med(&mut itl_b);
+        eprintln!(
+            "[#1540 ABBA N={pairs} C=2 MIXED 1K flen=24] prefix {mpa:.2}->{mpb:.2}ms ({:+.2}%, {wins_c2}/{pairs}) | chat_p95_itl {mia:.2}->{mib:.2}ms ({:+.2}%)",
+            (mpb - mpa) / mpa * 100.0,
+            (mib - mia) / mia * 100.0
+        );
+    }
+
     /// Physical RTX PRO 5000 72 GB Blackwell Gate 3/4/5 verification for Issues `#1524` & `#1523`.
     /// Run with:
     /// `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 LEANSONIC_SEQS=2 LEANSONIC_CTX=40960 LEANSONIC_DRAFTER=dflash2`
     #[test]
     #[ignore]
     fn gpu_1523_1524_inkling2_prefill_and_tool_spec_pro5000() {
+        use leansonic_core::generated_low_ir::ink2_df2_incomplete_reuse_ok_1524_ir;
         use leansonic_core::serving::{ToolChoice, ToolChoiceEnforcer};
 
         let model_dir = std::env::var("INK2_TEST_MODEL_DIR")
