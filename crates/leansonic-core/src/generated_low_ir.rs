@@ -10617,6 +10617,30 @@ pub const fn tool_stream_finish_is_tool_calls_1583_ir(completed_valid_calls: u64
     ((0u64) < (completed_valid_calls))
 }
 
+/// SSOT #1584: enable direct 13-state numeric mask/uniqueness fast path iff enabled, not awaiting control opener, normalized parent is Empty or non-empty Literal, and st_id < 13.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_num_direct_eligible_1584_ir(enabled: bool, awaiting_ctrl: bool, parent_ok: bool, st_id: u64) -> bool {
+    (enabled && ((!(awaiting_ctrl)) && (parent_ok && ((st_id) < (13u64)))))
+}
+
+/// SSOT #1584: true iff rfc8259_num_step_1426_ir stays inside the 13 numeric DFA states (0..12).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_num_step_is_local_1584_ir(nxt: u64) -> bool {
+    ((nxt) < (13u64))
+}
+
+/// SSOT #1584: true iff rfc8259_num_step_1426_ir delegates inclusive &bytes[i..] to normalized parent (13).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_num_step_is_delegate_1584_ir(nxt: u64) -> bool {
+    ((nxt) == (13u64))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

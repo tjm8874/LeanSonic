@@ -23,8 +23,10 @@ use crate::generated_low_ir::{
     grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
     grammar_idx_in_bounds_1153_ir, grammar_lit_union_bsearch_eligible_1574_ir,
     grammar_lit_union_second_byte_eligible_1574_ir, grammar_nonzero_len_1153_ir,
-    grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
-    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
+    grammar_num_direct_eligible_1584_ir, grammar_num_step_is_delegate_1584_ir,
+    grammar_num_step_is_local_1584_ir, grammar_reached_limit_1153_ir,
+    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
+    grammar_within_limit_1153_ir, rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -2260,6 +2262,11 @@ pub struct CompiledGrammar {
     literal_union_bsearch_mode_1574: u8,
     /// `#1574` independent toggle for `unique_allowed_token_in_state` (`0` = legacy, `1` = B, `2` = C).
     literal_union_unique_mode_1574: u8,
+    /// `#1584` direct 13-state RFC 8259 numeric mask toggle (`true` = Arm B direct stepping with
+    /// normalized Empty/Literal parent hoisted once per mask; `false` = legacy Arm A).
+    num_direct_mask_enabled_1584: bool,
+    /// `#1584` independent Arm C toggle for `unique_allowed_token_in_state` early stop on 2nd ID.
+    num_direct_unique_enabled_1584: bool,
     /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
     any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
     /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
@@ -2321,6 +2328,8 @@ impl CompiledGrammar {
             union_mixed_string_body_enabled_1033: true,
             literal_union_bsearch_mode_1574: 2,
             literal_union_unique_mode_1574: 2,
+            num_direct_mask_enabled_1584: true,
+            num_direct_unique_enabled_1584: true,
             any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: true,
@@ -2381,6 +2390,8 @@ impl CompiledGrammar {
             union_mixed_string_body_enabled_1033: self.union_mixed_string_body_enabled_1033,
             literal_union_bsearch_mode_1574: self.literal_union_bsearch_mode_1574,
             literal_union_unique_mode_1574: self.literal_union_unique_mode_1574,
+            num_direct_mask_enabled_1584: self.num_direct_mask_enabled_1584,
+            num_direct_unique_enabled_1584: self.num_direct_unique_enabled_1584,
             any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
@@ -2466,6 +2477,219 @@ impl CompiledGrammar {
     /// (`0` = legacy, `1` = Arm B, `2` = Arm C).
     pub fn set_literal_union_unique_mode_1574(&mut self, mode: u8) {
         self.literal_union_unique_mode_1574 = mode.min(2);
+    }
+
+    /// Issue `#1584`: Toggle direct 13-state numeric mask fast path (`true` = Arm B, `false` = Arm A).
+    pub fn set_num_direct_mask_enabled_1584(&mut self, enabled: bool) {
+        self.num_direct_mask_enabled_1584 = enabled;
+    }
+
+    /// Issue `#1584`: Independently toggle direct 13-state numeric uniqueness early-stop (`true` = Arm C).
+    pub fn set_num_direct_unique_enabled_1584(&mut self, enabled: bool) {
+        self.num_direct_unique_enabled_1584 = enabled;
+    }
+
+    #[inline]
+    fn numeric_frame_state_id_1584(frame: &Frame) -> Option<u64> {
+        match frame {
+            Frame::IntStart => Some(0),
+            Frame::IntAfterMinus => Some(1),
+            Frame::IntZero => Some(2),
+            Frame::IntDigits => Some(3),
+            Frame::NumStart => Some(4),
+            Frame::NumAfterMinus => Some(5),
+            Frame::NumZero => Some(6),
+            Frame::NumDigits => Some(7),
+            Frame::NumFracFirst => Some(8),
+            Frame::NumFracDigits => Some(9),
+            Frame::NumExpStart => Some(10),
+            Frame::NumExpFirst => Some(11),
+            Frame::NumExpDigits => Some(12),
+            _ => None,
+        }
+    }
+
+    /// Exact local first-byte bitmask for each of the 13 RFC 8259 numeric DFA states, matching
+    /// Lean 4 theorem `rfc8259_local_first_byte_exact_1584` (zero `advance_byte` cloning).
+    #[inline]
+    fn numeric_local_first_bytes_1584(st_id: u64) -> [u64; 4] {
+        let mut mask = [0u64; 4];
+        let set = |m: &mut [u64; 4], bytes: &[u8]| {
+            for &b in bytes {
+                m[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+        };
+        match st_id {
+            0 | 4 => set(&mut mask, b"-0123456789"),
+            1 | 3 | 5 | 8 | 11 | 12 => set(&mut mask, b"0123456789"),
+            2 => {}
+            6 => set(&mut mask, b".eE"),
+            7 => set(&mut mask, b"0123456789.eE"),
+            9 => set(&mut mask, b"0123456789eE"),
+            10 => set(&mut mask, b"+-0123456789"),
+            _ => {}
+        }
+        mask
+    }
+
+    /// Prepare normalized parent ONCE per mask/uniqueness evaluation (`#1584`).
+    /// Returns `Some((st_id, parent_state_opt))` iff the top frame is one of the 13 numeric
+    /// frames AND the normalized parent after popping it is either `Empty` (`None`) or a
+    /// non-empty `Frame::Literal` (`Some(parent)`). All other parents return `None` (fallback).
+    fn prepare_numeric_direct_1584(
+        state: &GrammarState,
+        enabled: bool,
+        awaiting_ctrl: bool,
+    ) -> Option<(u64, Option<GrammarState>)> {
+        let st_id = state
+            .stack
+            .last()
+            .and_then(Self::numeric_frame_state_id_1584)?;
+        let mut parent = state.clone();
+        parent.stack.pop();
+        parent.normalize();
+        let (parent_ok, parent_opt) = match parent.stack.last() {
+            None => (true, None),
+            Some(Frame::Literal { bytes, pos }) if *pos < bytes.len() => (true, Some(parent)),
+            _ => (false, None),
+        };
+        if !grammar_num_direct_eligible_1584_ir(enabled, awaiting_ctrl, parent_ok, st_id) {
+            return None;
+        }
+        Some((st_id, parent_opt))
+    }
+
+    /// Issue `#1584` (`GrammarNumericDirect1584.lean`): visit all allowed token IDs for a top-level
+    /// numeric state (`0..=12`) with `Empty` or non-empty `Literal` normalized parent without
+    /// cloning `Vec<Frame>` per candidate. Stops immediately when `on_tid` returns `false`.
+    fn visit_numeric_direct_allowed_1584<F>(
+        &self,
+        state: &GrammarState,
+        st_id: u64,
+        parent_opt: Option<&GrammarState>,
+        mut on_tid: F,
+    ) where
+        F: FnMut(u32) -> bool,
+    {
+        if state.is_accepting() {
+            for &eos in &self.eos_token_ids {
+                if !on_tid(eos) {
+                    return;
+                }
+            }
+        }
+        let local_mask = Self::numeric_local_first_bytes_1584(st_id);
+        let parent_lit: Option<(&GrammarState, &[u8])> = parent_opt.and_then(|p| {
+            if let Some(Frame::Literal { bytes, pos }) = p.stack.last() {
+                let rem = &bytes[*pos..];
+                if !rem.is_empty() {
+                    return Some((p, rem));
+                }
+            }
+            None
+        });
+        let mut allowed_first = local_mask;
+        let is_accepting_num = rfc8259_num_is_accepting_1426_ir(st_id);
+        if is_accepting_num {
+            if let Some((_, rem)) = parent_lit {
+                let b0 = rem[0];
+                allowed_first[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
+            }
+        }
+
+        let accept_delegated = |tail: &[u8]| -> bool {
+            match parent_lit {
+                None => false,
+                Some((p_state, rem)) => {
+                    if tail[0] != rem[0] {
+                        false
+                    } else if tail.len() < rem.len() {
+                        rem.starts_with(tail)
+                    } else if tail.len() == rem.len() {
+                        tail == rem
+                    } else {
+                        tail.starts_with(rem) && p_state.can_accept_bytes(tail)
+                    }
+                }
+            }
+        };
+
+        for (wi, &word) in allowed_first.iter().enumerate() {
+            let mut w = word;
+            while grammar_nonzero_len_1153_ir(w) {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let b0 = (wi << 6) + bit;
+                let is_local_b0 = ((local_mask[wi] >> bit) & 1) != 0;
+
+                // Parent-only first byte (not in local numeric set): every candidate starting
+                // with `b0` delegates immediately at `i = 0`, so reuse existing `second_byte_index`
+                // (`+0 B` RAM) to skip non-matching second bytes in O(1).
+                if !is_local_b0 {
+                    if let Some((p_state, rem)) = parent_lit {
+                        if let Some(sb) = &self.second_byte_index[b0] {
+                            for &tid in &sb.len1_tids {
+                                if !on_tid(tid) {
+                                    return;
+                                }
+                            }
+                            if rem.len() >= 2 {
+                                for &tid in sb.slice_for_second_byte(rem[1]) {
+                                    let bytes = &self.vocab_bytes[tid as usize];
+                                    if accept_delegated(bytes) && !on_tid(tid) {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            } else {
+                                // `rem.len() == 1`: any `bytes.len() >= 2` must match `p_after_lit`.
+                                let mut p_after = p_state.clone();
+                                p_after.stack.pop();
+                                p_after.normalize();
+                                let p_after_allowed = p_after.allowed_bytes();
+                                for (pwi, &pword) in p_after_allowed.iter().enumerate() {
+                                    let mut pw = pword;
+                                    while grammar_nonzero_len_1153_ir(pw) {
+                                        let pbit = pw.trailing_zeros() as usize;
+                                        pw &= pw - 1;
+                                        let b1 = ((pwi << 6) + pbit) as u8;
+                                        for &tid in sb.slice_for_second_byte(b1) {
+                                            let bytes = &self.vocab_bytes[tid as usize];
+                                            if p_after.can_accept_bytes(&bytes[1..]) && !on_tid(tid)
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                for &tid in &self.first_byte_buckets[b0] {
+                    let bytes = &self.vocab_bytes[tid as usize];
+                    let mut cur_st = st_id;
+                    let mut ok = true;
+                    for (i, &b) in bytes.iter().enumerate() {
+                        let nxt = rfc8259_num_step_1426_ir(cur_st, b as u64);
+                        if grammar_num_step_is_local_1584_ir(nxt) {
+                            cur_st = nxt;
+                        } else if grammar_num_step_is_delegate_1584_ir(nxt) {
+                            ok = accept_delegated(&bytes[i..]);
+                            break;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !on_tid(tid) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     /// Issue `#1574`: Prepare sorted, deduplicated, non-empty, prefix-free `&alt[pos..]` tails
@@ -3288,6 +3512,19 @@ impl CompiledGrammar {
                 }
             }
             bs
+        } else if let Some((st_id, parent_opt)) = Self::prepare_numeric_direct_1584(
+            state,
+            self.num_direct_mask_enabled_1584,
+            awaiting_control_opener,
+        ) {
+            // Issue #1584 (`GrammarNumericDirect1584.lean`): direct 13-state RFC 8259 numeric
+            // stepping with normalized Empty/Literal parent hoisted once per mask (0 clones/cand).
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            self.visit_numeric_direct_allowed_1584(state, st_id, parent_opt.as_ref(), |tid| {
+                bs.allow(tid as usize);
+                true
+            });
+            bs
         } else {
             let mut bs = AllowBitset::new_empty(n_vocab);
             if state.is_accepting() {
@@ -3634,6 +3871,26 @@ impl CompiledGrammar {
                 }
             }
             return found;
+        }
+        if let Some((st_id, parent_opt)) = Self::prepare_numeric_direct_1584(
+            state,
+            self.num_direct_unique_enabled_1584,
+            awaiting_control_opener,
+        ) {
+            let mut found: Option<u32> = None;
+            let mut multiple = false;
+            self.visit_numeric_direct_allowed_1584(state, st_id, parent_opt.as_ref(), |tid| {
+                if let Some(prev) = found {
+                    if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
+                        multiple = true;
+                        return false;
+                    }
+                } else {
+                    found = Some(tid);
+                }
+                true
+            });
+            return if multiple { None } else { found };
         }
         let mut found: Option<u32> = None;
         if state.is_accepting() {
