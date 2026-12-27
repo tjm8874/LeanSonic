@@ -999,6 +999,16 @@ pub struct NemoChonkPinnedPrefixSlot {
     pub engine_gen: u64,
     /// Issue `#1390`: Flipped to `true` ONLY after the producing request completed cleanly without cancel/error.
     pub prev_completed_ok: bool,
+    /// Issue `#1568`: Monotonic `NemoChonkGpuEngine::gpu_state_gen` at the moment the live GPU
+    /// 66 GDP regions matched this pinned slot (`0` = unbound/stale).
+    pub live_gpu_gen: u64,
+    /// Issue `#1568`: `ssm_parity` recorded when `live_gpu_gen` was bound.
+    pub live_ssm_parity: usize,
+    /// Issue `#1568`: FNV-1a digest of the 66 active GPU buffer pointers when `live_gpu_gen` was bound.
+    pub live_gdp_ptr_digest: u64,
+    /// Issue `#1568`: Single-use latch set ONLY after clean non-cancelled `clamped max_new == 1`
+    /// completion with unchanged `gpu_state_gen == live_gpu_gen`. Consumed before each request.
+    pub live_gdp_reusable: bool,
 }
 
 impl Default for NemoChonkPinnedPrefixSlot {
@@ -1023,6 +1033,10 @@ impl NemoChonkPinnedPrefixSlot {
             unconstrained_greedy: false,
             engine_gen: 0,
             prev_completed_ok: false,
+            live_gpu_gen: 0,
+            live_ssm_parity: 0,
+            live_gdp_ptr_digest: 0,
+            live_gdp_reusable: false,
         }
     }
 
@@ -1039,6 +1053,39 @@ impl NemoChonkPinnedPrefixSlot {
         self.unconstrained_greedy = false;
         self.engine_gen = 0;
         self.prev_completed_ok = false;
+        self.live_gpu_gen = 0;
+        self.live_ssm_parity = 0;
+        self.live_gdp_ptr_digest = 0;
+        self.live_gdp_reusable = false;
+    }
+
+    /// Issue `#1568`: Bind live GPU generation/parity/buffer digest to this slot after save or full restore.
+    #[inline]
+    pub fn bind_live_gpu(&mut self, gpu_gen: u64, ssm_parity: usize, ptr_digest: u64) {
+        if self.valid && gpu_gen > 0 {
+            self.live_gpu_gen = gpu_gen;
+            self.live_ssm_parity = ssm_parity;
+            self.live_gdp_ptr_digest = ptr_digest;
+        } else {
+            self.live_gpu_gen = 0;
+            self.live_ssm_parity = 0;
+            self.live_gdp_ptr_digest = 0;
+        }
+        self.live_gdp_reusable = false;
+    }
+
+    /// Issue `#1568`: Atomically consume and clear the single-use live-GPU reuse latch before execution.
+    #[inline]
+    pub fn take_live_gdp_reusable(&mut self) -> bool {
+        let was = self.live_gdp_reusable;
+        self.live_gdp_reusable = false;
+        was
+    }
+
+    /// Issue `#1568`: Re-publish live-GPU reuse latch ONLY after clean `max_new == 1` completion.
+    #[inline]
+    pub fn publish_live_gdp_reusable(&mut self, eligible: bool) {
+        self.live_gdp_reusable = self.valid && self.live_gpu_gen > 0 && eligible;
     }
 
     /// Issue `#1390`: Atomically associate exact-resend provenance metadata AFTER DMA completion.
@@ -1243,6 +1290,8 @@ pub struct NemoChonkGpuEngine {
     pub(crate) pending_mtp_h_is_bf16: bool,
     pub(crate) prompt_history: Vec<u32>,
     pub(crate) ssm_parity: usize,
+    /// Issue `#1568`: Strictly monotonic generation bumped on EVERY GPU GDP / pos / parity / MTP mutation.
+    pub(crate) gpu_state_gen: u64,
     pub(crate) verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
     // Phase 2 (`#1270`) + `#1303`: Offload Clock-LFU runtime, Live OS Elastic VRAM controller,
     // DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
@@ -2181,6 +2230,7 @@ impl NemoChonkGpuEngine {
             pending_mtp_h_is_bf16: true,
             prompt_history: Vec::new(),
             ssm_parity: 0,
+            gpu_state_gen: 1,
             verify_graphs: Default::default(),
             cache_slots_per_layer,
             elastic_vram: elastic_vram_cfg.map(NcElasticVramController::new),
@@ -2267,6 +2317,7 @@ impl NemoChonkGpuEngine {
         if !nc_tekken_text_nonempty_1387_ir(n as u64) {
             return Ok(0);
         }
+        self.bump_gpu_state_gen();
         let max_sync = if self.kv_int8 {
             self.max_ctx
         } else {
@@ -2772,8 +2823,117 @@ impl NemoChonkGpuEngine {
         self.launch_bf16_gemv(w_ptr, x_ptr, out_ptr, m, k, b, mode, stream)
     }
 
+    /// Issue `#1568`: Monotonically advance `gpu_state_gen` (never 0) on every live GPU state write.
+    #[inline]
+    pub(crate) fn bump_gpu_state_gen(&mut self) {
+        self.gpu_state_gen = self.gpu_state_gen.wrapping_add(1).max(1);
+    }
+
+    /// Issue `#1568`: Current monotonic live GPU state generation.
+    #[inline]
+    pub fn gpu_state_gen(&self) -> u64 {
+        self.gpu_state_gen
+    }
+
+    /// Issue `#1568`: Current `DualSlotReplaySSM` parity.
+    #[inline]
+    pub fn ssm_parity(&self) -> usize {
+        self.ssm_parity
+    }
+
+    /// Issue `#1568`: Current MTP KV cache position.
+    #[inline]
+    pub fn mtp_kv_pos(&self) -> usize {
+        self.mtp_kv_pos
+    }
+
+    /// Issue `#1568`: True iff both pending MTP deferred queues are empty.
+    #[inline]
+    pub fn pending_mtp_empty(&self) -> bool {
+        self.pending_mtp_h.is_empty() && self.pending_mtp_toks.is_empty()
+    }
+
+    /// Issue `#1568`: Exact equality check against `prompt_history`.
+    #[inline]
+    pub fn prompt_history_eq(&self, other: &[u32]) -> bool {
+        self.prompt_history == other
+    }
+
+    /// Issue `#1568`: Deterministic FNV-1a digest of the 66 active GPU GDP/conv/hidden buffer pointers.
+    pub fn gdp_buffer_ptr_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for b in self.gdp_states.iter().take(NC_GDP_LAYERS_SSOT) {
+            mix(&mut h, b.ptr);
+        }
+        for b in self.gdp_conv_states.iter().take(NC_GDP_LAYERS_SSOT) {
+            mix(&mut h, b.ptr);
+        }
+        mix(&mut h, self.last_h_raw_f32.ptr);
+        mix(&mut h, self.last_h_norm_bf16.ptr);
+        h
+    }
+
+    /// Issue `#1568`: Test-only fault injection simulating an unseen GPU write that rewinds `pos`.
+    pub fn force_bump_gpu_state_gen_for_test(&mut self) {
+        self.bump_gpu_state_gen();
+    }
+
+    /// Issue `#1568`: Reuse already-resident live GPU 66 GDP regions (`0 B` H2D) after verifying
+    /// generation/parity/pointer/position/history invariants against `slot`.
+    pub fn reuse_live_prefix_from_slot(
+        &mut self,
+        slot: &NemoChonkPinnedPrefixSlot,
+    ) -> Result<usize, String> {
+        if !slot.valid
+            || self.gpu_state_gen == 0
+            || self.gpu_state_gen != slot.live_gpu_gen
+            || self.pos != slot.pos
+            || self.mtp_kv_pos != slot.mtp_kv_pos
+            || !self.pending_mtp_empty()
+            || self.ssm_parity != slot.live_ssm_parity
+            || self.gdp_buffer_ptr_digest() != slot.live_gdp_ptr_digest
+            || self.prompt_history != slot.prompt_history
+        {
+            return Err("#1568 live GPU GDP state does not match pinned slot".to_string());
+        }
+        self.logits_valid = false;
+        self.pos = slot.pos;
+        self.mtp_kv_pos = slot.mtp_kv_pos;
+        self.pending_mtp_h.clear();
+        self.pending_mtp_toks.clear();
+        self.prompt_history.clone_from(&slot.prompt_history);
+        Ok(slot.pos)
+    }
+
+    /// Issue `#1568`: Read back all 66 live GPU GDP regions (`31,672,320 B`) for Gate 3 byte-exact
+    /// verification against the pinned slot (test-only helper, never called on hot path).
+    pub fn dump_prefix_66_regions_bytes(&self) -> Result<Vec<u8>, String> {
+        use crate::generated_spec::NC_PREFIX_TOTAL_BYTES_1385_SSOT;
+        self.ctx.sync_compute()?;
+        let regions = self.collect_prefix_66_regions(NC_PREFIX_TOTAL_BYTES_1385_SSOT)?;
+        let mut out = vec![0u8; NC_PREFIX_TOTAL_BYTES_1385_SSOT];
+        for &(dev_ptr, off, len) in &regions {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoH_v2)(
+                        out[off..off + len].as_mut_ptr().cast(),
+                        dev_ptr,
+                        len,
+                    ),
+                    "dump_prefix_66_regions_bytes",
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.sync_compute()?;
+        self.bump_gpu_state_gen();
         self.pos = 0;
         self.mtp_kv_pos = 0;
         self.logits_valid = false;
@@ -3618,6 +3778,7 @@ impl NemoChonkGpuEngine {
         &mut self,
         snap: &NemoChonkPrefixSnapshot,
     ) -> Result<(), String> {
+        self.bump_gpu_state_gen();
         self.pos = snap.pos;
         self.mtp_kv_pos = snap.mtp_kv_pos;
         self.logits_valid = false;
@@ -3780,6 +3941,7 @@ impl NemoChonkGpuEngine {
         if snap.has_mtp_kv != self.mtp.is_some() {
             return Err("nc restore_full_session_state: MTP presence mismatch".to_string());
         }
+        self.bump_gpu_state_gen();
         let raw_owned: Vec<u8>;
         let raw_kv: &[u8] = if snap.kv_compressed {
             raw_owned = crate::exppack::exppack_decompress_bf16_bytes(&snap.kv_payload)?;
@@ -4110,6 +4272,11 @@ impl NemoChonkGpuEngine {
         slot.prompt_history = self.prompt_history.clone();
         slot.last_mode = Some(effective_mode);
         slot.valid = true;
+        slot.bind_live_gpu(
+            self.gpu_state_gen,
+            self.ssm_parity,
+            self.gdp_buffer_ptr_digest(),
+        );
 
         Ok(NcPrefixTransferTiming {
             first_pin_ns,
@@ -4160,6 +4327,7 @@ impl NemoChonkGpuEngine {
         };
 
         self.logits_valid = false;
+        self.bump_gpu_state_gen();
         let stream = self.ctx.compute_stream;
         let mut ev0: CUevent = core::ptr::null_mut();
         let mut ev1: CUevent = core::ptr::null_mut();
@@ -4286,6 +4454,7 @@ impl NemoChonkGpuEngine {
         if !nc_tekken_text_nonempty_1387_ir(delta_ids.len() as u64) {
             return Err("empty delta prompt".to_string());
         }
+        self.bump_gpu_state_gen();
         let use_mtp = sync_mtp_kv
             && self.has_native_mtp()
             && nc_mtp_can_speculate(self.pos + delta_ids.len(), self.max_ctx, self.kv_int8);
@@ -6558,6 +6727,7 @@ impl NemoChonkGpuEngine {
             self.pos,
             proj_mode,
         )?;
+        self.bump_gpu_state_gen();
         self.pos += 1;
         self.logits_valid = nc_logits_valid_after_single_step_1398_ir(proj_mode.to_u64(), used_ch);
         if nc_mtp_skip_logits_1387_ir(compute_logits) {
@@ -6600,6 +6770,7 @@ impl NemoChonkGpuEngine {
             self.pos,
             proj_mode,
         )?;
+        self.bump_gpu_state_gen();
         self.pos += 1;
         self.logits_valid = nc_logits_valid_after_single_step_1398_ir(proj_mode.to_u64(), used_ch);
         if used_ch {
@@ -7490,6 +7661,7 @@ impl NemoChonkGpuEngine {
                 }
             }
 
+            self.bump_gpu_state_gen();
             self.pos += 1;
             if !compute_logits {
                 self.logits_valid = false;
@@ -7649,6 +7821,7 @@ impl NemoChonkGpuEngine {
                     ckpt.last_pos0 = pos0;
                     ckpt.last_b = b;
                     ckpt.last_mode = vmode;
+                    self.bump_gpu_state_gen();
                     self.pos = pos0 + b;
                     self.ctx.sync_compute()?;
                     let mut raw = vec![0u8; b * 4];
@@ -7681,6 +7854,7 @@ impl NemoChonkGpuEngine {
             ckpt.last_pos0 = pos0;
             ckpt.last_b = b;
             ckpt.last_mode = vmode;
+            self.bump_gpu_state_gen();
             self.pos = pos0 + b;
             self.ctx.sync_compute()?;
             self.logits_valid = false;
@@ -7697,6 +7871,7 @@ impl NemoChonkGpuEngine {
             return Ok(toks);
         }
 
+        self.bump_gpu_state_gen();
         self.pos += b;
         if !compute_last_logits {
             self.logits_valid = false;
@@ -9209,6 +9384,7 @@ impl NemoChonkGpuEngine {
         ckpt.last_pos0 = pos0;
         ckpt.last_b = b;
         ckpt.last_mode = vmode;
+        self.bump_gpu_state_gen();
         self.pos = pos0 + b;
         self.logits_valid = false;
         Ok(())
@@ -9393,6 +9569,8 @@ impl NemoChonkGpuEngine {
         if !nc_cursor_has_more_1387_ir(emitted as u64, max_tokens as u64) {
             return Ok((emitted, false, stats));
         }
+        // Issue `#1568`: entering MTP verify loop mutates live GPU GDP/MTP state.
+        self.bump_gpu_state_gen();
 
         let mut history: Vec<u32> = self.prompt_history.clone();
         history.push(cur);
@@ -9974,6 +10152,18 @@ impl NemoChonkGpuEngine {
         if !nc_cursor_has_more_1387_ir(0, max_tokens as u64) {
             return Ok((0, false));
         }
+        // Issue `#1568`: For `max_tokens == 1`, emit `first_tok` and exit cleanly BEFORE touching
+        // `d_pos_dev`/`out_tok_dev` or launching any forward pass, keeping live GPU GDP intact.
+        if !nc_cursor_has_more_1387_ir(1, max_tokens as u64) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((0, false));
+            }
+            if stop_tokens.contains(&first_tok) {
+                return Ok((0, true));
+            }
+            on_token(first_tok);
+            return Ok((1, false));
+        }
         // Seed device `d_pos_dev` and `out_tok_dev` ONCE before entering CUDA Graph decode loop.
         let mut graph_synced = false;
         if nc_decode_graph_eligible_1387_ir(self.use_graph, true, self.pos as u64) {
@@ -10018,6 +10208,7 @@ impl NemoChonkGpuEngine {
                         self.pos, self.max_ctx
                     ));
                 }
+                self.bump_gpu_state_gen();
                 self.decode_graph.as_ref().unwrap().replay()?;
                 self.ctx.sync_compute()?;
                 self.pos += 1;

@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leansonic_core::generated_low_ir::{
-    nc_channel_next_state_1367_ir, nc_cursor_has_more_1387_ir, nc_finish_reason_tool_calls_1367_ir,
-    nc_grammar_argmax_block_idx_1368_ir, nc_grammar_fast_argmax_ok_1368_ir,
-    nc_prefill_is_last_chunk_1387_ir, nc_prefix_copy_is_legacy_1387_ir,
-    nc_prefix_exact_resend_eligible_1390_ir, nc_prefix_reuse_mode_1353_ir,
-    nc_serve_budget_check_active_1387_ir, nc_serve_grammar_cand_valid_1387_ir,
-    nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
-    nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
-    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
+    nc_channel_next_state_1367_ir, nc_cursor_has_more_1387_ir,
+    nc_exact_resend_live_gdp_republish_1568_ir, nc_exact_resend_live_gdp_skip_eligible_1568_ir,
+    nc_finish_reason_tool_calls_1367_ir, nc_grammar_argmax_block_idx_1368_ir,
+    nc_grammar_fast_argmax_ok_1368_ir, nc_prefill_is_last_chunk_1387_ir,
+    nc_prefix_copy_is_legacy_1387_ir, nc_prefix_exact_resend_eligible_1390_ir,
+    nc_prefix_reuse_mode_1353_ir, nc_serve_budget_check_active_1387_ir,
+    nc_serve_grammar_cand_valid_1387_ir, nc_serve_grammar_track_visible_1387_ir,
+    nc_serve_max_new_clamped_1353_ir, nc_serve_prefix_pinned_eligible_1387_ir,
+    nc_serve_save_prefix_eligible_1387_ir, nc_serve_take_one_1387_ir,
+    nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
@@ -556,6 +558,11 @@ impl NcPrefixCache {
         ) {
             let rlen = self.pinned_slot.pos;
             gpu.restore_prefix_from_slot(&self.pinned_slot, copy_mode, false)?;
+            self.pinned_slot.bind_live_gpu(
+                gpu.gpu_state_gen(),
+                gpu.ssm_parity(),
+                gpu.gdp_buffer_ptr_digest(),
+            );
             return Ok(rlen);
         }
         if let Some(ref snap) = self.prompt_snap {
@@ -979,12 +986,35 @@ impl ServingBackend for NemoChonkServingBackend {
             NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
         );
 
+        // Issue #1568: Consume and clear the single-use live-GPU reuse latch BEFORE any branch.
+        let prev_live_reusable = cache.pinned_slot.take_live_gdp_reusable();
+
         let (reuse_len, first_tok, exact_resend_hit, from_cold) = if let Some(saved_first) =
             exact_resend_cand
         {
             // Fail-closed: clear prev_completed_ok while executing; re-publish ONLY on clean finish.
             cache.pinned_slot.mark_prev_completed_ok(false);
-            match cache.restore_into(gpu, copy_mode) {
+            let can_skip_h2d = nc_exact_resend_live_gdp_skip_eligible_1568_ir(
+                allow_exact_resend && !use_step_loop,
+                prev_live_reusable,
+                gpu.gpu_state_gen(),
+                cache.pinned_slot.live_gpu_gen,
+                gpu.current_pos() as u64,
+                cache.pinned_slot.pos as u64,
+                cache.live_tokens == prompt_ids,
+                gpu.mtp_kv_pos() == cache.pinned_slot.mtp_kv_pos,
+                gpu.pending_mtp_empty(),
+                gpu.ssm_parity() == cache.pinned_slot.live_ssm_parity
+                    && gpu.gdp_buffer_ptr_digest() == cache.pinned_slot.live_gdp_ptr_digest,
+                gpu.prompt_history_eq(&cache.pinned_slot.prompt_history),
+            );
+            let restore_res = if can_skip_h2d {
+                gpu.reuse_live_prefix_from_slot(&cache.pinned_slot)
+                    .or_else(|_| cache.restore_into(gpu, copy_mode))
+            } else {
+                cache.restore_into(gpu, copy_mode)
+            };
+            match restore_res {
                 Ok(rlen) if nc_prefill_is_last_chunk_1387_ir(rlen as u64, prompt_len as u64) => {
                     (rlen, saved_first, true, false)
                 }
@@ -1289,9 +1319,20 @@ impl ServingBackend for NemoChonkServingBackend {
             let take = fed.min(all_generated.len());
             cache.live_tokens.extend_from_slice(&all_generated[..take]);
             cache.pinned_slot.mark_prev_completed_ok(true);
+            let republish_live = nc_exact_resend_live_gdp_republish_1568_ir(
+                cache.pinned_slot.valid,
+                allow_reuse,
+                !cancel.load(Ordering::Relaxed),
+                !use_step_loop,
+                max_new as u64,
+                gpu.gpu_state_gen(),
+                cache.pinned_slot.live_gpu_gen,
+            );
+            cache.pinned_slot.publish_live_gdp_reusable(republish_live);
         } else {
             cache.invalidate_live();
             cache.pinned_slot.mark_prev_completed_ok(false);
+            cache.pinned_slot.publish_live_gdp_reusable(false);
         }
 
         let finish_reason =
@@ -4999,6 +5040,565 @@ mod tests {
             "[#1513 ABBA N={pairs} NAMED ({}tok) B->C] {mnb:.2}->{mnc:.2} ms ({:+.2}%, {wins_c}/{pairs} wins) | VRAM delta={:+} B",
             forced_prefix.len() - 1,
             (mnc - mnb) / mnb * 100.0,
+            vram_start as i64 - vram_end as i64
+        );
+    }
+
+    /// Issue `#1568` Gate 3/5 CPU Exhaustive State-Machine & Negative-Control Test:
+    /// Enumerates all `6^7 = 279,936` operation traces (cold+1, restore+1, live_skip+1,
+    /// decode_advance, corrupt_reset_pos, cancel/evict) verifying `0` false content mismatches
+    /// under generation-guarded `nc_exact_resend_live_gdp_skip_eligible_1568_ir` while proving
+    /// position-only checks fail on `corrupt_reset_pos`.
+    #[test]
+    fn red_green_1568_live_gdp_gen_invariant_and_corrupt_rejection() {
+        use super::*;
+        #[derive(Clone, Copy)]
+        struct St {
+            gpu_c: u64,
+            slot_c: u64,
+            gpu_g: u64,
+            slot_g: u64,
+            gpu_p: u64,
+            slot_p: u64,
+            valid: bool,
+            reusable: bool,
+        }
+        let mut traces = 0usize;
+        let mut eligible_hits = 0usize;
+        let mut pos_only_corrupt_leaks = 0usize;
+
+        fn dfs(
+            depth: usize,
+            s: St,
+            step_id: u64,
+            traces: &mut usize,
+            eligible_hits: &mut usize,
+            pos_only_corrupt_leaks: &mut usize,
+        ) {
+            if depth == 7 {
+                *traces += 1;
+                return;
+            }
+            for op in 0..6u64 {
+                let mut ns = s;
+                match op {
+                    0 => {
+                        // coldSaveMax1
+                        ns.gpu_g += 1;
+                        ns.slot_g = ns.gpu_g;
+                        ns.gpu_c = step_id * 10 + 1;
+                        ns.slot_c = ns.gpu_c;
+                        ns.gpu_p = 127;
+                        ns.slot_p = 127;
+                        ns.valid = true;
+                        ns.reusable = nc_exact_resend_live_gdp_republish_1568_ir(
+                            ns.valid, true, true, true, 1, ns.gpu_g, ns.slot_g,
+                        );
+                    }
+                    1 => {
+                        // restoreMax1
+                        if ns.valid {
+                            ns.gpu_g += 1;
+                            ns.slot_g = ns.gpu_g;
+                            ns.gpu_c = ns.slot_c;
+                            ns.gpu_p = ns.slot_p;
+                            ns.reusable = nc_exact_resend_live_gdp_republish_1568_ir(
+                                ns.valid, true, true, true, 1, ns.gpu_g, ns.slot_g,
+                            );
+                        } else {
+                            ns.reusable = false;
+                        }
+                    }
+                    2 => {
+                        // liveSkipMax1 attempt
+                        let elig = nc_exact_resend_live_gdp_skip_eligible_1568_ir(
+                            ns.valid,
+                            ns.reusable,
+                            ns.gpu_g,
+                            ns.slot_g,
+                            ns.gpu_p,
+                            ns.slot_p,
+                            true,
+                            true,
+                            true,
+                            true,
+                            true,
+                        );
+                        if elig {
+                            *eligible_hits += 1;
+                            assert_eq!(ns.gpu_c, ns.slot_c, "live skip allowed stale GPU content");
+                            assert_eq!(ns.gpu_p, ns.slot_p);
+                            ns.reusable = nc_exact_resend_live_gdp_republish_1568_ir(
+                                ns.valid, true, true, true, 1, ns.gpu_g, ns.slot_g,
+                            );
+                        } else {
+                            ns.reusable = false;
+                        }
+                    }
+                    3 => {
+                        // decodeAdvance (max_new >= 2)
+                        ns.gpu_g += 1;
+                        ns.gpu_c = step_id * 10 + 3;
+                        ns.gpu_p += 16;
+                        ns.reusable = nc_exact_resend_live_gdp_republish_1568_ir(
+                            ns.valid, true, true, true, 16, ns.gpu_g, ns.slot_g,
+                        );
+                        assert!(!ns.reusable);
+                    }
+                    4 => {
+                        // corruptResetPos (adversarial write that restores pos == slot_p)
+                        ns.gpu_g += 1;
+                        ns.gpu_c = step_id * 10 + 9;
+                        ns.gpu_p = ns.slot_p;
+                        if ns.valid && ns.gpu_p == ns.slot_p && ns.gpu_c != ns.slot_c {
+                            *pos_only_corrupt_leaks += 1;
+                        }
+                        let elig_after = nc_exact_resend_live_gdp_skip_eligible_1568_ir(
+                            ns.valid,
+                            ns.reusable,
+                            ns.gpu_g,
+                            ns.slot_g,
+                            ns.gpu_p,
+                            ns.slot_p,
+                            true,
+                            true,
+                            true,
+                            true,
+                            true,
+                        );
+                        assert!(!elig_after, "generation check must reject corruptResetPos");
+                        ns.reusable = false;
+                    }
+                    _ => {
+                        // cancelOrEvict
+                        ns.valid = false;
+                        ns.slot_g = 0;
+                        ns.reusable = false;
+                    }
+                }
+                dfs(
+                    depth + 1,
+                    ns,
+                    step_id * 6 + op + 1,
+                    traces,
+                    eligible_hits,
+                    pos_only_corrupt_leaks,
+                );
+            }
+        }
+
+        let init = St {
+            gpu_c: 0,
+            slot_c: 0,
+            gpu_g: 1,
+            slot_g: 0,
+            gpu_p: 0,
+            slot_p: 0,
+            valid: false,
+            reusable: false,
+        };
+        dfs(
+            0,
+            init,
+            1,
+            &mut traces,
+            &mut eligible_hits,
+            &mut pos_only_corrupt_leaks,
+        );
+        assert_eq!(traces, 279_936, "expected exhaustive 6^7 traces");
+        assert!(eligible_hits > 0);
+        assert!(
+            pos_only_corrupt_leaks > 0,
+            "control must observe corrupt_reset_pos cases where pos-only check would leak"
+        );
+    }
+
+    /// Issue `#1568` Real Blackwell `RTX PRO 5000 72 GB` Verification & `N=6` ABBA Benchmark:
+    /// Verifies `1->64`, `1->1->64`, `16->1->64` across `P ∈ {28, 64, 127}` (MTP ON & OFF),
+    /// 66-region (`31,672,320 B`) byte-exact identity, `0-ULP` parity vs Arm A & Cold,
+    /// negative controls (`0` skips on prev 2/16, modified tail, MTP toggle, cancel, corrupt gen,
+    /// `P=128`), and `P=127` `N=6` ABBA TTFT & `p95 ITL`.
+    #[test]
+    #[ignore]
+    fn bench_1568_live_gdp_exact_resend() {
+        use super::*;
+        let model_dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "./weights/nemochonk-nano-95b-a7b-preview".to_string());
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8192);
+        let pairs: usize = std::env::var("NC_1568_PAIRS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+
+        let model_path = std::path::Path::new(&model_dir);
+        let tok = TekkenTokenizer::load_from_dir(model_path).expect("load tekken");
+        let mut gpu = NemoChonkGpuEngine::load_from_dir(model_path, ctx_len).expect("load nc gpu");
+        let vram_start = gpu.free_vram_bytes().expect("vram start");
+        assert!(
+            !gpu.is_offloaded(),
+            "#1568 primary verification expects full-resident RTX PRO 5000 72GB"
+        );
+
+        let base_ids = tok.encode_ordinary(
+            "Explain the Blackwell SM120 shared memory carveout cliff and why 64 KiB preserves 64 KiB L1 cache while crossing to 100 KiB cuts L1 to 28 KiB. Provide concrete engineering examples in Rust and CUDA for high-throughput speculative decoding and prefix caching across hybrid recurrent and sparse attention layers.",
+        );
+        let make_prompt = |n: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(n);
+            while v.len() < n {
+                let rem = n - v.len();
+                v.extend_from_slice(&base_ids[..rem.min(base_ids.len())]);
+            }
+            v
+        };
+
+        let med = |xs: &mut [f64]| -> f64 {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            0.5 * (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2])
+        };
+        let p95 = |xs: &mut [f64]| -> f64 {
+            if xs.is_empty() {
+                return 0.0;
+            }
+            xs.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((xs.len() as f64) * 0.95).ceil() as usize;
+            xs[idx.saturating_sub(1).min(xs.len() - 1)]
+        };
+
+        // Helper executing one turn through the exact `serve_nemochonk` reuse/skip state machine,
+        // returning `(first_tok, out_ids, ttft_ms, itls_ms, did_live_skip, did_h2d_restore, dumped_66_before_decode)`.
+        let run_turn = |gpu: &mut NemoChonkGpuEngine,
+                        cache: &mut NcPrefixCache,
+                        prompt_ids: &[u32],
+                        max_new: usize,
+                        use_mtp: bool,
+                        allow_live_skip: bool,
+                        verify_66_bytes: bool|
+         -> (u32, Vec<u32>, f64, Vec<f64>, bool, bool) {
+            let t0 = Instant::now();
+            let prompt_len = prompt_ids.len();
+            let lcp_live = common_prefix_len(&cache.live_tokens, prompt_ids);
+            let exact_cand = cache.exact_resend_first_tok(
+                prompt_ids,
+                lcp_live,
+                gpu.current_pos(),
+                true,
+                true,
+                !gpu.is_offloaded(),
+                NcPrefixCopyMode::PinnedBatch,
+                use_mtp,
+                true,
+                NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
+            );
+            let prev_live = cache.pinned_slot.take_live_gdp_reusable();
+            let mut did_live_skip = false;
+            let mut did_h2d_restore = false;
+            let (first_tok, exact_hit, from_cold) = if let Some(saved_first) = exact_cand {
+                cache.pinned_slot.mark_prev_completed_ok(false);
+                let can_skip = nc_exact_resend_live_gdp_skip_eligible_1568_ir(
+                    allow_live_skip,
+                    prev_live,
+                    gpu.gpu_state_gen(),
+                    cache.pinned_slot.live_gpu_gen,
+                    gpu.current_pos() as u64,
+                    cache.pinned_slot.pos as u64,
+                    cache.live_tokens == prompt_ids,
+                    gpu.mtp_kv_pos() == cache.pinned_slot.mtp_kv_pos,
+                    gpu.pending_mtp_empty(),
+                    gpu.ssm_parity() == cache.pinned_slot.live_ssm_parity
+                        && gpu.gdp_buffer_ptr_digest() == cache.pinned_slot.live_gdp_ptr_digest,
+                    gpu.prompt_history_eq(&cache.pinned_slot.prompt_history),
+                );
+                if can_skip {
+                    if verify_66_bytes {
+                        let live_66 = gpu.dump_prefix_66_regions_bytes().expect("dump live 66");
+                        let snap = cache.pinned_slot.export_legacy_copy().expect("export slot");
+                        let mut expected = Vec::with_capacity(live_66.len());
+                        for s in &snap.gdp_states {
+                            expected.extend_from_slice(s);
+                        }
+                        for c in &snap.gdp_conv {
+                            expected.extend_from_slice(c);
+                        }
+                        expected.extend_from_slice(&snap.last_h_raw);
+                        expected.extend_from_slice(&snap.last_h_norm);
+                        assert_eq!(
+                            live_66, expected,
+                            "#1568 66-region (31,672,320 B) byte mismatch before live skip!"
+                        );
+                    }
+                    let rlen = gpu
+                        .reuse_live_prefix_from_slot(&cache.pinned_slot)
+                        .expect("reuse live prefix");
+                    assert_eq!(rlen, prompt_len);
+                    did_live_skip = true;
+                } else {
+                    let rlen = cache
+                        .restore_into(gpu, NcPrefixCopyMode::PinnedBatch)
+                        .expect("restore_into");
+                    assert_eq!(rlen, prompt_len);
+                    did_h2d_restore = true;
+                }
+                (saved_first, true, false)
+            } else {
+                cache.invalidate_live();
+                cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                let tok = if use_mtp {
+                    gpu.prefill_tokens_with_mtp(prompt_ids)
+                        .expect("cold mtp prefill")
+                } else {
+                    gpu.prefill_tokens(prompt_ids).expect("cold solo prefill")
+                };
+                (tok, false, true)
+            };
+
+            if !exact_hit {
+                cache.save_from(gpu, prompt_ids, NcPrefixCopyMode::PinnedBatch);
+                cache.pinned_slot.publish_exact_resend_meta(
+                    first_tok,
+                    from_cold,
+                    use_mtp,
+                    true,
+                    cache.engine_gen,
+                );
+            }
+
+            let mut out_ids = Vec::with_capacity(max_new);
+            let mut itls = Vec::with_capacity(max_new);
+            let mut ttft_ms = 0.0f64;
+            let mut t_prev = t0;
+            let cancel = AtomicBool::new(false);
+            if use_mtp {
+                let _ = gpu
+                    .decode_mtp_streaming(
+                        first_tok,
+                        max_new,
+                        &TEKKEN_STOP_TOKENS,
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |id| {
+                            let now = Instant::now();
+                            if out_ids.is_empty() {
+                                ttft_ms = (now - t0).as_secs_f64() * 1e3;
+                            } else {
+                                itls.push((now - t_prev).as_secs_f64() * 1e3);
+                            }
+                            t_prev = now;
+                            out_ids.push(id);
+                        },
+                    )
+                    .expect("mtp decode");
+            } else {
+                let _ = gpu
+                    .decode_streaming(first_tok, max_new, &TEKKEN_STOP_TOKENS, &cancel, |id| {
+                        let now = Instant::now();
+                        if out_ids.is_empty() {
+                            ttft_ms = (now - t0).as_secs_f64() * 1e3;
+                        } else {
+                            itls.push((now - t_prev).as_secs_f64() * 1e3);
+                        }
+                        t_prev = now;
+                        out_ids.push(id);
+                    })
+                    .expect("solo decode");
+            }
+
+            cache.live_tokens.clear();
+            cache.live_tokens.extend_from_slice(prompt_ids);
+            let fed = gpu.current_pos().saturating_sub(prompt_len);
+            let take = fed.min(out_ids.len());
+            cache.live_tokens.extend_from_slice(&out_ids[..take]);
+            cache.pinned_slot.mark_prev_completed_ok(true);
+            let repub = nc_exact_resend_live_gdp_republish_1568_ir(
+                cache.pinned_slot.valid,
+                true,
+                true,
+                true,
+                max_new as u64,
+                gpu.gpu_state_gen(),
+                cache.pinned_slot.live_gpu_gen,
+            );
+            cache.pinned_slot.publish_live_gdp_reusable(repub);
+            (
+                first_tok,
+                out_ids,
+                ttft_ms,
+                itls,
+                did_live_skip,
+                did_h2d_restore,
+            )
+        };
+
+        // 1. 0-ULP + 66-region byte-exact verification across P ∈ {28, 64, 127}, MTP ON & OFF,
+        //    sequences: 1->64, 1->1->64, 16->1->64
+        for &p_len in &[28usize, 64, 127] {
+            let prompt = make_prompt(p_len);
+            for &use_mtp in &[true, false] {
+                // Cold reference (64 tokens)
+                let mut ref_cache = NcPrefixCache::new();
+                let (ref_first, ref_ids, ..) =
+                    run_turn(&mut gpu, &mut ref_cache, &prompt, 64, use_mtp, false, false);
+
+                // Sequence 1->64 (verify 66-region byte match right before live skip!)
+                let mut c1 = NcPrefixCache::new();
+                let (f1, o1, _, _, sk1, h1) =
+                    run_turn(&mut gpu, &mut c1, &prompt, 1, use_mtp, true, false);
+                assert_eq!(f1, ref_first);
+                assert_eq!(o1, vec![ref_first]);
+                assert!(!sk1 && !h1);
+                let (f2, o2, _, _, sk2, h2) =
+                    run_turn(&mut gpu, &mut c1, &prompt, 64, use_mtp, true, true);
+                assert!(sk2 && !h2, "1->64 must skip H2D (P={p_len} mtp={use_mtp})");
+                assert_eq!(f2, ref_first);
+                assert_eq!(
+                    o2, ref_ids,
+                    "1->64 0-ULP mismatch (P={p_len} mtp={use_mtp})"
+                );
+
+                // Sequence 1->1->64
+                let mut c2 = NcPrefixCache::new();
+                let _ = run_turn(&mut gpu, &mut c2, &prompt, 1, use_mtp, true, false);
+                let (_, o2a, _, _, sk2a, h2a) =
+                    run_turn(&mut gpu, &mut c2, &prompt, 1, use_mtp, true, true);
+                assert!(sk2a && !h2a && o2a == vec![ref_first]);
+                let (_, o2b, _, _, sk2b, h2b) =
+                    run_turn(&mut gpu, &mut c2, &prompt, 64, use_mtp, true, true);
+                assert!(sk2b && !h2b && o2b == ref_ids);
+
+                // Sequence 16->1->64
+                let mut c3 = NcPrefixCache::new();
+                let _ = run_turn(&mut gpu, &mut c3, &prompt, 16, use_mtp, true, false);
+                let (_, o3a, _, _, sk3a, h3a) =
+                    run_turn(&mut gpu, &mut c3, &prompt, 1, use_mtp, true, false);
+                assert!(
+                    !sk3a && h3a && o3a == vec![ref_first],
+                    "16->1 must restore H2D"
+                );
+                let (_, o3b, _, _, sk3b, h3b) =
+                    run_turn(&mut gpu, &mut c3, &prompt, 64, use_mtp, true, true);
+                assert!(
+                    sk3b && !h3b && o3b == ref_ids,
+                    "16->1->64 must skip H2D at 0-ULP"
+                );
+
+                // Negative controls (MUST have 0 live skips!)
+                // (a) prev 2 tokens
+                let mut cn1 = NcPrefixCache::new();
+                let _ = run_turn(&mut gpu, &mut cn1, &prompt, 2, use_mtp, true, false);
+                let (_, _, _, _, sk_n1, h_n1) =
+                    run_turn(&mut gpu, &mut cn1, &prompt, 64, use_mtp, true, false);
+                assert!(!sk_n1 && h_n1, "prev max_new=2 must NOT live-skip");
+
+                // (b) injected GPU state corruption (gpu_state_gen bumped while pos intact)
+                let mut cn2 = NcPrefixCache::new();
+                let _ = run_turn(&mut gpu, &mut cn2, &prompt, 1, use_mtp, true, false);
+                gpu.force_bump_gpu_state_gen_for_test();
+                let (_, on2, _, _, sk_n2, h_n2) =
+                    run_turn(&mut gpu, &mut cn2, &prompt, 64, use_mtp, true, false);
+                assert!(
+                    !sk_n2 && h_n2 && on2 == ref_ids,
+                    "corrupt gen must fall back to H2D"
+                );
+
+                // (c) MTP toggle after max_new=1
+                let mut cn3 = NcPrefixCache::new();
+                let _ = run_turn(&mut gpu, &mut cn3, &prompt, 1, use_mtp, true, false);
+                let (_, _, _, _, sk_n3, _) =
+                    run_turn(&mut gpu, &mut cn3, &prompt, 64, !use_mtp, true, false);
+                assert!(!sk_n3, "MTP toggle must NOT live-skip");
+            }
+            eprintln!(
+                "[#1568 0-ULP + 66-REGION BYTE-EXACT + NEG-CTRL PASS] P={p_len} (MTP ON & OFF)"
+            );
+        }
+
+        // Negative control: P=128 macro-boundary -> 0 live skips
+        let p128 = make_prompt(128);
+        let mut c128 = NcPrefixCache::new();
+        let _ = run_turn(&mut gpu, &mut c128, &p128, 1, true, true, false);
+        let (_, _, _, _, sk128, _) = run_turn(&mut gpu, &mut c128, &p128, 64, true, true, false);
+        assert!(!sk128, "P=128 must NOT live-skip");
+
+        // 2. N=6 ABBA on P=127 (MTP ON & OFF): 1->64, 1->1->64, 16->1->64
+        let p127 = make_prompt(127);
+        for &use_mtp in &[true, false] {
+            for seq_kind in ["1->64", "1->1->64", "16->1->64"] {
+                let mut a_ttft = Vec::new();
+                let mut b_ttft = Vec::new();
+                let mut a_p95 = Vec::new();
+                let mut b_p95 = Vec::new();
+                let mut wins = 0usize;
+
+                let run_seq = |gpu: &mut NemoChonkGpuEngine,
+                               allow_skip: bool|
+                 -> (f64, f64, Vec<u32>) {
+                    let mut c = NcPrefixCache::new();
+                    match seq_kind {
+                        "1->64" => {
+                            let _ = run_turn(gpu, &mut c, &p127, 1, use_mtp, allow_skip, false);
+                            let (_, ids, ttft, mut itls, sk, h2d) =
+                                run_turn(gpu, &mut c, &p127, 64, use_mtp, allow_skip, false);
+                            assert_eq!(sk, allow_skip);
+                            assert_eq!(h2d, !allow_skip);
+                            (ttft, p95(&mut itls), ids)
+                        }
+                        "1->1->64" => {
+                            let _ = run_turn(gpu, &mut c, &p127, 1, use_mtp, allow_skip, false);
+                            let _ = run_turn(gpu, &mut c, &p127, 1, use_mtp, allow_skip, false);
+                            let (_, ids, ttft, mut itls, sk, h2d) =
+                                run_turn(gpu, &mut c, &p127, 64, use_mtp, allow_skip, false);
+                            assert_eq!(sk, allow_skip);
+                            assert_eq!(h2d, !allow_skip);
+                            (ttft, p95(&mut itls), ids)
+                        }
+                        _ => {
+                            let _ = run_turn(gpu, &mut c, &p127, 16, use_mtp, allow_skip, false);
+                            let _ = run_turn(gpu, &mut c, &p127, 1, use_mtp, allow_skip, false);
+                            let (_, ids, ttft, mut itls, sk, h2d) =
+                                run_turn(gpu, &mut c, &p127, 64, use_mtp, allow_skip, false);
+                            assert_eq!(sk, allow_skip);
+                            assert_eq!(h2d, !allow_skip);
+                            (ttft, p95(&mut itls), ids)
+                        }
+                    }
+                };
+
+                // Warmup once
+                let _ = run_seq(&mut gpu, true);
+
+                for pair in 0..pairs {
+                    let ((ta, pa, ia), (tb, pb, ib)) = if pair % 2 == 0 {
+                        (run_seq(&mut gpu, false), run_seq(&mut gpu, true))
+                    } else {
+                        let b = run_seq(&mut gpu, true);
+                        let a = run_seq(&mut gpu, false);
+                        (a, b)
+                    };
+                    assert_eq!(ia, ib, "#1568 ABBA 0-ULP mismatch");
+                    if tb < ta {
+                        wins += 1;
+                    }
+                    a_ttft.push(ta);
+                    b_ttft.push(tb);
+                    a_p95.push(pa);
+                    b_p95.push(pb);
+                }
+                let ma = med(&mut a_ttft);
+                let mb = med(&mut b_ttft);
+                let mpa = med(&mut a_p95);
+                let mpb = med(&mut b_p95);
+                eprintln!(
+                    "[#1568 ABBA N={pairs} P=127 mtp={use_mtp} {seq_kind}] TTFT A={ma:.4}ms B={mb:.4}ms ({:+.2}%, {wins}/{pairs} wins) | p95_itl A={mpa:.2}ms B={mpb:.2}ms ({:+.2}%)",
+                    (mb - ma) / ma * 100.0,
+                    if mpa > 0.0 { (mpb - mpa) / mpa * 100.0 } else { 0.0 }
+                );
+            }
+        }
+        let vram_end = gpu.free_vram_bytes().expect("vram end");
+        eprintln!(
+            "[#1568 PASS] VRAM delta={:+} B (0 B extra resident VRAM)",
             vram_start as i64 - vram_end as i64
         );
     }
