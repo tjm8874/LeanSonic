@@ -416,12 +416,15 @@ impl Qwen4GpuEngine {
         } else {
             None
         };
-        let vmm_idx_block_k = vmm_gran.is_some_and(|g| idx_block_k_bytes >= g);
+        let qsa_q8_1567_active = bkv_cfg.is_none()
+            && qsa_kv_cap >= crate::generated_spec::QSA_DEC_Q8_MIN_BLOCKS_1567_SSOT * 4;
+        let vmm_idx_block_k =
+            !qsa_q8_1567_active && vmm_gran.is_some_and(|g| idx_block_k_bytes >= g);
         for (l, proj_slot) in qsa_idx_proj_ids.iter_mut().enumerate() {
             if l % 4 != 3 {
                 continue;
             }
-            if !vmm_idx_block_k {
+            if !vmm_idx_block_k && !qsa_q8_1567_active {
                 qsa_idx_ids.push(qsa_idx_plan.reserve(idx_block_k_bytes)?);
             }
             let idx_proj_name =
@@ -942,7 +945,9 @@ impl Qwen4GpuEngine {
                     idx_q_norm,
                     idx_k_norm,
                     idx_raw_k_ring: static_pool.alloc_zeroed(4 * 128 * 4)?,
-                    idx_block_k: if vmm_idx_block_k {
+                    idx_block_k: if qsa_q8_1567_active {
+                        DeviceBuf::alloc_host_mapped_zeroed(&ctx, idx_block_k_bytes)?
+                    } else if vmm_idx_block_k {
                         DeviceBuf::alloc_vmm_cow_reserved(&ctx, idx_block_k_bytes)?
                     } else {
                         qsa_idx_arena.take(qsa_idx_iter.next().expect("10 QSA layers"))
@@ -2499,6 +2504,14 @@ impl Qwen4GpuEngine {
             ssm_parity: 0,
             decode_sparse_active: false,
             decode_qsa_cluster_active: false,
+            qsa_idx_q8_1567: if qsa_q8_1567_active {
+                Some(QsaIdxQ8State1567::alloc(&ctx, max_idx_blocks_qsa, 1)?)
+            } else {
+                None
+            },
+            qsa_q8_enabled_1567: true,
+            qsa_q8_delta_scale_1567: 1.0,
+            decode_qsa_q8_active_1567: false,
             hot_env: Q4HotEnv::from_env(),
             verify_sparse_active: false,
             sampling_temp: 0.0,

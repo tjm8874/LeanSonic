@@ -1149,11 +1149,19 @@ impl Qwen4GpuEngine {
         self.sync_bkv_qsa_step_meta(tok)?;
         let want_sparse = self.bounded_kv.is_none() && self.pos >= 2048;
         let want_qsa_cluster = want_sparse && self.pos >= 24_576;
+        let want_qsa_q8_1567 = crate::generated_low_ir::qsa_dec_q8_eligible_1567_ir(
+            ((self.pos + 1) >> 2) as u64,
+            self.bounded_kv.is_some(),
+            false,
+        ) && self.qsa_q8_enabled_1567
+            && self.qsa_idx_q8_1567.is_some();
         if self.decode_sparse_active != want_sparse
             || self.decode_qsa_cluster_active != want_qsa_cluster
+            || self.decode_qsa_q8_active_1567 != want_qsa_q8_1567
         {
             self.decode_sparse_active = want_sparse;
             self.decode_qsa_cluster_active = want_qsa_cluster;
+            self.decode_qsa_q8_active_1567 = want_qsa_q8_1567;
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
             self.decode_prefix_graph = [None, None];

@@ -117,6 +117,7 @@ import LeanSonic.Proofs.FfiBorrowContract
 import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Proofs.ModelOptSynthesis
 import LeanSonic.Proofs.ModelBlueprint
+import LeanSonic.Proofs.QsaInt8ExactSelect1567
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2128,6 +2129,25 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeNoteAttrib1565 ++ ";"
     , "pub const NVME_NOTE_RENAME_1565_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeNoteRename1565 ++ ";"
+    , "// Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT"
+    , "pub const QSA_DEC_Q8_MIN_BLOCKS_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MinBlocks1567 ++ ";"
+    , "pub const QSA_DEC_Q8_BLOCK_BYTES_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8BlockBytes1567 ++ ";"
+    , "pub const QSA_DEC_Q8_FP16_BLOCK_BYTES_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8Fp16BlockBytes1567 ++ ";"
+    , "pub const QSA_DEC_Q8_CHUNK_BLOCKS_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8ChunkBlocks1567 ++ ";"
+    , "pub const QSA_DEC_Q8_CHUNK_BYTES_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8ChunkBytes1567 ++ ";"
+    , "pub const QSA_DEC_Q8_SAMPLE_BLOCKS_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8SampleBlocks1567 ++ ";"
+    , "pub const QSA_DEC_Q8_MAX_SURVIVORS_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxSurvivors1567 ++ ";"
+    , "pub const QSA_DEC_Q8_MAX_UNCERTAIN_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxUncertain1567 ++ ";"
+    , "pub const QSA_DEC_Q8_TOP_K_1567_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8TopK1567 ++ ";"
     , "pub const NVME_NOTE_REVOKE_1565_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeNoteRevoke1565 ++ ";"
     , "pub const NVME_HOST_HEADROOM_1097_1565_SSOT: u64 = "
@@ -2562,6 +2582,20 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kFlistWeylMult1565       = " ++ toString LeanSonic.Proofs.CommonCudaSsot1565.flistWeylMult1565 ++ "u;"
     , "static_assert(kQ38DmtpD1565 == kQ38DmtpGroups1565 * 16 && kQ38DmtpDyn1565 == 4 * kQ38DmtpGroups1565, \"#1565 qwen38_dmtp group/dyn SSOT\");"
     , "static_assert(kQ38MtpHcD1565 == 4 * kQ38MtpD1565 && kQ38MtpVocab4_1565 * 4 == kQ38DmtpVocab1565, \"#1565 qwen38_mtp SSOT\");"
+    , ""
+    , "// Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT"
+    , "static constexpr int kQsaDecQ8MinBlocks1567        = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MinBlocks1567 ++ ";"
+    , "static constexpr int kQsaDecQ8BlockBytes1567       = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8BlockBytes1567 ++ ";"
+    , "static constexpr int kQsaDecQ8ChunkBlocks1567      = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8ChunkBlocks1567 ++ ";"
+    , "static constexpr int kQsaDecQ8ChunkBytes1567       = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8ChunkBytes1567 ++ ";"
+    , "static constexpr int kQsaDecQ8ChunkActiveBytes1567 = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8ChunkActiveBytes1567 ++ ";"
+    , "static constexpr int kQsaDecQ8Groups1567           = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8Groups1567 ++ ";"
+    , "static constexpr int kQsaDecQ8GroupSize1567        = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8GroupSize1567 ++ ";"
+    , "static constexpr int kQsaDecQ8SampleBlocks1567     = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8SampleBlocks1567 ++ ";"
+    , "static constexpr int kQsaDecQ8MaxSurvivors1567     = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxSurvivors1567 ++ ";"
+    , "static constexpr int kQsaDecQ8MaxUncertain1567     = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxUncertain1567 ++ ";"
+    , "static constexpr int kQsaDecQ8TopK1567             = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8TopK1567 ++ ";"
+    , "static_assert(kQsaDecQ8ChunkBlocks1567 * kQsaDecQ8BlockBytes1567 == kQsaDecQ8ChunkBytes1567 && (kQsaDecQ8ChunkActiveBytes1567 % 16) == 0, \"#1567 INT8-g16 QSA chunk alignment SSOT\");"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -3510,6 +3544,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569.qwen38SampledMtpOpt1564_1569Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
+        LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

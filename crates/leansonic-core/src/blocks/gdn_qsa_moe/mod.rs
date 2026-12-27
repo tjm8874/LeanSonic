@@ -205,6 +205,12 @@ pub(crate) struct Q4Kernels {
     pub(crate) pf_qsa_score_blocks_tc: VerifiedCuFunction,
     #[allow(dead_code)]
     pub(crate) qsa_select_top512_radix: VerifiedCuFunction,
+    /// Issue `#1567` (`QsaInt8ExactSelect1567.lean`): Exact `0-ULP` Two-Pass `INT8-g16` Decode QSA Selector.
+    pub(crate) qsa_quant_idx_q8_blocks_1567: VerifiedCuFunction,
+    pub(crate) qsa_quant_idx_q8_decode_1567: VerifiedCuFunction,
+    pub(crate) qsa_q8_sample_floor_1567: VerifiedCuFunction,
+    pub(crate) qsa_q8_scan_filter_1567: VerifiedCuFunction,
+    pub(crate) qsa_q8_bracket_rescore_emit_1567: VerifiedCuFunction,
     pub(crate) pf_q8_quant_act: VerifiedCuFunction,
     pub(crate) pf_q8_gemm_tc_128: VerifiedCuFunction,
     pub(crate) pf_gdn_wy_prep_chunk64: VerifiedCuFunction,
@@ -505,6 +511,11 @@ impl Q4Kernels {
                 }
                 f
             },
+            qsa_quant_idx_q8_blocks_1567: load("q4_qsa_quant_idx_q8_blocks_1567")?,
+            qsa_quant_idx_q8_decode_1567: load("q4_qsa_quant_idx_q8_decode_1567")?,
+            qsa_q8_sample_floor_1567: load("q4_qsa_q8_sample_floor_1567")?,
+            qsa_q8_scan_filter_1567: load("q4_qsa_q8_scan_filter_1567")?,
+            qsa_q8_bracket_rescore_emit_1567: load("q4_qsa_q8_bracket_rescore_emit_1567")?,
             pf_q8_quant_act: load("q4_pf_q8_quant_act")?,
             pf_q8_gemm_tc_128: load("q4_pf_q8_gemm_tc_128")?,
             pf_gdn_wy_prep_chunk64: load("q4_pf_gdn_wy_prep_chunk64")?,
@@ -1145,16 +1156,17 @@ pub(crate) struct Q4SlotState {
     pub(crate) has_decode_tokens: bool,
     pub(crate) ple_prev1: i64,
     pub(crate) ple_prev2: i64,
-    pub(crate) ple_conv_hist4: DeviceBuf,      // F32 [4, 8192]
-    pub(crate) gdn_conv: Vec<DeviceBuf>,       // 30 x F32 [4, 8192]
-    pub(crate) gdn_ssm: Vec<DeviceBuf>,        // 30 x F32 [32, 128, 128]
-    pub(crate) qsa_k: Vec<DeviceBuf>,          // 10 x (FP16 or INT8) [max_ctx, 2, 256]
-    pub(crate) qsa_v: Vec<DeviceBuf>,          // 10 x (FP16 or INT8) [max_ctx, 2, 256]
-    pub(crate) qsa_ks: Vec<Option<DeviceBuf>>, // 10 x Option<FP16 [max_ctx, 2]>
-    pub(crate) qsa_vs: Vec<Option<DeviceBuf>>, // 10 x Option<FP16 [max_ctx, 2]>
-    pub(crate) qsa_idx_ring: Vec<DeviceBuf>,   // 10 x F32 [4, 128]
-    pub(crate) qsa_idx_blk: Vec<DeviceBuf>,    // 10 x FP16 [max_ctx / 4 + 16, 128]
-    pub(crate) mtp_k: Option<DeviceBuf>,       // Optional MTP QSA KV cache per slot (`Issue #498`)
+    pub(crate) ple_conv_hist4: DeviceBuf,       // F32 [4, 8192]
+    pub(crate) gdn_conv: Vec<DeviceBuf>,        // 30 x F32 [4, 8192]
+    pub(crate) gdn_ssm: Vec<DeviceBuf>,         // 30 x F32 [32, 128, 128]
+    pub(crate) qsa_k: Vec<DeviceBuf>,           // 10 x (FP16 or INT8) [max_ctx, 2, 256]
+    pub(crate) qsa_v: Vec<DeviceBuf>,           // 10 x (FP16 or INT8) [max_ctx, 2, 256]
+    pub(crate) qsa_ks: Vec<Option<DeviceBuf>>,  // 10 x Option<FP16 [max_ctx, 2]>
+    pub(crate) qsa_vs: Vec<Option<DeviceBuf>>,  // 10 x Option<FP16 [max_ctx, 2]>
+    pub(crate) qsa_idx_ring: Vec<DeviceBuf>,    // 10 x F32 [4, 128]
+    pub(crate) qsa_idx_blk: Vec<DeviceBuf>,     // 10 x FP16 [max_ctx / 4 + 16, 128]
+    pub(crate) qsa_idx_q8_1567: Vec<DeviceBuf>, // 10 x INT8-g16 [max_chunks, 10240 B] (empty when <64K)
+    pub(crate) mtp_k: Option<DeviceBuf>,        // Optional MTP QSA KV cache per slot (`Issue #498`)
     pub(crate) mtp_v: Option<DeviceBuf>,
     pub(crate) mtp_ks: Option<DeviceBuf>,
     pub(crate) mtp_vs: Option<DeviceBuf>,
@@ -1164,6 +1176,79 @@ pub(crate) struct Q4SlotState {
     #[allow(dead_code)]
     pub(crate) d_step_meta: DeviceBuf, // I32 [2]: [tok_id, pos]
     pub(crate) d_hc: DeviceBuf, // F32 [8192]: post-L39 hc_hidden for MTP
+}
+
+pub(crate) struct QsaIdxQ8State1567 {
+    /// 10 QSA layers' `160 B/block` chunk-64 interleaved INT8-g16 indexer buffers in GPU VRAM.
+    pub(crate) layers: Vec<DeviceBuf>,
+    /// Per-slot metadata `[max_slots, 4]` u32: `{Q_bound_bits, surv_cnt, fallback_flag, F_ord}`.
+    pub(crate) d_meta: DeviceBuf,
+    /// Per-slot survivor compaction scratch (`16,384` entries × 12 B/entry = 192 KiB/slot).
+    pub(crate) d_surv_blk: DeviceBuf,
+    pub(crate) d_surv_lo: DeviceBuf,
+    pub(crate) d_surv_hi: DeviceBuf,
+    /// Single-layer transient GPU staging buffer for `q4_pf_qsa_score_blocks_tc` during prefill
+    /// (reused across all 10 QSA layers, released after prefill -> `0 B` steady-state decode VRAM).
+    pub(crate) pf_ibk_stage: core::cell::RefCell<Option<DeviceBuf>>,
+    pub(crate) max_chunks: usize,
+    pub(crate) max_slots: usize,
+}
+
+impl QsaIdxQ8State1567 {
+    pub(crate) fn alloc(
+        ctx: &Arc<CudaContextHandle>,
+        max_idx_blocks: usize,
+        max_slots: usize,
+    ) -> Result<Self, String> {
+        let max_chunks =
+            max_idx_blocks.div_ceil(crate::generated_spec::QSA_DEC_Q8_CHUNK_BLOCKS_1567_SSOT);
+        let layer_bytes = max_chunks * crate::generated_spec::QSA_DEC_Q8_CHUNK_BYTES_1567_SSOT;
+        let mut layers = Vec::with_capacity(Q4_LAYERS / 4);
+        for _ in 0..(Q4_LAYERS / 4) {
+            layers.push(DeviceBuf::alloc_zeroed(ctx, layer_bytes)?);
+        }
+        let slots = max_slots.max(1);
+        let max_surv = crate::generated_spec::QSA_DEC_Q8_MAX_SURVIVORS_1567_SSOT;
+        Ok(Self {
+            layers,
+            d_meta: DeviceBuf::alloc_zeroed(ctx, slots * 1056 * 4)?,
+            d_surv_blk: DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?,
+            d_surv_lo: DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?,
+            d_surv_hi: DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?,
+            pf_ibk_stage: core::cell::RefCell::new(None),
+            max_chunks,
+            max_slots: slots,
+        })
+    }
+
+    pub(crate) fn ensure_slots(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        slots: usize,
+    ) -> Result<(), String> {
+        if slots <= self.max_slots {
+            return Ok(());
+        }
+        let max_surv = crate::generated_spec::QSA_DEC_Q8_MAX_SURVIVORS_1567_SSOT;
+        self.d_meta = DeviceBuf::alloc_zeroed(ctx, slots * 1056 * 4)?;
+        self.d_surv_blk = DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?;
+        self.d_surv_lo = DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?;
+        self.d_surv_hi = DeviceBuf::alloc_zeroed(ctx, slots * max_surv * 4)?;
+        self.max_slots = slots;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_pf_ibk_stage(
+        &self,
+        ctx: &Arc<CudaContextHandle>,
+        need_bytes: usize,
+    ) -> Result<CUdeviceptr, String> {
+        let mut guard = self.pf_ibk_stage.borrow_mut();
+        if guard.as_ref().is_none_or(|b| b.byte_len < need_bytes) {
+            *guard = Some(DeviceBuf::alloc_uninit(ctx, need_bytes)?);
+        }
+        Ok(guard.as_ref().unwrap().ptr)
+    }
 }
 
 pub struct Qwen4GpuEngine {
@@ -1292,6 +1377,11 @@ pub struct Qwen4GpuEngine {
     pub(crate) ssm_parity: u8,
     pub(crate) decode_sparse_active: bool,
     pub(crate) decode_qsa_cluster_active: bool,
+    /// Issue `#1567`: Exact `0-ULP` two-pass `INT8-g16` decode QSA selector state (`Some` when `max_ctx >= 64K` & `!bounded_kv`).
+    pub(crate) qsa_idx_q8_1567: Option<QsaIdxQ8State1567>,
+    pub(crate) qsa_q8_enabled_1567: bool,
+    pub(crate) qsa_q8_delta_scale_1567: f32,
+    pub(crate) decode_qsa_q8_active_1567: bool,
     pub(crate) hot_env: weights::Q4HotEnv,
     pub(crate) verify_sparse_active: bool,
     pub(crate) sampling_temp: f32,
@@ -1467,7 +1557,7 @@ impl Qwen4GpuEngine {
         let zero = |ptr: CUdeviceptr, len: usize, tag: &str| -> Result<(), String> {
             unsafe { check_cu((self.ctx.api.cuMemsetD8Async)(ptr, 0, len, stream), tag) }
         };
-        for layer in &mut self.layers {
+        for (l, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ple) = &mut layer.ple {
                 zero(ple.conv_hist4.ptr, ple.conv_hist4.byte_len, "zero ple")?;
             }
@@ -1494,6 +1584,19 @@ impl Qwen4GpuEngine {
                 )?;
                 if clear_blk_bytes > 0 {
                     idx_block_k.zero_rw_range(0, clear_blk_bytes)?;
+                }
+                if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                    let qi = l / 4;
+                    if let Some(q8_buf) = q8.layers.get(qi) {
+                        let clear_chunks = ((prev_pos >> 2) + 8)
+                            .div_ceil(crate::generated_spec::QSA_DEC_Q8_CHUNK_BLOCKS_1567_SSOT);
+                        let clear_q8_bytes = (clear_chunks
+                            * crate::generated_spec::QSA_DEC_Q8_CHUNK_BYTES_1567_SSOT)
+                            .min(q8_buf.byte_len);
+                        if clear_q8_bytes > 0 {
+                            zero(q8_buf.ptr, clear_q8_bytes, "zero idx_q8_1567")?;
+                        }
+                    }
                 }
             }
         }
@@ -1555,6 +1658,212 @@ impl Qwen4GpuEngine {
             loop_ad.reset(&self.ctx, prev_pos)?;
         }
         self.ctx.sync_compute()
+    }
+
+    /// Issue `#1567`: Toggle exact `0-ULP` two-pass `INT8-g16` decode QSA selector (default `true`
+    /// when `max_ctx >= 64K` and `!bounded_kv`), invalidating decode graphs on state change.
+    pub fn set_qsa_q8_enabled_1567(&mut self, enabled: bool) {
+        if self.qsa_q8_enabled_1567 != enabled {
+            self.qsa_q8_enabled_1567 = enabled;
+            self.decode_qsa_q8_active_1567 = false;
+            self.decode_graph_logits = [None, None];
+            self.decode_graph_nologits = [None, None];
+            self.decode_prefix_graph = [None, None];
+        }
+    }
+
+    /// Issue `#1567`: Configure `delta_scale` (`1.0` default; `0.0` ONLY for Gate 5 Red->Green
+    /// planted-fault verification of error-bound soundness).
+    pub fn set_qsa_q8_delta_scale_1567(&mut self, scale: f32) {
+        self.qsa_q8_delta_scale_1567 = scale;
+        self.decode_graph_logits = [None, None];
+        self.decode_graph_nologits = [None, None];
+        self.decode_prefix_graph = [None, None];
+    }
+
+    /// Issue `#1567`: Report total GPU VRAM bytes occupied by active QSA indexer keys (`idx_q8` +
+    /// non-host-mapped `idx_block_k`), verifying `-37.5%` reduction (`256 -> 160 B/block`) at `>= 64K`.
+    pub fn qsa_indexer_vram_bytes_1567(&self) -> (usize, usize) {
+        let mut fp16_vram = 0usize;
+        for layer in &self.layers {
+            if let AttnLayerGpu::Qsa { idx_block_k, .. } = &layer.attn {
+                if !idx_block_k.is_host_mapped() {
+                    fp16_vram += idx_block_k.byte_len;
+                }
+            }
+        }
+        let q8_vram = self
+            .qsa_idx_q8_1567
+            .as_ref()
+            .map_or(0, |q8| q8.layers.iter().map(|b| b.byte_len).sum());
+        (fp16_vram, q8_vram)
+    }
+
+    /// Issue `#1567`: Direct kernel harness for Gate 3 (`0-ULP` parity across `64K..512K`, ties,
+    /// all-equal, zeros, NaN/Inf, multi-slot), Gate 4 (`N>=6` ABBA), and Gate 5 (`delta=0` Red->Green
+    /// & 3-tool `compute-sanitizer`) using this engine's compiled `sm_120a`/`sm_121a` module.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bench_qsa_q8_kernels_1567(
+        &self,
+        idx_q_ptr: CUdeviceptr,
+        ibk_exact_ptr: CUdeviceptr,
+        ibk_rescore_ptr: CUdeviceptr,
+        iq8_ptr: CUdeviceptr,
+        step_meta_ptr: CUdeviceptr,
+        scores_ptr: CUdeviceptr,
+        meta_ptr: CUdeviceptr,
+        surv_blk_ptr: CUdeviceptr,
+        surv_lo_ptr: CUdeviceptr,
+        surv_hi_ptr: CUdeviceptr,
+        sel_exact_ptr: CUdeviceptr,
+        sel_q8_ptr: CUdeviceptr,
+        n_blocks: usize,
+        batch: usize,
+        delta_scale: f32,
+        quantize_first: bool,
+        run_exact: bool,
+        run_q8: bool,
+    ) -> Result<(), String> {
+        let n_chunks = n_blocks.div_ceil(crate::generated_spec::QSA_DEC_Q8_CHUNK_BLOCKS_1567_SSOT);
+        if quantize_first {
+            let mut ibk = ibk_exact_ptr;
+            let mut iq8 = iq8_ptr;
+            let mut sb = 0i32;
+            let mut nn = n_blocks as i32;
+            let q_ctas = n_blocks.div_ceil(8).min(512) as u32;
+            let mut qa: [*mut c_void; 4] = [
+                (&mut ibk as *mut CUdeviceptr).cast(),
+                (&mut iq8 as *mut CUdeviceptr).cast(),
+                (&mut sb as *mut i32).cast(),
+                (&mut nn as *mut i32).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.qsa_quant_idx_q8_blocks_1567,
+                q_ctas,
+                1,
+                256,
+                &mut qa,
+            )?;
+        }
+        if run_exact {
+            let score_ctas = n_blocks.div_ceil(8).min(256) as u32;
+            let mut iqo = idx_q_ptr;
+            let mut ibk = ibk_exact_ptr;
+            let mut sm = step_meta_ptr;
+            let mut isc = scores_ptr;
+            if batch == 1 {
+                let mut sa: [*mut c_void; 4] = [
+                    (&mut iqo as *mut CUdeviceptr).cast(),
+                    (&mut ibk as *mut CUdeviceptr).cast(),
+                    (&mut sm as *mut CUdeviceptr).cast(),
+                    (&mut isc as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.qsa_score_blocks_decode,
+                    score_ctas,
+                    1,
+                    256,
+                    &mut sa,
+                )?;
+            } else {
+                let mut mstride = n_blocks as i32;
+                let mut sa: [*mut c_void; 5] = [
+                    (&mut iqo as *mut CUdeviceptr).cast(),
+                    (&mut ibk as *mut CUdeviceptr).cast(),
+                    (&mut sm as *mut CUdeviceptr).cast(),
+                    (&mut mstride as *mut i32).cast(),
+                    (&mut isc as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.ms_qsa_score_blocks_decode,
+                    score_ctas,
+                    batch as u32,
+                    256,
+                    &mut sa,
+                )?;
+            }
+            let mut sp_zero = 0i32;
+            let mut mstride = n_blocks as i32;
+            let mut sb = sel_exact_ptr;
+            let mut ra: [*mut c_void; 5] = [
+                (&mut isc as *mut CUdeviceptr).cast(),
+                (&mut sp_zero as *mut i32).cast(),
+                (&mut mstride as *mut i32).cast(),
+                (&mut sb as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_qsa_select_top512(batch as u32, n_blocks, &mut ra)?;
+        }
+        if run_q8 {
+            let mut iqo = idx_q_ptr;
+            let mut iq8_s = if batch == 1 { iq8_ptr } else { 0 };
+            let mut iq8_p = if batch == 1 { 0 } else { iq8_ptr };
+            let mut ibk_s = if batch == 1 { ibk_rescore_ptr } else { 0 };
+            let mut ibk_p = if batch == 1 { 0 } else { ibk_rescore_ptr };
+            let mut sm = step_meta_ptr;
+            let mut d_scale = delta_scale;
+            let mut meta_p = meta_ptr;
+            let mut sblk_p = surv_blk_ptr;
+            let mut slo_p = surv_lo_ptr;
+            let mut shi_p = surv_hi_ptr;
+            let mut isc = scores_ptr;
+            let mut mstride = n_blocks as i32;
+            let mut sb = sel_q8_ptr;
+            let mut fa: [*mut c_void; 6] = [
+                (&mut iqo as *mut CUdeviceptr).cast(),
+                (&mut iq8_s as *mut CUdeviceptr).cast(),
+                (&mut iq8_p as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut d_scale as *mut f32).cast(),
+                (&mut meta_p as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.qsa_q8_sample_floor_1567,
+                16,
+                batch as u32,
+                256,
+                &mut fa,
+            )?;
+            let scan_ctas = ((self.sm_count as usize).max(16) * 2).min(n_chunks) as u32;
+            let mut sca: [*mut c_void; 8] = [
+                (&mut iqo as *mut CUdeviceptr).cast(),
+                (&mut iq8_s as *mut CUdeviceptr).cast(),
+                (&mut iq8_p as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut meta_p as *mut CUdeviceptr).cast(),
+                (&mut sblk_p as *mut CUdeviceptr).cast(),
+                (&mut slo_p as *mut CUdeviceptr).cast(),
+                (&mut shi_p as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.qsa_q8_scan_filter_1567,
+                scan_ctas,
+                batch as u32,
+                256,
+                &mut sca,
+            )?;
+            let mut ba: [*mut c_void; 11] = [
+                (&mut iqo as *mut CUdeviceptr).cast(),
+                (&mut ibk_s as *mut CUdeviceptr).cast(),
+                (&mut ibk_p as *mut CUdeviceptr).cast(),
+                (&mut sm as *mut CUdeviceptr).cast(),
+                (&mut meta_p as *mut CUdeviceptr).cast(),
+                (&mut sblk_p as *mut CUdeviceptr).cast(),
+                (&mut slo_p as *mut CUdeviceptr).cast(),
+                (&mut shi_p as *mut CUdeviceptr).cast(),
+                (&mut isc as *mut CUdeviceptr).cast(),
+                (&mut mstride as *mut i32).cast(),
+                (&mut sb as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.qsa_q8_bracket_rescore_emit_1567,
+                1,
+                batch as u32,
+                256,
+                &mut ba,
+            )?;
+        }
+        Ok(())
     }
 
     #[inline]

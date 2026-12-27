@@ -317,6 +317,29 @@ impl Qwen4GpuEngine {
                         }
                     }
                     copy_h2d(idx_block_k.ptr, blk_slice_bytes, &mut cur)?;
+                    if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                        let n_blks = blk_slice_bytes / (128 * 2);
+                        if n_blks > 0 {
+                            let mut ibk_q = idx_block_k.ptr;
+                            let mut iq8_q = q8.layers[seen_qsa].ptr;
+                            let mut sb_i32 = 0i32;
+                            let mut nn_i32 = n_blks as i32;
+                            let q_ctas = n_blks.div_ceil(8).min(512) as u32;
+                            let mut qa: [*mut c_void; 4] = [
+                                (&mut ibk_q as *mut CUdeviceptr).cast(),
+                                (&mut iq8_q as *mut CUdeviceptr).cast(),
+                                (&mut sb_i32 as *mut i32).cast(),
+                                (&mut nn_i32 as *mut i32).cast(),
+                            ];
+                            self.launch_pdl(
+                                self.fns.qsa_quant_idx_q8_blocks_1567,
+                                q_ctas,
+                                1,
+                                256,
+                                &mut qa,
+                            )?;
+                        }
+                    }
                     seen_qsa += 1;
                 }
             }
