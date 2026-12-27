@@ -108,8 +108,13 @@ theorem mg_atem_bare_invoke_never_extracts_inside_code_or_disabled_1545
 theorem mg_atem_bare_invoke_self_close_exact_1545
     (firstGtPos holdLen : Nat) (prevIsSlash : Bool) :
     mgAtemBareInvokeSelfClose1545 firstGtPos holdLen prevIsSlash = true ↔
-      0 < holdLen ∧ firstGtPos = holdLen - 1 ∧ prevIsSlash = true := by
-  simp [mgAtemBareInvokeSelfClose1545, and_assoc]
+      0 < holdLen ∧ firstGtPos + 1 = holdLen ∧ prevIsSlash = true := by
+  simp only [mgAtemBareInvokeSelfClose1545, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨⟨h1, h2⟩, h3⟩
+    exact ⟨h1, by omega, h3⟩
+  · rintro ⟨h1, h2, h3⟩
+    exact ⟨⟨h1, by omega⟩, h3⟩
 
 theorem ir_mg_atem_fallback_equiv_1545 (env : Env) :
     evalBool env irMgAtemToolChannelFallbackParamOk1545Expr =
@@ -137,11 +142,15 @@ theorem ir_mg_atem_bare_invoke_self_close_equiv_1545 (env : Env) :
 -- 2. `#1546` Qwen3.8 Sampled Speculative Decoding `0-TV` Width Independence
 -- ============================================================================
 
+/-- Explicit non-negative positive-part difference `(a - b)_+` guarding `b ≤ a`. -/
+def posDiff1546 (a b : Nat) : Nat :=
+  if b ≤ a then a - b else 0
+
 /-- Exact pointwise Leviathan identity over Nat masses: accepted `min(q, p)` plus residual `(p - q)_+`
     equals target mass `p`. -/
 theorem leviathan_pointwise_mass_1546 (p q : Nat) :
-    Nat.min q p + (p - q) = p := by
-  simp only [Nat.min_def]
+    Nat.min q p + posDiff1546 p q = p := by
+  simp only [Nat.min_def, posDiff1546]
   split <;> omega
 
 /-- Sum of target masses `∑ p_i` over a finite support list of `(p_i, q_i)` pairs. -/
@@ -157,12 +166,12 @@ def sumDraftMass1546 : List (Nat × Nat) → Nat
 /-- Sum of rejection masses `∑ (q_i - p_i)_+`. -/
 def sumRejectMass1546 : List (Nat × Nat) → Nat
   | [] => 0
-  | (p, q) :: rest => (q - p) + sumRejectMass1546 rest
+  | (p, q) :: rest => posDiff1546 q p + sumRejectMass1546 rest
 
 /-- Sum of positive residual masses `∑ (p_i - q_i)_+`. -/
 def sumResidualMass1546 : List (Nat × Nat) → Nat
   | [] => 0
-  | (p, q) :: rest => (p - q) + sumResidualMass1546 rest
+  | (p, q) :: rest => posDiff1546 p q + sumResidualMass1546 rest
 
 /-- Sum of accepted masses `∑ min(q_i, p_i)`. -/
 def sumAcceptMass1546 : List (Nat × Nat) → Nat
@@ -185,9 +194,9 @@ theorem sum_accept_plus_reject_eq_draft_1546 (xs : List (Nat × Nat)) :
   | nil => rfl
   | cons hd tl ih =>
     rcases hd with ⟨p, q⟩
-    have hpt : Nat.min q p + (q - p) = q := by
-      simp only [Nat.min_def]
-      split <;> omega
+    have hpt : Nat.min q p + posDiff1546 q p = q := by
+      simp only [Nat.min_def, posDiff1546]
+      split <;> split <;> omega
     simp only [sumAcceptMass1546, sumRejectMass1546, sumDraftMass1546]
     omega
 
@@ -205,7 +214,7 @@ theorem leviathan_reject_eq_residual_mass_1546 (xs : List (Nat × Nat))
     width gate `keepConst : Bool` (`true` = verify full support `S = V`; `false` = sample target
     directly `S = ∅`). -/
 def independentGateMarginal1546 (keepConst : Bool) (p q : Nat) : Nat :=
-  if keepConst then Nat.min q p + (p - q) else p
+  if keepConst then Nat.min q p + posDiff1546 p q else p
 
 theorem independent_gate_preserves_target_0tv_1546 (keepConst : Bool) (p q : Nat) :
     independentGateMarginal1546 keepConst p q = p := by
