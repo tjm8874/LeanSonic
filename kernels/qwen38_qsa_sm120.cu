@@ -11,6 +11,7 @@
 #include "include/leansonic_verified.cuh"
 #include "include/common/argmax_rank_key.cuh"
 #endif
+#include "blocks/mixer/qsa_sm120.cuh"
 
 namespace q38_qsa {
 
@@ -28,15 +29,7 @@ using leansonic::qwen38::ptx_sincos_rope;
 using leansonic::qwen38::warp_sum;
 
 __device__ __forceinline__ void warp_minmax(float v, float* out_min, float* out_max) {
-    float mn = v;
-    float mx = v;
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        mn = fminf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, mask));
-        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, mask));
-    }
-    *out_min = mn;
-    *out_max = mx;
+    leansonic::blocks::qsa::qsa_warp_minmax(v, out_min, out_max);
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2(float lo, float hi) {

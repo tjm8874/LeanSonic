@@ -6900,6 +6900,18 @@ impl MuseGlimmerGpuEngine {
         Ok(out_i32[..b].iter().map(|&x| x as u32).collect())
     }
 
+    /// Returns `(hits, captures, eager_runs, evictions)` for the DFlash-2 drafter CUDA Graph pool (`#1529`).
+    pub fn df2_graph_stats(&self) -> Option<(u64, u64, u64, u64)> {
+        self.df2.as_ref().map(|d| d.graph_stats())
+    }
+
+    /// Toggles DFlash-2 drafter CUDA Graph execution at runtime (used for zero-overhead ABBA testing).
+    pub fn set_df2_graph_enabled(&mut self, enabled: bool) {
+        if let Some(ref mut d) = self.df2 {
+            d.set_graph_enabled(enabled);
+        }
+    }
+
     /// Returns true if batched DFlash-2 speculative verification can run on all `slots`.
     pub fn can_decode_batch_df2(&self, slots: &[usize]) -> bool {
         if self.df2.is_none()
@@ -6951,13 +6963,14 @@ impl MuseGlimmerGpuEngine {
 
         // 1. Batched 5L DFlash-2 draft ONCE across all `n_slots` active slots!
         {
-            let df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
+            let mut df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
             let res: Result<(), String> = if mg_is_single_row_1236_ir(n_slots as u64) {
                 df2.draft_block_slot(
                     &self.ctx,
                     stream,
                     slots[0],
                     anchors[0],
+                    self.use_graph,
                     &self.embed_tokens,
                     &self.lm_head,
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
@@ -7459,11 +7472,12 @@ impl MuseGlimmerGpuEngine {
             } else {
                 let rp = self.solo_adaptive.should_read_probs(pos_before);
                 {
-                    let df2 = self.df2.take().unwrap();
+                    let mut df2 = self.df2.take().unwrap();
                     let res = df2.draft_block_fused(
                         &self.ctx,
                         stream,
                         anchor,
+                        self.use_graph,
                         &self.embed_tokens,
                         &self.lm_head,
                         |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
@@ -7780,11 +7794,12 @@ impl MuseGlimmerGpuEngine {
             } else {
                 let rp = self.solo_adaptive.should_read_probs(pos_before);
                 {
-                    let df2 = self.df2.take().unwrap();
+                    let mut df2 = self.df2.take().unwrap();
                     let res = df2.draft_block_fused(
                         &self.ctx,
                         stream,
                         anchor,
+                        self.use_graph,
                         &self.embed_tokens,
                         &self.lm_head,
                         |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),

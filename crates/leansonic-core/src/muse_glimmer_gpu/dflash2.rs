@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::blocks::spec::dflash2::{mg_df2_graph_env_enabled, DFlash2GraphRunner};
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf,
@@ -309,6 +310,9 @@ pub(super) struct MuseGlimmerDflash2Gpu {
     kv5l_knorm: DeviceBuf,
     kv5l_kcache: DeviceBuf,
     kv5l_vcache: DeviceBuf,
+    /// Issue `#1529` Milestone A: Reusable CUDA Graph pool for single-slot DFlash-2 draft
+    /// (`key = use_fused_qkv`, `+0 B` extra VRAM via `batch_{anchors,slot_ids,ctx_lens}_buf`).
+    draft_graph: Option<DFlash2GraphRunner<bool>>,
 }
 
 impl MuseGlimmerDflash2Gpu {
@@ -514,7 +518,22 @@ impl MuseGlimmerDflash2Gpu {
             kv5l_knorm,
             kv5l_kcache,
             kv5l_vcache,
+            draft_graph: Some(DFlash2GraphRunner::new(4, mg_df2_graph_env_enabled())),
         })
+    }
+
+    #[inline]
+    pub fn graph_stats(&self) -> (u64, u64, u64, u64) {
+        self.draft_graph
+            .as_ref()
+            .map_or((0, 0, 0, 0), DFlash2GraphRunner::stats)
+    }
+
+    #[inline]
+    pub fn set_graph_enabled(&mut self, enabled: bool) {
+        if let Some(ref mut g) = self.draft_graph {
+            g.set_enabled(enabled);
+        }
     }
 
     pub fn init_slots(
@@ -529,6 +548,9 @@ impl MuseGlimmerDflash2Gpu {
             }
             self.ctx_len = 0;
             return Ok(());
+        }
+        if let Some(ref mut g) = self.draft_graph {
+            g.invalidate_all(Some(ctx.as_ref()))?;
         }
         let kv_bytes = n * self.kv_slot_bytes;
         self.kv_k.clear();
@@ -1167,10 +1189,11 @@ impl MuseGlimmerDflash2Gpu {
     /// `self.draft_ids_buf` with `[anchor_tok, draft_1, ..., draft_15]`.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block_fused<F1, F2, FQKV, FLM>(
-        &self,
+        &mut self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
         anchor_tok: u32,
+        allow_graph: bool,
         target_embed: &Nvfp4WeightGpu,
         target_lm_head: &Nvfp4WeightGpu,
         launch_nvfp4: F1,
@@ -1224,6 +1247,7 @@ impl MuseGlimmerDflash2Gpu {
             stream,
             0,
             anchor_tok,
+            allow_graph,
             target_embed,
             target_lm_head,
             launch_nvfp4,
@@ -1235,7 +1259,7 @@ impl MuseGlimmerDflash2Gpu {
 
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draft_block<F1, F2, FLM>(
-        &self,
+        &mut self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
         anchor_tok: u32,
@@ -1280,6 +1304,7 @@ impl MuseGlimmerDflash2Gpu {
             stream,
             0,
             anchor_tok,
+            true,
             target_embed,
             target_lm_head,
             launch_nvfp4,
@@ -1290,11 +1315,12 @@ impl MuseGlimmerDflash2Gpu {
 
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block_slot<F1, F2, FLM>(
-        &self,
+        &mut self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
         slot: usize,
         anchor_tok: u32,
+        allow_graph: bool,
         target_embed: &Nvfp4WeightGpu,
         target_lm_head: &Nvfp4WeightGpu,
         launch_nvfp4: F1,
@@ -1347,6 +1373,7 @@ impl MuseGlimmerDflash2Gpu {
             stream,
             slot,
             anchor_tok,
+            allow_graph,
             target_embed,
             target_lm_head,
             launch_nvfp4,
@@ -1358,11 +1385,125 @@ impl MuseGlimmerDflash2Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn draft_block_slot_inner<F1, F2, FQKV, FLM>(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        slot: usize,
+        anchor_tok: u32,
+        allow_graph: bool,
+        target_embed: &Nvfp4WeightGpu,
+        target_lm_head: &Nvfp4WeightGpu,
+        launch_nvfp4: F1,
+        launch_swiglu: F2,
+        launch_qkv_opt: Option<FQKV>,
+        launch_lm_head: FLM,
+    ) -> Result<(), String>
+    where
+        F1: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+        F2: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+        FQKV: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            &Nvfp4WeightGpu,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            CUdeviceptr,
+            CUdeviceptr,
+            u32,
+        ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
+    {
+        let use_graph = allow_graph
+            && stream == ctx.compute_stream
+            && self
+                .draft_graph
+                .as_ref()
+                .is_some_and(DFlash2GraphRunner::is_enabled);
+        if use_graph {
+            let ctx_len_i32 = self.slot_ctx_len[slot] as i32;
+            DFlash2GraphRunner::<bool>::stage_slot_meta_async(
+                ctx,
+                stream,
+                self.batch_anchors_buf.ptr,
+                self.batch_slot_ids_buf.ptr,
+                self.batch_ctx_lens_buf.ptr,
+                anchor_tok as i32,
+                slot as i32,
+                ctx_len_i32,
+            )?;
+            let graph_key = launch_qkv_opt.is_some();
+            let mut runner = self
+                .draft_graph
+                .take()
+                .ok_or("DFlash2GraphRunner missing")?;
+            let res = runner.run_or_capture(ctx, graph_key, true, |gstream| {
+                self.record_draft_block_slot_kernels(
+                    ctx,
+                    gstream,
+                    slot,
+                    anchor_tok,
+                    true,
+                    target_embed,
+                    target_lm_head,
+                    launch_nvfp4,
+                    launch_swiglu,
+                    launch_qkv_opt,
+                    launch_lm_head,
+                )
+            });
+            self.draft_graph = Some(runner);
+            res.map(|_| ())
+        } else {
+            self.record_draft_block_slot_kernels(
+                ctx,
+                stream,
+                slot,
+                anchor_tok,
+                false,
+                target_embed,
+                target_lm_head,
+                launch_nvfp4,
+                launch_swiglu,
+                launch_qkv_opt,
+                launch_lm_head,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_draft_block_slot_kernels<F1, F2, FQKV, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
         slot: usize,
         anchor_tok: u32,
+        use_indirect_meta: bool,
         target_embed: &Nvfp4WeightGpu,
         target_lm_head: &Nvfp4WeightGpu,
         mut launch_nvfp4: F1,
@@ -1417,10 +1558,18 @@ impl MuseGlimmerDflash2Gpu {
             let mut wp = target_embed.weight.ptr;
             let mut sp = target_embed.scale.ptr;
             let mut sc2 = target_embed.scale2;
-            let mut anc = anchor_tok as i32;
+            let mut anc = if use_indirect_meta {
+                0
+            } else {
+                anchor_tok as i32
+            };
             let mut msk = DF2_MASK_TOK as i32;
             let mut hp = self.df_h.ptr;
-            let mut null_anc: CUdeviceptr = 0;
+            let mut anc_opt: CUdeviceptr = if use_indirect_meta {
+                self.batch_anchors_buf.ptr
+            } else {
+                0
+            };
             let mut params: [*mut c_void; 7] = [
                 (&mut wp as *mut CUdeviceptr).cast(),
                 (&mut sp as *mut CUdeviceptr).cast(),
@@ -1428,7 +1577,7 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut anc as *mut i32).cast(),
                 (&mut msk as *mut i32).cast(),
                 (&mut hp as *mut CUdeviceptr).cast(),
-                (&mut null_anc as *mut CUdeviceptr).cast(),
+                (&mut anc_opt as *mut CUdeviceptr).cast(),
             ];
             unsafe {
                 check_cu(
@@ -1552,15 +1701,19 @@ impl MuseGlimmerDflash2Gpu {
                 let mut kp = self.df_k.ptr;
                 let mut qnp = lw.q_norm.ptr;
                 let mut knp = lw.k_norm.ptr;
-                let mut pb = ctx_len_i32;
-                let mut null_pb: CUdeviceptr = 0;
+                let mut pb = if use_indirect_meta { 0 } else { ctx_len_i32 };
+                let mut pb_opt: CUdeviceptr = if use_indirect_meta {
+                    self.batch_ctx_lens_buf.ptr
+                } else {
+                    0
+                };
                 let mut params: [*mut c_void; 6] = [
                     (&mut qp as *mut CUdeviceptr).cast(),
                     (&mut kp as *mut CUdeviceptr).cast(),
                     (&mut qnp as *mut CUdeviceptr).cast(),
                     (&mut knp as *mut CUdeviceptr).cast(),
                     (&mut pb as *mut i32).cast(),
-                    (&mut null_pb as *mut CUdeviceptr).cast(),
+                    (&mut pb_opt as *mut CUdeviceptr).cast(),
                 ];
                 unsafe {
                     check_cu(
@@ -1584,17 +1737,33 @@ impl MuseGlimmerDflash2Gpu {
             // 2f. Bidirectional SWA GQA-4 Tensor Core Split-KV attention -> df_attn_f16
             {
                 let mut qp = self.df_q.ptr;
-                let mut kcp = self.kv_k[l].ptr + kv_off;
-                let mut vcp = self.kv_v[l].ptr + kv_off;
+                let mut kcp = if use_indirect_meta {
+                    self.kv_k[l].ptr
+                } else {
+                    self.kv_k[l].ptr + kv_off
+                };
+                let mut vcp = if use_indirect_meta {
+                    self.kv_v[l].ptr
+                } else {
+                    self.kv_v[l].ptr + kv_off
+                };
                 let mut kbp = self.df_k.ptr;
                 let mut vbp = self.df_v.ptr;
                 let mut po = self.df_bidir_part_o.ptr;
                 let mut pm = self.df_bidir_part_m.ptr;
                 let mut pl = self.df_bidir_part_l.ptr;
-                let mut cl = ctx_len_i32;
+                let mut cl = if use_indirect_meta { 0 } else { ctx_len_i32 };
                 let mut splits = mg_df2_bidir_splits_v370_ir(1) as i32;
-                let mut null_sids: CUdeviceptr = 0;
-                let mut null_cls: CUdeviceptr = 0;
+                let mut sids_opt: CUdeviceptr = if use_indirect_meta {
+                    self.batch_slot_ids_buf.ptr
+                } else {
+                    0
+                };
+                let mut cls_opt: CUdeviceptr = if use_indirect_meta {
+                    self.batch_ctx_lens_buf.ptr
+                } else {
+                    0
+                };
                 let mut n_slots_arg: i32 = 1;
                 let mut part_params: [*mut c_void; 13] = [
                     (&mut qp as *mut CUdeviceptr).cast(),
@@ -1607,8 +1776,8 @@ impl MuseGlimmerDflash2Gpu {
                     (&mut pl as *mut CUdeviceptr).cast(),
                     (&mut cl as *mut i32).cast(),
                     (&mut splits as *mut i32).cast(),
-                    (&mut null_sids as *mut CUdeviceptr).cast(),
-                    (&mut null_cls as *mut CUdeviceptr).cast(),
+                    (&mut sids_opt as *mut CUdeviceptr).cast(),
+                    (&mut cls_opt as *mut CUdeviceptr).cast(),
                     (&mut n_slots_arg as *mut i32).cast(),
                 ];
                 unsafe {
@@ -1871,13 +2040,21 @@ impl MuseGlimmerDflash2Gpu {
 
         // 7. Bilinear candidate selector -> draft_ids_buf[0..16]
         {
-            let mut anc = anchor_tok as i32;
+            let mut anc = if use_indirect_meta {
+                0
+            } else {
+                anchor_tok as i32
+            };
             let mut cp = self.cand_buf.ptr;
             let mut gp = self.df_g.ptr;
             let mut prp = self.pred_codebook.ptr;
             let mut sup = self.succ_codebook.ptr;
             let mut dp = self.draft_ids_buf.ptr;
-            let mut null_anc: CUdeviceptr = 0;
+            let mut anc_opt: CUdeviceptr = if use_indirect_meta {
+                self.batch_anchors_buf.ptr
+            } else {
+                0
+            };
             let mut n_draft_arg: i32 = DF2_N_DRAFT as i32;
             let mut probs_ptr: CUdeviceptr = self.draft_probs_buf.ptr;
             let mut params: [*mut c_void; 9] = [
@@ -1887,7 +2064,7 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut prp as *mut CUdeviceptr).cast(),
                 (&mut sup as *mut CUdeviceptr).cast(),
                 (&mut dp as *mut CUdeviceptr).cast(),
-                (&mut null_anc as *mut CUdeviceptr).cast(),
+                (&mut anc_opt as *mut CUdeviceptr).cast(),
                 (&mut n_draft_arg as *mut i32).cast(),
                 (&mut probs_ptr as *mut CUdeviceptr).cast(),
             ];
