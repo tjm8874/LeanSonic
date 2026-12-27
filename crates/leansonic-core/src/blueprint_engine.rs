@@ -148,15 +148,38 @@ impl<K: Eq + Hash + Clone> BlueprintEngine<K> {
 
         let mut per_slot_state = head_layout.per_slot_bytes;
         for layer in &desc.layers {
+            // Issue `#1570`: enforce Lean 4 `layerWellTyped` against BOTH layer-declared dims AND
+            // actual mixer / FFN / optional PLE block hidden dimensions.
             if !blueprint_layer_dim_ok_1529_ir(
                 layer.hidden_dim as u64,
                 layer.ffn.hidden_dim() as u64,
                 desc.hidden_dim as u64,
+            ) || !blueprint_layer_dim_ok_1529_ir(
+                layer.mixer.hidden_dim() as u64,
+                layer.mixer.hidden_dim() as u64,
+                desc.hidden_dim as u64,
             ) {
                 return Err(format!(
-                    "BlueprintEngine::new({}): layer {} hidden_dim mismatch",
-                    desc.slug, layer.layer_idx
+                    "BlueprintEngine::new({}): layer {} hidden_dim mismatch (declared={}, mixer={}, ffn={}, model={})",
+                    desc.slug,
+                    layer.layer_idx,
+                    layer.hidden_dim,
+                    layer.mixer.hidden_dim(),
+                    layer.ffn.hidden_dim(),
+                    desc.hidden_dim
                 ));
+            }
+            if let Some(mem_dim) = layer.memory.hidden_dim() {
+                if !blueprint_layer_dim_ok_1529_ir(
+                    mem_dim as u64,
+                    mem_dim as u64,
+                    desc.hidden_dim as u64,
+                ) {
+                    return Err(format!(
+                        "BlueprintEngine::new({}): layer {} memory hidden_dim mismatch (memory={}, model={})",
+                        desc.slug, layer.layer_idx, mem_dim, desc.hidden_dim
+                    ));
+                }
             }
             let ml = layer.mixer.state_layout();
             let fl = layer.ffn.state_layout();
@@ -187,6 +210,18 @@ impl<K: Eq + Hash + Clone> BlueprintEngine<K> {
         }
 
         if let Some(ref d) = desc.drafter {
+            if !blueprint_layer_dim_ok_1529_ir(
+                d.hidden_dim() as u64,
+                d.hidden_dim() as u64,
+                desc.hidden_dim as u64,
+            ) {
+                return Err(format!(
+                    "BlueprintEngine::new({}): drafter hidden_dim mismatch (drafter={}, model={})",
+                    desc.slug,
+                    d.hidden_dim(),
+                    desc.hidden_dim
+                ));
+            }
             let dl = d.state_layout();
             if !blueprint_cliff_admit_1529_ir(dl.smem_bytes as u64, dl.max_grid_y as u64)
                 || !dl.rollback_reversible
@@ -654,6 +689,14 @@ pub fn nemochonk_blueprint_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated_spec::{
+        BLUEPRINT_DORY2_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+        BLUEPRINT_INK2_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+        BLUEPRINT_MG_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+        BLUEPRINT_NC_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+        BLUEPRINT_Q38_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+        BLUEPRINT_Q4_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+    };
 
     #[test]
     fn blueprint_engine_validates_all_six_canonical_models_and_rejects_bad_configs() {
@@ -698,9 +741,108 @@ mod tests {
         let mg_over = muse_glimmer_blueprint_descriptor(1, 4096, true).unwrap();
         assert!(BlueprintEngine::<usize>::new(mg_over, 1024, 4).is_err());
 
-        // Negative control 2: Dimension mismatch rejected by Lean IR
+        // Negative control 2: Layer declared dimension mismatch rejected by Lean IR
         let mut bad_dim = dory2_blueprint_descriptor(1, 1024).unwrap();
         bad_dim.layers[0].hidden_dim = 1024;
         assert!(BlueprintEngine::<usize>::new(bad_dim, 16 * 1024 * 1024 * 1024, 4).is_err());
+
+        // Issue `#1570` Drift-Audit negative control: layer declares 2048, but GDN mixer has 2560
+        let mut bad_mixer = qwen4_blueprint_descriptor(1, 4096, true).unwrap();
+        bad_mixer.layers[0].mixer =
+            MixerBlock::Gdn(GdnBlock::new(GdnBlockSpec::qwen38(), 1).unwrap());
+        assert!(
+            BlueprintEngine::<usize>::new(bad_mixer, 32 << 30, 16).is_err(),
+            "#1570: BlueprintEngine must reject a 2560-dim GDN mixer inside a 2048-dim Qwen4 layer"
+        );
+
+        // Issue `#1570` control: layer hidden_dim mutated to 2560 while model is 2048
+        let mut bad_layer_decl = qwen4_blueprint_descriptor(1, 4096, true).unwrap();
+        bad_layer_decl.layers[0].hidden_dim = 2560;
+        assert!(BlueprintEngine::<usize>::new(bad_layer_decl, 32 << 30, 16).is_err());
+
+        // Issue `#1570` control: PLE memory block dim mismatch rejected
+        let mut bad_ple = qwen4_blueprint_descriptor(1, 4096, true).unwrap();
+        bad_ple.layers[0].memory =
+            MemoryBlock::PleEngram(PleEngramBlock::new(PleEngramSpec::qwen38(), 1).unwrap());
+        assert!(BlueprintEngine::<usize>::new(bad_ple, 32 << 30, 16).is_err());
+
+        // Issue `#1570` control: drafter dim mismatch rejected
+        let mut bad_draft = qwen4_blueprint_descriptor(1, 4096, true).unwrap();
+        bad_draft.drafter = Some(SpecBlock::Mtp(
+            MtpBlock::new(MtpBlockSpec::qwen38_mtp(), 1).unwrap(),
+        ));
+        assert!(BlueprintEngine::<usize>::new(bad_draft, 32 << 30, 16).is_err());
+    }
+
+    /// Issue `#1571` Drift-Audit: exact 0-byte Lean == Rust `per_slot_state_bytes` parity
+    /// across ALL 6 canonical blueprints at `(max_slots=1, max_ctx=4096)`, plus exact-budget
+    /// admission and 1-byte-under-budget rejection.
+    #[test]
+    fn red_green_1571_all_six_blueprints_match_lean_state_bytes_and_exact_budget_boundary() {
+        let cases: [(&str, BlueprintDescriptor, usize); 6] = [
+            (
+                "muse-glimmer",
+                muse_glimmer_blueprint_descriptor(1, 4096, true).unwrap(),
+                BLUEPRINT_MG_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+            (
+                "dory2",
+                dory2_blueprint_descriptor(1, 4096).unwrap(),
+                BLUEPRINT_DORY2_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+            (
+                "qwen4",
+                qwen4_blueprint_descriptor(1, 4096, true).unwrap(),
+                BLUEPRINT_Q4_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+            (
+                "qwen38",
+                qwen38_blueprint_descriptor(1, 4096).unwrap(),
+                BLUEPRINT_Q38_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+            (
+                "inkling2",
+                inkling2_blueprint_descriptor(1, 4096, true).unwrap(),
+                BLUEPRINT_INK2_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+            (
+                "mistral-5-nano",
+                nemochonk_blueprint_descriptor(1, 4096).unwrap(),
+                BLUEPRINT_NC_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            ),
+        ];
+
+        // Explicit `#1571` Qwen3.8 witness: 207,224,832 B per slot at max_ctx=4096.
+        assert_eq!(
+            BLUEPRINT_Q38_PER_SLOT_STATE_BYTES_4096_1571_SSOT,
+            207_224_832
+        );
+
+        for (name, desc, expected_per_slot) in cases {
+            let exact_budget = desc.total_weight_bytes + expected_per_slot;
+            let eng = BlueprintEngine::<usize>::new(desc, exact_budget, 16)
+                .unwrap_or_else(|e| panic!("{name}: exact budget {exact_budget} should pass: {e}"));
+            assert_eq!(
+                eng.per_slot_state_bytes(),
+                expected_per_slot,
+                "{name}: Rust per_slot_state_bytes drifted from Lean SSOT"
+            );
+
+            // Re-build descriptor to verify 1-byte-short budget fails closed.
+            let desc_short = match name {
+                "muse-glimmer" => muse_glimmer_blueprint_descriptor(1, 4096, true).unwrap(),
+                "dory2" => dory2_blueprint_descriptor(1, 4096).unwrap(),
+                "qwen4" => qwen4_blueprint_descriptor(1, 4096, true).unwrap(),
+                "qwen38" => qwen38_blueprint_descriptor(1, 4096).unwrap(),
+                "inkling2" => inkling2_blueprint_descriptor(1, 4096, true).unwrap(),
+                "mistral-5-nano" => nemochonk_blueprint_descriptor(1, 4096).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                BlueprintEngine::<usize>::new(desc_short, exact_budget - 1, 16).is_err(),
+                "{name}: budget - 1 byte ({}) must fail closed",
+                exact_budget - 1
+            );
+        }
     }
 }

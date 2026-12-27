@@ -127,6 +127,7 @@ import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
 import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
+import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.MuseGlimmerSwaRetainAndExact1535_1536
 import LeanSonic.Proofs.PrivateHive1498

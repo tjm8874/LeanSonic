@@ -266,18 +266,40 @@ def mkMtpContract (d stateBytes : Nat) (q : QuantFmt) : BlockContract :=
     perSlotStateBytes := stateBytes, rollbackReversible := true
     smemBytes := 16384, maxGridY := 16 }
 
+/-- Unified exact per-slot persistent state byte formulas matching Rust `blocks/*` (`#1571`). -/
+def gdnPerSlotStateBytes1571 (numHeads keyDim valDim convKernel convChannels : Nat) : Nat :=
+  numHeads * keyDim * valDim * 4 + (convKernel - 1) * convChannels * 4
+
+def gdpPerSlotStateBytes1571 (numHeads headDim rank convKernel : Nat) : Nat :=
+  numHeads * headDim * headDim * 4 + (convKernel - 1) * (numHeads * headDim * rank) * 4
+
+def qsaInt8G32PerSlotStateBytes1571 (maxCtx numKvHeads headDim idxDim blockTokens : Nat) : Nat :=
+  maxCtx * (numKvHeads * (2 * (headDim + (headDim / 32) * 4)) + idxDim * 4 + (idxDim * 4) / blockTokens)
+
+def dsaPerSlotStateBytes1571 (maxCtx headDim idxDim : Nat) : Nat :=
+  maxCtx * (2 * headDim * 2 + idxDim * 2)
+
+def swaOrGqaPerSlotStateBytes1571 (cap numKvHeads headDim kvElemBytes : Nat) : Nat :=
+  cap * (2 * numKvHeads * headDim * kvElemBytes)
+
+def plePerSlotStateBytes1571 (convKernel hiddenDim : Nat) : Nat :=
+  (convKernel - 1) * hiddenDim * 4
+
+def dflash2PerSlotStateBytes1571 (numLayers ringCap numKvHeads headDim kvElemBytes : Nat) : Nat :=
+  numLayers * 2 * ringCap * numKvHeads * headDim * kvElemBytes
+
 /-- Canonical `Muse-Glimmer-1.5-30B-NVFP4` declarative blueprint (`39` SWA + `13` Global NoPE). -/
 def museGlimmerBlueprint1529 : ModelBlueprint :=
   let swaLayer : LayerSpec :=
     { mixerKind := .swa
-      mixer := mkSwaContract 6656 (2048 * 8 * 128 * 4) .nvfp4
+      mixer := mkSwaContract 6656 (swaOrGqaPerSlotStateBytes1571 2048 8 128 2) .nvfp4
       ffnKind := .denseSwiglu
       ffn := mkDenseFfnContract 6656 .nvfp4
       residualStreams := 1
       pleMemory := none }
   let gqaLayer : LayerSpec :=
     { mixerKind := .gqaFull
-      mixer := mkGqaFullContract 6656 (4096 * 8 * 128 * 4) .nvfp4
+      mixer := mkGqaFullContract 6656 (swaOrGqaPerSlotStateBytes1571 4096 8 128 2) .nvfp4
       ffnKind := .denseSwiglu
       ffn := mkDenseFfnContract 6656 .nvfp4
       residualStreams := 1
@@ -288,7 +310,7 @@ def museGlimmerBlueprint1529 : ModelBlueprint :=
     residualTrait := .standard
     layers := List.replicate 39 swaLayer ++ List.replicate 13 gqaLayer
     head := mkHeadContract 6656 202752 .nvfp4
-    drafter := some (mkDFlash2Contract 6656 (5 * 2 * 2112 * 8 * 128 * 2) .nvfp4)
+    drafter := some (mkDFlash2Contract 6656 (dflash2PerSlotStateBytes1571 5 2112 8 128 2) .nvfp4)
     hasNativeMtp := false
     hasDFlash2 := true
     totalWeightBytes := 17287243366 }
@@ -297,14 +319,14 @@ def museGlimmerBlueprint1529 : ModelBlueprint :=
 def dory2Blueprint1529 : ModelBlueprint :=
   let gdpLayer : LayerSpec :=
     { mixerKind := .gdp
-      mixer := mkGdpContract 2560 (24 * 128 * 128 * 4) .q8_0
+      mixer := mkGdpContract 2560 (gdpPerSlotStateBytes1571 24 128 3 4) .q8_0
       ffnKind := .denseRelu2
       ffn := mkDenseFfnContract 2560 .q8_0
       residualStreams := 1
       pleMemory := none }
   let gqaLayer : LayerSpec :=
     { mixerKind := .gqaFull
-      mixer := mkGqaFullContract 2560 (4096 * 4 * 128 * 4) .q8_0
+      mixer := mkGqaFullContract 2560 (swaOrGqaPerSlotStateBytes1571 4096 4 128 2) .q8_0
       ffnKind := .denseRelu2
       ffn := mkDenseFfnContract 2560 .q8_0
       residualStreams := 1
@@ -324,45 +346,45 @@ def dory2Blueprint1529 : ModelBlueprint :=
 def qwen4Blueprint1529 : ModelBlueprint :=
   let gdnLayer : LayerSpec :=
     { mixerKind := .gdn
-      mixer := mkGdnContract 2048 (32 * 128 * 128 * 4) .nvfp4
+      mixer := mkGdnContract 2048 (gdnPerSlotStateBytes1571 32 128 128 4 8192) .nvfp4
       ffnKind := .routedMoe 256 8
       ffn := mkRoutedMoeContract 2048 .nvfp4
       residualStreams := 4
-      pleMemory := some (mkPleContract 2048 0 .bf16) }
+      pleMemory := some (mkPleContract 2048 (plePerSlotStateBytes1571 4 2048) .bf16) }
   let qsaLayer : LayerSpec :=
     { mixerKind := .qsa
-      mixer := mkQsaContract 2048 (4096 * 2 * 256 * 2) .nvfp4
+      mixer := mkQsaContract 2048 (qsaInt8G32PerSlotStateBytes1571 4096 2 256 128 4) .nvfp4
       ffnKind := .routedMoe 256 8
       ffn := mkRoutedMoeContract 2048 .nvfp4
       residualStreams := 4
-      pleMemory := some (mkPleContract 2048 0 .bf16) }
+      pleMemory := some (mkPleContract 2048 (plePerSlotStateBytes1571 4 2048) .bf16) }
   { slug := "qwen4"
     hiddenDim := 2048
     vocabSize := 248320
     residualTrait := .hyperConnection 4 128
     layers := List.replicate 30 gdnLayer ++ List.replicate 10 qsaLayer
     head := mkHeadContract 2048 248320 .bf16
-    drafter := some (mkDFlash2Contract 2048 (5 * 2 * 4096 * 4 * 128 * 2) .w8a8)
+    drafter := some (mkDFlash2Contract 2048 (dflash2PerSlotStateBytes1571 5 2112 4 128 2) .w8a8)
     hasNativeMtp := true
     hasDFlash2 := true
     totalWeightBytes := 21582210662 }
 
-/-- Canonical `Qwen3.8-Flash-Next` declarative blueprint (`36` GDN + `12` QSA, HC-4, PLE, 512E Top-10, `#1555`). -/
+/-- Canonical `Qwen3.8-Flash-Next` declarative blueprint (`36` GDN + `12` QSA, HC-4, PLE, 512E Top-10, `#1555`/`#1571`). -/
 def qwen38Blueprint1555 : ModelBlueprint :=
   let gdnLayer : LayerSpec :=
     { mixerKind := .gdn
-      mixer := mkGdnContract 2560 (48 * 128 * 128 * 4) .flist
+      mixer := mkGdnContract 2560 (gdnPerSlotStateBytes1571 48 128 128 4 10240) .flist
       ffnKind := .routedMoe 512 10
       ffn := mkRoutedMoeContract 2560 .flist
       residualStreams := 4
-      pleMemory := some (mkPleContract 2560 0 .bf16) }
+      pleMemory := some (mkPleContract 2560 (plePerSlotStateBytes1571 4 2560) .bf16) }
   let qsaLayer : LayerSpec :=
     { mixerKind := .qsa
-      mixer := mkQsaContract 2560 (4096 * 2 * 256 * 2) .flist
+      mixer := mkQsaContract 2560 (qsaInt8G32PerSlotStateBytes1571 4096 2 256 128 4) .flist
       ffnKind := .routedMoe 512 10
       ffn := mkRoutedMoeContract 2560 .flist
       residualStreams := 4
-      pleMemory := some (mkPleContract 2560 0 .bf16) }
+      pleMemory := some (mkPleContract 2560 (plePerSlotStateBytes1571 4 2560) .bf16) }
   { slug := "qwen38"
     hiddenDim := 2560
     vocabSize := 248320
@@ -374,18 +396,18 @@ def qwen38Blueprint1555 : ModelBlueprint :=
     hasDFlash2 := false
     totalWeightBytes := 42949672960 }
 
-/-- Canonical `Inkling-2-Mini` declarative blueprint (`16` SWA + `8` Global GQA, 128E Top-8, `#1555`). -/
+/-- Canonical `Inkling-2-Mini` declarative blueprint (`16` SWA + `8` Global GQA, 128E Top-8, `#1555`/`#1571`). -/
 def inkling2Blueprint1555 : ModelBlueprint :=
   let swaLayer : LayerSpec :=
     { mixerKind := .swa
-      mixer := mkSwaContract 2304 (1024 * 8 * 128 * 2) .w8a8
+      mixer := mkSwaContract 2304 (swaOrGqaPerSlotStateBytes1571 1024 8 128 2) .w8a8
       ffnKind := .routedMoe 128 8
       ffn := mkRoutedMoeContract 2304 .w8a8
       residualStreams := 1
       pleMemory := none }
   let gqaLayer : LayerSpec :=
     { mixerKind := .gqaFull
-      mixer := mkGqaFullContract 2304 (4096 * 8 * 128 * 2) .w8a8
+      mixer := mkGqaFullContract 2304 (swaOrGqaPerSlotStateBytes1571 4096 8 128 2) .w8a8
       ffnKind := .routedMoe 128 8
       ffn := mkRoutedMoeContract 2304 .w8a8
       residualStreams := 1
@@ -396,23 +418,23 @@ def inkling2Blueprint1555 : ModelBlueprint :=
     residualTrait := .standard
     layers := List.replicate 16 swaLayer ++ List.replicate 8 gqaLayer
     head := mkHeadContract 2304 151936 .w8a8
-    drafter := some (mkDFlash2Contract 2304 (5 * 2 * 2048 * 4 * 128 * 2) .w8a8)
+    drafter := some (mkDFlash2Contract 2304 (dflash2PerSlotStateBytes1571 5 2048 8 128 2) .w8a8)
     hasNativeMtp := true
     hasDFlash2 := true
     totalWeightBytes := 19756849561 }
 
-/-- Canonical `Mistral-5-Nano (NemoChonk-95B-A7B)` declarative blueprint (`32` GDP + `8` DSA, 512E Top-8, `#1555`). -/
+/-- Canonical `Mistral-5-Nano (NemoChonk-95B-A7B)` declarative blueprint (`32` GDP + `8` DSA, 512E Top-8, `#1555`/`#1571`). -/
 def nemoChonkBlueprint1555 : ModelBlueprint :=
   let gdpLayer : LayerSpec :=
     { mixerKind := .gdp
-      mixer := mkGdpContract 3072 (32 * 128 * 128 * 4) .nvfp4
+      mixer := mkGdpContract 3072 (gdpPerSlotStateBytes1571 32 128 3 4) .nvfp4
       ffnKind := .routedMoe 512 8
       ffn := mkRoutedMoeContract 3072 .nvfp4
       residualStreams := 1
       pleMemory := none }
   let dsaLayer : LayerSpec :=
     { mixerKind := .dsa
-      mixer := mkDsaContract 3072 (4096 * 576 * 2) .nvfp4
+      mixer := mkDsaContract 3072 (dsaPerSlotStateBytes1571 4096 128 128) .nvfp4
       ffnKind := .routedMoe 512 8
       ffn := mkRoutedMoeContract 3072 .nvfp4
       residualStreams := 1
@@ -704,6 +726,53 @@ theorem irBlueprintRollbackPos1529_sound (pos nDrop : Nat) :
     blueprintRollbackPosSpec pos nDrop := by
   dsimp only [irBlueprintRollbackPos1529Expr, blueprintRollbackPosSpec]
   simp [evalU64]
+
+/-- Drift-Audit `#1571`: Exact canonical per-slot state bytes at `max_ctx = 4096` (Lean == Rust). -/
+def blueprintMgPerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes museGlimmerBlueprint1529
+def blueprintDory2PerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes dory2Blueprint1529
+def blueprintQ4PerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes qwen4Blueprint1529
+def blueprintQ38PerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes qwen38Blueprint1555
+def blueprintInk2PerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes inkling2Blueprint1555
+def blueprintNcPerSlotStateBytes4096_1571 : Nat := blueprintPerSlotStateBytes nemoChonkBlueprint1555
+
+theorem qwen38_per_slot_state_bytes_exact_1571 :
+    blueprintPerSlotStateBytes qwen38Blueprint1555 = 207224832 ∧
+    blueprintVramAdmissible qwen38Blueprint1555 1 (42949672960 + 207224832) = true ∧
+    blueprintVramAdmissible qwen38Blueprint1555 1 (42949672960 + 207224832 - 1) = false := by
+  decide
+
+theorem all_six_per_slot_state_bytes_exact_budget_boundary_1571 :
+    blueprintVramAdmissible museGlimmerBlueprint1529 1
+      (museGlimmerBlueprint1529.totalWeightBytes + blueprintMgPerSlotStateBytes4096_1571) = true ∧
+    blueprintVramAdmissible museGlimmerBlueprint1529 1
+      (museGlimmerBlueprint1529.totalWeightBytes + blueprintMgPerSlotStateBytes4096_1571 - 1) = false ∧
+    blueprintVramAdmissible dory2Blueprint1529 1
+      (dory2Blueprint1529.totalWeightBytes + blueprintDory2PerSlotStateBytes4096_1571) = true ∧
+    blueprintVramAdmissible dory2Blueprint1529 1
+      (dory2Blueprint1529.totalWeightBytes + blueprintDory2PerSlotStateBytes4096_1571 - 1) = false ∧
+    blueprintVramAdmissible qwen4Blueprint1529 1
+      (qwen4Blueprint1529.totalWeightBytes + blueprintQ4PerSlotStateBytes4096_1571) = true ∧
+    blueprintVramAdmissible qwen4Blueprint1529 1
+      (qwen4Blueprint1529.totalWeightBytes + blueprintQ4PerSlotStateBytes4096_1571 - 1) = false ∧
+    blueprintVramAdmissible inkling2Blueprint1555 1
+      (inkling2Blueprint1555.totalWeightBytes + blueprintInk2PerSlotStateBytes4096_1571) = true ∧
+    blueprintVramAdmissible inkling2Blueprint1555 1
+      (inkling2Blueprint1555.totalWeightBytes + blueprintInk2PerSlotStateBytes4096_1571 - 1) = false ∧
+    blueprintVramAdmissible nemoChonkBlueprint1555 1
+      (nemoChonkBlueprint1555.totalWeightBytes + blueprintNcPerSlotStateBytes4096_1571) = true ∧
+    blueprintVramAdmissible nemoChonkBlueprint1555 1
+      (nemoChonkBlueprint1555.totalWeightBytes + blueprintNcPerSlotStateBytes4096_1571 - 1) = false := by
+  decide
+
+theorem qwen4_with_qwen38_gdn_mixer_rejected_1570 :
+    let altered : ModelBlueprint :=
+      match qwen4Blueprint1529.layers with
+      | [] => qwen4Blueprint1529
+      | l :: ls =>
+          { qwen4Blueprint1529 with
+            layers := { l with mixer := mkGdnContract 2560 (gdnPerSlotStateBytes1571 48 128 128 4 10240) .flist } :: ls }
+    layerChainWellTyped altered = false := by
+  decide
 
 def modelBlueprint1529Fns : List FnDecl :=
   [ { name := "blueprint_cliff_admit_1529_ir"

@@ -20,7 +20,7 @@ pub struct DsaBlockSpec {
 impl DsaBlockSpec {
     pub const fn nemochonk(max_ctx: usize) -> Self {
         Self {
-            hidden_dim: 4096,
+            hidden_dim: crate::generated_spec::BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
             num_q_heads: 32,
             head_dim: 128,
             idx_heads: 32,

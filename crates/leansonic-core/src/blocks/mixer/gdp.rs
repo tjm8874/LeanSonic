@@ -34,7 +34,7 @@ impl GdpBlockSpec {
     /// Canonical `Mistral-5-Nano (NemoChonk)` GDP `r=3` specification (`32` heads x `128x128`).
     pub const fn nemochonk() -> Self {
         Self {
-            hidden_dim: 4096,
+            hidden_dim: crate::generated_spec::BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
             num_heads: 32,
             head_dim: 128,
             rank: 3,
