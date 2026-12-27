@@ -1,9 +1,9 @@
-//! `Dory2GpuEngine` Batch C CUDA hooks delegating stats & Lean IR tests to `crate::batch_spec_stats` (`#1527` Phase 2).
+//! `LoopGdpGqaEngine` Batch C CUDA hooks delegating stats & Lean IR tests to `crate::batch_spec_stats` (`#1527` Phase 2).
 #![allow(unused_imports)]
 use super::prefix_cache::{dory2_f32_to_order_key_cpu_1454, masked_argmax_dory2_cpu_1454};
-use super::suffix_spec::argmax_excluding_tok_1473;
 use super::*;
 pub use crate::batch_spec_stats::*;
+use crate::copy_drafter::dory_suffix::argmax_excluding_tok_1473;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::*;
 use crate::generated_spec::*;
@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use std::cell::Cell;
 use std::time::Instant;
 
-impl Dory2GpuEngine {
+impl LoopGdpGqaEngine {
     pub fn set_fused_catchup_enabled_1478(&mut self, enabled: bool) {
         self.batch_c.fused_catchup_enabled = enabled;
     }

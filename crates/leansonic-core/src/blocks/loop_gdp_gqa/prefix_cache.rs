@@ -1,7 +1,7 @@
-//! `Dory2GpuEngine` prefix-cache CUDA hooks delegating tiered snapshot state to `crate::prefix_park_tiered` (`#1527` Phase 2).
+//! `LoopGdpGqaEngine` prefix-cache CUDA hooks delegating tiered snapshot state to `crate::prefix_park_tiered` (`#1527` Phase 2).
 #![allow(unused_imports)]
-use super::suffix_spec::argmax_excluding_tok_1473;
-use super::{Dory2GpuEngine, Dory2SpecStats, DORY2_TOK_IM_END};
+use super::{Dory2SpecStats, LoopGdpGqaEngine, DORY2_TOK_IM_END};
+use crate::copy_drafter::dory_suffix::argmax_excluding_tok_1473;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec};
 use crate::generated_low_ir::*;
 use crate::generated_spec::*;
@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-impl Dory2GpuEngine {
+impl LoopGdpGqaEngine {
     pub(super) fn save_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         unsafe {
