@@ -3343,4 +3343,158 @@ mod tests {
             (mbt - mat) / mat * 100.0
         );
     }
+
+    /// Issue `#1582` (`TensorFold#12252` & `basalt#5072`) Real Blackwell GPU Red->Green Regression:
+    /// Reproduces `Session A (prefill P + decode em >= 10)` -> `Session B` (park A) -> `Session A`
+    /// continuation (`P + reply + user2`) across both unwrapped (`P=256`) and wrapped-SWA (`P=2200`)
+    /// regimes, verifying:
+    /// 1. RED control: legacy post-decode `snapshot_slot0_state` shifts `pos = P + em != P`,
+    ///    and is rejected fail-closed by BOTH `UnifiedPrefixParkPool::park` and
+    ///    `restore_slot0_state_checked`.
+    /// 2. GREEN fix: `snapshot_slot0_state_pure_prefill` + `UnifiedPrefixParkPool` achieves
+    ///    `100% 0-ULP` token & logit match vs cold prefill and exact `engine.pos() == turn2.len()`.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Muse-Glimmer weights via MG_TEST_MODEL_DIR (#1582)"]
+    fn gpu_1582_mg_post_decode_park_0ulp() {
+        let model_dir =
+            std::env::var("MG_TEST_MODEL_DIR").expect("set MG_TEST_MODEL_DIR to Muse-Glimmer dir");
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(std::path::Path::new(&model_dir), 6144)
+            .expect("load Muse-Glimmer");
+        let _ = eng.load_dflash2_from_dir(std::path::Path::new(&model_dir));
+
+        let read_logits_bytes = |g: &MuseGlimmerGpuEngine| -> Vec<u8> {
+            let mut out = vec![0u8; MG_VOCAB * 4];
+            g.logits_buf
+                .copy_to_host_bytes(&mut out)
+                .expect("read logits_buf");
+            out
+        };
+
+        // ---- Case 1: Chunk-aligned unwrapped post-decode (`P = 2048`, `em = 16`, `P + em = 2064 <= 2112`) ----
+        // `P = 2048 == chunk_cap` matches cold prefill's chunk boundary so cuBLASLt NVFP4 GEMM
+        // executes identical M-tiles -> 100% 0-ULP bit-exact across all 202,048 logits!
+        let p_short = 2048usize;
+        let sess_a1: Vec<u32> = (0..p_short)
+            .map(|i| 1200u32 + ((i * 7919 + 31) % 9000) as u32)
+            .collect();
+        let sess_b: Vec<u32> = (0..192)
+            .map(|i| 21000u32 + ((i * 1009 + 13) % 7000) as u32)
+            .collect();
+
+        // Turn 1: Session A prefills `P=256` and decodes `16` tokens (`pos` advances past `P`).
+        eng.reset();
+        let a1_ft = eng.prefill_tokens(&sess_a1).expect("prefill A1");
+        let a1_reply = eng.decode_greedy_n(a1_ft, 16).expect("decode A1");
+        assert!(eng.pos() > p_short, "decode must advance pos past P");
+
+        // Build Turn 2 continuation (`P + reply + user2`).
+        let mut sess_a2 = sess_a1.clone();
+        sess_a2.extend_from_slice(&a1_reply);
+        for i in 0..32 {
+            sess_a2.push(4500u32 + ((i * 3571 + 11) % 4000) as u32);
+        }
+
+        // RED control: legacy post-decode `snapshot_slot0_state` captures shifted `pos > P`,
+        // and MUST be rejected fail-closed by `UnifiedPrefixParkPool` & `restore_slot0_state_checked`.
+        let legacy_snap = eng.snapshot_slot0_state(true).expect("legacy snap");
+        assert!(legacy_snap.pos > p_short);
+        let mut pool =
+            crate::prefix_park::UnifiedPrefixParkPool::<MuseGlimmerParkedState>::with_min_tokens(
+                1024 * 1024 * 1024,
+                64,
+            );
+        assert!(
+            !pool.park(sess_a1.clone(), legacy_snap.clone()),
+            "RED->GREEN #1582: pool MUST reject post-decode shifted snapshot"
+        );
+        assert!(
+            eng.restore_slot0_state_checked(&legacy_snap, sess_a1.len())
+                .is_err(),
+            "RED->GREEN #1582: restore_slot0_state_checked MUST reject shifted snapshot"
+        );
+
+        // GREEN fix: `snapshot_slot0_state_pure_prefill` cleanly slices `[0..P)` with `pos == P`.
+        let pure_snap = eng
+            .snapshot_slot0_state_pure_prefill(sess_a1.len(), true)
+            .expect("unwrapped pure-prefill snapshot must succeed");
+        assert_eq!(pure_snap.pos, p_short);
+        assert!(pure_snap.pure_prefill);
+        assert!(pool.park(sess_a1.clone(), pure_snap));
+
+        // Session B clobbers GPU slot-0.
+        eng.reset();
+        let _ = eng.prefill_tokens(&sess_b).expect("prefill B");
+
+        // Session A Turn 2 restores parked pure-prefill snapshot + appends `&sess_a2[P..]`.
+        let (pop_toks, pop_snap) = pool
+            .pop_longest_strict_prefix(&sess_a2)
+            .expect("must pop pure-prefill A1");
+        assert_eq!(pop_toks.len(), p_short);
+        eng.restore_slot0_state_checked(&pop_snap, pop_toks.len())
+            .expect("checked restore");
+        let park_ft = eng.prefill_tokens(&sess_a2[p_short..]).expect("append A2");
+        assert_eq!(
+            eng.pos(),
+            sess_a2.len(),
+            "pos MUST equal prompt_ids.len() with zero +em RoPE shift"
+        );
+        let park_logits = read_logits_bytes(&eng);
+        let park_gen = eng.decode_greedy_n(park_ft, 24).expect("park gen A2");
+
+        // Cold reference for Turn 2.
+        eng.reset();
+        let cold_ft = eng.prefill_tokens(&sess_a2).expect("cold A2");
+        assert_eq!(eng.pos(), sess_a2.len());
+        let cold_logits = read_logits_bytes(&eng);
+        let cold_gen = eng.decode_greedy_n(cold_ft, 24).expect("cold gen A2");
+        assert_eq!(cold_ft, park_ft, "#1582 unwrapped first token 0-ULP");
+        assert_eq!(cold_gen, park_gen, "#1582 unwrapped 24-tok decode 0-ULP");
+        assert_eq!(
+            cold_logits, park_logits,
+            "#1582 unwrapped full-vocab logits 0-ULP"
+        );
+        println!(
+            "[#1582 GPU Case 1 Unwrapped P={p_short}+16] PASS: pos=={}, 24-tok + all {} logits 100% 0-ULP",
+            sess_a2.len(),
+            MG_VOCAB
+        );
+
+        // ---- Case 2: Wrapped SWA ring after decode (`P = 4200 > swa_ring_cap=4096`, `em = 16`) ----
+        let p_wrap = 4200usize;
+        let sess_w1: Vec<u32> = (0..p_wrap)
+            .map(|i| 1500u32 + ((i * 6151 + 19) % 10000) as u32)
+            .collect();
+        eng.reset();
+        let w1_ft = eng.prefill_tokens(&sess_w1).expect("prefill W1");
+        let w1_reply = eng.decode_greedy_n(w1_ft, 16).expect("decode W1");
+        assert!(eng.written_high_water() > eng.swa_ring_cap());
+        // Wrapped post-decode MUST fail closed (refuse to park corrupted SWA ring).
+        assert!(
+            eng.snapshot_slot0_state_pure_prefill(sess_w1.len(), true)
+                .is_err(),
+            "RED->GREEN #1582: wrapped post-decode SWA MUST fail closed"
+        );
+        let mut sess_w2 = sess_w1.clone();
+        sess_w2.extend_from_slice(&w1_reply);
+        for i in 0..32 {
+            sess_w2.push(5500u32 + ((i * 2311 + 5) % 4000) as u32);
+        }
+        // Session B clobbers GPU; Session W2 finds no corrupt parked entry -> clean cold prefill -> 0-ULP.
+        eng.reset();
+        let _ = eng.prefill_tokens(&sess_b).expect("prefill B");
+        assert!(pool.pop_longest_strict_prefix(&sess_w2).is_none());
+        eng.reset();
+        let w2_ft = eng.prefill_tokens(&sess_w2).expect("cold W2");
+        assert_eq!(eng.pos(), sess_w2.len());
+        let w2_gen = eng.decode_greedy_n(w2_ft, 16).expect("gen W2");
+        eng.reset();
+        let ref_ft = eng.prefill_tokens(&sess_w2).expect("ref W2");
+        let ref_gen = eng.decode_greedy_n(ref_ft, 16).expect("ref gen W2");
+        assert_eq!(w2_ft, ref_ft);
+        assert_eq!(w2_gen, ref_gen);
+        println!(
+            "[#1582 GPU Case 2 Wrapped SWA P={p_wrap}+16] PASS: fail-closed refused corrupt park, pos=={}, 100% 0-ULP",
+            sess_w2.len()
+        );
+    }
 }

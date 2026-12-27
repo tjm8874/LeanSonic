@@ -926,6 +926,16 @@ impl crate::prefix_park::ParkedSnapshot for NemoChonkFullSessionSnapshot {
     fn stored_bytes(&self) -> usize {
         self.stored_bytes
     }
+
+    #[inline]
+    fn snap_pos(&self) -> usize {
+        self.gdp.pos
+    }
+
+    #[inline]
+    fn is_pure_prefill(&self) -> bool {
+        self.gdp.pos > 0 && self.gdp.pos == self.gdp.tokens.len()
+    }
 }
 
 /// Issue `#1385`: Prefix-snapshot Host⇄Device copy transport mode (Arms A / B / C).

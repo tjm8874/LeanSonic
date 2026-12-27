@@ -185,6 +185,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `serve_muse_glimmer.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
+  - Pure-prefill `Muse-Glimmer-1.5` park provenance invariant & `UnifiedPrefixParkPool`
+    superseded-before-LRU drop (`ashhart/TensorFold#12252` Apache-2.0, `jesdga95/basalt#5072`
+    MIT — Issue `#1582`): clean-room Lean 4 proofs & `LowRustIR` (`PrefixParkPurity1582.lean`)
+    wired into `prefix_park.rs`, `swa_gqa_dense_nvfp4/{mod,dflash2_nvfp4}.rs`, and
+    `serve_muse_glimmer.rs`; zero external code copied.
   - Qwen4-35B-A3B exact `0-ULP` two-pass `INT8-g16` decode QSA block selector (`160 B/block`,
     `-37.5%` QSA indexer GPU VRAM with `DEVICEMAP` FP16 rescore) (`jesdga95/basalt#4963`,
     `MIT License` — Issue `#1567`): clean-room Lean 4 soundness & fail-closed fallback proofs

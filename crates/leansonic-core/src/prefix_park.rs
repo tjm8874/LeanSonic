@@ -16,7 +16,10 @@
 
 use std::path::Path;
 
-use crate::generated_low_ir::session_park_admit_1425_ir;
+use crate::generated_low_ir::{
+    park_snapshot_pos_invariant_1582_ir, session_park_admit_1425_ir,
+    unified_park_is_superseded_1582_ir,
+};
 use crate::generated_spec::EXPPACK_PARK_MIN_TOKENS_1425_SSOT;
 use crate::sticky_slot::PromptParkMode;
 
@@ -24,6 +27,13 @@ use crate::sticky_slot::PromptParkMode;
 pub trait ParkedSnapshot {
     /// Exact resident host-memory footprint in bytes (compressed or raw).
     fn stored_bytes(&self) -> usize;
+
+    /// Logical KV/recurrent cursor position captured in this snapshot (`#1582`).
+    fn snap_pos(&self) -> usize;
+
+    /// `true` iff this snapshot was captured at a pure-prefill boundary with zero
+    /// post-decode KV/SWA contamination (`#1582`, `TensorFold#12252`).
+    fn is_pure_prefill(&self) -> bool;
 }
 
 /// Returns whether reversible `0-ULP` `ExpPack` BF16 KV exponent/mantissa compression is enabled
@@ -100,6 +110,7 @@ pub struct UnifiedPrefixParkPool<S: ParkedSnapshot> {
     pub parks: u64,
     pub restores: u64,
     pub evictions: u64,
+    pub superseded_drops: u64,
     pub heap_trims: u64,
 }
 
@@ -124,6 +135,7 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
             parks: 0,
             restores: 0,
             evictions: 0,
+            superseded_drops: 0,
             heap_trims: 0,
         }
     }
@@ -149,7 +161,8 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
     }
 
     /// Pops and returns the longest strict-prefix parked entry matching `prompt_ids`
-    /// (`min_tokens <= e.tokens.len() < prompt_ids.len()` and `prompt_ids.starts_with(&e.tokens)`).
+    /// (`min_tokens <= e.tokens.len() < prompt_ids.len()`, `prompt_ids.starts_with(&e.tokens)`,
+    /// and passing Lean 4 `#1582` pure-prefill provenance).
     pub fn pop_longest_strict_prefix(&mut self, prompt_ids: &[u32]) -> Option<(Vec<u32>, S)> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
@@ -157,6 +170,11 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
             if plen >= self.min_tokens
                 && plen < prompt_ids.len()
                 && prompt_ids.starts_with(&e.tokens)
+                && park_snapshot_pos_invariant_1582_ir(
+                    plen as u64,
+                    e.snapshot.snap_pos() as u64,
+                    e.snapshot.is_pure_prefill(),
+                )
                 && best.is_none_or(|(_, bl)| plen > bl)
             {
                 best = Some((idx, plen));
@@ -171,9 +189,16 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         Some((entry.tokens, entry.snapshot))
     }
 
-    /// Pops and returns an exact-token parked entry if present.
+    /// Pops and returns an exact-token parked entry if present and provenance-valid (`#1582`).
     pub fn pop_exact(&mut self, prompt_ids: &[u32]) -> Option<S> {
-        let idx = self.entries.iter().position(|e| e.tokens == prompt_ids)?;
+        let idx = self.entries.iter().position(|e| {
+            e.tokens == prompt_ids
+                && park_snapshot_pos_invariant_1582_ir(
+                    e.tokens.len() as u64,
+                    e.snapshot.snap_pos() as u64,
+                    e.snapshot.is_pure_prefill(),
+                )
+        })?;
         let entry = self.entries.swap_remove(idx);
         self.used_bytes = self
             .used_bytes
@@ -182,11 +207,49 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         Some(entry.snapshot)
     }
 
-    /// Parks `(tokens, snapshot)` under Lean 4 `session_park_admit_1425_ir` admission control,
-    /// replacing any exact-token duplicate and evicting LRU entries until `used_bytes + entry_bytes
-    /// <= budget_bytes`. Triggers threshold-gated Linux `malloc_trim(0)` (`#830`) on reclamation.
+    /// Reclaims any parked strict-prefix prior generations of the same conversation
+    /// (`unified_park_is_superseded_1582_ir`, `#1582` / `basalt#5072`) BEFORE unrelated
+    /// conversations are evicted via LRU. Returns `(dropped_count, freed_bytes)`.
+    pub fn drop_superseded(&mut self, incoming_tokens: &[u32]) -> (usize, usize) {
+        let new_len = incoming_tokens.len();
+        let mut dropped = 0usize;
+        let mut freed_bytes = 0usize;
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            let old_len = self.entries[idx].tokens.len();
+            let lcp_len = self.entries[idx]
+                .tokens
+                .iter()
+                .zip(incoming_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if unified_park_is_superseded_1582_ir(old_len as u64, new_len as u64, lcp_len as u64) {
+                let evicted = self.entries.swap_remove(idx);
+                let ev_bytes = evicted.snapshot.stored_bytes();
+                self.used_bytes = self.used_bytes.saturating_sub(ev_bytes);
+                freed_bytes = freed_bytes.saturating_add(ev_bytes);
+                self.superseded_drops = self.superseded_drops.saturating_add(1);
+                dropped += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        (dropped, freed_bytes)
+    }
+
+    /// Parks `(tokens, snapshot)` under Lean 4 `park_snapshot_pos_invariant_1582_ir` +
+    /// `session_park_admit_1425_ir` admission control, reclaiming exact duplicates and
+    /// superseded strict-prefix prior turns (`#1582`, `basalt#5072`) BEFORE evicting
+    /// unrelated LRU entries. Triggers threshold-gated Linux `malloc_trim(0)` (`#830`).
     pub fn park(&mut self, tokens: Vec<u32>, snapshot: S) -> bool {
         let entry_bytes = snapshot.stored_bytes();
+        if !park_snapshot_pos_invariant_1582_ir(
+            tokens.len() as u64,
+            snapshot.snap_pos() as u64,
+            snapshot.is_pure_prefill(),
+        ) {
+            return false;
+        }
         if !session_park_admit_1425_ir(
             self.budget_bytes > 0,
             tokens.len() as u64,
@@ -203,6 +266,8 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
             freed = freed.saturating_add(old_bytes);
         }
+        let (_, sup_freed) = self.drop_superseded(&tokens);
+        freed = freed.saturating_add(sup_freed);
         while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
             let Some((lru_idx, _)) = self
                 .entries
@@ -253,11 +318,32 @@ mod tests {
     struct DummySnap {
         id: u32,
         bytes: usize,
+        pos: usize,
+        pure_prefill: bool,
+    }
+
+    impl DummySnap {
+        fn pure(id: u32, bytes: usize, pos: usize) -> Self {
+            Self {
+                id,
+                bytes,
+                pos,
+                pure_prefill: true,
+            }
+        }
     }
 
     impl ParkedSnapshot for DummySnap {
         fn stored_bytes(&self) -> usize {
             self.bytes
+        }
+
+        fn snap_pos(&self) -> usize {
+            self.pos
+        }
+
+        fn is_pure_prefill(&self) -> bool {
+            self.pure_prefill
         }
     }
 
@@ -267,21 +353,18 @@ mod tests {
             UnifiedPrefixParkPool::with_min_tokens(1000, 4);
 
         // Fail-closed: too short (< min_tokens) and oversized (> budget) both rejected cleanly.
-        assert!(!pool.park(vec![1, 2, 3], DummySnap { id: 0, bytes: 100 }));
-        assert!(!pool.park(vec![1, 2, 3, 4], DummySnap { id: 1, bytes: 1001 }));
+        assert!(!pool.park(vec![1, 2, 3], DummySnap::pure(0, 100, 3)));
+        assert!(!pool.park(vec![1, 2, 3, 4], DummySnap::pure(1, 1001, 4)));
         assert_eq!(pool.used_bytes(), 0);
         assert!(pool.is_empty());
 
-        // Admit A (400 B) and B (500 B): total 900 <= 1000.
-        assert!(pool.park(vec![10, 20, 30, 40], DummySnap { id: 1, bytes: 400 }));
-        assert!(pool.park(
-            vec![10, 20, 30, 40, 50, 60],
-            DummySnap { id: 2, bytes: 500 }
-        ));
+        // Admit unrelated A (400 B) and B (500 B): total 900 <= 1000.
+        assert!(pool.park(vec![1, 2, 3, 4], DummySnap::pure(1, 400, 4)));
+        assert!(pool.park(vec![10, 20, 30, 40, 50, 60], DummySnap::pure(2, 500, 6)));
         assert_eq!(pool.used_bytes(), 900);
 
         // Admit C (500 B): evicts LRU A (400 B), retains B (500 B), total = 1000 B.
-        assert!(pool.park(vec![99, 98, 97, 96], DummySnap { id: 3, bytes: 500 }));
+        assert!(pool.park(vec![99, 98, 97, 96], DummySnap::pure(3, 500, 4)));
         assert_eq!(pool.used_bytes(), 1000);
         assert_eq!(pool.evictions, 1);
 
@@ -299,6 +382,83 @@ mod tests {
         let exact = pool.pop_exact(&[99, 98, 97, 96]).expect("exact hit C");
         assert_eq!(exact.id, 3);
         assert_eq!(pool.used_bytes(), 0);
+    }
+
+    #[test]
+    fn red_green_1582_pure_prefill_provenance_and_superseded_before_lru() {
+        use crate::generated_low_ir::{
+            mg_pure_prefill_park_safe_1582_ir, park_snapshot_pos_invariant_1582_ir,
+            unified_park_is_superseded_1582_ir,
+        };
+
+        // 1. Lean LowRustIR boundary checks (TensorFold#12252 & basalt#5072).
+        assert!(park_snapshot_pos_invariant_1582_ir(128, 128, true));
+        assert!(!park_snapshot_pos_invariant_1582_ir(128, 138, true)); // +10 decoded tokens shifted!
+        assert!(!park_snapshot_pos_invariant_1582_ir(128, 128, false)); // non-pure prefill rejected
+        assert!(!park_snapshot_pos_invariant_1582_ir(0, 0, true));
+        // Unwrapped ring (hw <= 2176, df2_hw <= 2112) allows pure-prefill slice `[0..P)`.
+        assert!(mg_pure_prefill_park_safe_1582_ir(
+            512, 528, 528, 2176, 528, 2112, true
+        ));
+        // Wrapped SWA ring after decode (pos > P && hw > 2176) MUST fail closed.
+        assert!(!mg_pure_prefill_park_safe_1582_ir(
+            2200, 2216, 2216, 2176, 2216, 2112, true
+        ));
+        // Wrapped DF2 ring after decode (pos > P && df2_hw > 2112) MUST fail closed.
+        assert!(!mg_pure_prefill_park_safe_1582_ir(
+            2100, 2120, 2120, 2176, 2120, 2112, true
+        ));
+        // Exact pure-prefill boundary (`pos == P == hw`) passes even at `16K > 2176`.
+        assert!(mg_pure_prefill_park_safe_1582_ir(
+            16384, 16384, 16384, 2176, 16384, 2112, true
+        ));
+        assert!(unified_park_is_superseded_1582_ir(4, 6, 4));
+        assert!(!unified_park_is_superseded_1582_ir(4, 4, 4)); // equal-len never superseded (#1426)
+        assert!(!unified_park_is_superseded_1582_ir(4, 6, 3)); // sibling branch preserved
+
+        // 2. Pool rejects post-decode shifted snapshot (`snap.pos = P + em != P`) without mutating pool.
+        let mut pool: UnifiedPrefixParkPool<DummySnap> =
+            UnifiedPrefixParkPool::with_min_tokens(1000, 4);
+        assert!(pool.park(vec![10, 20, 30, 40], DummySnap::pure(1, 400, 4)));
+        assert!(!pool.park(
+            vec![50, 60, 70, 80],
+            DummySnap {
+                id: 99,
+                bytes: 400,
+                pos: 14, // P=4, em=10 -> shifted!
+                pure_prefill: true,
+            }
+        ));
+        assert!(!pool.park(
+            vec![50, 60, 70, 80],
+            DummySnap {
+                id: 98,
+                bytes: 400,
+                pos: 4,
+                pure_prefill: false,
+            }
+        ));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.used_bytes(), 400);
+
+        // 3. `basalt#5072`: `A_v1` (400 B) + unrelated `B` (500 B) = 900 B <= 1000 B.
+        //    Parking `A_v2` (500 B, strict extension of `A_v1`) MUST drop `A_v1` first via
+        //    `drop_superseded`, preserving unrelated `B` with ZERO LRU evictions!
+        assert!(pool.park(vec![50, 60, 70, 80], DummySnap::pure(2, 500, 4)));
+        assert_eq!(pool.used_bytes(), 900);
+        assert!(pool.park(vec![10, 20, 30, 40, 41, 42], DummySnap::pure(3, 500, 6)));
+        assert_eq!(pool.superseded_drops, 1);
+        assert_eq!(pool.evictions, 0);
+        assert_eq!(pool.used_bytes(), 1000);
+        // Unrelated `B` is still alive and restorable!
+        let b_snap = pool
+            .pop_exact(&[50, 60, 70, 80])
+            .expect("unrelated B preserved");
+        assert_eq!(b_snap.id, 2);
+        // Sibling branch of `A_v2` is NOT dropped when another sibling parks.
+        assert!(pool.park(vec![10, 20, 30, 99], DummySnap::pure(4, 300, 4)));
+        assert_eq!(pool.superseded_drops, 1);
+        assert_eq!(pool.len(), 2);
     }
 
     #[test]

@@ -661,7 +661,17 @@ impl MuseGlimmerDflash2Gpu {
     /// Issue `#1425`: Capture slot-0 5-layer DFlash-2 SWA BF16 KV ring into a contiguous Host-RAM
     /// byte buffer (`[5][2][active_rows, 1024] BF16`).
     pub(crate) fn snapshot_slot0_kv_raw(&self) -> Result<(usize, usize, Vec<u8>), String> {
-        let active_rows = self.ctx_len.min(DF2_SWA_RING);
+        self.snapshot_slot0_kv_raw_at_pos(self.ctx_len)
+    }
+
+    /// Issue `#1582`: Capture slot-0 5-layer DFlash-2 SWA BF16 KV ring strictly at `target_pos`
+    /// (`active_rows = target_pos.min(DF2_SWA_RING)`), used after Lean `mg_pure_prefill_park_safe_1582_ir`
+    /// proves rows `[0..target_pos)` are uncontaminated by subsequent decode tokens.
+    pub(crate) fn snapshot_slot0_kv_raw_at_pos(
+        &self,
+        target_pos: usize,
+    ) -> Result<(usize, usize, Vec<u8>), String> {
+        let active_rows = target_pos.min(DF2_SWA_RING);
         let plane_bytes = active_rows * DF2_KV_DIM * 2;
         let mut raw = vec![0u8; DF2_LAYERS * 2 * plane_bytes];
         if plane_bytes > 0 {
@@ -673,7 +683,7 @@ impl MuseGlimmerDflash2Gpu {
                 off += plane_bytes;
             }
         }
-        Ok((self.ctx_len, active_rows, raw))
+        Ok((target_pos, active_rows, raw))
     }
 
     /// Issue `#1425`: Restore slot-0 5-layer DFlash-2 SWA BF16 KV ring from a raw Host-RAM buffer.
