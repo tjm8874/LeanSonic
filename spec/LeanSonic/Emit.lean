@@ -105,6 +105,7 @@ import LeanSonic.Proofs.NemoChonk16GbTuning1313
 import LeanSonic.Proofs.FfiBorrowContract
 import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Proofs.ModelOptSynthesis
+import LeanSonic.Proofs.ModelBlueprint
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1982,6 +1983,32 @@ private def emitRustSpecPart3 : List String :=
     , "pub const FP8_E4M3_MANT_BITS_1533_SSOT: usize = "
       ++ toString LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533.fp8E4m3MantBits1533 ++ ";"
     , ""
+    , "// Issue `#1529`: Composable Verified Model-Block Blueprint SSOT Constants"
+    , "pub const BLUEPRINT_SM120_SMEM_2CTA_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintSm120Smem2CtaMax1529 ++ ";"
+    , "pub const BLUEPRINT_SM120_SMEM_64K_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintSm120Smem64kMax1529 ++ ";"
+    , "pub const BLUEPRINT_CUDA_MAX_GRID_Y_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintCudaMaxGridY1529 ++ ";"
+    , "pub const BLUEPRINT_MG_LAYERS_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgLayers1529 ++ ";"
+    , "pub const BLUEPRINT_MG_SWA_LAYERS_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgSwaLayers1529 ++ ";"
+    , "pub const BLUEPRINT_MG_GLOBAL_LAYERS_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgGlobalLayers1529 ++ ";"
+    , "pub const BLUEPRINT_MG_HIDDEN_DIM_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgHiddenDim1529 ++ ";"
+    , "pub const BLUEPRINT_MG_VOCAB_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgVocab1529 ++ ";"
+    , "pub const BLUEPRINT_DORY2_PHYS_LAYERS_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintDory2PhysLayers1529 ++ ";"
+    , "pub const BLUEPRINT_DORY2_LOOP_COUNT_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintDory2LoopCount1529 ++ ";"
+    , "pub const BLUEPRINT_DORY2_HIDDEN_DIM_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintDory2HiddenDim1529 ++ ";"
+    , "pub const BLUEPRINT_DORY2_VOCAB_1529_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintDory2Vocab1529 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3263,6 +3290,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
         LeanSonic.Proofs.Qwen4GpuCoreSsot.qwen4GpuCoreSsot1336Fns ++
         LeanSonic.Proofs.ModelOptSynthesis.modelOptSynthesis1374Fns ++
+        LeanSonic.Proofs.ModelBlueprint.modelBlueprint1529Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

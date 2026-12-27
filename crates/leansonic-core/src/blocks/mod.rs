@@ -9,12 +9,24 @@
 //! - Zero `dyn Trait` virtual dispatch on hot paths; all runtime dispatch uses static `enum`
 //!   monomorphization (`+0 ns`, `+0 B` VRAM) and preserves full CUDA Graph capture.
 
+pub mod ffn;
+pub mod head;
+pub mod memory;
 pub mod mixer;
+pub mod residual;
 pub mod spec;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
+use crate::generated_spec::{
+    BLUEPRINT_CUDA_MAX_GRID_Y_1529_SSOT, BLUEPRINT_SM120_SMEM_2CTA_1529_SSOT,
+    BLUEPRINT_SM120_SMEM_64K_1529_SSOT,
+};
 
+pub use ffn::FfnBlock;
+pub use head::HeadBlock;
+pub use memory::MemoryBlock;
 pub use mixer::MixerBlock;
+pub use residual::ResidualBlock;
 pub use spec::SpecBlock;
 
 /// Quantization / storage format carried across block boundaries (mirrors Lean 4 `QuantFmt`).
@@ -96,12 +108,12 @@ pub struct BlockStateLayout {
 }
 
 impl BlockStateLayout {
-    /// Blackwell `sm_120` 2-CTA/SM L1-preserving SMEM ceiling (`31,744 B`).
-    pub const SM120_SMEM_2CTA_MAX: usize = 31_744;
-    /// Blackwell `sm_120` 64 KiB carveout SMEM ceiling (`65,536 B`).
-    pub const SM120_SMEM_64K_MAX: usize = 65_536;
-    /// CUDA hardware `gridDim.y` upper bound (`65,535`).
-    pub const CUDA_MAX_GRID_Y: usize = 65_535;
+    /// Blackwell `sm_120` 2-CTA/SM L1-preserving SMEM ceiling (`31,744 B`, Lean SSOT).
+    pub const SM120_SMEM_2CTA_MAX: usize = BLUEPRINT_SM120_SMEM_2CTA_1529_SSOT;
+    /// Blackwell `sm_120` 64 KiB carveout SMEM ceiling (`65,536 B`, Lean SSOT).
+    pub const SM120_SMEM_64K_MAX: usize = BLUEPRINT_SM120_SMEM_64K_1529_SSOT;
+    /// CUDA hardware `gridDim.y` upper bound (`65,535`, Lean SSOT).
+    pub const CUDA_MAX_GRID_Y: usize = BLUEPRINT_CUDA_MAX_GRID_Y_1529_SSOT;
 
     /// Total state bytes across `max_slots` concurrent sequence slots.
     #[inline]

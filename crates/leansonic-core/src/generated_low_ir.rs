@@ -10281,6 +10281,38 @@ pub const fn check_backlog_ratchet_1374_ir(required_mask: u64, implemented_mask:
     ((((required_mask) & (((required_mask) ^ (((required_mask) & (((implemented_mask) | (known_backlog_mask))))))))) == (0u64))
 }
 
+/// Issue #1529: True iff block SMEM (<= 65,536 B) and max grid.y (<= 65,535) respect Blackwell sm_120 cliffs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn blueprint_cliff_admit_1529_ir(smem_bytes: u64, max_grid_y: u64) -> bool {
+    (((smem_bytes) <= (65536u64)) && ((max_grid_y) <= (65535u64)))
+}
+
+/// Issue #1529: True iff blueprint weights + max_slots * per_slot_state_bytes fit within usable VRAM bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn blueprint_vram_admit_1529_ir(weight_bytes: u64, per_slot_bytes: u64, max_slots: u64, usable_bytes: u64) -> bool {
+    (((weight_bytes).saturating_add((max_slots).saturating_mul(per_slot_bytes))) <= (usable_bytes))
+}
+
+/// Issue #1529: True iff hidden_dim > 0 and block (in_dim, out_dim) both equal hidden_dim.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn blueprint_layer_dim_ok_1529_ir(in_dim: u64, out_dim: u64, hidden_dim: u64) -> bool {
+    ((((0u64) < (hidden_dim)) && ((in_dim) == (hidden_dim))) && ((out_dim) == (hidden_dim)))
+}
+
+/// Issue #1529: Exact saturating rollback position pos - n_drop for 0-ULP speculative verify recovery.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn blueprint_rollback_pos_1529_ir(pos: u64, n_drop: u64) -> u64 {
+    (pos).saturating_sub(n_drop)
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

@@ -1696,3 +1696,17 @@ pub const BF16_EXP_MAX_FINITE_1533_SSOT: usize = 254;
 pub const BF16_MANT_BITS_1533_SSOT: usize = 7;
 pub const FP8_E4M3_EXP_MAX_FINITE_1533_SSOT: usize = 15;
 pub const FP8_E4M3_MANT_BITS_1533_SSOT: usize = 3;
+
+// Issue `#1529`: Composable Verified Model-Block Blueprint SSOT Constants
+pub const BLUEPRINT_SM120_SMEM_2CTA_1529_SSOT: usize = 31744;
+pub const BLUEPRINT_SM120_SMEM_64K_1529_SSOT: usize = 65536;
+pub const BLUEPRINT_CUDA_MAX_GRID_Y_1529_SSOT: usize = 65535;
+pub const BLUEPRINT_MG_LAYERS_1529_SSOT: usize = 52;
+pub const BLUEPRINT_MG_SWA_LAYERS_1529_SSOT: usize = 39;
+pub const BLUEPRINT_MG_GLOBAL_LAYERS_1529_SSOT: usize = 13;
+pub const BLUEPRINT_MG_HIDDEN_DIM_1529_SSOT: usize = 6656;
+pub const BLUEPRINT_MG_VOCAB_1529_SSOT: usize = 202752;
+pub const BLUEPRINT_DORY2_PHYS_LAYERS_1529_SSOT: usize = 52;
+pub const BLUEPRINT_DORY2_LOOP_COUNT_1529_SSOT: usize = 4;
+pub const BLUEPRINT_DORY2_HIDDEN_DIM_1529_SSOT: usize = 2560;
+pub const BLUEPRINT_DORY2_VOCAB_1529_SSOT: usize = 131072;

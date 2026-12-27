@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11426,
-  "module_count": 185,
+  "theorem_count": 11525,
+  "module_count": 186,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1265,7 +1265,19 @@
     "BF16_EXP_MAX_FINITE_1533_SSOT",
     "BF16_MANT_BITS_1533_SSOT",
     "FP8_E4M3_EXP_MAX_FINITE_1533_SSOT",
-    "FP8_E4M3_MANT_BITS_1533_SSOT"
+    "FP8_E4M3_MANT_BITS_1533_SSOT",
+    "BLUEPRINT_SM120_SMEM_2CTA_1529_SSOT",
+    "BLUEPRINT_SM120_SMEM_64K_1529_SSOT",
+    "BLUEPRINT_CUDA_MAX_GRID_Y_1529_SSOT",
+    "BLUEPRINT_MG_LAYERS_1529_SSOT",
+    "BLUEPRINT_MG_SWA_LAYERS_1529_SSOT",
+    "BLUEPRINT_MG_GLOBAL_LAYERS_1529_SSOT",
+    "BLUEPRINT_MG_HIDDEN_DIM_1529_SSOT",
+    "BLUEPRINT_MG_VOCAB_1529_SSOT",
+    "BLUEPRINT_DORY2_PHYS_LAYERS_1529_SSOT",
+    "BLUEPRINT_DORY2_LOOP_COUNT_1529_SSOT",
+    "BLUEPRINT_DORY2_HIDDEN_DIM_1529_SSOT",
+    "BLUEPRINT_DORY2_VOCAB_1529_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
