@@ -3135,8 +3135,8 @@ pub fn spec_decode_tokens_sampled(
     use crate::qwen38_gpu::{Q38_MAX_VERIFY_BATCH, Q38_VOCAB};
     use crate::qwen38_suffix_drafter::{CycleDrafts, DraftPolicy};
     use crate::spec_sampling::{
-        counter_uniform_f64, leviathan_verify_step, proposal_only_max_prob, sample_from_sparse,
-        truncated_distribution,
+        counter_uniform_f64, leviathan_verify_step_bounded_unique_1560, proposal_only_max_prob,
+        sample_from_sparse, truncated_distribution,
     };
 
     if !low_ir::q38_mtp_spec_k_valid_1117_ir(k_max as u64) {
@@ -3162,6 +3162,7 @@ pub fn spec_decode_tokens_sampled(
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let mut draft_qs: Vec<Vec<(u32, f64)>> = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let mut row_logits = vec![0.0f32; Q38_VOCAB];
+    let mut q_index_scratch_1560: Vec<f64> = Vec::new();
     let mut step_counter: u64 = 0;
 
     // Draw initial probabilistic draft distribution from the already-computed first MTP step.
@@ -3253,7 +3254,15 @@ pub fn spec_decode_tokens_sampled(
             let p_pos = truncated_distribution(&row_logits, sampling);
             let u_acc = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 1);
             let u_res = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 2);
-            let (ok, emit) = leviathan_verify_step(&p_pos, q_pos, seq[pos + 1], u_acc, u_res);
+            let (ok, emit) = leviathan_verify_step_bounded_unique_1560(
+                &p_pos,
+                q_pos,
+                seq[pos + 1],
+                u_acc,
+                u_res,
+                Q38_VOCAB,
+                &mut q_index_scratch_1560,
+            );
             if ok {
                 a += 1;
             } else {
