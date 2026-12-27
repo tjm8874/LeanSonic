@@ -10473,6 +10473,38 @@ pub const fn spec_indexed_residual_need_alloc_1560_ir(cur_len: u64, vocab_size: 
     ((cur_len) < (vocab_size))
 }
 
+/// SSOT #1564: authorize O(n + k log k) select_nth + prefix sort iff top_p == 1.0, 1 <= top_k <= 128, and n >= 4096.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_sort_path_b_eligible_1564_ir(top_k: u64, n: u64, top_p_bits: u64, one_bits: u64) -> bool {
+    (((top_p_bits) == (one_bits)) && (((1u64) <= (top_k)) && (((top_k) <= (128u64)) && ((4096u64) <= (n)))))
+}
+
+/// SSOT #1564: authorize 16-bit top-bit bucket partition iff top_p == 1.0, top_k == 0, and n == 248320.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_sort_path_c_eligible_1564_ir(top_k: u64, n: u64, top_p_bits: u64, one_bits: u64) -> bool {
+    (((top_p_bits) == (one_bits)) && (((top_k) == (0u64)) && ((n) == (248320u64))))
+}
+
+/// SSOT #1564: fail-closed fallback before scatter when max_bucket * 4 > n (max_bucket > n / 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_sort_path_c_bucket_overflow_1564_ir(max_bucket: u64, n: u64) -> bool {
+    ((n) < ((max_bucket).saturating_mul(4u64)))
+}
+
+/// SSOT #1569: skip unused 970 KiB mtp.read_logits + truncated_distribution iff out_len + 1 >= max_new_tokens.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_sampled_skip_next_q_1569_ir(out_len: u64, max_new_tokens: u64) -> bool {
+    ((max_new_tokens) <= ((out_len).saturating_add(1u64)))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

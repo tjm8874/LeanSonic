@@ -2455,6 +2455,12 @@ impl MtpHostDrafter {
         Ok(draft as u32)
     }
 
+    /// Synchronizes the drafter's compute stream without reading back logits (`#1569`).
+    #[inline]
+    pub fn sync_compute(&self) -> Result<(), String> {
+        self.ctx.sync_compute()
+    }
+
     /// The drafter's last logits (`[vocab]`), for checks against a reference.
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
         self.ctx.sync_compute()?;
