@@ -458,6 +458,118 @@ pub fn sparse_prob(dist: &[(u32, f64)], tok: u32) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Constructs the unnormalized Leviathan rejection residual `r(v) = max(0, p(v) - q(v))`
+/// and its total mass `z = sum_v r(v)` using reference `O(|p| * |q|)` linear `sparse_prob`
+/// lookup. Preserves first-match semantics even when `draft_q` contains duplicate IDs.
+pub fn leviathan_residual_linear(
+    target_p: &[(u32, f64)],
+    draft_q: &[(u32, f64)],
+) -> (Vec<(u32, f64)>, f64) {
+    let mut res: Vec<(u32, f64)> = Vec::with_capacity(target_p.len());
+    let mut z = 0.0;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, target_p.len() as u64) {
+        let (tok, p) = target_p[i];
+        let q = sparse_prob(draft_q, tok);
+        let diff = p - q;
+        if crate::generated_low_ir::leviathan_residual_mass_positive_1114_ir(diff > 0.0) {
+            res.push((tok, diff));
+            z += diff;
+        }
+        i += 1;
+    }
+    (res, z)
+}
+
+/// Constructs the unnormalized Leviathan rejection residual `r(v) = max(0, p(v) - q(v))`
+/// and total mass `z` using an `O(V + |p| + |q|)` reusable indexed table (`#1560`) when
+/// `draft_q` has pairwise distinct IDs `< vocab_size` and `|p| * |q| >= 1 << 20`.
+///
+/// Falls back fail-closed to [`leviathan_residual_linear`] for small distributions, empty vocab,
+/// or `vocab_size > 248_320`. `scratch_q` must start empty (or all-zero) and be exclusively
+/// owned by this helper; every touched entry is cleared back to `0.0` before return (`0` RSS
+/// growth across calls, `<= 1,986,560 B` peak for `V = 248_320`).
+pub fn leviathan_residual_indexed_1560(
+    target_p: &[(u32, f64)],
+    draft_q: &[(u32, f64)],
+    vocab_size: usize,
+    scratch_q: &mut Vec<f64>,
+) -> (Vec<(u32, f64)>, f64) {
+    if !crate::generated_low_ir::spec_indexed_residual_eligible_1560_ir(
+        target_p.len() as u64,
+        draft_q.len() as u64,
+        vocab_size as u64,
+        true,
+    ) {
+        return leviathan_residual_linear(target_p, draft_q);
+    }
+    if crate::generated_low_ir::spec_indexed_residual_need_alloc_1560_ir(
+        scratch_q.len() as u64,
+        vocab_size as u64,
+    ) {
+        scratch_q.resize(vocab_size, 0.0);
+    }
+    let table_len = scratch_q.len() as u64;
+    let mut qi = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(qi as u64, draft_q.len() as u64) {
+        let (id, qv) = draft_q[qi];
+        if crate::generated_low_ir::spec_indexed_residual_id_in_bounds_1560_ir(id as u64, table_len)
+        {
+            scratch_q[id as usize] = qv;
+        }
+        qi += 1;
+    }
+    let mut res: Vec<(u32, f64)> = Vec::with_capacity(target_p.len());
+    let mut z = 0.0;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, target_p.len() as u64) {
+        let (tok, p) = target_p[i];
+        let q = if crate::generated_low_ir::spec_indexed_residual_id_in_bounds_1560_ir(
+            tok as u64, table_len,
+        ) {
+            scratch_q[tok as usize]
+        } else {
+            0.0
+        };
+        let diff = p - q;
+        if crate::generated_low_ir::leviathan_residual_mass_positive_1114_ir(diff > 0.0) {
+            res.push((tok, diff));
+            z += diff;
+        }
+        i += 1;
+    }
+    let mut ci = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(ci as u64, draft_q.len() as u64) {
+        let id = draft_q[ci].0;
+        if crate::generated_low_ir::spec_indexed_residual_id_in_bounds_1560_ir(id as u64, table_len)
+        {
+            scratch_q[id as usize] = 0.0;
+        }
+        ci += 1;
+    }
+    (res, z)
+}
+
+#[inline]
+fn sample_from_residual_1560(
+    target_p: &[(u32, f64)],
+    mut res: Vec<(u32, f64)>,
+    z: f64,
+    u_resample: f64,
+) -> (bool, u32) {
+    if crate::generated_low_ir::leviathan_residual_fallback_required_1114_ir(z <= 0.0) {
+        // Distributions are numerically identical; sample directly from `target_p`.
+        return (false, sample_from_sparse(target_p, u_resample).0);
+    }
+    let inv_z = 1.0 / z;
+    let mut r = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(r as u64, res.len() as u64) {
+        res[r].1 *= inv_z;
+        r += 1;
+    }
+    (false, sample_from_sparse(&res, u_resample).0)
+}
+
 /// Exact Leviathan speculative rejection-sampling verification step:
 ///
 /// 1. Accepts `draft_tok` (drawn from `draft_q`) iff `u_accept * q(d) < p(d)`.
@@ -479,30 +591,33 @@ pub fn leviathan_verify_step(
         return (true, draft_tok);
     }
     // Residual distribution `max(0, p(v) - q(v))` only has non-zero mass on `target_p`'s support.
-    let mut res: Vec<(u32, f64)> = Vec::with_capacity(target_p.len());
-    let mut z = 0.0;
-    let mut i = 0usize;
-    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, target_p.len() as u64) {
-        let (tok, p) = target_p[i];
-        let q = sparse_prob(draft_q, tok);
-        let diff = p - q;
-        if crate::generated_low_ir::leviathan_residual_mass_positive_1114_ir(diff > 0.0) {
-            res.push((tok, diff));
-            z += diff;
-        }
-        i += 1;
+    let (res, z) = leviathan_residual_linear(target_p, draft_q);
+    sample_from_residual_1560(target_p, res, z, u_resample)
+}
+
+/// Exact Leviathan rejection-sampling verification step for internal callers whose `draft_q`
+/// IDs are pairwise distinct and `< vocab_size` (`#1560`).
+///
+/// Identical (`0-ULP`) to [`leviathan_verify_step`] on every unique in-bounds distribution
+/// (`SpecSamplingIndexedResidual1560.lean::indexed_residual_preserves_order_and_mass_1560`),
+/// using `O(V + |p| + |q|)` indexed residual lookup via a single reusable `scratch_q` when
+/// `|p| * |q| >= 1 << 20`, and zero allocation on acceptance or small distributions.
+pub fn leviathan_verify_step_bounded_unique_1560(
+    target_p: &[(u32, f64)],
+    draft_q: &[(u32, f64)],
+    draft_tok: u32,
+    u_accept: f64,
+    u_resample: f64,
+    vocab_size: usize,
+    scratch_q: &mut Vec<f64>,
+) -> (bool, u32) {
+    let p_d = sparse_prob(target_p, draft_tok);
+    let q_d = sparse_prob(draft_q, draft_tok);
+    if crate::generated_low_ir::leviathan_accept_draft_1114_ir(q_d > 0.0, u_accept * q_d < p_d) {
+        return (true, draft_tok);
     }
-    if crate::generated_low_ir::leviathan_residual_fallback_required_1114_ir(z <= 0.0) {
-        // Distributions are numerically identical; sample directly from `target_p`.
-        return (false, sample_from_sparse(target_p, u_resample).0);
-    }
-    let inv_z = 1.0 / z;
-    let mut r = 0usize;
-    while crate::generated_low_ir::sampling_index_continue_995_ir(r as u64, res.len() as u64) {
-        res[r].1 *= inv_z;
-        r += 1;
-    }
-    (false, sample_from_sparse(&res, u_resample).0)
+    let (res, z) = leviathan_residual_indexed_1560(target_p, draft_q, vocab_size, scratch_q);
+    sample_from_residual_1560(target_p, res, z, u_resample)
 }
 
 /// Shortlist support size (`K_sup = 16`) for zero-buffer single-pass rejection sampling (#317, #995 SSOT).
@@ -2588,5 +2703,173 @@ mod tests {
             full_oracle.len(),
             "omitting tail recheck on shrink must be caught against the -21 full oracle"
         );
+    }
+
+    #[test]
+    fn leviathan_indexed_residual_1560_zero_ulp_and_boundaries() {
+        use crate::generated_low_ir::{
+            spec_indexed_residual_eligible_1560_ir, spec_indexed_residual_id_in_bounds_1560_ir,
+            spec_indexed_residual_need_alloc_1560_ir,
+        };
+
+        // Threshold +/- 1 and fail-closed boundaries (V = 248,320, threshold = 1 << 20 = 1,048,576).
+        assert!(spec_indexed_residual_eligible_1560_ir(
+            1024, 1024, 248_320, true
+        ));
+        assert!(!spec_indexed_residual_eligible_1560_ir(
+            1024, 1023, 248_320, true
+        ));
+        assert!(!spec_indexed_residual_eligible_1560_ir(
+            1023, 1024, 248_320, true
+        ));
+        assert!(!spec_indexed_residual_eligible_1560_ir(
+            248_320, 248_320, 248_320, false
+        ));
+        assert!(!spec_indexed_residual_eligible_1560_ir(
+            248_320, 248_320, 0, true
+        ));
+        assert!(!spec_indexed_residual_eligible_1560_ir(
+            248_320, 248_320, 248_321, true
+        ));
+        assert!(spec_indexed_residual_id_in_bounds_1560_ir(248_319, 248_320));
+        assert!(!spec_indexed_residual_id_in_bounds_1560_ir(
+            248_320, 248_320
+        ));
+        assert!(spec_indexed_residual_need_alloc_1560_ir(0, 248_320));
+        assert!(!spec_indexed_residual_need_alloc_1560_ir(248_320, 248_320));
+
+        // 1. Small distribution below threshold: must NOT allocate scratch_q and must be 0-ULP exact.
+        let mut scratch: Vec<f64> = Vec::new();
+        let small_p: Vec<(u32, f64)> = (0..1024u32).map(|i| (i, 1.0 / 1024.0)).collect();
+        let small_q: Vec<(u32, f64)> = (0..1023u32).map(|i| (i, 1.0 / 1023.0)).collect();
+        let (r_lin_s, z_lin_s) = leviathan_residual_linear(&small_p, &small_q);
+        let (r_idx_s, z_idx_s) =
+            leviathan_residual_indexed_1560(&small_p, &small_q, 248_320, &mut scratch);
+        assert!(
+            scratch.is_empty(),
+            "below-threshold rejection must not allocate scratch_q"
+        );
+        assert_eq!(z_lin_s.to_bits(), z_idx_s.to_bits());
+        assert_eq!(r_lin_s.len(), r_idx_s.len());
+        for (a, b) in r_lin_s.iter().zip(r_idx_s.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+
+        // 2. Acceptance fast-path: even at >= threshold sizes, accepted draft must NOT allocate scratch_q.
+        let big_p: Vec<(u32, f64)> = (0..1024u32).map(|i| (i, 1.0 / 1024.0)).collect();
+        let big_q: Vec<(u32, f64)> = (0..1024u32).map(|i| (1023 - i, 1.0 / 1024.0)).collect();
+        let (acc, tok) = leviathan_verify_step_bounded_unique_1560(
+            &big_p,
+            &big_q,
+            7,
+            0.5,
+            0.5,
+            4096,
+            &mut scratch,
+        );
+        assert!(acc && tok == 7);
+        assert!(
+            scratch.is_empty(),
+            "accepted draft must bypass indexed table allocation"
+        );
+
+        // 3. 1,024 randomized pairs (including 64 p==q empty-residual pairs, asymmetric supports,
+        //    shuffled orders, consecutive reuse of one single scratch_q).
+        let vocab = 2048usize;
+        let mut rng_state: u64 = 0x1560_cafe_babe_1234;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let make_dist = |rng: &mut dyn FnMut() -> u64, force_len: usize| -> Vec<(u32, f64)> {
+            let mut ids: Vec<u32> = (0..vocab as u32).collect();
+            for i in (1..ids.len()).rev() {
+                let j = (rng() as usize) % (i + 1);
+                ids.swap(i, j);
+            }
+            ids.truncate(force_len);
+            let mut sum = 0.0f64;
+            let mut raw = Vec::with_capacity(force_len);
+            for &id in &ids {
+                let exp = (rng() % 12) as i32;
+                let w = 2.0f64.powi(-exp);
+                sum += w;
+                raw.push((id, w));
+            }
+            for item in &mut raw {
+                item.1 /= sum;
+            }
+            raw
+        };
+
+        for trial in 0..1024usize {
+            let len_p = 1024 + (next_u64() as usize % 512);
+            let p = make_dist(&mut next_u64, len_p);
+            let q = if trial < 64 {
+                // Identical distributions (`p == q`, empty residual fallback to `target_p`),
+                // with shuffled order in half the cases.
+                let mut q_eq = p.clone();
+                if trial % 2 == 1 {
+                    q_eq.reverse();
+                }
+                q_eq
+            } else {
+                let len_q = 1024 + (next_u64() as usize % 512);
+                make_dist(&mut next_u64, len_q)
+            };
+            let (r_lin, z_lin) = leviathan_residual_linear(&p, &q);
+            let (r_idx, z_idx) = leviathan_residual_indexed_1560(&p, &q, vocab, &mut scratch);
+            assert_eq!(
+                z_lin.to_bits(),
+                z_idx.to_bits(),
+                "trial {trial}: residual mass z bit mismatch"
+            );
+            assert_eq!(
+                r_lin.len(),
+                r_idx.len(),
+                "trial {trial}: residual len mismatch"
+            );
+            for (k, (a, b)) in r_lin.iter().zip(r_idx.iter()).enumerate() {
+                assert_eq!(a.0, b.0, "trial {trial} idx {k}: token ID order mismatch");
+                assert_eq!(
+                    a.1.to_bits(),
+                    b.1.to_bits(),
+                    "trial {trial} idx {k}: f64 diff bit mismatch"
+                );
+            }
+            // Verify scratch_q was completely zero-restored after every single call.
+            assert_eq!(scratch.len(), vocab);
+            assert!(
+                scratch.iter().all(|&v| v.to_bits() == 0u64),
+                "trial {trial}: scratch_q leaked non-zero entry"
+            );
+
+            // Force rejection (u_accept = 1.0) and verify exact emitted token match.
+            let d_tok = q[0].0;
+            let u_res = ((next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            let want = leviathan_verify_step(&p, &q, d_tok, 1.0, u_res);
+            let got = leviathan_verify_step_bounded_unique_1560(
+                &p,
+                &q,
+                d_tok,
+                1.0,
+                u_res,
+                vocab,
+                &mut scratch,
+            );
+            assert_eq!(want, got, "trial {trial}: emitted token mismatch");
+        }
+
+        // 4. General public `leviathan_verify_step` preserves duplicate-ID first-match semantics.
+        let p_dup = vec![(5u32, 0.6), (6u32, 0.4)];
+        let q_dup = vec![(5u32, 0.2), (5u32, 0.8)]; // first-match gives q(5) = 0.2 -> residual 0.4
+        let (res_dup, z_dup) = leviathan_residual_linear(&p_dup, &q_dup);
+        assert_eq!(res_dup.len(), 2);
+        assert!((res_dup[0].1 - 0.4).abs() < 1e-15);
+        assert!((z_dup - 0.8).abs() < 1e-15);
     }
 }

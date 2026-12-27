@@ -10449,6 +10449,30 @@ pub const fn mg_swa_block_share_new_blocks_1549_ir(append_len: u64) -> u64 {
     (match (append_len).checked_div(64u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1560: authorize O(V+|p|+|q|) indexed q-lookup after rejection iff unique in-bounds IDs, 0 < vocab <= 248320, and p_len * q_len >= 1<<20.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_indexed_residual_eligible_1560_ir(p_len: u64, q_len: u64, vocab_size: u64, ids_unique_in_bounds: bool) -> bool {
+    (ids_unique_in_bounds && (((0u64) < (vocab_size)) && (((vocab_size) <= (248320u64)) && ((1048576u64) <= ((p_len).saturating_mul(q_len))))))
+}
+
+/// SSOT #1560: bounds check tok_id < table_len before indexing reusable q-table.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_indexed_residual_id_in_bounds_1560_ir(tok_id: u64, table_len: u64) -> bool {
+    ((tok_id) < (table_len))
+}
+
+/// SSOT #1560: grow reusable q-table only once when cur_len < vocab_size.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_indexed_residual_need_alloc_1560_ir(cur_len: u64, vocab_size: u64) -> bool {
+    ((cur_len) < (vocab_size))
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]
