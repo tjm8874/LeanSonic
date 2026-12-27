@@ -36,10 +36,26 @@ def rustReservedKeywords1488 : List String :=
   , "as", "in", "for", "while", "loop", "true", "false", "u64", "u32", "bool"
   , "Some", "None" ]
 
-/-- Static identifier hygiene predicate: non-empty, neither an internal `emitU64` temp nor a
-    Rust keyword, and not the wildcard `_`. -/
+/-- Strict ASCII identifier start (`A-Z`, `a-z`, `_`) preventing Unicode NFC/NFD collisions (`#1572`). -/
+def isAsciiIdentStart1572 (c : Char) : Bool :=
+  let n := c.toNat
+  (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122) || n == 95
+
+/-- Strict ASCII identifier continuation (`A-Z`, `a-z`, `0-9`, `_`) (`#1572`). -/
+def isAsciiIdentCont1572 (c : Char) : Bool :=
+  let n := c.toNat
+  (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122) || (48 ≤ n && n ≤ 57) || n == 95
+
+/-- Strict ASCII identifier subset check: non-empty, ASCII start/continuation only (`#1572`). -/
+def isAsciiIdent1572 (name : String) : Bool :=
+  match name.toList with
+  | [] => false
+  | c :: cs => isAsciiIdentStart1572 c && cs.all isAsciiIdentCont1572
+
+/-- Static identifier hygiene predicate: non-empty ASCII identifier subset (`#1572`),
+    neither an internal `emitU64` temp nor a Rust keyword, and not the wildcard `_`. -/
 def identHygiene1488 (name : String) : Bool :=
-  name.length > 0 &&
+  isAsciiIdent1572 name &&
   name != "_" &&
   !(lowIrInternalTemps1488.contains name) &&
   !(rustReservedKeywords1488.contains name)
@@ -108,6 +124,74 @@ theorem hygiene_letU64_compose_1488 (name : String) (rhs body : U64Expr)
 theorem hygiene_rejects_letU64_temp_shadow_1488 (rhs body : U64Expr) :
     u64ExprHygiene1488 (.letU64 "_d" rhs body) = false := by
   simp [u64ExprHygiene1488, identHygiene1488, lowIrInternalTemps1488]
+
+/-- Full function-declaration hygiene check (`#1572`): function name, every formal parameter,
+    and every binder/reference in the body must satisfy `identHygiene1488` (ASCII subset +
+    reserved/temp non-collision) before codegen. -/
+def fnBodyHygiene1572 : FnBody → Bool
+  | .retU64 e => u64ExprHygiene1488 e
+  | .retBool e => boolExprHygiene1488 e
+
+def fnDeclHygiene1572 (f : FnDecl) : Bool :=
+  identHygiene1488 f.name &&
+  f.params.all (fun p => identHygiene1488 p.1) &&
+  fnBodyHygiene1572 f.body
+
+theorem ascii_ident_start_lt_128_1572 (c : Char) (h : isAsciiIdentStart1572 c = true) :
+    c.toNat < 128 := by
+  unfold isAsciiIdentStart1572 at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  omega
+
+theorem ascii_ident_cont_lt_128_1572 (c : Char) (h : isAsciiIdentCont1572 c = true) :
+    c.toNat < 128 := by
+  unfold isAsciiIdentCont1572 at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  omega
+
+theorem ident_hygiene_ascii_only_1572 (name : String) (h : identHygiene1488 name = true) :
+    ∀ c ∈ name.toList, c.toNat < 128 := by
+  have hAscii : isAsciiIdent1572 name = true := by
+    unfold identHygiene1488 at h
+    simp only [Bool.and_eq_true] at h
+    exact h.1.1.1
+  unfold isAsciiIdent1572 at hAscii
+  cases hl : name.toList with
+  | nil => simp [hl] at hAscii
+  | cons hd tl =>
+      rw [hl] at hAscii
+      simp only [Bool.and_eq_true, List.all_eq_true] at hAscii
+      intro c hc
+      simp only [List.mem_cons] at hc
+      rcases hc with rfl | hmem
+      · exact ascii_ident_start_lt_128_1572 c hAscii.1
+      · exact ascii_ident_cont_lt_128_1572 c (hAscii.2 c hmem)
+
+/-- Issue `#1572`: NFC vs NFD Unicode identifier collision pairs (`U+00E9` vs `e+U+0301` and
+    `U+00C5` vs `A+U+030A`) are rejected pre-codegen in BOTH directions for both expression
+    and `FnDecl` hygiene, while pure-ASCII control `(p, q)` is accepted. -/
+theorem hygiene_rejects_unicode_nfc_nfd_collisions_1572 :
+    let eNfc := String.singleton (Char.ofNat 233)
+    let eNfd := "e" ++ String.singleton (Char.ofNat 769)
+    let aNfc := String.singleton (Char.ofNat 197)
+    let aNfd := "A" ++ String.singleton (Char.ofNat 778)
+    let mkFn (nm p1 b : String) : FnDecl :=
+      { name := nm
+        doc := "test"
+        params := [(p1, .u64), ("rhs", .u64)]
+        body := .retU64 (.letU64 b (.var "rhs") (.var p1)) }
+    u64ExprHygiene1488 (.letU64 eNfd (.var "rhs") (.var eNfc)) = false ∧
+    u64ExprHygiene1488 (.letU64 eNfc (.var "rhs") (.var eNfd)) = false ∧
+    u64ExprHygiene1488 (.letU64 aNfd (.var "rhs") (.var aNfc)) = false ∧
+    u64ExprHygiene1488 (.letU64 aNfc (.var "rhs") (.var aNfd)) = false ∧
+    fnDeclHygiene1572 (mkFn "f1" eNfc eNfd) = false ∧
+    fnDeclHygiene1572 (mkFn "f2" eNfd eNfc) = false ∧
+    fnDeclHygiene1572 (mkFn "f3" aNfc aNfd) = false ∧
+    fnDeclHygiene1572 (mkFn "f4" aNfd aNfc) = false ∧
+    fnDeclHygiene1572 (mkFn eNfc "p" "q") = false ∧
+    u64ExprHygiene1488 (.letU64 "q" (.var "rhs") (.var "p")) = true ∧
+    fnDeclHygiene1572 (mkFn "ascii_ctrl_1572" "p" "q") = true := by
+  decide
 
 -- ============================================================================
 -- 2. Structured Target Rust AST & Exact Emitter Alignment (`CodeGenerable1488`)

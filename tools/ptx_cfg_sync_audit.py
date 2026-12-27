@@ -116,6 +116,26 @@ RE_ST_SHARED_SYM = re.compile(
 RE_PHASE_BARRIER = re.compile(r"\b(?:bar\.sync|barrier\.sync|mbarrier\.try_wait)\b")
 RE_MAP_WRITER_TAG = re.compile(r"//\s*@map_writer\s*=\s*([A-Za-z0-9_]+)")
 
+# #1573 Cluster narrow fence (`sync_restrict::shared::cta.cluster`) & DSM buffer reuse patterns
+RE_CLUSTER_NARROW_FENCE = re.compile(
+    r"\bfence\.release\.sync_restrict::shared::cta\.cluster\b"
+)
+RE_CLUSTER_FULL_FENCE = re.compile(
+    r"\bfence\.(?:release|acq_rel)\.cluster\b"
+)
+RE_REMOTE_DSM_WRITE = re.compile(
+    r"\b(?:st|st\.async)(?:\.[a-z0-9_:]+)*\.shared::cluster\b"
+)
+RE_REMOTE_DSM_READ = re.compile(
+    r"\bld(?:\.[a-z0-9_:]+)*\.shared::cluster\b"
+)
+RE_LOCAL_SHARED_CTA_WRITE = re.compile(
+    r"\bst(?:\.[a-z0-9_:]+)*\.shared::cta\b"
+)
+RE_CLUSTER_ARRIVE = re.compile(r"\bbarrier\.cluster\.arrive\b")
+RE_CLUSTER_WAIT = re.compile(r"\bbarrier\.cluster\.wait\b")
+RE_DSM_BUF_REUSE_TAG = re.compile(r"//\s*@dsm_buf_reuse\b")
+
 PTX_SCALAR_BYTES = {
     "b8": 1, "u8": 1, "s8": 1,
     "b16": 2, "u16": 2, "s16": 2, "f16": 2, "bf16": 2,
@@ -1147,8 +1167,78 @@ def audit_ptx_atomic_scope_1326(loc: str, raw_body: str) -> list[str]:
     return violations
 
 
+def audit_ptx_cluster_dsm_sync_1573(loc: str, raw_body: str) -> list[str]:
+    """Audit inter-SM narrow PTX fence (`sync_restrict::shared::cta.cluster`) scope &
+    DSM buffer reuse contracts (`#1573`, mirroring `ClusterSyncContracts.lean`)."""
+    violations: list[str] = []
+    # Fast path: only engage when the entry uses cluster DSM primitives or cluster barriers/fences.
+    if not (
+        RE_CLUSTER_NARROW_FENCE.search(raw_body)
+        or RE_REMOTE_DSM_WRITE.search(raw_body)
+        or RE_CLUSTER_ARRIVE.search(raw_body)
+        or RE_DSM_BUF_REUSE_TAG.search(raw_body)
+    ):
+        return violations
+
+    pending_remote_dsm_write = False
+    dsm_buffer_in_flight = False
+    saw_narrow_fence_with_remote = False
+
+    for raw_line in raw_body.splitlines():
+        has_reuse_tag = bool(RE_DSM_BUF_REUSE_TAG.search(raw_line))
+        code = RE_PTX_COMMENT_LINE.sub("", raw_line).strip()
+
+        if has_reuse_tag:
+            if dsm_buffer_in_flight:
+                violations.append(
+                    f"{loc}: DSM buffer reuse before consumer `barrier.cluster.wait` completion ack (#1573)"
+                )
+            continue
+
+        if not code:
+            continue
+
+        if RE_REMOTE_DSM_WRITE.search(code):
+            if dsm_buffer_in_flight:
+                violations.append(
+                    f"{loc}: remote DSM write overwrites in-flight cluster buffer before `barrier.cluster.wait` (#1573)"
+                )
+            pending_remote_dsm_write = True
+        elif RE_LOCAL_SHARED_CTA_WRITE.search(code):
+            if dsm_buffer_in_flight:
+                violations.append(
+                    f"{loc}: local `shared::cta` write overwrites in-flight cluster buffer before `barrier.cluster.wait` (#1573)"
+                )
+        elif RE_CLUSTER_FULL_FENCE.search(code):
+            pending_remote_dsm_write = False
+            saw_narrow_fence_with_remote = False
+        elif RE_CLUSTER_NARROW_FENCE.search(code):
+            # Narrow CTA-only fence orders `shared::cta` ONLY; `pending_remote_dsm_write` stays true.
+            if pending_remote_dsm_write:
+                saw_narrow_fence_with_remote = True
+        elif RE_CLUSTER_ARRIVE.search(code):
+            if pending_remote_dsm_write:
+                if saw_narrow_fence_with_remote:
+                    violations.append(
+                        f"{loc}: narrow `fence.release.sync_restrict::shared::cta.cluster` does not order "
+                        f"remote `shared::cluster` DSM writes before `barrier.cluster.arrive` (#1573)"
+                    )
+                else:
+                    violations.append(
+                        f"{loc}: remote `shared::cluster` DSM write reaches `barrier.cluster.arrive` without "
+                        f"full `fence.release.cluster` (#1573)"
+                    )
+            else:
+                dsm_buffer_in_flight = True
+        elif RE_CLUSTER_WAIT.search(code):
+            dsm_buffer_in_flight = False
+
+    return violations
+
+
 def audit_ptx_entry_1326_1327(loc: str, raw_body: str) -> list[str]:
-    """Run all `#1326` (sync/proxy/PDL/mbarrier/atomic) and `#1327` (PTX CFG uniformity) audits."""
+    """Run all `#1326` (sync/proxy/PDL/mbarrier/atomic), `#1327` (PTX CFG uniformity),
+    and `#1573` (cluster narrow fence & DSM buffer reuse) audits."""
     analysis = analyze_ptx_cfg_1327(raw_body)
     violations: list[str] = []
     violations.extend(audit_ptx_pdl_wait_1326(loc, raw_body))
@@ -1156,6 +1246,7 @@ def audit_ptx_entry_1326_1327(loc: str, raw_body: str) -> list[str]:
     violations.extend(audit_ptx_mbar_election_1326(loc, raw_body, analysis))
     violations.extend(audit_ptx_atomic_scope_1326(loc, raw_body))
     violations.extend(audit_ptx_cfg_uniformity_1327(loc, raw_body, analysis))
+    violations.extend(audit_ptx_cluster_dsm_sync_1573(loc, raw_body))
     return violations
 
 
@@ -1204,6 +1295,44 @@ def run_self_test_1326_1327() -> int:
                 @!%p1 bra $L_done;
                 cp.async.bulk.global.shared::cta [%rd0], [smem], 4096;
             $L_done:
+                ret;
+            }
+            """,
+        ),
+        (
+            "clean_cluster_narrow_fence_local_cta_1573.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_cluster_local_ok(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .shared .align 16 .b32 s_buf[32];
+                st.shared::cta.u32 [s_buf], %r0;
+                fence.release.sync_restrict::shared::cta.cluster;
+                barrier.cluster.arrive;
+                barrier.cluster.wait;
+                // @dsm_buf_reuse
+                st.shared::cta.u32 [s_buf], %r1;
+                ret;
+            }
+            """,
+        ),
+        (
+            "clean_cluster_full_fence_remote_dsm_1573.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_cluster_remote_ok(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .reg .u64 %rd<2>;
+                st.shared::cluster.u32 [%rd0], %r0;
+                fence.release.cluster;
+                barrier.cluster.arrive;
+                ld.shared::cluster.u32 %r1, [%rd1];
+                barrier.cluster.wait;
+                // @dsm_buf_reuse
                 ret;
             }
             """,
@@ -1616,6 +1745,74 @@ def run_self_test_1326_1327() -> int:
                 @!%p1 bra.uni $L_merge;
                 bar.sync 0;
             $L_merge:
+                ret;
+            }
+            """,
+        ),
+        (
+            "cluster_narrow_fence_remote_dsm_write_1573.ptx",
+            "sync_restrict::shared::cta.cluster",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_cluster_narrow(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .reg .u64 %rd<2>;
+                st.shared::cluster.u32 [%rd0], %r0;
+                fence.release.sync_restrict::shared::cta.cluster;
+                barrier.cluster.arrive;
+                ret;
+            }
+            """,
+        ),
+        (
+            "cluster_narrow_fence_remote_async_dsm_1573.ptx",
+            "sync_restrict::shared::cta.cluster",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_cluster_async_narrow(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .reg .u64 %rd<2>;
+                st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 [%rd0], %r0, [%rd1];
+                fence.release.sync_restrict::shared::cta.cluster;
+                barrier.cluster.arrive;
+                ret;
+            }
+            """,
+        ),
+        (
+            "cluster_unfenced_remote_dsm_1573.ptx",
+            "without full `fence.release.cluster`",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_cluster_unfenced(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .reg .u64 %rd<2>;
+                st.shared::cluster.u32 [%rd0], %r0;
+                barrier.cluster.arrive;
+                ret;
+            }
+            """,
+        ),
+        (
+            "cluster_dsm_reuse_before_wait_1573.ptx",
+            "before consumer `barrier.cluster.wait`",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_dsm_reuse(.param .u64 g_out) {
+                .reg .u32 %r<2>;
+                .shared .align 16 .b32 s_buf[32];
+                st.shared::cta.u32 [s_buf], %r0;
+                fence.release.sync_restrict::shared::cta.cluster;
+                barrier.cluster.arrive;
+                // @dsm_buf_reuse
                 ret;
             }
             """,
