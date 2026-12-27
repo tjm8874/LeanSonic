@@ -10585,6 +10585,38 @@ pub const fn q4_nvfp4_spilled_bytes_ok_1581_ir(gu: u64, gusc: u64, gusc2: u64, d
     ((((((((gu) == (268435456u64)) && ((gusc) == (33554432u64))) && ((gusc2) == (2048u64))) && ((dn) == (134217728u64))) && ((dnsc) == (16777216u64))) && ((dnsc2) == (1024u64))) && (((gu).saturating_add((gusc).saturating_add((gusc2).saturating_add((dn).saturating_add((dnsc).saturating_add(dnsc2)))))) < (min_free)))
 }
 
+/// Lean #1583 LowRustIR: monotonic start-once guard for incremental delta.tool_calls.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_stream_start_allowed_1583_ir(idx: u64, opened_calls: u64) -> bool {
+    ((idx) == (opened_calls))
+}
+
+/// Lean #1583 LowRustIR: start-precedes-args guard for incremental delta.tool_calls.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_stream_args_allowed_1583_ir(idx: u64, opened_calls: u64) -> bool {
+    ((idx) < (opened_calls))
+}
+
+/// Lean #1583 LowRustIR: suppress trailing batch tool_calls when already streamed incrementally.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_stream_emit_trailing_batch_1583_ir(streamed_opened_calls: u64, valid_tc_count: u64) -> bool {
+    (((streamed_opened_calls) == (0u64)) && ((0u64) < (valid_tc_count)))
+}
+
+/// Lean #1583 LowRustIR: fail-closed finish_reason == tool_calls iff completed_valid_calls > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_stream_finish_is_tool_calls_1583_ir(completed_valid_calls: u64) -> bool {
+    ((0u64) < (completed_valid_calls))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

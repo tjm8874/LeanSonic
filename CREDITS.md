@@ -185,6 +185,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `serve_muse_glimmer.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
+  - Live incremental OpenAI SSE `delta.tool_calls` streaming (`Niko1221/Strata#11990`,
+    `MIT License` — Issue `#1583`): clean-room Lean 4 protocol & fail-closed finish-reason proofs
+    (`IncrementalToolStream1583.lean`) and shared `AtemLiveToolStreamer` / `JsonLiveToolStreamer`
+    wired into `serving/{mod,http_server,channel_dialects}.rs`, `serve_nemochonk.rs`, and
+    `serve_batch.rs`; zero external code copied.
   - Pure-prefill `Muse-Glimmer-1.5` park provenance invariant & `UnifiedPrefixParkPool`
     superseded-before-LRU drop (`ashhart/TensorFold#12252` Apache-2.0, `jesdga95/basalt#5072`
     MIT — Issue `#1582`): clean-room Lean 4 proofs & `LowRustIR` (`PrefixParkPurity1582.lean`)

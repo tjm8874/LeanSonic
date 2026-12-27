@@ -1066,6 +1066,7 @@ fn handle_http_connection_with_limits(
                     .as_ref()
                     .map_or_else(|| tokenize_prompt(&req.prompt).len(), Vec::len);
                 let mut streamed_chunks = 0usize;
+                let mut opened_tool_calls = 0usize;
                 let gen_res = backend.generate_prepared_stream_cancellable(
                     &req,
                     lease.slot_id,
@@ -1131,6 +1132,48 @@ fn handle_http_connection_with_limits(
                                     ": keepalive\n\n".to_string()
                                 }
                             }
+                            StreamDelta::ToolCallStart { index, name } => {
+                                if !is_chat || name.is_empty() {
+                                    return;
+                                }
+                                if !crate::generated_low_ir::tool_stream_start_allowed_1583_ir(
+                                    index as u64,
+                                    opened_tool_calls as u64,
+                                ) {
+                                    return;
+                                }
+                                guard
+                                    .transition(SseFrameKind::ToolCallDelta)
+                                    .expect("valid SSE tool_calls start transition");
+                                opened_tool_calls += 1;
+                                streamed_chunks += 1;
+                                let esc_name = json_escape(name);
+                                format!(
+                                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"{req_id}-tc{index}\",\"type\":\"function\",\"function\":{{\"name\":\"{esc_name}\",\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n"
+                                )
+                            }
+                            StreamDelta::ToolCallArgs {
+                                index,
+                                arguments_delta,
+                            } => {
+                                if !is_chat || arguments_delta.is_empty() {
+                                    return;
+                                }
+                                if !crate::generated_low_ir::tool_stream_args_allowed_1583_ir(
+                                    index as u64,
+                                    opened_tool_calls as u64,
+                                ) {
+                                    return;
+                                }
+                                guard
+                                    .transition(SseFrameKind::ToolCallDelta)
+                                    .expect("valid SSE tool_calls args transition");
+                                streamed_chunks += 1;
+                                let esc_args = json_escape(arguments_delta);
+                                format!(
+                                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_name}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":\"{esc_args}\"}}}}]}},\"finish_reason\":null}}]}}\n\n"
+                                )
+                            }
                             StreamDelta::Keepalive => {
                                 guard
                                     .validate_keepalive()
@@ -1163,21 +1206,34 @@ fn handle_http_connection_with_limits(
                             );
                             if !tc_json.is_empty() {
                                 valid_tc_count = 1;
-                                guard
-                                    .transition(SseFrameKind::ContentDelta)
-                                    .expect("valid SSE tool_calls delta transition");
-                                let tc_chunk = format!(
-                                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{tc_json}]}},\"finish_reason\":null}}]}}\n\n",
-                                    out.model
-                                );
-                                let _ = stream.write_all(tc_chunk.as_bytes());
+                                if crate::generated_low_ir::tool_stream_emit_trailing_batch_1583_ir(
+                                    opened_tool_calls as u64,
+                                    valid_tc_count as u64,
+                                ) {
+                                    guard
+                                        .transition(SseFrameKind::ToolCallDelta)
+                                        .expect("valid SSE tool_calls delta transition");
+                                    let tc_chunk = format!(
+                                        "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{tc_json}]}},\"finish_reason\":null}}]}}\n\n",
+                                        out.model
+                                    );
+                                    let _ = stream.write_all(tc_chunk.as_bytes());
+                                }
                             }
                         }
                         let hit_max_tokens =
                             req.max_tokens > 0 && out.usage.completion_tokens >= req.max_tokens;
+                        let eff_valid_tc =
+                            if crate::generated_low_ir::tool_stream_finish_is_tool_calls_1583_ir(
+                                valid_tc_count as u64,
+                            ) {
+                                valid_tc_count
+                            } else {
+                                0
+                            };
                         let eff_finish = reconcile_http_finish_reason(
                             out.finish_reason,
-                            valid_tc_count,
+                            eff_valid_tc,
                             hit_max_tokens,
                         );
                         let terminal_burst = build_terminal_sse_burst_with_finish(

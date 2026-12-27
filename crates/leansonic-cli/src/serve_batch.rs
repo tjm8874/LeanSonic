@@ -1249,6 +1249,9 @@ impl ServingBackend for InklingBatchServingBackend {
         let mut dec = InklingChannelDecoder::new_for_effort_with_tools(effort, tools_active);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
+        let mut tool_streamer = leansonic_core::serving::JsonLiveToolStreamer::new();
+        let mut tool_call_idx = 0usize;
+        let mut tool_byte_cursor = 0usize;
         let mut generated: Vec<u32> = Vec::new();
         let poll_interval = Duration::from_millis(200);
         let keepalive_interval = Duration::from_secs(10);
@@ -1310,11 +1313,34 @@ impl ServingBackend for InklingBatchServingBackend {
                             }
                         }
                     }
+                    if tools_active {
+                        if dec.tool_calls_raw.len() > tool_call_idx {
+                            tool_streamer.begin_envelope(&mut *on_event);
+                            tool_call_idx = dec.tool_calls_raw.len();
+                            tool_byte_cursor = 0;
+                        }
+                        if let Some(cur_raw) = dec.tool_calls_raw.last() {
+                            if tool_byte_cursor < cur_raw.len() {
+                                let delta = &cur_raw[tool_byte_cursor..];
+                                tool_byte_cursor = cur_raw.len();
+                                tool_streamer.push_envelope_bytes(
+                                    delta,
+                                    &req.tools,
+                                    tools_active,
+                                    &mut *on_event,
+                                );
+                                if cancel.load(Ordering::Relaxed) {
+                                    break false;
+                                }
+                            }
+                        }
+                    }
                 }
                 Event::Done(stop) => break stop || generated.len() < max_new,
                 Event::Error(e) => return Err(e),
             }
         };
+        tool_streamer.finish_envelope(&mut *on_event);
         if !cancel.load(Ordering::Relaxed) {
             if think_cursor < dec.reasoning_bytes.len() {
                 let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);

@@ -575,7 +575,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                                     print!("{s}");
                                     let _ = io::stdout().flush();
                                 }
-                                leansonic_core::serving::StreamDelta::Keepalive => {}
+                                leansonic_core::serving::StreamDelta::Keepalive
+                                | leansonic_core::serving::StreamDelta::ToolCallStart { .. }
+                                | leansonic_core::serving::StreamDelta::ToolCallArgs { .. } => {}
                             }
                         }
                     });
