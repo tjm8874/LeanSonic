@@ -147,12 +147,6 @@ fn nc_prefix_exact_resend_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn nc_live_gdp_exact_resend_enabled() -> bool {
-    std::env::var("LEANSONIC_NC_LIVE_GDP_EXACT_RESEND")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
-        .unwrap_or(true)
-}
-
 #[inline]
 fn req_is_unconstrained_greedy_1390(req: &GenerationRequest) -> bool {
     leansonic_core::serving::is_unconstrained_greedy_request(req)
@@ -994,7 +988,6 @@ impl ServingBackend for NemoChonkServingBackend {
 
         // Issue #1568: Consume and clear the single-use live-GPU reuse latch BEFORE any branch.
         let prev_live_reusable = cache.pinned_slot.take_live_gdp_reusable();
-        let allow_live_gdp_skip = nc_live_gdp_exact_resend_enabled();
 
         let (reuse_len, first_tok, exact_resend_hit, from_cold) = if let Some(saved_first) =
             exact_resend_cand
@@ -1002,7 +995,7 @@ impl ServingBackend for NemoChonkServingBackend {
             // Fail-closed: clear prev_completed_ok while executing; re-publish ONLY on clean finish.
             cache.pinned_slot.mark_prev_completed_ok(false);
             let can_skip_h2d = nc_exact_resend_live_gdp_skip_eligible_1568_ir(
-                allow_live_gdp_skip && !use_step_loop,
+                allow_exact_resend && !use_step_loop,
                 prev_live_reusable,
                 gpu.gpu_state_gen(),
                 cache.pinned_slot.live_gpu_gen,
