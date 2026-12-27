@@ -174,6 +174,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `no_normal_contender` + `MAX_SPEC_TOKENS (8)` MoE Coupon-Collector protection and 8-row
     aligned fractional skip + remaining-window disconnect retry guard implemented from scratch in
     `inkling2_gpu/{decode,multiseq}.rs` and `serve_batch.rs`; zero external code copied.
+  - Muse-Glimmer-1.5 live dual-ring exact-match rewind & 64-row post-branch SWA checkpoint block
+    sharing (`jesdga95/basalt#4688`/`#4303` MIT, `Niko1221/Strata#11759` MIT,
+    `vllm-project/vllm#67547`/`#73881` Apache-2.0, `sgl-project/sglang#61353`/`#56034` Apache-2.0,
+    *Marconi* `arXiv:2411.19379`, *PagedAttention* `arXiv:2309.06180`, *CacheGen* `arXiv:2310.07240`
+    — Issues `#1548`, `#1549`): clean-room Lean 4 modular non-overlap & 64-row block partition proofs
+    (`MuseGlimmerSwaLiveExactAndBlockShare1548_1549.lean`), flat-batch parallel `ExpPack`, monotonic
+    `Ht`/`Hd` high-water tracking, and immutable `Arc<Vec<u8>>` 64-row block sharing implemented
+    from scratch in `exppack.rs`, `swa_checkpoints.rs`, `blocks/swa_gqa_dense_nvfp4/`, and
+    `serve_muse_glimmer.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify

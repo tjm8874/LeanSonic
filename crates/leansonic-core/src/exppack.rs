@@ -517,6 +517,114 @@ pub fn exppack_compress_bf16_bytes(raw_le_bytes: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+/// Serial single-stream BF16 compression helper used inside [`exppack_compress_bf16_batch`]
+/// so parallel multi-block compression (`#1549`) never spawns nested threads.
+fn exppack_compress_bf16_bytes_serial(raw_le_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if !raw_le_bytes.len().is_multiple_of(2) {
+        return Err(format!(
+            "exppack: BF16 byte length {} must be even",
+            raw_le_bytes.len()
+        ));
+    }
+    let total_elems = raw_le_bytes.len() / 2;
+    let chunk_bytes = EXPPACK_CHUNK_ELEMS * 2;
+    let num_chunks = if total_elems == 0 {
+        0usize
+    } else {
+        total_elems.div_ceil(EXPPACK_CHUNK_ELEMS)
+    };
+    let encoded_chunks: Vec<Vec<u8>> = raw_le_bytes
+        .chunks(chunk_bytes)
+        .map(encode_chunk_raw_le)
+        .collect();
+    let total_payload: usize = encoded_chunks.iter().map(|c| c.len()).sum();
+    let mut out = Vec::with_capacity(EXPPACK_STREAM_HDR + total_payload);
+    out.extend_from_slice(&EXPPACK_MAGIC.to_le_bytes());
+    out.extend_from_slice(&(total_elems as u64).to_le_bytes());
+    out.extend_from_slice(&(num_chunks as u32).to_le_bytes());
+    for c in encoded_chunks {
+        out.extend_from_slice(&c);
+    }
+    Ok(out)
+}
+
+/// Issue `#1549`: Compresses a batch of immutable 64-row BF16 host blocks in a single flat
+/// `std::thread::scope` pass (no per-block thread spawning), producing standard self-contained
+/// `ExpPack` streams (`100% 0-ULP` lossless).
+pub fn exppack_compress_bf16_batch(blocks: &[&[u8]]) -> Result<Vec<Vec<u8>>, String> {
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if blocks.len() == 1 {
+        return Ok(vec![exppack_compress_bf16_bytes(blocks[0])?]);
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 16)
+        .min(blocks.len());
+    let per_worker = blocks.len().div_ceil(n_threads);
+    let mut parts: Vec<Result<Vec<Vec<u8>>, String>> = Vec::with_capacity(n_threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for grp in blocks.chunks(per_worker) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(grp.len());
+                for &b in grp {
+                    local.push(exppack_compress_bf16_bytes_serial(b)?);
+                }
+                Ok(local)
+            }));
+        }
+        for h in handles {
+            parts.push(h.join().expect("exppack batch compress worker panicked"));
+        }
+    });
+    let mut out = Vec::with_capacity(blocks.len());
+    for p in parts {
+        out.extend(p?);
+    }
+    Ok(out)
+}
+
+/// Issue `#1549`: Decompresses a batch of `ExpPack` host blocks in a single flat
+/// `std::thread::scope` pass (fail-closed on any corrupted block).
+pub fn exppack_decompress_bf16_batch(blocks: &[&[u8]]) -> Result<Vec<Vec<u8>>, String> {
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if blocks.len() == 1 {
+        return Ok(vec![exppack_decompress_bf16_bytes(blocks[0])?]);
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 16)
+        .min(blocks.len());
+    let per_worker = blocks.len().div_ceil(n_threads);
+    let mut parts: Vec<Result<Vec<Vec<u8>>, String>> = Vec::with_capacity(n_threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for grp in blocks.chunks(per_worker) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(grp.len());
+                for &b in grp {
+                    local.push(exppack_decompress_bf16_bytes(b)?);
+                }
+                Ok(local)
+            }));
+        }
+        for h in handles {
+            parts.push(h.join().expect("exppack batch decompress worker panicked"));
+        }
+    });
+    let mut out = Vec::with_capacity(blocks.len());
+    for p in parts {
+        out.extend(p?);
+    }
+    Ok(out)
+}
+
 /// Fail-closed `0-ULP` decompression of an `ExpPack` stream back into raw little-endian BF16 bytes.
 /// Guarantees zero panics and zero OOB access on arbitrary untrusted/corrupted byte slices.
 pub fn exppack_decompress_bf16_bytes(encoded: &[u8]) -> Result<Vec<u8>, String> {

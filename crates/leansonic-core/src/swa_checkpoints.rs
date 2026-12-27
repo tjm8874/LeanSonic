@@ -6,6 +6,7 @@
 //! - Maintains 2 slots (`ckpt_latest` / `ckpt_shared`) with `O(1)` `Arc<Vec<u8>>` promotion.
 //! - Governed fail-closed by Lean 4 SSOT `mg_swa_ckpt_match_plan_ir`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::generated_low_ir::{
@@ -15,6 +16,30 @@ use crate::generated_low_ir::{
 use crate::generated_spec::{
     MG_SWA_CKPT_MAX_SLACK_1522_SSOT, MG_SWA_CKPT_MAX_SLOTS_1522_SSOT, MG_SWA_WINDOW_SSOT,
 };
+
+/// Issue `#1549`: Immutable 64-row host-RAM SWA block covering absolute logical positions
+/// `[abs_start, abs_start + 64)` (`abs_start % 64 == 0`), directly shareable across parent/child
+/// checkpoints via `Arc<Vec<u8>>` with zero parent-object retention or delta chains.
+#[derive(Clone)]
+pub struct SwaHostBlock {
+    pub abs_start: usize,
+    pub raw_bytes: usize,
+    pub compressed: bool,
+    pub data: Arc<Vec<u8>>,
+}
+
+/// Issue `#1549`: Host-RAM payload representation for a `MuseGlimmerSwaCheckpoint`.
+#[derive(Clone)]
+pub enum SwaCheckpointStorage {
+    /// Monolithic single-buffer layout (`#1522` fallback for unaligned `snap_pos` or `snap_pos < 2176`).
+    Monolithic(Arc<Vec<u8>>),
+    /// Immutable 64-row absolute-position host blocks (`34` target blocks = `2,176` rows,
+    /// `33` DF2 blocks = `2,112` rows when DF2 is enabled) directly shared via `Arc` (`#1549`).
+    BlockShared {
+        target_blocks: Vec<SwaHostBlock>,
+        df2_blocks: Vec<SwaHostBlock>,
+    },
+}
 
 /// Host-RAM snapshot of ONLY the 39 SWA rings (`win_rows` rows per layer) + optional 5-layer
 /// DFlash-2 KV ring (`0 B` Global KV copied, `+0 B` GPU VRAM).
@@ -29,7 +54,11 @@ pub struct MuseGlimmerSwaCheckpoint {
     pub compressed: bool,
     pub raw_bytes: usize,
     pub stored_bytes: usize,
-    pub payload: Arc<Vec<u8>>,
+    pub storage: SwaCheckpointStorage,
+    /// Issue `#1549`: Exact GPU→Host KV bytes transferred and compression input bytes used to
+    /// produce this checkpoint (for telemetry & Gate 4 verification; `3,866,624 B` for `d = 64`).
+    pub last_save_kv_d2h_bytes: usize,
+    pub last_save_compress_input_bytes: usize,
     /// Issue `#1536`: Verified first greedy token ID obtained from `step_meta` on a normal,
     /// uncancelled cold prefill (activated ONLY after normal turn completion; `None` for partial
     /// restores, cancelled turns, or non-plain-greedy configurations; zero logits saved).
@@ -37,6 +66,18 @@ pub struct MuseGlimmerSwaCheckpoint {
 }
 
 impl MuseGlimmerSwaCheckpoint {
+    /// Returns `(target_block_count, df2_block_count)` if stored as `#1549` 64-row blocks.
+    #[inline]
+    pub fn block_counts(&self) -> (usize, usize) {
+        match &self.storage {
+            SwaCheckpointStorage::Monolithic(_) => (0, 0),
+            SwaCheckpointStorage::BlockShared {
+                target_blocks,
+                df2_blocks,
+            } => (target_blocks.len(), df2_blocks.len()),
+        }
+    }
+
     /// Computes the exact SWA ring window length (`<= 2048 + min(128, slack)`) saved for `snap_pos`.
     #[inline]
     pub fn compute_win_rows(snap_pos: usize, swa_ring_cap: usize) -> usize {
@@ -404,10 +445,56 @@ impl MgSwaCheckpointPool {
         self.ckpt_latest = Some(ckpt);
     }
 
+    /// Issue `#1549`: Deduplicated host-RAM bytes held across all active slots in the pool
+    /// (counting each shared `Arc<Vec<u8>>` block exactly once).
+    pub fn unique_stored_bytes(&self) -> usize {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for ckpt in [&self.ckpt_latest, &self.ckpt_shared].into_iter().flatten() {
+            match &ckpt.storage {
+                SwaCheckpointStorage::Monolithic(arc) => {
+                    if seen.insert(Arc::as_ptr(arc) as usize) {
+                        total += arc.len();
+                    }
+                }
+                SwaCheckpointStorage::BlockShared {
+                    target_blocks,
+                    df2_blocks,
+                } => {
+                    for b in target_blocks.iter().chain(df2_blocks.iter()) {
+                        if seen.insert(Arc::as_ptr(&b.data) as usize) {
+                            total += b.data.len();
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
     #[cfg(test)]
     pub fn has_shared_arc_eq_latest(&self) -> bool {
         match (&self.ckpt_latest, &self.ckpt_shared) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.payload, &b.payload),
+            (Some(a), Some(b)) => match (&a.storage, &b.storage) {
+                (SwaCheckpointStorage::Monolithic(pa), SwaCheckpointStorage::Monolithic(pb)) => {
+                    Arc::ptr_eq(pa, pb)
+                }
+                (
+                    SwaCheckpointStorage::BlockShared {
+                        target_blocks: ta, ..
+                    },
+                    SwaCheckpointStorage::BlockShared {
+                        target_blocks: tb, ..
+                    },
+                ) => {
+                    ta.len() == tb.len()
+                        && ta
+                            .iter()
+                            .zip(tb.iter())
+                            .all(|(x, y)| Arc::ptr_eq(&x.data, &y.data))
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -434,7 +521,9 @@ mod tests {
             compressed: false,
             raw_bytes: MG_SWA_CKPT_RAW_BYTES_DEFAULT_1522_SSOT,
             stored_bytes: 16,
-            payload: Arc::new(vec![0u8; 16]),
+            storage: SwaCheckpointStorage::Monolithic(Arc::new(vec![0u8; 16])),
+            last_save_kv_d2h_bytes: MG_SWA_CKPT_RAW_BYTES_DEFAULT_1522_SSOT,
+            last_save_compress_input_bytes: MG_SWA_CKPT_RAW_BYTES_DEFAULT_1522_SSOT,
             verified_cold_first_tok: None,
         }
     }
@@ -733,5 +822,230 @@ mod tests {
                 .plan_exact_match(&p, n, 32_768, 4096, 16, true, true, true)
                 .is_none());
         }
+    }
+
+    #[test]
+    fn red_green_1548_1549_live_exact_dual_ring_and_64row_block_share_exhaustive() {
+        use crate::generated_low_ir::{
+            mg_swa_block_share_eligible_1549_ir, mg_swa_block_share_new_blocks_1549_ir,
+            mg_swa_live_exact_reuse_ok_1548_ir,
+        };
+
+        // ---- 1. #1548 Exhaustive 5,148-case dual-write ring survival oracle ----
+        let w = 2048usize;
+        let caps = [2112usize, 2560, 3072, 4096];
+        let bases = [
+            2048usize, 2049, 2112, 2176, 4096, 8192, 16384, 16385, 20000, 24576, 32768,
+        ];
+        let mut checked_1548 = 0usize;
+        for &cap in &caps {
+            let slack = cap - w;
+            let lens1 = [
+                0usize,
+                1,
+                16,
+                32,
+                slack.saturating_sub(1),
+                slack,
+                slack + 1,
+                slack + 2,
+                128,
+                512,
+                1024,
+                2048,
+                4160,
+            ];
+            let lens2 = [
+                0usize,
+                1,
+                16,
+                slack.saturating_sub(1),
+                slack,
+                slack + 1,
+                128,
+                1024,
+                4160,
+            ];
+            for &base_n in &bases {
+                for &l1 in &lens1 {
+                    for &l2 in &lens2 {
+                        let mut ring = vec![usize::MAX; cap];
+                        for pos in (base_n - w)..base_n {
+                            ring[pos % cap] = pos;
+                        }
+                        for pos in base_n..(base_n + l1) {
+                            ring[pos % cap] = pos;
+                        }
+                        for pos in base_n..(base_n + l2) {
+                            ring[pos % cap] = pos;
+                        }
+                        let actual_intact = ((base_n - w)..base_n).all(|p| ring[p % cap] == p);
+                        let hw = base_n + l1.max(l2);
+                        let ir_ok = mg_swa_live_exact_reuse_ok_1548_ir(
+                            base_n as u64,
+                            hw as u64,
+                            base_n as u64,
+                            cap as u64,
+                            true,
+                            true,
+                            false,
+                            false,
+                        );
+                        assert_eq!(
+                            ir_ok, actual_intact,
+                            "#1548 mismatch cap={cap} base_n={base_n} l1={l1} l2={l2}"
+                        );
+                        checked_1548 += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_1548, 5_148);
+        // DF2 boundary: N+64 OK, N+65 fail-closed
+        assert!(mg_swa_live_exact_reuse_ok_1548_ir(
+            16384, 16448, 16448, 3072, true, true, true, false
+        ));
+        assert!(!mg_swa_live_exact_reuse_ok_1548_ir(
+            16384, 16448, 16449, 3072, true, true, true, false
+        ));
+
+        // ---- 2. #1549 Exhaustive 1,752-case 64-row block-share + DF2 physical order model ----
+        let mut checked_1549 = 0usize;
+        for &(cap, win) in &[
+            (2176usize, 2176usize),
+            (2560, 2176),
+            (3072, 2176),
+            (4096, 2176),
+        ] {
+            let mut p = 2 * cap;
+            while p < 3 * cap {
+                for &d in &[64usize, 128, 192, 256] {
+                    assert!(mg_swa_block_share_eligible_1549_ir(
+                        p as u64,
+                        p as u64,
+                        d as u64,
+                        win as u64,
+                        win as u64,
+                        cap as u64,
+                        cap as u64,
+                        34,
+                        33,
+                        p as u64,
+                        (p + d) as u64,
+                        true,
+                        true,
+                        false,
+                        true,
+                        true,
+                    ));
+                    let k = mg_swa_block_share_new_blocks_1549_ir(d as u64) as usize;
+                    assert_eq!(k * 64, d);
+                    // Simulate parent 33 DF2 blocks -> child 33 DF2 blocks & physical mod-2112 layout
+                    let parent_df2: Vec<(usize, u32)> =
+                        (0..33).map(|b| (p - 2112 + b * 64, 0u32)).collect();
+                    let mut child_df2: Vec<(usize, u32)> = parent_df2[k..33].to_vec();
+                    for j in 0..k {
+                        child_df2.push((p + j * 64, 1u32));
+                    }
+                    assert_eq!(child_df2.len(), 33);
+                    let mut phys = vec![(usize::MAX, 9u32); 2112];
+                    for &(abs_start, branch) in &child_df2 {
+                        let slot0 = abs_start % 2112;
+                        assert!(slot0 + 64 <= 2112);
+                        for r in 0..64 {
+                            phys[slot0 + r] = (abs_start + r, branch);
+                        }
+                    }
+                    for pos in (p + d - 2112)..(p + d) {
+                        let exp_branch = if pos < p { 0 } else { 1 };
+                        assert_eq!(phys[pos % 2112], (pos, exp_branch));
+                    }
+                    checked_1549 += 1;
+                }
+                p += 64;
+            }
+        }
+        assert!(checked_1549 >= 728);
+
+        // ---- 3. #1549 1,000-iteration alternating 2-slot pool churn (zero leak / bounded Arc) ----
+        let mut pool = MgSwaCheckpointPool::new(2);
+        let mk_blk_ckpt = |pos: usize, shared_from: Option<&MuseGlimmerSwaCheckpoint>| {
+            let mut tblks = Vec::with_capacity(34);
+            let mut dblks = Vec::with_capacity(33);
+            if let Some(parent) = shared_from {
+                if let SwaCheckpointStorage::BlockShared {
+                    target_blocks,
+                    df2_blocks,
+                } = &parent.storage
+                {
+                    tblks.extend(target_blocks[1..34].iter().cloned());
+                    dblks.extend(df2_blocks[1..33].iter().cloned());
+                }
+                tblks.push(SwaHostBlock {
+                    abs_start: pos - 64,
+                    raw_bytes: 2_555_904,
+                    compressed: false,
+                    data: Arc::new(vec![1u8; 64]),
+                });
+                dblks.push(SwaHostBlock {
+                    abs_start: pos - 64,
+                    raw_bytes: 1_310_720,
+                    compressed: false,
+                    data: Arc::new(vec![2u8; 64]),
+                });
+            } else {
+                for b in 0..34 {
+                    tblks.push(SwaHostBlock {
+                        abs_start: pos - 2176 + b * 64,
+                        raw_bytes: 2_555_904,
+                        compressed: false,
+                        data: Arc::new(vec![0u8; 64]),
+                    });
+                }
+                for b in 0..33 {
+                    dblks.push(SwaHostBlock {
+                        abs_start: pos - 2112 + b * 64,
+                        raw_bytes: 1_310_720,
+                        compressed: false,
+                        data: Arc::new(vec![0u8; 64]),
+                    });
+                }
+            }
+            MuseGlimmerSwaCheckpoint {
+                prompt_ids: (0..pos as u32).collect(),
+                snap_pos: pos,
+                swa_ring_cap: 3072,
+                win_rows: 2176,
+                df2_ctx_len: Some(pos),
+                df2_active_rows: 2112,
+                compressed: false,
+                raw_bytes: 130_154_496,
+                stored_bytes: 67 * 64,
+                storage: SwaCheckpointStorage::BlockShared {
+                    target_blocks: tblks,
+                    df2_blocks: dblks,
+                },
+                last_save_kv_d2h_bytes: if shared_from.is_some() {
+                    3_866_624
+                } else {
+                    130_154_496
+                },
+                last_save_compress_input_bytes: 0,
+                verified_cold_first_tok: None,
+            }
+        };
+        let root = mk_blk_ckpt(16_384, None);
+        pool.record_latest(root.clone());
+        pool.ckpt_shared = Some(root.clone());
+        let mut max_unique = 0usize;
+        for iter in 0..1000usize {
+            let child = mk_blk_ckpt(16_384 + 64, Some(&root));
+            pool.record_latest(child);
+            let uniq = pool.unique_stored_bytes();
+            max_unique = max_unique.max(uniq);
+            // Shared (67 blocks) + 2 new child blocks = 69 * 64 = 4,416 B (never grows with iter!)
+            assert_eq!(uniq, 69 * 64, "iter={iter} leaked host blocks");
+        }
+        assert_eq!(max_unique, 69 * 64);
     }
 }

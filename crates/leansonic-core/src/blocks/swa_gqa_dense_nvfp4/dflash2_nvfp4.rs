@@ -293,6 +293,9 @@ pub(crate) struct MuseGlimmerDflash2Gpu {
     commit_slots_buf: DeviceBuf,    // [64] I32
     commit_pos_buf: DeviceBuf,      // [64] I32
     pub ctx_len: usize,
+    /// Issue `#1548`: Monotonic exclusive write high-water mark for slot-0 DFlash-2 SWA KV ring
+    /// (updated ONLY on actual KV commits; never lowered by `set_ctx_len_slot0` or `rollback_slot`).
+    written_high_water_slot0: usize,
     max_slots: usize,
     kv_slot_bytes: usize,
     slot_ctx_len: Vec<usize>,
@@ -503,6 +506,7 @@ impl MuseGlimmerDflash2Gpu {
             commit_slots_buf,
             commit_pos_buf,
             ctx_len: 0,
+            written_high_water_slot0: 0,
             max_slots: n_slots,
             kv_slot_bytes,
             slot_ctx_len: vec![0; n_slots],
@@ -541,6 +545,7 @@ impl MuseGlimmerDflash2Gpu {
                 *p = 0;
             }
             self.ctx_len = 0;
+            self.written_high_water_slot0 = 0;
             return Ok(());
         }
         if let Some(ref mut g) = self.draft_graph {
@@ -590,11 +595,13 @@ impl MuseGlimmerDflash2Gpu {
         self.max_slots = n;
         self.slot_ctx_len = vec![0; n];
         self.ctx_len = 0;
+        self.written_high_water_slot0 = 0;
         Ok(())
     }
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+        self.written_high_water_slot0 = 0;
         if let Some(p0) = self.slot_ctx_len.first_mut() {
             *p0 = 0;
         }
@@ -606,12 +613,18 @@ impl MuseGlimmerDflash2Gpu {
         }
         if slot == 0 {
             self.ctx_len = 0;
+            self.written_high_water_slot0 = 0;
         }
     }
 
     #[allow(dead_code)]
     pub fn ctx_len(&self) -> usize {
         self.ctx_len
+    }
+
+    /// Issue `#1548`: Exclusive monotonic high-water position actually committed to slot-0 DF2 ring.
+    pub fn written_high_water_slot0(&self) -> usize {
+        self.written_high_water_slot0
     }
 
     pub fn slot_ctx_len(&self, slot: usize) -> usize {
@@ -684,7 +697,103 @@ impl MuseGlimmerDflash2Gpu {
             }
         }
         self.set_ctx_len_slot0(ctx_len);
+        self.written_high_water_slot0 = ctx_len;
         Ok(())
+    }
+
+    /// Issue `#1549`: Capture ONLY `[abs_start, abs_start + n_rows)` from slot-0 5-layer DFlash-2
+    /// SWA BF16 KV ring into a contiguous Host-RAM buffer (`[5][2][n_rows, 1024] BF16`), using at
+    /// most 2 wrap-aware async D2H spans per layer/K/V (`n_rows * 20,480 B`).
+    pub(crate) fn snapshot_slot0_kv_range_raw(
+        &self,
+        abs_start: usize,
+        n_rows: usize,
+    ) -> Result<Vec<u8>, String> {
+        if n_rows == 0 || n_rows > DF2_SWA_RING {
+            return Err(format!(
+                "mg_df2 snapshot_slot0_kv_range_raw: invalid n_rows={n_rows}"
+            ));
+        }
+        let row_bytes = DF2_KV_DIM * 2;
+        let start_slot = abs_start % DF2_SWA_RING;
+        let first_rows = (DF2_SWA_RING - start_slot).min(n_rows);
+        let second_rows = n_rows - first_rows;
+        let start_byte = start_slot * row_bytes;
+        let first_bytes = first_rows * row_bytes;
+        let second_bytes = second_rows * row_bytes;
+        let mut raw = vec![0u8; DF2_LAYERS * 2 * n_rows * row_bytes];
+        let mut off = 0usize;
+        for l in 0..DF2_LAYERS {
+            for buf in [&self.kv_k[l], &self.kv_v[l]] {
+                if first_bytes > 0 {
+                    buf.copy_to_host_bytes_at_compute_async(
+                        start_byte,
+                        &mut raw[off..off + first_bytes],
+                    )?;
+                    off += first_bytes;
+                }
+                if second_bytes > 0 {
+                    buf.copy_to_host_bytes_at_compute_async(0, &mut raw[off..off + second_bytes])?;
+                    off += second_bytes;
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    /// Issue `#1549`: Reconstruct physical `[0..2112)` slot-0 DF2 ring order (`abs_pos % 2112`)
+    /// from 33 64-row block slices `(abs_start, &[u8])` in parallel and upload H2D.
+    pub(crate) fn restore_slot0_kv_from_blocks_raw(
+        &mut self,
+        ctx_len: usize,
+        blocks: &[(usize, &[u8])],
+    ) -> Result<(), String> {
+        const BLOCK_ROWS: usize = 64;
+        const NUM_BLOCKS: usize = DF2_SWA_RING / BLOCK_ROWS;
+        if blocks.len() != NUM_BLOCKS {
+            return Err(format!(
+                "mg_df2 restore_slot0_kv_from_blocks_raw: expected {NUM_BLOCKS} blocks, got {}",
+                blocks.len()
+            ));
+        }
+        let row_bytes = DF2_KV_DIM * 2;
+        let plane_bytes = DF2_SWA_RING * row_bytes;
+        let blk_plane_bytes = BLOCK_ROWS * row_bytes;
+        let expected_blk_bytes = DF2_LAYERS * 2 * blk_plane_bytes;
+        let mut seen_slot = [false; NUM_BLOCKS];
+        let mut slot_map: Vec<(usize, &[u8])> = Vec::with_capacity(NUM_BLOCKS);
+        for &(abs_start, blk_raw) in blocks {
+            if !abs_start.is_multiple_of(BLOCK_ROWS) || blk_raw.len() != expected_blk_bytes {
+                return Err(format!(
+                    "mg_df2 restore_slot0_kv_from_blocks_raw: bad block abs_start={abs_start} len={}",
+                    blk_raw.len()
+                ));
+            }
+            let phys_slot = abs_start % DF2_SWA_RING;
+            let phys_idx = phys_slot / BLOCK_ROWS;
+            if phys_idx >= NUM_BLOCKS || seen_slot[phys_idx] {
+                return Err(format!(
+                    "mg_df2 restore_slot0_kv_from_blocks_raw: duplicate/oob phys_slot={phys_slot}"
+                ));
+            }
+            seen_slot[phys_idx] = true;
+            slot_map.push((phys_slot * row_bytes, blk_raw));
+        }
+        let n_planes = DF2_LAYERS * 2;
+        let mut raw = vec![0u8; n_planes * plane_bytes];
+        let map_ref = slot_map.as_slice();
+        std::thread::scope(|s| {
+            for (p_idx, plane_dst) in raw.chunks_mut(plane_bytes).enumerate() {
+                s.spawn(move || {
+                    let src_off = p_idx * blk_plane_bytes;
+                    for &(dst_row_off, blk_raw) in map_ref {
+                        plane_dst[dst_row_off..dst_row_off + blk_plane_bytes]
+                            .copy_from_slice(&blk_raw[src_off..src_off + blk_plane_bytes]);
+                    }
+                });
+            }
+        });
+        self.restore_slot0_kv_raw(ctx_len, DF2_SWA_RING, &raw)
     }
 
     /// Rewinds a slot's logical DFlash-2 context cursor by `n_drop` tokens (`#1275` mid-block budget cut).
@@ -826,6 +935,7 @@ impl MuseGlimmerDflash2Gpu {
         }
         self.slot_ctx_len[0] += n_tok;
         self.ctx_len = self.slot_ctx_len[0];
+        self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
         Ok(())
     }
 
@@ -980,6 +1090,7 @@ impl MuseGlimmerDflash2Gpu {
         self.slot_ctx_len[slot] += n_tok;
         if slot == 0 {
             self.ctx_len = self.slot_ctx_len[0];
+            self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
         }
         Ok(())
     }
@@ -1024,6 +1135,9 @@ impl MuseGlimmerDflash2Gpu {
             self.slot_ctx_len[s] += n_acc;
             if s == 0 {
                 self.ctx_len = self.slot_ctx_len[0];
+                if n_acc > 0 {
+                    self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
+                }
             }
         }
         if !mg_non_empty_1236_ir(total as u64) {

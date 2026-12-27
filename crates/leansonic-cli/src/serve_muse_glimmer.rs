@@ -483,8 +483,23 @@ fn mg_swa_retain_shared_1535_enabled() -> bool {
         .unwrap_or(true)
 }
 
+#[inline]
 fn mg_swa_exact_reuse_1536_enabled() -> bool {
     std::env::var("LEANSONIC_MG_SWA_EXACT_REUSE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+#[inline]
+fn mg_swa_live_exact_1548_enabled() -> bool {
+    std::env::var("LEANSONIC_MG_SWA_LIVE_EXACT")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+#[inline]
+fn mg_swa_block_share_1549_enabled() -> bool {
+    std::env::var("LEANSONIC_MG_SWA_BLOCK_SHARE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
 }
@@ -512,7 +527,8 @@ fn mg_exppack_enabled() -> bool {
 type MgSessionParkPool = leansonic_core::prefix_park::UnifiedPrefixParkPool<MuseGlimmerParkedState>;
 
 /// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`), multi-session `PromptParkPool`
-/// (`#1425`), and opt-in 2-slot Host-RAM SWA-only ring checkpoints (`#1522`).
+/// (`#1425`), opt-in 2-slot Host-RAM SWA-only ring checkpoints (`#1522`), and live dual-ring
+/// exact-match epoch tracker (`#1548`).
 struct MgSinglePrefixState {
     prompt_ids: Vec<u32>,
     /// Exact token sequence currently resident in GPU slot-0 Global KV `[0..len)` (`#1522`).
@@ -520,6 +536,11 @@ struct MgSinglePrefixState {
     valid: bool,
     park_pool: MgSessionParkPool,
     swa_ckpts: leansonic_core::muse_glimmer_gpu::MgSwaCheckpointPool,
+    /// Issue `#1548`: Live dual-ring exact-match epoch tracking the prompt currently anchored at
+    /// slot-0 with zero writes below `base_pos`. Invalidated before any non-matching mutation.
+    live_exact_prompt_ids: Vec<u32>,
+    live_exact_df2_enabled: bool,
+    live_exact_valid: bool,
 }
 
 impl Default for MgSinglePrefixState {
@@ -532,6 +553,9 @@ impl Default for MgSinglePrefixState {
             swa_ckpts: leansonic_core::muse_glimmer_gpu::MgSwaCheckpointPool::new(
                 mg_swa_checkpoints_slots(),
             ),
+            live_exact_prompt_ids: Vec::new(),
+            live_exact_df2_enabled: false,
+            live_exact_valid: false,
         }
     }
 }
@@ -540,6 +564,24 @@ impl MgSinglePrefixState {
     fn invalidate(&mut self) {
         self.prompt_ids.clear();
         self.valid = false;
+    }
+
+    fn invalidate_live_exact_1548(&mut self) {
+        self.live_exact_prompt_ids.clear();
+        self.live_exact_valid = false;
+    }
+
+    fn is_live_exact_epoch_valid_1548(&self, prompt_ids: &[u32], df2_enabled: bool) -> bool {
+        self.live_exact_valid
+            && self.live_exact_df2_enabled == df2_enabled
+            && self.live_exact_prompt_ids == prompt_ids
+    }
+
+    fn arm_live_exact_1548(&mut self, prompt_ids: &[u32], df2_enabled: bool) {
+        self.live_exact_prompt_ids.clear();
+        self.live_exact_prompt_ids.extend_from_slice(prompt_ids);
+        self.live_exact_df2_enabled = df2_enabled;
+        self.live_exact_valid = true;
     }
 
     fn plan_reuse(
@@ -775,8 +817,10 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             &prefix_state.gpu_global_tokens,
                             &prompt_ids,
                         );
-                    // `#1536`: Exact-match reuse (`snap_pos == N == global_valid_prefix`) skipping
-                    // 1-row tail prefill and redundant `124.125 MiB` D2H + ExpPack recompression.
+                    // `#1548` + `#1536`: Exact-match reuse (`snap_pos == N == global_valid_prefix`):
+                    // Try `#1548` zero-H2D live dual-ring rewind first when epoch is valid and both
+                    // target/DF2 monotonic high-water marks remain non-overlapping; otherwise fall
+                    // back cleanly to `#1536` H2D restore (skipping 1-row prefill & D2H recompression).
                     if mg_swa_exact_reuse_1536_enabled() && is_plain_greedy_exact_1536 {
                         if let Some((_n, _tok, ckpt)) = prefix_state.swa_ckpts.plan_exact_match(
                             &prompt_ids,
@@ -788,20 +832,38 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             engine.basin_enabled(),
                             is_plain_greedy_exact_1536,
                         ) {
-                            if let Ok(restored_tok) = engine.restore_slot0_swa_exact_1536(
-                                &ckpt,
-                                &prompt_ids,
-                                global_valid_prefix,
-                                max_new,
-                                is_plain_greedy_exact_1536,
-                            ) {
-                                swa_exact_first_tok = Some(restored_tok);
+                            let live_epoch_ok = prefix_state
+                                .is_live_exact_epoch_valid_1548(&prompt_ids, self.use_dflash2);
+                            if mg_swa_live_exact_1548_enabled() && live_epoch_ok {
+                                if let Ok(restored_tok) = engine.restore_slot0_swa_live_exact_1548(
+                                    &ckpt,
+                                    &prompt_ids,
+                                    global_valid_prefix,
+                                    max_new,
+                                    is_plain_greedy_exact_1536,
+                                    live_epoch_ok,
+                                ) {
+                                    swa_exact_first_tok = Some(restored_tok);
+                                }
+                            }
+                            if swa_exact_first_tok.is_none() {
+                                prefix_state.invalidate_live_exact_1548();
+                                if let Ok(restored_tok) = engine.restore_slot0_swa_exact_1536(
+                                    &ckpt,
+                                    &prompt_ids,
+                                    global_valid_prefix,
+                                    max_new,
+                                    is_plain_greedy_exact_1536,
+                                ) {
+                                    swa_exact_first_tok = Some(restored_tok);
+                                }
                             }
                         }
                     }
                     // `#1522` + `#1535`: Strict-prefix restore with deferred promotion (`R` retained
                     // across short append `Y` when `RXY` can rewind back to `RX`).
                     if swa_exact_first_tok.is_none() {
+                        prefix_state.invalidate_live_exact_1548();
                         if let Some(sel) = prefix_state.swa_ckpts.plan_restore(
                             &prompt_ids,
                             global_valid_prefix,
@@ -819,6 +881,8 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             }
                         }
                     }
+                } else {
+                    prefix_state.invalidate_live_exact_1548();
                 }
                 // Issue `#1425`: Pop-Before-Park (`#728`) multi-session Host-RAM parking when live
                 // slot-0 and SWA-only checkpoints cannot satisfy the incoming prompt directly.
@@ -887,9 +951,12 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         && prompt_ids.len() >= leansonic_core::generated_spec::MG_SWA_WINDOW_SSOT
                         && prompt_ids.len() <= engine.gpu_full_cap()
                     {
-                        if let Ok(ckpt) =
-                            engine.snapshot_slot0_swa_only(prompt_ids.clone(), mg_exppack_enabled())
-                        {
+                        if let Ok(ckpt) = engine.snapshot_slot0_swa_with_parent_1549(
+                            prompt_ids.clone(),
+                            mg_exppack_enabled(),
+                            swa_restore_sel.as_ref(),
+                            mg_swa_block_share_1549_enabled(),
+                        ) {
                             prefix_state.swa_ckpts.commit_after_save(
                                 ckpt,
                                 swa_restore_sel.as_ref(),
@@ -1083,10 +1150,17 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         prefix_state
                             .swa_ckpts
                             .activate_verified_cold_first_tok(&prompt_ids, first_tok);
+                        prefix_state.arm_live_exact_1548(&prompt_ids, self.use_dflash2);
+                    } else if swa_ckpt_enabled && swa_exact_first_tok.is_some() {
+                        prefix_state.arm_live_exact_1548(&prompt_ids, self.use_dflash2);
+                    } else {
+                        prefix_state.invalidate_live_exact_1548();
                     }
                     if mg_prefix_reuse_enabled() {
                         prefix_state.commit(&prompt_ids);
                     }
+                } else {
+                    prefix_state.invalidate_live_exact_1548();
                 }
                 (em, hs)
             }

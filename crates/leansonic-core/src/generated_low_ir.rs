@@ -10425,6 +10425,30 @@ pub const fn ink2_df2_incomplete_reuse_ok_1541_ir(ring_complete: bool, gpu_pos: 
     (((0u64) < (reuse_len)) && (((reuse_len) < (new_prompt_len)) && (((gpu_pos) == (reuse_len)) && (((df2_ctx_end) == (reuse_len)) && (((df2_lo) <= (df2_ctx_end)) && (ring_complete || ((df2_lo) <= ((new_prompt_len).saturating_sub(2048u64)))))))))
 }
 
+/// SSOT #1548: authorize 0-H2D live dual-ring exact-match rewind iff epoch valid and both target/DF2 monotonic high-water marks stay non-overlapping.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_live_exact_reuse_ok_1548_ir(base_n: u64, target_hw: u64, df2_hw: u64, target_ring_cap: u64, live_epoch_valid: bool, exact_plan_ok: bool, df2_enabled: bool, basin_enabled: bool) -> bool {
+    ((!(basin_enabled)) && (live_epoch_valid && (exact_plan_ok && (((2048u64) <= (base_n)) && (((2048u64) < (target_ring_cap)) && (((base_n) <= (target_hw)) && ((((target_hw).saturating_add(2048u64)) <= ((base_n).saturating_add(target_ring_cap))) && ((!(df2_enabled)) || (((base_n) <= (df2_hw)) && (((df2_hw).saturating_add(2048u64)) <= ((base_n).saturating_add(2112u64))))))))))))
+}
+
+/// SSOT #1549: authorize 64-row immutable SWA host block sharing between restored parent P and aligned append d in {64,128,192,256}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_block_share_eligible_1549_ir(parent_snap_pos: u64, sel_lcp: u64, append_len: u64, parent_win_rows: u64, new_win_rows: u64, parent_ring_cap: u64, engine_ring_cap: u64, parent_target_blocks: u64, parent_df2_blocks: u64, parent_df2_ctx_len: u64, new_df2_ctx_len: u64, parent_has_df2: bool, df2_enabled: bool, basin_enabled: bool, compress_match: bool, prompt_prefix_eq: bool) -> bool {
+    ((!(basin_enabled)) && (compress_match && (prompt_prefix_eq && (((sel_lcp) == (parent_snap_pos)) && (((2176u64) <= (parent_snap_pos)) && ((((match (parent_snap_pos).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((64u64) <= (append_len)) && (((append_len) <= (256u64)) && ((((match (append_len).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((parent_win_rows) == (2176u64)) && (((new_win_rows) == (2176u64)) && (((parent_ring_cap) == (engine_ring_cap)) && (((2176u64) <= (engine_ring_cap)) && (((parent_target_blocks) == (34u64)) && (((!(parent_has_df2)) && (!(df2_enabled))) || (parent_has_df2 && (df2_enabled && (((parent_df2_blocks) == (33u64)) && (((parent_df2_ctx_len) == (parent_snap_pos)) && ((new_df2_ctx_len) == ((parent_snap_pos).saturating_add(append_len))))))))))))))))))))))
+}
+
+/// SSOT #1549: number of new 64-row host blocks (d / 64) transferred for aligned post-branch append.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swa_block_share_new_blocks_1549_ir(append_len: u64) -> u64 {
+    (match (append_len).checked_div(64u64) { Some(v) => v, None => 0u64 })
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

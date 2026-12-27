@@ -83,6 +83,7 @@ import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
+import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
@@ -3346,6 +3347,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1545_1546.hardeningAudit1545_1546Fns ++
         LeanSonic.Proofs.SelfSsotAudit25_1544.selfSsotAudit25_1544Fns ++
         LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541.inkling2ForcedPrefixAndFracPrefill1540_1541Fns ++
+        LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549.mgSwaLiveExactAndBlockShare1548_1549Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
