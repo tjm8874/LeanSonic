@@ -21,6 +21,10 @@ const COMMON_CERT_HEAD_CUH: &str =
 const COMMON_DFLASH2_CUH: &str = include_str!("../../../kernels/include/common/dflash2_common.cuh");
 const COMMON_BOUNDED_KV_CUH: &str =
     include_str!("../../../kernels/include/common/bounded_kv_merge.cuh");
+const BLOCK_GDN_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/gdn_sm120.cuh");
+const BLOCK_QSA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/qsa_sm120.cuh");
+const BLOCK_DFLASH2_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/spec/dflash2_sm120.cuh");
 
 fn strip_rtc_boilerplate(header: &str) -> String {
     let mut out = String::with_capacity(header.len());
@@ -76,6 +80,15 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
         | "common/bounded_kv_merge.cuh"
         | "include/common/bounded_kv_merge.cuh" => {
             Some(("common/bounded_kv_merge.cuh", COMMON_BOUNDED_KV_CUH))
+        }
+        "blocks/mixer/gdn_sm120.cuh" | "../blocks/mixer/gdn_sm120.cuh" => {
+            Some(("blocks/mixer/gdn_sm120.cuh", BLOCK_GDN_SM120_CUH))
+        }
+        "blocks/mixer/qsa_sm120.cuh" | "../blocks/mixer/qsa_sm120.cuh" => {
+            Some(("blocks/mixer/qsa_sm120.cuh", BLOCK_QSA_SM120_CUH))
+        }
+        "blocks/spec/dflash2_sm120.cuh" | "../blocks/spec/dflash2_sm120.cuh" => {
+            Some(("blocks/spec/dflash2_sm120.cuh", BLOCK_DFLASH2_SM120_CUH))
         }
         _ => None,
     }

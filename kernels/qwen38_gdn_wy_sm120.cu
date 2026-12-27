@@ -13,6 +13,7 @@
 #ifndef __CUDACC_RTC__
 #include "include/leansonic_verified.cuh"
 #endif
+#include "blocks/mixer/gdn_sm120.cuh"
 
 namespace q38_gdn_wy {
 

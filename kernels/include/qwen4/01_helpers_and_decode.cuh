@@ -23,6 +23,8 @@ typedef unsigned long long uint64_t;
 #include "include/leansonic_verified.cuh"
 #include "include/common/rope_dekker.cuh"
 #include "include/common/argmax_rank_key.cuh"
+#include "blocks/mixer/gdn_sm120.cuh"
+#include "blocks/mixer/qsa_sm120.cuh"
 
 namespace {
 

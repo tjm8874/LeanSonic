@@ -8,6 +8,7 @@ pub mod basin_kv;
 pub mod batch_spec_stats;
 pub mod bevy_cache;
 pub mod bitexact;
+pub mod blocks;
 pub mod bounded_kv_merge;
 pub mod bytecode;
 pub mod cascade_spec;
