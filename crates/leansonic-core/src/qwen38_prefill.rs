@@ -32,7 +32,9 @@ pub(crate) fn inline_cuda(source: &str) -> String {
         include_str!("../../../kernels/qwen38_gdn_wy_sm120.cu"),
         include_str!("../../../kernels/qwen38_loop_sm120.cu"),
     );
-    let with_hdr = if source.contains("namespace leansonic::verified") {
+    let with_hdr = if source.contains("namespace leansonic::verified")
+        || source.contains("#include \"include/leansonic_verified.cuh\"")
+    {
         source.to_string()
     } else {
         source.replace(

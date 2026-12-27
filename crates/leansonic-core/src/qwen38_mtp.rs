@@ -868,12 +868,19 @@ pub fn spec_decode_tokens_sampled(
     let mut verify_runner = SpecVerifyRunner::new();
     let mut step_counter: u64 = 0;
 
-    // Draw initial probabilistic draft distribution from the already-computed first MTP step.
+    // Issue `#1569`: when `max_new_tokens == 1`, `first_tok` is already known and the first loop
+    // iteration exits immediately before reading `cur_q`. Synchronize the stream so no GPU error
+    // is hidden, while skipping the unused 970 KiB `read_logits` D2H and distribution build.
     // Issue `#1546` (`basalt#4933`): width gating MUST use proposal-only distribution summary
     // `proposal_only_max_prob(&cur_q)` BEFORE sampling any realized draft token `d_k ~ q_k`,
     // preserving exact `0-TV` Leviathan marginal invariance (`HardeningAudit1545_1546.lean`).
-    let first_mtp_logits = mtp.read_logits()?;
-    let mut cur_q = truncated_distribution(&first_mtp_logits, sampling);
+    let mut cur_q = if low_ir::q38_sampled_skip_next_q_1569_ir(0, max_new_tokens as u64) {
+        mtp.sync_compute()?;
+        Vec::new()
+    } else {
+        let first_mtp_logits = mtp.read_logits()?;
+        truncated_distribution(&first_mtp_logits, sampling)
+    };
     let mut push_emit = |out: &mut Vec<u32>, tok: u32| -> bool {
         if !low_ir::q38_spec_can_run_1366_ir(
             max_new_tokens as u64,
@@ -992,8 +999,15 @@ pub fn spec_decode_tokens_sampled(
             _ => {}
         }
         let _ = mtp.step(row(eng, a)?, next, embed, lm_head)?;
-        let next_logits = mtp.read_logits()?;
-        cur_q = truncated_distribution(&next_logits, sampling);
+        // Issue `#1569`: `mtp.step` already synchronized and updated KV/pos/last_conf via
+        // `finish_draft`. If `out.len() + 1 >= max_new_tokens`, the next loop iteration emits
+        // `next` and exits without touching `cur_q`, so skip the unused 970 KiB D2H + dist build.
+        if low_ir::q38_sampled_skip_next_q_1569_ir(out.len() as u64, max_new_tokens as u64) {
+            cur_q.clear();
+        } else {
+            let next_logits = mtp.read_logits()?;
+            cur_q = truncated_distribution(&next_logits, sampling);
+        }
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
         let cycle_ms = if low_ir::df2_nonzero_len_1153_ir(low_ir::q4_vf_select_u64_1366_ir(
             verify_was_cold,

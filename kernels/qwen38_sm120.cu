@@ -21,9 +21,6 @@
 
 #ifndef __CUDACC_RTC__
 #include <stdint.h>
-#include "include/leansonic_verified.cuh"
-#include "include/common/rope_dekker.cuh"
-#include "include/common/argmax_rank_key.cuh"
 #else
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -33,6 +30,9 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
+#include "include/common/rope_dekker.cuh"
+#include "include/common/argmax_rank_key.cuh"
 
 namespace leansonic::qwen38 {
 

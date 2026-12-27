@@ -167,11 +167,75 @@ fn exact_dyadic_nucleus_keep_count_1020(cands: &[(u32, f64)], top_p: f64) -> usi
     cands.len().max(1)
 }
 
+/// Sort strategy for [`truncated_distribution_with_mode`] (`#1564`).
+///
+/// Honest Keep-or-Revert on `RTX PRO 5000 72 GB` (`qwen38-z24`, `N=6` ABBA):
+/// - **Path B (`select_nth_unstable_by(k) + sort(prefix k)`, `1 <= k <= 128 && n >= 4096 && top_p == 1.0`)**:
+///   KEPT (`Auto`) — real-logits sort `-91.54%` (`16.85 -> 1.43 ms`, `6/6`), 128-gen E2E `-24.10%` (`6/6`),
+///   `p95 ITL -18.28%`, `+0 B` VRAM / `+0 B` extra host buffer.
+/// - **Path C (16-bit bucket partition, `k == 0 && n == 248320`)**:
+///   REVERTED from runtime — real-logits sort `-8.76% < -20%` and E2E `-4.04% < -5%` vs Rust `sort_unstable_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruncatedDistSortMode {
+    /// Reference full `sort_unstable_by` over all candidates (Arm A).
+    Reference,
+    /// Path B: `select_nth_unstable_by(k) + sort(prefix k)` when `1 <= k <= 128 && n >= 4096 && top_p == 1.0`.
+    #[default]
+    Auto,
+}
+
+/// Issue `#1564`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
+///
+/// Always returns the original `pre_topk_len = n` prior to any `top_k` truncation so `#1013`
+/// tail exclusion receives the exact un-truncated count.
+fn sort_and_truncate_cands_1564(
+    cands: &mut Vec<(u32, f64)>,
+    top_k: usize,
+    top_p_bits: u64,
+    one_bits: u64,
+    sort_mode: TruncatedDistSortMode,
+) -> u64 {
+    let pre_topk_len = cands.len() as u64;
+    let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let allow_b = sort_mode == TruncatedDistSortMode::Auto;
+    if allow_b
+        && crate::generated_low_ir::sampling_sort_path_b_eligible_1564_ir(
+            top_k as u64,
+            pre_topk_len,
+            top_p_bits,
+            one_bits,
+        )
+    {
+        cands.select_nth_unstable_by(top_k, cmp);
+        cands.truncate(top_k);
+        cands.sort_unstable_by(cmp);
+    } else {
+        cands.sort_unstable_by(cmp);
+        if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(top_k as u64, pre_topk_len)
+        {
+            cands.truncate(top_k);
+        }
+    }
+    pre_topk_len
+}
+
 /// Computes the exact temperature-scaled, `top_k` & `top_p` truncated probability distribution
 /// over `logits`, returned as normalized `(token_id, prob)` pairs sorted by descending probability.
 ///
 /// When `cfg.is_greedy()`, returns `[(argmax_id, 1.0)]`.
 pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, f64)> {
+    if !crate::generated_low_ir::sampling_index_continue_995_ir(0, logits.len() as u64) {
+        return Vec::new();
+    }
+    truncated_distribution_with_mode(logits, cfg, TruncatedDistSortMode::Auto)
+}
+
+/// Same as [`truncated_distribution`], with explicit `#1564` sort-mode selection (`Reference` vs `Auto`).
+pub fn truncated_distribution_with_mode(
+    logits: &[f32],
+    cfg: SamplingConfig,
+    sort_mode: TruncatedDistSortMode,
+) -> Vec<(u32, f64)> {
     if !crate::generated_low_ir::sampling_index_continue_995_ir(0, logits.len() as u64) {
         return Vec::new();
     }
@@ -264,15 +328,9 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
         }
 
         // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
-        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let pre_topk_len = cands.len() as u64;
-        if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(
-            cfg.top_k as u64,
-            pre_topk_len,
-        ) {
-            cands.truncate(cfg.top_k);
-        }
+        // Issue `#1564`: preserve original `pre_topk_len = n` prior to any `top_k` truncation.
+        let pre_topk_len =
+            sort_and_truncate_cands_1564(&mut cands, cfg.top_k, top_p_bits, one_bits, sort_mode);
 
         // Ascending Neumaier summation prevents small tail weights from being absorbed (#1020).
         let mut sum_acc = 0.0f64;

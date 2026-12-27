@@ -9,7 +9,7 @@ use crate::generated_low_ir::{
 };
 use crate::spec_sampling::{
     counter_uniform_f64, leviathan_verify_step_bounded_unique_1560, proposal_only_max_prob,
-    sample_from_sparse, truncated_distribution, SamplingConfig,
+    sample_from_sparse, truncated_distribution_with_mode, SamplingConfig, TruncatedDistSortMode,
 };
 
 /// Target-owned group-32 weight planes shared across MTP/DMTP drafters (`#1554` Wave 2A).
@@ -92,6 +92,7 @@ pub trait SpecTargetModel {
 /// 3. Greedy `0-ULP` prefix matching (`spec_runner_accept_prefix_valid_1554_ir`).
 pub struct SpecVerifyRunner {
     scratch_q: Vec<f64>,
+    sort_mode: TruncatedDistSortMode,
 }
 
 impl Default for SpecVerifyRunner {
@@ -105,6 +106,7 @@ impl SpecVerifyRunner {
     pub fn new() -> Self {
         Self {
             scratch_q: Vec::new(),
+            sort_mode: TruncatedDistSortMode::Auto,
         }
     }
 
@@ -157,7 +159,7 @@ impl SpecVerifyRunner {
         let mut next_tok = None;
         for (pos, q_pos) in draft_qs.iter().take(max_b).enumerate() {
             target.copy_verify_logits_row(pos, row_logits)?;
-            let p_pos = truncated_distribution(row_logits, sampling);
+            let p_pos = truncated_distribution_with_mode(row_logits, sampling, self.sort_mode);
             let u_acc = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 1);
             let u_res = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 2);
             let (ok, emit) = leviathan_verify_step_bounded_unique_1560(
@@ -184,7 +186,8 @@ impl SpecVerifyRunner {
             Some(t) => t,
             None => {
                 target.copy_verify_logits_row(a, row_logits)?;
-                let p_bonus = truncated_distribution(row_logits, sampling);
+                let p_bonus =
+                    truncated_distribution_with_mode(row_logits, sampling, self.sort_mode);
                 let u_b = counter_uniform_f64(sampling.seed, step_counter + a as u64, 3);
                 sample_from_sparse(&p_bonus, u_b).0
             }
