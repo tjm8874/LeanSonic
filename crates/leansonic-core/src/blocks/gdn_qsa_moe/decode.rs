@@ -100,7 +100,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gemv_dense_on_stream(
+    pub(crate) fn gemv_dense_on_stream(
         &self,
         stream: crate::cuda_ffi::CUstream,
         w: &DenseWeight,
@@ -235,11 +235,11 @@ impl Qwen4GpuEngine {
         }
     }
 
-    pub(super) fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
+    pub(crate) fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
         self.record_forward_token_range(0, Q4_LAYERS, true, true, compute_logits)
     }
 
-    pub(super) fn record_forward_token_range(
+    pub(crate) fn record_forward_token_range(
         &self,
         l_start: usize,
         l_end: usize,
@@ -263,7 +263,7 @@ impl Qwen4GpuEngine {
 
         let mut has_prev_branch = !include_embed;
         let loop_on = self.loop_active();
-        let schedule = crate::qwen4_loop::build_q4_loop_schedule(if loop_on {
+        let schedule = crate::loop_adapter::q4::build_q4_loop_schedule(if loop_on {
             self.active_loop_passes()
         } else {
             1
@@ -275,7 +275,7 @@ impl Qwen4GpuEngine {
                 continue;
             }
             let p = step.pass_idx;
-            if loop_on && p >= 1 && l == crate::qwen4_loop::Q4_LOOP_CORE_START {
+            if loop_on && p >= 1 && l == crate::loop_adapter::q4::Q4_LOOP_CORE_START {
                 let ds = &self.loop_adapter.as_ref().unwrap().decode_scratch;
                 self.run_q4_loop_entry(
                     p,
@@ -918,7 +918,7 @@ impl Qwen4GpuEngine {
             has_prev_branch = true;
             if loop_on {
                 let ds = &self.loop_adapter.as_ref().unwrap().decode_scratch;
-                if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_START {
+                if p == 0 && l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_START {
                     self.run_q4_loop_fold_branch(
                         self.d_hc.ptr,
                         self.d_branch.ptr,
@@ -931,7 +931,7 @@ impl Qwen4GpuEngine {
                         1,
                     )?;
                     has_prev_branch = false;
-                } else if p == 0 && l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                } else if p == 0 && l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_END {
                     self.run_q4_loop_fold_branch(
                         self.d_hc.ptr,
                         self.d_branch.ptr,
@@ -945,7 +945,7 @@ impl Qwen4GpuEngine {
                     )?;
                     has_prev_branch = false;
                 } else if p >= 1 {
-                    if let Some(mix_slot) = crate::qwen4_loop::q4_mixer_slot_index(l) {
+                    if let Some(mix_slot) = crate::loop_adapter::q4::q4_mixer_slot_index(l) {
                         self.run_q4_loop_fold_branch(
                             self.d_hc.ptr,
                             self.d_branch.ptr,
@@ -957,7 +957,7 @@ impl Qwen4GpuEngine {
                             0,
                             1,
                         )?;
-                        let copy_dst = if l + 1 == crate::qwen4_loop::Q4_LOOP_CORE_END {
+                        let copy_dst = if l + 1 == crate::loop_adapter::q4::Q4_LOOP_CORE_END {
                             ds.m_prev.ptr
                         } else {
                             0
@@ -1317,7 +1317,7 @@ impl Qwen4GpuEngine {
     /// Dispatches `B=1` Zero-SMEM (`kid=1`, `120 KiB` L1), `B<=8` `BN32+db` on `<96` SMs (`kid=2`, `96 KiB` L1),
     /// and `B<=8` `BN64+db` on `>=96` SMs (`kid=3`, `64 KiB` L1), eliminating SM120 `64 -> 100 KiB` SMEM cliffs (`0-ULP`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_bq_multi4_launch(
+    pub(crate) fn gemv_bq_multi4_launch(
         &self,
         t0: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
         t1: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
@@ -1494,7 +1494,7 @@ impl Qwen4GpuEngine {
 }
 
 impl Qwen4GpuEngine {
-    pub(super) fn validate_decode_slots(&self, n_slots: usize) -> Result<(), String> {
+    pub(crate) fn validate_decode_slots(&self, n_slots: usize) -> Result<(), String> {
         if self.adaptive_q6 && n_slots > 1 {
             return Err("adaptive Q6 supports one decode slot".into());
         }
@@ -1505,7 +1505,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_shared_q6(
+    pub(crate) fn launch_shared_q6(
         &self,
         stream: crate::cuda_ffi::CUstream,
         x_f32: CUdeviceptr,
@@ -1550,7 +1550,7 @@ impl Qwen4GpuEngine {
         Err("unsupported shared Q6 shape".into())
     }
 
-    fn share_quant_one(
+    pub(crate) fn share_quant_one(
         &self,
         stream: crate::cuda_ffi::CUstream,
         mut x: CUdeviceptr,
@@ -1580,7 +1580,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_bq_launch(
+    pub(crate) fn gemv_bq_launch(
         &self,
         bq: &dense_quant::BlockQuantGpu,
         x_f32: CUdeviceptr,

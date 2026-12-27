@@ -12,14 +12,14 @@ use super::*;
 /// lazily allocated only when `free_vram >= 512 MiB` and `spilled_layers == 0`). Captures exact
 /// `ExactFp32` GDN `ssm_state` (`30 × 2 MiB`) + GDN `conv_state` (`30 × 128 KiB`) + PLE
 /// `conv_hist4` (`128 KiB`) at `K_64 = ((N - 32) / 64) * 64` during a single Turn-1 prefill pass.
-pub(super) struct Q4Align64SnapGpu {
+pub(crate) struct Q4Align64SnapGpu {
     pub(super) ple_conv_hist4: DeviceBuf, // F32 [4, 8192]
     pub(super) gdn_conv: Vec<DeviceBuf>,  // 30 x F32 [4, 8192]
     pub(super) gdn_ssm: Vec<DeviceBuf>,   // 30 x F32 [32, 128, 128]
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Q4Align64SnapMeta {
+pub(crate) struct Q4Align64SnapMeta {
     pub(super) slot: usize,
     pub(super) pos: usize,
     pub(super) ple_prev1: i64,
@@ -76,7 +76,7 @@ impl Qwen4GpuEngine {
                 .map_or(default_b, |v| v.clamp(16, default_b))
         };
         let mut b_cap = if self.loop_active() {
-            base_b.min(crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP)
+            base_b.min(crate::loop_adapter::q4::Q4_LOOP_PF_CHUNK_CAP)
         } else {
             base_b
         };

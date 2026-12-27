@@ -7,8 +7,9 @@ fn all_qwen4_pdl_launched_kernels_call_pdl_wait() {
     use std::path::Path;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mod_rs = fs::read_to_string(root.join("crates/leansonic-core/src/qwen4_gpu/mod.rs"))
-        .expect("read mod.rs");
+    let mod_rs =
+        fs::read_to_string(root.join("crates/leansonic-core/src/blocks/gdn_qsa_moe/mod.rs"))
+            .expect("read blocks/gdn_qsa_moe/mod.rs");
 
     // Map Q4Kernels struct field name -> CUDA kernel symbol name from `load("...")`.
     let mut field_to_sym: BTreeMap<String, String> = BTreeMap::new();
@@ -40,74 +41,82 @@ fn all_qwen4_pdl_launched_kernels_call_pdl_wait() {
         }
     }
 
-    // Parse all `q4_*` `__global__` and `__device__` function bodies in `kernels/include/qwen4/*.cuh`.
+    // Parse all `q4_*` `__global__` and `__device__` function bodies in `kernels/include/qwen4/*.cuh`
+    // and `kernels/blocks/{mixer,ffn}/*.cuh`.
     let mut funcs: BTreeMap<String, String> = BTreeMap::new();
-    let cuh_dir = root.join("kernels/include/qwen4");
-    for entry in fs::read_dir(&cuh_dir).expect("read cuh dir") {
-        let p = entry.expect("dir entry").path();
-        if p.extension().and_then(|s| s.to_str()) != Some("cuh") {
-            continue;
-        }
-        let txt = fs::read_to_string(&p).expect("read cuh");
-        let bytes = txt.as_bytes();
-        let mut idx = 0usize;
-        while let Some(rel) = txt[idx..].find("q4_") {
-            let start = idx + rel;
-            idx = start + 3;
-            let mut end = start + 3;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                end += 1;
-            }
-            let name = &txt[start..end];
-            let mut cur = end;
-            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
-                cur += 1;
-            }
-            if cur >= bytes.len() || bytes[cur] != b'(' {
+    for cuh_dir in [
+        root.join("kernels/include/qwen4"),
+        root.join("kernels/blocks/mixer"),
+        root.join("kernels/blocks/ffn"),
+    ] {
+        for entry in fs::read_dir(&cuh_dir).expect("read cuh dir") {
+            let p = entry.expect("dir entry").path();
+            if p.extension().and_then(|s| s.to_str()) != Some("cuh") {
                 continue;
             }
-            let line_start = txt[..start].rfind('\n').map_or(0, |n| n + 1);
-            let prefix_start = line_start.saturating_sub(120);
-            let prefix = &txt[prefix_start..start];
-            if !prefix.contains("__global__") && !prefix.contains("__device__") {
-                continue;
-            }
-            // Match parameter list parens.
-            let mut pdepth = 0usize;
-            while cur < bytes.len() {
-                if bytes[cur] == b'(' {
-                    pdepth += 1;
-                } else if bytes[cur] == b')' {
-                    pdepth -= 1;
-                    if pdepth == 0 {
-                        cur += 1;
-                        break;
-                    }
+            let txt = fs::read_to_string(&p).expect("read cuh");
+            let bytes = txt.as_bytes();
+            let mut idx = 0usize;
+            while let Some(rel) = txt[idx..].find("q4_") {
+                let start = idx + rel;
+                idx = start + 3;
+                let mut end = start + 3;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
                 }
-                cur += 1;
-            }
-            let Some(b_rel) = txt[cur..].find('{') else {
-                continue;
-            };
-            let b_start = cur + b_rel;
-            if b_start - cur > 600 || txt[cur..b_start].contains(';') {
-                continue;
-            }
-            let mut bdepth = 0usize;
-            let mut b_end = b_start;
-            while b_end < bytes.len() {
-                if bytes[b_end] == b'{' {
-                    bdepth += 1;
-                } else if bytes[b_end] == b'}' {
-                    bdepth -= 1;
-                    if bdepth == 0 {
-                        b_end += 1;
-                        break;
-                    }
+                let name = &txt[start..end];
+                let mut cur = end;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
                 }
-                b_end += 1;
+                if cur >= bytes.len() || bytes[cur] != b'(' {
+                    continue;
+                }
+                let line_start = txt[..start].rfind('\n').map_or(0, |n| n + 1);
+                let prefix_start = line_start.saturating_sub(120);
+                let prefix = &txt[prefix_start..start];
+                if !prefix.contains("__global__") && !prefix.contains("__device__") {
+                    continue;
+                }
+                // Match parameter list parens.
+                let mut pdepth = 0usize;
+                while cur < bytes.len() {
+                    if bytes[cur] == b'(' {
+                        pdepth += 1;
+                    } else if bytes[cur] == b')' {
+                        pdepth -= 1;
+                        if pdepth == 0 {
+                            cur += 1;
+                            break;
+                        }
+                    }
+                    cur += 1;
+                }
+                let Some(b_rel) = txt[cur..].find('{') else {
+                    continue;
+                };
+                let b_start = cur + b_rel;
+                if b_start - cur > 600 || txt[cur..b_start].contains(';') {
+                    continue;
+                }
+                let mut bdepth = 0usize;
+                let mut b_end = b_start;
+                while b_end < bytes.len() {
+                    if bytes[b_end] == b'{' {
+                        bdepth += 1;
+                    } else if bytes[b_end] == b'}' {
+                        bdepth -= 1;
+                        if bdepth == 0 {
+                            b_end += 1;
+                            break;
+                        }
+                    }
+                    b_end += 1;
+                }
+                funcs.insert(name.to_string(), txt[b_start..b_end].to_string());
             }
-            funcs.insert(name.to_string(), txt[b_start..b_end].to_string());
         }
     }
 
@@ -156,7 +165,7 @@ fn all_qwen4_pdl_launched_kernels_call_pdl_wait() {
                 continue;
             }
             let s = p.to_string_lossy();
-            if !s.contains("qwen4") {
+            if !s.contains("qwen4") && !s.contains("gdn_qsa_moe") {
                 continue;
             }
             let txt = fs::read_to_string(&p).expect("read rs");

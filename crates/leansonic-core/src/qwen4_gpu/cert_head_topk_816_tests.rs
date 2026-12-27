@@ -3,6 +3,24 @@
 //! fallback, dynamic CUDA Graph capture/replay, sanitizer red-control), and `N = 5` ABBA tests.
 
 use super::*;
+#[allow(unused_imports)]
+use crate::cuda_ffi::*;
+#[allow(unused_imports)]
+use crate::generated_low_ir::*;
+#[allow(unused_imports)]
+use crate::generated_spec::*;
+#[allow(unused_imports)]
+use core::ffi::c_void;
+#[allow(unused_imports)]
+use std::path::Path;
+#[allow(unused_imports)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[allow(unused_imports)]
+use std::time::Instant;
+
 use crate::cuda_ffi::{check_cu, CUgraph, CUgraphExec};
 
 #[test]

@@ -1,6 +1,7 @@
 //! Language Model Head Blocks (`#1529` Milestone B).
 
 pub mod certified_head;
+pub mod nc_cert_head;
 pub mod sparse_masked;
 
 use crate::blocks::BlockStateLayout;

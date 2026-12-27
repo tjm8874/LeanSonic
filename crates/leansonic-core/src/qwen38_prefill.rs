@@ -40,10 +40,11 @@ pub(crate) fn inline_cuda(source: &str) -> String {
             &format!("{hdr}\nnamespace leansonic::qwen38 {{"),
         )
     };
-    with_hdr.replace(
+    let combined = with_hdr.replace(
         "#ifndef __CUDACC_RTC__\n#include \"qwen38_prefill_sm120.cu\"\n#include \"qwen38_qsa_sm120.cu\"\n#include \"qwen38_gdn_wy_sm120.cu\"\n#include \"qwen38_loop_sm120.cu\"\n#endif",
         &extra,
-    )
+    );
+    crate::common_cuda::inline_common_cuda(&combined)
 }
 
 pub(super) struct PrefillWorkspace {

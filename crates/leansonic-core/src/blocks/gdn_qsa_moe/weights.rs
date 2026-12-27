@@ -24,7 +24,7 @@ use super::*;
 /// (or `preset-b` / `preset-c`) or `LEANSONIC_Q4_DENSE_QUANT=bf16`.
 pub const DEFAULT_AUTO_DENSE_PROFILE: Q4DenseQuantProfile = Q4DenseQuantProfile::preset_a_q8();
 
-pub(super) fn load_bf16_vram(
+pub(crate) fn load_bf16_vram(
     pool: &mut DeviceArenaPool,
     st: &ShardedSafeTensors,
     name: &str,
@@ -35,7 +35,7 @@ pub(super) fn load_bf16_vram(
     pool.from_host_bytes(tv.data)
 }
 
-pub(super) fn load_dense(
+pub(crate) fn load_dense(
     pool: &mut DeviceArenaPool,
     st: &ShardedSafeTensors,
     name: &str,
@@ -79,7 +79,7 @@ pub(super) fn load_dense(
     })
 }
 
-pub(super) fn load_dense_profiled(
+pub(crate) fn load_dense_profiled(
     pool: &mut DeviceArenaPool,
     st: &ShardedSafeTensors,
     name: &str,
@@ -94,7 +94,7 @@ pub(super) fn load_dense_profiled(
     load_dense(pool, st, name, use_q8_row)
 }
 
-pub(super) fn load_hc(
+pub(crate) fn load_hc(
     pool: &mut DeviceArenaPool,
     st: &ShardedSafeTensors,
     prefix: &str,
@@ -190,19 +190,16 @@ impl Q4HotEnv {
 }
 
 impl Qwen4GpuEngine {
-    pub fn load_from_dir(dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
-        Self::load_from_dir_with_options(dir, max_ctx, None)
-    }
-
-    pub(crate) fn load_from_dir_with_options(
+    pub fn load_from_dir_with_cuda(
         dir: impl AsRef<Path>,
         max_ctx: usize,
         force_q8_dense: Option<bool>,
+        cuda_src: &str,
     ) -> Result<Self, String> {
         let dir = dir.as_ref();
         let t0 = Instant::now();
         let ctx = CudaContextHandle::init(0)?;
-        let fns = Q4Kernels::compile(&ctx)?;
+        let fns = Q4Kernels::compile_from_src(&ctx, cuda_src)?;
         let sharded = ShardedSafeTensors::open_dir(dir)
             .map_err(|e| format!("open_dir {}: {e}", dir.display()))?;
 
@@ -990,8 +987,8 @@ impl Qwen4GpuEngine {
         // so `free_vram` accounts for the ~24 MB BF16/FP32 adapter + Pass-1/2 GDN & QSA KV state pools (`#522`).
         let loop_adapter = match std::env::var("LEANSONIC_LOOP_ADAPTER") {
             Ok(lp) if !lp.trim().is_empty() => {
-                let mode = crate::qwen4_loop::Qwen4LoopPassesMode::from_env()?;
-                Some(crate::qwen4_loop::Qwen4LoopAdapterGpu::load(
+                let mode = crate::loop_adapter::q4::Qwen4LoopPassesMode::from_env()?;
+                Some(crate::loop_adapter::q4::Qwen4LoopAdapterGpu::load(
                     &ctx,
                     Path::new(lp.trim()),
                     mode,

@@ -213,10 +213,19 @@ impl MtpBlockSpec {
 
     pub const fn nemochonk_mtp() -> Self {
         Self {
-            hidden_dim: 4096,
+            hidden_dim: crate::generated_spec::BLUEPRINT_NC_HIDDEN_DIM_1555_SSOT,
             max_depth: 4,
             uses_loop_draft: false,
             weight_format: QuantFormat::Nvfp4,
+        }
+    }
+
+    pub const fn qwen38_mtp() -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_Q38_HIDDEN_DIM_1555_SSOT,
+            max_depth: 4,
+            uses_loop_draft: false,
+            weight_format: QuantFormat::Flist,
         }
     }
 

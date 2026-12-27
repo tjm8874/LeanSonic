@@ -4,8 +4,8 @@
 
 #[test]
 fn qwen4_tok_ids_and_host_tok_ids_cover_multiseq_verify_meta_768() {
-    let src = include_str!("../src/qwen4_gpu/ragged_prefill.rs");
-    let mv_src = include_str!("../src/qwen4_gpu/multiseq_verify.rs");
+    let src = include_str!("../src/blocks/gdn_qsa_moe/ragged_prefill.rs");
+    let mv_src = include_str!("../src/blocks/gdn_qsa_moe/multiseq_verify.rs");
     assert!(
         mv_src.contains("from_raw_parts_mut(h_tok_ptr, 256 + 512)"),
         "expected multiseq_verify 256 + 512 slice changed; update contract test"

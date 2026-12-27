@@ -1,7 +1,6 @@
 //! Thin `Qwen4-35B-A3B` DFlash-2 model adapter delegating host orchestration to
-//! [`crate::blocks::spec::dflash2_w8_host`] (`#1554` Wave 2A).
+//! [`crate::blocks::spec::dflash2_w8_host`] (`#1554` Wave 2A / `#1555` Wave 2B).
 
-use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,22 +14,7 @@ pub fn q4_df2_kernel_src_nvrtc() -> String {
     crate::common_cuda::inline_common_cuda(Q4_DF2_KERNEL_SRC)
 }
 
-pub struct Qwen4DFlash2Drafter(pub DFlash2W8Drafter);
-
-impl Deref for Qwen4DFlash2Drafter {
-    type Target = DFlash2W8Drafter;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for Qwen4DFlash2Drafter {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+pub type Qwen4DFlash2Drafter = DFlash2W8Drafter;
 
 impl Qwen4DFlash2Drafter {
     pub fn load_from_file(
@@ -40,14 +24,14 @@ impl Qwen4DFlash2Drafter {
         n_seqs: usize,
         has_cert_head: bool,
     ) -> Result<Self, String> {
-        Ok(Self(DFlash2W8Drafter::load_from_file_with_src(
+        DFlash2W8Drafter::load_from_file_with_src(
             ctx,
             path,
             target_head,
             n_seqs,
             has_cert_head,
             &q4_df2_kernel_src_nvrtc(),
-        )?))
+        )
     }
 }
 

@@ -1,9 +1,11 @@
 //! Memory / Parametric Lookup Embedding (`PLE` / Engram) Blocks (`#1529` Milestone B).
 
+pub mod bounded_kv;
 pub mod ple_engram;
 
 use crate::blocks::{BlockStateLayout, BlockStateOps};
 
+pub use bounded_kv::{BoundedKvMode, BoundedKvSharedBuffers, BoundedMergeFrame};
 pub use ple_engram::{PleEngramBlock, PleEngramSpec};
 
 /// Zero-cost static-dispatch enum over optional memory blocks.

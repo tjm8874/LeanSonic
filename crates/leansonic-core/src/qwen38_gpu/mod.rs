@@ -2575,7 +2575,7 @@ mod cgroup_tests {
             "qwen38_gpu/prefill_impl.rs",
             "qwen38_gpu/moe_verify.rs",
             "qwen38_gpu/decode.rs",
-            "qwen4_mtp.rs",
+            "blocks/gdn_qsa_moe/mtp.rs",
         ] {
             let body = std::fs::read_to_string(src_dir.join(rel)).expect(rel);
             let prod = body.split("#[cfg(test)]").next().unwrap_or(&body);
@@ -2586,7 +2586,7 @@ mod cgroup_tests {
         }
 
         // 2. NemoChonk macro-prefill hot loop must not query `LEANSONIC_NC_GDP_WY` per subchunk.
-        let nc_pf = std::fs::read_to_string(src_dir.join("nemochonk_gpu/prefill_macro.rs"))
+        let nc_pf = std::fs::read_to_string(src_dir.join("blocks/gdp_dsa_moe/prefill_macro.rs"))
             .expect("prefill_macro.rs");
         assert!(
             !nc_pf.contains("LEANSONIC_NC_GDP_WY"),
@@ -2594,8 +2594,8 @@ mod cgroup_tests {
         );
 
         // 3. NemoChonk decode_mtp_streaming hot loop must not query MTP depth/tau via env::var.
-        let nc_mod =
-            std::fs::read_to_string(src_dir.join("nemochonk_gpu/mod.rs")).expect("nemochonk mod");
+        let nc_mod = std::fs::read_to_string(src_dir.join("blocks/gdp_dsa_moe/mod.rs"))
+            .expect("gdp_dsa_moe mod");
         let nc_prod = nc_mod.split("#[cfg(test)]").next().unwrap_or(&nc_mod);
         assert_eq!(
             nc_prod.matches("LEANSONIC_NC_MTP_DEPTH").count(),
@@ -2614,7 +2614,7 @@ mod cgroup_tests {
         );
 
         // 4. Qwen4 multiseq_verify must not read suffix burst env vars per verify step.
-        let q4_ms = std::fs::read_to_string(src_dir.join("qwen4_gpu/multiseq_verify.rs"))
+        let q4_ms = std::fs::read_to_string(src_dir.join("blocks/gdn_qsa_moe/multiseq_verify.rs"))
             .expect("multiseq_verify.rs");
         let q4_ms_prod = q4_ms.split("#[cfg(test)]").next().unwrap_or(&q4_ms);
         assert!(!q4_ms_prod.contains("LEANSONIC_SUFFIX_BURST"));

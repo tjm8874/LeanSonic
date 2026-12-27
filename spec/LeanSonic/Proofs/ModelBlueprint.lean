@@ -39,6 +39,34 @@ def blueprintDory2LoopCount1529 : Nat := 4
 def blueprintDory2HiddenDim1529 : Nat := 2560
 def blueprintDory2Vocab1529 : Nat := 131072
 
+-- Issue `#1555` (Wave 2B): Remaining 4 canonical monolith blueprint & CUDA block SSOT constants
+def blueprintQ4Layers1555 : Nat := 40
+def blueprintQ4GdnLayers1555 : Nat := 30
+def blueprintQ4QsaLayers1555 : Nat := 10
+def blueprintQ4HiddenDim1555 : Nat := 2048
+def blueprintQ4Vocab1555 : Nat := 248320
+def blueprintQ38Layers1555 : Nat := 48
+def blueprintQ38GdnLayers1555 : Nat := 36
+def blueprintQ38QsaLayers1555 : Nat := 12
+def blueprintQ38HiddenDim1555 : Nat := 2560
+def blueprintQ38Vocab1555 : Nat := 248320
+def blueprintInk2Layers1555 : Nat := 24
+def blueprintInk2SwaLayers1555 : Nat := 16
+def blueprintInk2GlobalLayers1555 : Nat := 8
+def blueprintInk2HiddenDim1555 : Nat := 2304
+def blueprintInk2Vocab1555 : Nat := 151936
+def blueprintNcLayers1555 : Nat := 40
+def blueprintNcGdpLayers1555 : Nat := 32
+def blueprintNcDsaLayers1555 : Nat := 8
+def blueprintNcHiddenDim1555 : Nat := 3072
+def blueprintNcVocab1555 : Nat := 262144
+def blueprintGdnSmemMax1555 : Nat := 16384
+def blueprintQsaSmemMax1555 : Nat := 24576
+def blueprintMoeSmemMax1555 : Nat := 31744
+def blueprintGdnMaxGridY1555 : Nat := 16
+def blueprintQsaMaxGridY1555 : Nat := 66
+def blueprintMoeMaxGridY1555 : Nat := 64
+
 inductive QuantFmt where
   | bf16
   | fp16
@@ -228,6 +256,16 @@ def mkDFlash2Contract (d ringBytes : Nat) (q : QuantFmt) : BlockContract :=
     perSlotStateBytes := ringBytes, rollbackReversible := true
     smemBytes := 32768, maxGridY := 16 }
 
+def mkPleContract (d stateBytes : Nat) (q : QuantFmt) : BlockContract :=
+  { inDim := d, outDim := d, quantFmt := q, stateKind := .pleConv
+    perSlotStateBytes := stateBytes, rollbackReversible := true
+    smemBytes := 16384, maxGridY := 64 }
+
+def mkMtpContract (d stateBytes : Nat) (q : QuantFmt) : BlockContract :=
+  { inDim := d, outDim := d, quantFmt := q, stateKind := .none
+    perSlotStateBytes := stateBytes, rollbackReversible := true
+    smemBytes := 16384, maxGridY := 16 }
+
 /-- Canonical `Muse-Glimmer-1.5-30B-NVFP4` declarative blueprint (`39` SWA + `13` Global NoPE). -/
 def museGlimmerBlueprint1529 : ModelBlueprint :=
   let swaLayer : LayerSpec :=
@@ -282,7 +320,7 @@ def dory2Blueprint1529 : ModelBlueprint :=
     hasDFlash2 := false
     totalWeightBytes := 4617089843 }
 
-/-- Canonical `Qwen4-35B-A3B` declarative blueprint (`30` GDN + `10` QSA, HC-4, 256E Top-8). -/
+/-- Canonical `Qwen4-35B-A3B` declarative blueprint (`30` GDN + `10` QSA, HC-4, PLE, 256E Top-8). -/
 def qwen4Blueprint1529 : ModelBlueprint :=
   let gdnLayer : LayerSpec :=
     { mixerKind := .gdn
@@ -290,14 +328,14 @@ def qwen4Blueprint1529 : ModelBlueprint :=
       ffnKind := .routedMoe 256 8
       ffn := mkRoutedMoeContract 2048 .nvfp4
       residualStreams := 4
-      pleMemory := none }
+      pleMemory := some (mkPleContract 2048 0 .bf16) }
   let qsaLayer : LayerSpec :=
     { mixerKind := .qsa
       mixer := mkQsaContract 2048 (4096 * 2 * 256 * 2) .nvfp4
       ffnKind := .routedMoe 256 8
       ffn := mkRoutedMoeContract 2048 .nvfp4
       residualStreams := 4
-      pleMemory := none }
+      pleMemory := some (mkPleContract 2048 0 .bf16) }
   { slug := "qwen4"
     hiddenDim := 2048
     vocabSize := 248320
@@ -308,6 +346,95 @@ def qwen4Blueprint1529 : ModelBlueprint :=
     hasNativeMtp := true
     hasDFlash2 := true
     totalWeightBytes := 21582210662 }
+
+/-- Canonical `Qwen3.8-Flash-Next` declarative blueprint (`36` GDN + `12` QSA, HC-4, PLE, 512E Top-10, `#1555`). -/
+def qwen38Blueprint1555 : ModelBlueprint :=
+  let gdnLayer : LayerSpec :=
+    { mixerKind := .gdn
+      mixer := mkGdnContract 2560 (48 * 128 * 128 * 4) .flist
+      ffnKind := .routedMoe 512 10
+      ffn := mkRoutedMoeContract 2560 .flist
+      residualStreams := 4
+      pleMemory := some (mkPleContract 2560 0 .bf16) }
+  let qsaLayer : LayerSpec :=
+    { mixerKind := .qsa
+      mixer := mkQsaContract 2560 (4096 * 2 * 256 * 2) .flist
+      ffnKind := .routedMoe 512 10
+      ffn := mkRoutedMoeContract 2560 .flist
+      residualStreams := 4
+      pleMemory := some (mkPleContract 2560 0 .bf16) }
+  { slug := "qwen38"
+    hiddenDim := 2560
+    vocabSize := 248320
+    residualTrait := .hyperConnection 4 320
+    layers := List.replicate 36 gdnLayer ++ List.replicate 12 qsaLayer
+    head := mkHeadContract 2560 248320 .flist
+    drafter := some (mkMtpContract 2560 0 .flist)
+    hasNativeMtp := true
+    hasDFlash2 := false
+    totalWeightBytes := 42949672960 }
+
+/-- Canonical `Inkling-2-Mini` declarative blueprint (`16` SWA + `8` Global GQA, 128E Top-8, `#1555`). -/
+def inkling2Blueprint1555 : ModelBlueprint :=
+  let swaLayer : LayerSpec :=
+    { mixerKind := .swa
+      mixer := mkSwaContract 2304 (1024 * 8 * 128 * 2) .w8a8
+      ffnKind := .routedMoe 128 8
+      ffn := mkRoutedMoeContract 2304 .w8a8
+      residualStreams := 1
+      pleMemory := none }
+  let gqaLayer : LayerSpec :=
+    { mixerKind := .gqaFull
+      mixer := mkGqaFullContract 2304 (4096 * 8 * 128 * 2) .w8a8
+      ffnKind := .routedMoe 128 8
+      ffn := mkRoutedMoeContract 2304 .w8a8
+      residualStreams := 1
+      pleMemory := none }
+  { slug := "inkling2"
+    hiddenDim := 2304
+    vocabSize := 151936
+    residualTrait := .standard
+    layers := List.replicate 16 swaLayer ++ List.replicate 8 gqaLayer
+    head := mkHeadContract 2304 151936 .w8a8
+    drafter := some (mkDFlash2Contract 2304 (5 * 2 * 2048 * 4 * 128 * 2) .w8a8)
+    hasNativeMtp := true
+    hasDFlash2 := true
+    totalWeightBytes := 19756849561 }
+
+/-- Canonical `Mistral-5-Nano (NemoChonk-95B-A7B)` declarative blueprint (`32` GDP + `8` DSA, 512E Top-8, `#1555`). -/
+def nemoChonkBlueprint1555 : ModelBlueprint :=
+  let gdpLayer : LayerSpec :=
+    { mixerKind := .gdp
+      mixer := mkGdpContract 3072 (32 * 128 * 128 * 4) .nvfp4
+      ffnKind := .routedMoe 512 8
+      ffn := mkRoutedMoeContract 3072 .nvfp4
+      residualStreams := 1
+      pleMemory := none }
+  let dsaLayer : LayerSpec :=
+    { mixerKind := .dsa
+      mixer := mkDsaContract 3072 (4096 * 576 * 2) .nvfp4
+      ffnKind := .routedMoe 512 8
+      ffn := mkRoutedMoeContract 3072 .nvfp4
+      residualStreams := 1
+      pleMemory := none }
+  { slug := "mistral-5-nano"
+    hiddenDim := 3072
+    vocabSize := 262144
+    residualTrait := .standard
+    layers := List.replicate 32 gdpLayer ++ List.replicate 8 dsaLayer
+    head := mkHeadContract 3072 262144 .nvfp4
+    drafter := some (mkMtpContract 3072 0 .nvfp4)
+    hasNativeMtp := true
+    hasDFlash2 := false
+    totalWeightBytes := 52076478464 }
+
+def canonicalBlueprintOf1555 : ModelFamily → ModelBlueprint
+  | .qwen4 => qwen4Blueprint1529
+  | .qwen38 => qwen38Blueprint1555
+  | .inkling2 => inkling2Blueprint1555
+  | .museGlimmer => museGlimmerBlueprint1529
+  | .nemoChonk => nemoChonkBlueprint1555
+  | .dory2 => dory2Blueprint1529
 
 -- ============================================================================
 -- 4. Bridge: `ModelBlueprint` -> `ModelOptSynthesis.ModelArchTraits` (`#1374`)
@@ -354,12 +481,66 @@ theorem dory2_blueprint_sound_1529 : BlueprintSound dory2Blueprint1529 := by
 theorem qwen4_blueprint_sound_1529 : BlueprintSound qwen4Blueprint1529 := by
   unfold BlueprintSound; decide
 
+theorem qwen38_blueprint_sound_1555 : BlueprintSound qwen38Blueprint1555 := by
+  unfold BlueprintSound; decide
+
+theorem inkling2_blueprint_sound_1555 : BlueprintSound inkling2Blueprint1555 := by
+  unfold BlueprintSound; decide
+
+theorem nemochonk_blueprint_sound_1555 : BlueprintSound nemoChonkBlueprint1555 := by
+  unfold BlueprintSound; decide
+
+theorem all_six_canonical_blueprints_sound_1555 (m : ModelFamily) :
+    BlueprintSound (canonicalBlueprintOf1555 m) := by
+  cases m
+  · exact qwen4_blueprint_sound_1529
+  · exact qwen38_blueprint_sound_1555
+  · exact inkling2_blueprint_sound_1555
+  · exact muse_glimmer_blueprint_sound_1529
+  · exact nemochonk_blueprint_sound_1555
+  · exact dory2_blueprint_sound_1529
+
+theorem qwen4_blueprint_matches_opt_synthesis_1555 :
+    blueprintToArchTraits qwen4Blueprint1529 = archTraitsOf .qwen4 := by
+  decide
+
+theorem qwen38_blueprint_matches_opt_synthesis_1555 :
+    blueprintToArchTraits qwen38Blueprint1555 = archTraitsOf .qwen38 := by
+  decide
+
+theorem inkling2_blueprint_matches_opt_synthesis_1555 :
+    blueprintToArchTraits inkling2Blueprint1555 = archTraitsOf .inkling2 := by
+  decide
+
+theorem nemochonk_blueprint_matches_opt_synthesis_1555 :
+    blueprintToArchTraits nemoChonkBlueprint1555 = archTraitsOf .nemoChonk := by
+  decide
+
 theorem muse_glimmer_blueprint_matches_opt_synthesis_1529 :
     blueprintToArchTraits museGlimmerBlueprint1529 = archTraitsOf .museGlimmer := by
   decide
 
 theorem dory2_blueprint_matches_opt_synthesis_1529 :
     blueprintToArchTraits dory2Blueprint1529 = archTraitsOf .dory2 := by
+  decide
+
+theorem all_six_blueprints_match_opt_synthesis_1555 (m : ModelFamily) :
+    blueprintToArchTraits (canonicalBlueprintOf1555 m) = archTraitsOf m := by
+  cases m
+  · exact qwen4_blueprint_matches_opt_synthesis_1555
+  · exact qwen38_blueprint_matches_opt_synthesis_1555
+  · exact inkling2_blueprint_matches_opt_synthesis_1555
+  · exact muse_glimmer_blueprint_matches_opt_synthesis_1529
+  · exact nemochonk_blueprint_matches_opt_synthesis_1555
+  · exact dory2_blueprint_matches_opt_synthesis_1529
+
+theorem wave2b_cuda_block_budgets_respect_sm120_cliffs_1555 :
+    blueprintGdnSmemMax1555 ≤ blueprintSm120Smem2CtaMax1529 ∧
+    blueprintQsaSmemMax1555 ≤ blueprintSm120Smem2CtaMax1529 ∧
+    blueprintMoeSmemMax1555 ≤ blueprintSm120Smem2CtaMax1529 ∧
+    blueprintGdnMaxGridY1555 ≤ blueprintCudaMaxGridY1529 ∧
+    blueprintQsaMaxGridY1555 ≤ blueprintCudaMaxGridY1529 ∧
+    blueprintMoeMaxGridY1555 ≤ blueprintCudaMaxGridY1529 := by
   decide
 
 theorem muse_glimmer_vram_admissible_pro4500_1529 :

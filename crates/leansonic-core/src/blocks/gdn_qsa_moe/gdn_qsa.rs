@@ -7,7 +7,7 @@ use super::*;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_launch_moe_group_sort(
+    pub(crate) fn pf_launch_moe_group_sort(
         &self,
         top8_ids: CUdeviceptr,
         exp_offsets: CUdeviceptr,
@@ -65,7 +65,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_launch_nvfp4_streamk(
+    pub(crate) fn pf_launch_nvfp4_streamk(
         &self,
         w: &Q4Nvfp4Mat,
         x_codes: CUdeviceptr,
@@ -147,7 +147,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_launch_quant_nvfp4_1term(
+    pub(crate) fn pf_launch_quant_nvfp4_1term(
         &self,
         src: CUdeviceptr,
         out_codes: CUdeviceptr,
@@ -182,7 +182,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pf_try_shared_nvfp4(
+    pub(crate) fn pf_try_shared_nvfp4(
         &self,
         l: usize,
         b: usize,
@@ -279,7 +279,7 @@ impl Qwen4GpuEngine {
         Ok(true)
     }
     #[inline]
-    pub(super) fn step_attn_layer_decode(&self, l: usize, pass_idx: u8) -> Result<(), String> {
+    pub(crate) fn step_attn_layer_decode(&self, l: usize, pass_idx: u8) -> Result<(), String> {
         let _nvtx = match &self.layers[l].attn {
             AttnLayerGpu::Gdn { .. } => crate::nvtx_range!("Qwen4::Decode::L{:02}::GDN", l),
             AttnLayerGpu::Qsa { .. } => crate::nvtx_range!("Qwen4::Decode::L{:02}::QSA", l),
@@ -368,9 +368,9 @@ impl Qwen4GpuEngine {
                     (conv_state.ptr, ssm_state.ptr)
                 } else {
                     match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
-                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                        .core_states[l - crate::loop_adapter::q4::Q4_LOOP_CORE_START]
                     {
-                        crate::qwen4_loop::Q4LoopCoreStateGpu::Gdn {
+                        crate::loop_adapter::q4::Q4LoopCoreStateGpu::Gdn {
                             conv_state: ecs,
                             ssm_state: ess,
                         } => (ecs.ptr, ess.ptr),
@@ -537,9 +537,9 @@ impl Qwen4GpuEngine {
                     )
                 } else {
                     match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
-                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                        .core_states[l - crate::loop_adapter::q4::Q4_LOOP_CORE_START]
                     {
-                        crate::qwen4_loop::Q4LoopCoreStateGpu::Qsa {
+                        crate::loop_adapter::q4::Q4LoopCoreStateGpu::Qsa {
                             k_cache: ekc,
                             v_cache: evc,
                             k_scales: eks,
@@ -735,7 +735,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prefill_attn_layer_chunk(
+    pub(crate) fn prefill_attn_layer_chunk(
         &self,
         l: usize,
         pass_idx: u8,
@@ -973,9 +973,9 @@ impl Qwen4GpuEngine {
                     (conv_state.ptr, ssm_state.ptr)
                 } else {
                     match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
-                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                        .core_states[l - crate::loop_adapter::q4::Q4_LOOP_CORE_START]
                     {
-                        crate::qwen4_loop::Q4LoopCoreStateGpu::Gdn {
+                        crate::loop_adapter::q4::Q4LoopCoreStateGpu::Gdn {
                             conv_state: ecs,
                             ssm_state: ess,
                         } => (ecs.ptr, ess.ptr),
@@ -2223,9 +2223,9 @@ impl Qwen4GpuEngine {
                     )
                 } else {
                     match &self.loop_adapter.as_ref().unwrap().extra_passes[(pass_idx - 1) as usize]
-                        .core_states[l - crate::qwen4_loop::Q4_LOOP_CORE_START]
+                        .core_states[l - crate::loop_adapter::q4::Q4_LOOP_CORE_START]
                     {
-                        crate::qwen4_loop::Q4LoopCoreStateGpu::Qsa {
+                        crate::loop_adapter::q4::Q4LoopCoreStateGpu::Qsa {
                             k_cache: ekc,
                             v_cache: evc,
                             k_scales: eks,
@@ -2863,7 +2863,7 @@ impl Qwen4GpuEngine {
 
     /// Captures all non-SSM active recurrent metadata (`conv_f32` and `Q4CKPT01` extra blob)
     /// for the currently active slot 0 without touching or allocating `ssm_state` (`#843`).
-    pub(super) fn capture_active_conv_and_extra(&self) -> Result<(Vec<f32>, Vec<u8>), String> {
+    pub(crate) fn capture_active_conv_and_extra(&self) -> Result<(Vec<f32>, Vec<u8>), String> {
         let mut total_conv_f32 = 0usize;
         for layer in &self.layers {
             if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
@@ -2973,7 +2973,7 @@ impl Qwen4GpuEngine {
     /// FP32 `ssm_state` directly into `rec[16 + idx * layer_bytes .. 16 + (idx + 1) * layer_bytes]`
     /// via synchronous `cuMemcpyDtoH_v2`, eliminating the temporary 60 MiB `ssm_blob` allocation
     /// and host-to-host `memcpy` while preserving exact `Q4RECP01` wire bytes.
-    pub(super) fn capture_q4recp01_active_slot(
+    pub(crate) fn capture_q4recp01_active_slot(
         &self,
         mode: crate::sticky_slot::GdnRestQuantMode,
         strategy: Q4Recp01Fp32Strategy,

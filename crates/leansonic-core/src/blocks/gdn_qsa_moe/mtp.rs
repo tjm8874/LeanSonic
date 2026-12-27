@@ -12,11 +12,11 @@ use core::ffi::c_void;
 use std::path::Path;
 
 use super::*;
+use crate::blocks::spec::dflash2_w8_host::{find_qwen4_dflash2, DFlash2W8Drafter, Q4TargetHeadRef};
 use crate::generated_low_ir as low_ir;
 use crate::generated_spec::{
     Q4_LAYERS_1336_SSOT, Q4_MTP_COMMIT_CHUNK_SSOT, Q4_VERIFY_MAX_B_SSOT, Q4_VOCAB_1336_SSOT,
 };
-use crate::qwen4_dflash2::{find_qwen4_dflash2, Q4TargetHeadRef, Qwen4DFlash2Drafter};
 use crate::spec_curvek::SuffixDrafter;
 use crate::weights::f32_to_e4m3_pos;
 
@@ -25,16 +25,21 @@ pub const Q4_VERIFY_MAX_B: usize = crate::generated_spec::Q4_VERIFY_MAX_B_SSOT;
 // Forward metadata and token IDs can be rewritten before the previous rollback
 // finishes reading the host. Both commit paths run after the verify readback
 // on the same compute stream, so they can share their own pinned region.
-pub(super) const VERIFY_FORWARD_WORDS: usize = crate::generated_spec::Q4_VERIFY_FORWARD_WORDS_SSOT;
-const VERIFY_COMMIT_WORDS: usize = crate::generated_spec::Q4_VERIFY_COMMIT_WORDS_SSOT; // Weaver row + path, or 4 tree words
+pub(crate) const VERIFY_FORWARD_WORDS: usize = crate::generated_spec::Q4_VERIFY_FORWARD_WORDS_SSOT;
+pub(crate) const VERIFY_COMMIT_WORDS: usize = crate::generated_spec::Q4_VERIFY_COMMIT_WORDS_SSOT; // Weaver row + path, or 4 tree words
 const _: () = assert!(VERIFY_COMMIT_WORDS >= 4);
 
-pub(super) const MTP_COMMIT_CHUNK: usize = crate::generated_spec::Q4_MTP_COMMIT_CHUNK_SSOT;
-const MTP_COMMIT_BUF_CAP: usize = crate::generated_spec::Q4_MTP_COMMIT_BUF_CAP_SSOT;
+pub(crate) const MTP_COMMIT_CHUNK: usize = crate::generated_spec::Q4_MTP_COMMIT_CHUNK_SSOT;
+pub(crate) const MTP_COMMIT_BUF_CAP: usize = crate::generated_spec::Q4_MTP_COMMIT_BUF_CAP_SSOT;
 
 // Bits 20..=26 identify the captured head grid. Mask the -1 sentinel too,
 // otherwise it fills those bits and all shortlist sizes share the same graph.
-fn mtp_graph_key(forbid_id: i32, shortlist_k: usize, sparse: bool, sampling: bool) -> i32 {
+pub(crate) fn mtp_graph_key(
+    forbid_id: i32,
+    shortlist_k: usize,
+    sparse: bool,
+    sampling: bool,
+) -> i32 {
     const TOKEN_MASK: i32 = crate::generated_spec::Q4_MTP_GRAPH_KEY_TOKEN_MASK_SSOT;
     const _: () = assert!(Q4_VOCAB <= TOKEN_MASK as usize);
     debug_assert!(shortlist_k < 128);
@@ -47,7 +52,7 @@ fn mtp_graph_key(forbid_id: i32, shortlist_k: usize, sparse: bool, sampling: boo
 }
 
 #[test]
-fn mtp_graph_key_separates_shortlist_and_replay_modes() {
+pub(crate) fn mtp_graph_key_separates_shortlist_and_replay_modes() {
     let mut keys = std::collections::HashSet::new();
     for forbid_id in [-1, 0, (Q4_VOCAB - 1) as i32] {
         for k in [0, 32, 48, 64, 100] {
@@ -62,65 +67,65 @@ fn mtp_graph_key_separates_shortlist_and_replay_modes() {
     }
 }
 
-pub(super) struct Q4MtpDrafter {
-    pre_fc_norm_emb: DeviceBuf,        // BF16 [2048]
-    pre_fc_norm_hid: DeviceBuf,        // BF16 [8192]
-    fc_embedding: DenseWeight,         // BlockQuant(Q8) [2048, 2048]
-    fc_hidden: DenseWeight,            // BlockQuant(Q8) [2048, 2048]
-    pub(super) layer0: Q4LayerGpu,     // 1x QSA (w/ Sparse Indexer) + 256-expert FP8 MoE
-    out_hc: HyperConnGpu,              // mtp.hyper_connection_mixer (BlockQuant(Fp8))
-    d_emb_raw: DeviceBuf,              // F32 [2048]
-    d_emb_norm: DeviceBuf,             // F32 [2048]
-    d_emb_proj: DeviceBuf,             // F32 [2048]
-    d_hid_norm: DeviceBuf,             // F32 [8192]
-    d_hid_proj: DeviceBuf,             // F32 [8192]
-    d_hc_cur: DeviceBuf,               // F32 [8192]
-    d_meta: DeviceBuf,                 // I32 [2]
-    pub(super) d_prev_hc: DeviceBuf,   // F32 [8192]
-    pub(super) d_ring_snap: DeviceBuf, // F32 [4 * 128]
-    d_commit_hc: DeviceBuf,            // F32 [64 * 8192]
-    d_pending_hc: DeviceBuf,           // F32 [64 * 8192] lazy commit staging
-    pub(super) pending_toks: Vec<u32>,
-    d_commit_toks: DeviceBuf,     // I32 [64]
-    h_commit_toks: PinnedHostBuf, // Mapped-pinned I32 [64] toks + [64 * 2] step_metas
-    d_top1_out: DeviceBuf,        // VRAM 512 B
-    h_top1_out: PinnedHostBuf,    // Mapped-pinned 512 B
-    step_graph: Option<CapturedGraphExec>,
-    step_graph_forbid: i32,
-    step_graph_failed: bool,
-    multi_graphs: [Option<CapturedGraphExec>; 7],
-    multi_graph_key: i32,
-    commit_graphs: [Option<CapturedGraphExec>; 9],
-    commit_graph_64: Option<CapturedGraphExec>,
-    commit_graph_failed: bool,
-    pub(super) ema_acc: f32,
-    pub(super) committed_pos: usize,
+pub(crate) struct Q4MtpDrafter {
+    pub(crate) pre_fc_norm_emb: DeviceBuf, // BF16 [2048]
+    pub(crate) pre_fc_norm_hid: DeviceBuf, // BF16 [8192]
+    pub(crate) fc_embedding: DenseWeight,  // BlockQuant(Q8) [2048, 2048]
+    pub(crate) fc_hidden: DenseWeight,     // BlockQuant(Q8) [2048, 2048]
+    pub(crate) layer0: Q4LayerGpu,         // 1x QSA (w/ Sparse Indexer) + 256-expert FP8 MoE
+    pub(crate) out_hc: HyperConnGpu,       // mtp.hyper_connection_mixer (BlockQuant(Fp8))
+    pub(crate) d_emb_raw: DeviceBuf,       // F32 [2048]
+    pub(crate) d_emb_norm: DeviceBuf,      // F32 [2048]
+    pub(crate) d_emb_proj: DeviceBuf,      // F32 [2048]
+    pub(crate) d_hid_norm: DeviceBuf,      // F32 [8192]
+    pub(crate) d_hid_proj: DeviceBuf,      // F32 [8192]
+    pub(crate) d_hc_cur: DeviceBuf,        // F32 [8192]
+    pub(crate) d_meta: DeviceBuf,          // I32 [2]
+    pub(crate) d_prev_hc: DeviceBuf,       // F32 [8192]
+    pub(crate) d_ring_snap: DeviceBuf,     // F32 [4 * 128]
+    pub(crate) d_commit_hc: DeviceBuf,     // F32 [64 * 8192]
+    pub(crate) d_pending_hc: DeviceBuf,    // F32 [64 * 8192] lazy commit staging
+    pub(crate) pending_toks: Vec<u32>,
+    pub(crate) d_commit_toks: DeviceBuf,     // I32 [64]
+    pub(crate) h_commit_toks: PinnedHostBuf, // Mapped-pinned I32 [64] toks + [64 * 2] step_metas
+    pub(crate) d_top1_out: DeviceBuf,        // VRAM 512 B
+    pub(crate) h_top1_out: PinnedHostBuf,    // Mapped-pinned 512 B
+    pub(crate) step_graph: Option<CapturedGraphExec>,
+    pub(crate) step_graph_forbid: i32,
+    pub(crate) step_graph_failed: bool,
+    pub(crate) multi_graphs: [Option<CapturedGraphExec>; 7],
+    pub(crate) multi_graph_key: i32,
+    pub(crate) commit_graphs: [Option<CapturedGraphExec>; 9],
+    pub(crate) commit_graph_64: Option<CapturedGraphExec>,
+    pub(crate) commit_graph_failed: bool,
+    pub(crate) ema_acc: f32,
+    pub(crate) committed_pos: usize,
 }
 
 /// Single pre-verify recurrent snapshot + compact per-layer replay inputs (`~96 MiB` total vs `960 MiB`
 /// for `15` full snapshots; `0.00 ms` rollback on full accept, `2`-launch rollback on partial accept!).
-pub(super) struct Q4VerifySnap {
+pub(crate) struct Q4VerifySnap {
     #[allow(dead_code)]
-    ple_snaps: Vec<DeviceBuf>, // 16 x F32 [4, 8192] (`2.00 MiB` total)
-    gdn_conv0: Vec<DeviceBuf>,      // 30 x F32 [4, 8192] (`3.75 MiB` total)
-    gdn_ssm0: Vec<DeviceBuf>,       // 30 x F32 [32, 128, 128] (`60.0 MiB` total)
-    saved_qkv_in: Vec<DeviceBuf>,   // 30 x F32 [16, 8192] (`15.0 MiB` total)
-    saved_qkv_norm: Vec<DeviceBuf>, // 30 x F32 [16, 8192] (`15.0 MiB` total)
-    saved_a: Vec<DeviceBuf>,        // 30 x F32 [16, 32] (`60 KiB` total)
-    saved_b: Vec<DeviceBuf>,        // 30 x F32 [16, 32] (`60 KiB` total)
-    qsa_idx_ring0: Vec<DeviceBuf>,  // 10 x F32 [4, 128] (`20 KiB` total)
-    saved_idx_proj: Vec<DeviceBuf>, // 10 x F32 [16, 640] (`400 KiB` total)
-    alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [16, 128] (`40 KiB` total for Branch M `#529` & Weaver tree `#532`)
-    pub(crate) d_rb_meta: DeviceBuf, // `[240]` u64 (`1,920 B`)
-    d_rb_gdn: [DeviceBuf; 2],        // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
-    pub(crate) h_meta_toks: PinnedHostBuf, // Disjoint forward and commit upload regions.
+    pub(crate) ple_snaps: Vec<DeviceBuf>, // 16 x F32 [4, 8192] (`2.00 MiB` total)
+    pub(crate) gdn_conv0: Vec<DeviceBuf>, // 30 x F32 [4, 8192] (`3.75 MiB` total)
+    pub(crate) gdn_ssm0: Vec<DeviceBuf>,  // 30 x F32 [32, 128, 128] (`60.0 MiB` total)
+    pub(crate) saved_qkv_in: Vec<DeviceBuf>, // 30 x F32 [16, 8192] (`15.0 MiB` total)
+    pub(crate) saved_qkv_norm: Vec<DeviceBuf>, // 30 x F32 [16, 8192] (`15.0 MiB` total)
+    pub(crate) saved_a: Vec<DeviceBuf>,   // 30 x F32 [16, 32] (`60 KiB` total)
+    pub(crate) saved_b: Vec<DeviceBuf>,   // 30 x F32 [16, 32] (`60 KiB` total)
+    pub(crate) qsa_idx_ring0: Vec<DeviceBuf>, // 10 x F32 [4, 128] (`20 KiB` total)
+    pub(crate) saved_idx_proj: Vec<DeviceBuf>, // 10 x F32 [16, 640] (`400 KiB` total)
+    pub(crate) alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [16, 128] (`40 KiB` total for Branch M `#529` & Weaver tree `#532`)
+    pub(crate) d_rb_meta: DeviceBuf,            // `[240]` u64 (`1,920 B`)
+    pub(crate) d_rb_gdn: [DeviceBuf; 2],        // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
+    pub(crate) h_meta_toks: PinnedHostBuf,      // Disjoint forward and commit upload regions.
     pub(crate) h_preds_pinned: PinnedHostBuf, // Pinned `[16]` I32 argmax download (`64 B`, 0 sync DtoH!)
     pub(crate) d_metas_packed: DeviceBuf, // Contiguous `[128]` I32 (`512 B`: `[16, 2]` + `[split_parent..last_row]` + `[tree_mode, parent, anc_lo, anc_hi, win_path, fork_slots]`)
-    d_qsa_split_out_b: DeviceBuf,         // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
-    d_qsa_split_ml_b: DeviceBuf,          // `[16, 32, 16, 2]` F32 (`64 KiB`)
-    d_idx_q_b: DeviceBuf,                 // `[16, 4, 128]` F32 (`32 KiB`)
-    d_idx_scores_b: DeviceBuf,            // `[16, max_blocks]` F32
-    d_sel_blocks_b: DeviceBuf,            // `[16, 512]` I32 (`32 KiB`)
+    pub(crate) d_qsa_split_out_b: DeviceBuf, // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
+    pub(crate) d_qsa_split_ml_b: DeviceBuf, // `[16, 32, 16, 2]` F32 (`64 KiB`)
+    pub(crate) d_idx_q_b: DeviceBuf,      // `[16, 4, 128]` F32 (`32 KiB`)
+    pub(crate) d_idx_scores_b: DeviceBuf, // `[16, max_blocks]` F32
+    pub(crate) d_sel_blocks_b: DeviceBuf, // `[16, 512]` I32 (`32 KiB`)
     pub(crate) verify_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket `b in 2..=16` captured verify graphs (slot 0)
     pub(crate) verify_prefix_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket resident prefix graphs (`0..resident_layers`) for spilled 16 GB tier (`#768`)
     pub(crate) verify_prefix_graph_captures: u64, // Total `verify_prefix_graphs` captures (`#958` re-capture guard)
@@ -320,7 +325,7 @@ impl Q4VerifySnap {
 }
 
 #[inline]
-fn f32_to_e2m1_nib(v: f32) -> u8 {
+pub(crate) fn f32_to_e2m1_nib(v: f32) -> u8 {
     let sgn = if v < 0.0 { 8u8 } else { 0u8 };
     let a = v.abs();
     let m = if a <= 0.25 {
@@ -343,7 +348,7 @@ fn f32_to_e2m1_nib(v: f32) -> u8 {
     sgn | m
 }
 
-fn quant_f32_row_slice_nvfp4(
+pub(crate) fn quant_f32_row_slice_nvfp4(
     rows: usize,
     cols: usize,
     mut read_elem: impl FnMut(usize, usize) -> f32,
@@ -406,7 +411,11 @@ impl Qwen4GpuEngine {
     }
 
     /// Auto-discovers or loads an explicit `Qwen4-35B-A3B-Dflash2` drafter (`#495` Insight A).
-    pub fn load_dflash2(&mut self, explicit_path: Option<&Path>) -> Result<bool, String> {
+    pub fn load_dflash2_with_cuda(
+        &mut self,
+        explicit_path: Option<&Path>,
+        df2_cuda_src: &str,
+    ) -> Result<bool, String> {
         if explicit_path == Some(Path::new("none")) {
             return Ok(false);
         }
@@ -420,12 +429,13 @@ impl Qwen4GpuEngine {
         let head_ref = self.target_head_ref();
         let n_seqs = self.num_slots().max(1);
         let has_cert_head = self.cert_head.is_some();
-        let mut df2 = Qwen4DFlash2Drafter::load_from_file(
+        let mut df2 = DFlash2W8Drafter::load_from_file_with_src(
             &self.ctx,
             &st_path,
             head_ref,
             n_seqs,
             has_cert_head,
+            df2_cuda_src,
         )?;
         df2.sampling_temp = self.sampling_temp;
         df2.sampling_top_p = self.sampling_top_p;
@@ -1019,11 +1029,11 @@ impl Qwen4GpuEngine {
             .map(|(v, _, _, _)| v)
     }
 
-    pub(super) fn draft_dflash2_with_step0(
+    pub(crate) fn draft_dflash2_with_step0(
         &mut self,
         cur_tok: u32,
         max_k: usize,
-    ) -> Result<crate::qwen4_dflash2::Df2DraftOut, String> {
+    ) -> Result<crate::blocks::spec::dflash2_w8_host::Df2DraftOut, String> {
         let head_ref = self.target_head_ref();
         let embed_ptr = self.embed_tokens.dev_ptr();
         let cert_ref = self.cert_head.as_ref();
@@ -1036,12 +1046,12 @@ impl Qwen4GpuEngine {
 
     /// Enqueue `DFlash2` + optional teacher-forced `MTP(k_mtp)` on `compute_stream` before a single
     /// CPU-GPU sync (`#529`), eliminating sequential inter-drafter drain bubbles on creative prose.
-    pub(super) fn draft_dflash2_and_mtp_pipelined(
+    pub(crate) fn draft_dflash2_and_mtp_pipelined(
         &mut self,
         cur_tok: u32,
         max_k_df2: usize,
         k_mtp: usize,
-    ) -> Result<(crate::qwen4_dflash2::Df2DraftOut, Vec<u32>), String> {
+    ) -> Result<(crate::blocks::spec::dflash2_w8_host::Df2DraftOut, Vec<u32>), String> {
         let k_mtp = k_mtp.min(2);
         if !low_ir::q4_mtp_ctx_admit_1366_ir(
             self.pos.saturating_sub(1) as u64,
@@ -1247,7 +1257,7 @@ impl Qwen4GpuEngine {
         Ok((df2_out, mtp_drafts))
     }
 
-    pub(super) fn flush_mtp_pending(&mut self) -> Result<(), String> {
+    pub(crate) fn flush_mtp_pending(&mut self) -> Result<(), String> {
         let (toks, start_pos, pending_ptr) = {
             let Some(mtp) = self.mtp.as_mut() else {
                 return Ok(());
@@ -1264,7 +1274,7 @@ impl Qwen4GpuEngine {
         self.commit_mtp_kv_batch(pending_ptr, &toks, start_pos)
     }
 
-    pub(super) fn enqueue_mtp_pending(
+    pub(crate) fn enqueue_mtp_pending(
         &mut self,
         hc_src_ptr: CUdeviceptr,
         toks: &[u32],
@@ -1325,7 +1335,7 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    fn record_mtp_commit_step(
+    pub(crate) fn record_mtp_commit_step(
         &self,
         hc_sub: CUdeviceptr,
         toks_ptr: CUdeviceptr,
@@ -1691,7 +1701,7 @@ impl Qwen4GpuEngine {
     /// Teacher-forced KV-only MTP state commit (`#524`): advances `mtp.layer0.attn`'s QSA KV cache
     /// and sparse indexer (`idx_raw_k_ring` + `idx_block_k`) across `(hc_l39[0..n], next_toks[0..n])`
     /// at MTP positions `start_pos .. start_pos + n`, skipping `q_proj`, `qsa_attn`, `o_proj`, and `MoE`!
-    pub(super) fn commit_mtp_kv_batch(
+    pub(crate) fn commit_mtp_kv_batch(
         &mut self,
         hc_l39_ptr: CUdeviceptr,
         next_toks: &[u32],
@@ -2202,7 +2212,7 @@ impl Qwen4GpuEngine {
     }
 
     /// Record one CUDA-Graph-safe MTP draft step (`meta_ptr` -> `mtp.layer0` -> `NVFP4` proxy top-1 + prob).
-    fn record_mtp_draft_step(
+    pub(crate) fn record_mtp_draft_step(
         &self,
         meta_ptr: CUdeviceptr,
         out_id_ptr: CUdeviceptr,
@@ -2814,7 +2824,7 @@ impl Qwen4GpuEngine {
         self.draft_mtp_with_scores(cur_tok, k, None, 0.)
     }
 
-    fn draft_mtp_with_scores(
+    pub(crate) fn draft_mtp_with_scores(
         &mut self,
         cur_tok: u32,
         k: usize,
@@ -3313,7 +3323,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_b8(
+    pub(crate) fn gemv_b8(
         &self,
         w: CUdeviceptr,
         x: CUdeviceptr,
@@ -3354,7 +3364,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_small_pair_b8(
+    pub(crate) fn gemv_small_pair_b8(
         &self,
         wa: CUdeviceptr,
         wb: CUdeviceptr,
@@ -3374,7 +3384,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_small_pair_b8_ext(
+    pub(crate) fn gemv_small_pair_b8_ext(
         &self,
         wa: CUdeviceptr,
         wb: CUdeviceptr,
@@ -3435,7 +3445,7 @@ impl Qwen4GpuEngine {
         self.launch_pdl(self.fns.bf16_gemv_small_pair_b8, gx, gy, 256, &mut args)
     }
 
-    pub(super) fn ensure_verify_xq_i8(
+    pub(crate) fn ensure_verify_xq_i8(
         &self,
         x: CUdeviceptr,
         cols: i32,
@@ -3444,7 +3454,7 @@ impl Qwen4GpuEngine {
         self.verify_xq_on(self.ctx.compute_stream, x, cols, b)
     }
 
-    fn verify_xq_on(
+    pub(crate) fn verify_xq_on(
         &self,
         stream: crate::cuda_ffi::CUstream,
         x: CUdeviceptr,
@@ -3478,7 +3488,7 @@ impl Qwen4GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_dense_b8(
+    pub(crate) fn gemv_dense_b8(
         &self,
         w: &DenseWeight,
         x: CUdeviceptr,
@@ -3689,7 +3699,7 @@ impl Qwen4GpuEngine {
         Ok(k_keep)
     }
 
-    fn verify_spec_tree_tokens_impl(
+    pub(crate) fn verify_spec_tree_tokens_impl(
         &mut self,
         cur_tok: u32,
         drafts: &[u32],
@@ -4564,7 +4574,7 @@ impl Qwen4GpuEngine {
         Ok((emitted, acc, win_m))
     }
 
-    pub(super) fn swap_ssm_with_verify_snap(&mut self) {
+    pub(crate) fn swap_ssm_with_verify_snap(&mut self) {
         let Some(vsnap) = self.verify_snap.as_mut() else {
             return;
         };
@@ -4577,7 +4587,7 @@ impl Qwen4GpuEngine {
         }
     }
 
-    pub(super) fn ensure_canonical_ssm_parity(&mut self) -> Result<(), String> {
+    pub(crate) fn ensure_canonical_ssm_parity(&mut self) -> Result<(), String> {
         if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.swap_ssm_with_verify_snap();
             self.record_commit_verify_ssm()?;
@@ -4586,7 +4596,7 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    fn record_commit_verify_ssm(&self) -> Result<(), String> {
+    pub(crate) fn record_commit_verify_ssm(&self) -> Result<(), String> {
         let vsnap = self.verify_snap.as_ref().unwrap();
         let mut g_idx = 0usize;
         for l in &self.layers {
@@ -4775,7 +4785,7 @@ impl Qwen4GpuEngine {
     /// Returns `Ok(true)` iff the guided head bypassed dense `lm_head_launch` into `logits_b`
     /// (`non_forced == 0` or `CertHead` masked path), so callers preserve `d_last_logits_x` +
     /// `d_logits_dirty_allow_bitset` with zero threshold drift (`#953`).
-    fn record_verify_forward_range_with_head(
+    pub(crate) fn record_verify_forward_range_with_head(
         &self,
         b: usize,
         l_start: usize,
@@ -6909,9 +6919,13 @@ impl Qwen4GpuEngine {
             } else if !branch {
                 self.verify_spec_tokens(cur_tok, &tokens[1..])?
             } else {
-                let tree =
-                    crate::qwen4_gpu::WeaverTreePlan::pack_plan(tokens, parents, depth, n - main)
-                        .ok_or_else(|| "unsupported route tree".to_owned())?;
+                let tree = crate::blocks::gdn_qsa_moe::WeaverTreePlan::pack_plan(
+                    tokens,
+                    parents,
+                    depth,
+                    n - main,
+                )
+                .ok_or_else(|| "unsupported route tree".to_owned())?;
                 self.mtp_tree_fires += 1;
                 let (e, h, rescued, _) = self.verify_weaver_tree_tokens(&tree)?;
                 if rescued {
@@ -7105,7 +7119,7 @@ impl Qwen4GpuEngine {
                             .as_ref()
                             .map(|d| d.last_raw_marginals.clone())
                             .unwrap_or_default();
-                        let plan = crate::qwen4_gpu::WeaverTreePlan::build_pctree(
+                        let plan = crate::blocks::gdn_qsa_moe::WeaverTreePlan::build_pctree(
                             cur_tok,
                             &raw_m,
                             alt_step0,
@@ -7132,7 +7146,7 @@ impl Qwen4GpuEngine {
                                     self.spilled_layers > 0,
                                 )
                             });
-                        crate::qwen4_gpu::WeaverTreePlan::build_taps_pruned(
+                        crate::blocks::gdn_qsa_moe::WeaverTreePlan::build_taps_pruned(
                             cur_tok,
                             &df2_drafts,
                             p_d1,
@@ -7146,7 +7160,7 @@ impl Qwen4GpuEngine {
                         )
                         .map(|(p, _bk)| p)
                     } else {
-                        crate::qwen4_gpu::WeaverTreePlan::build_rollback_free(
+                        crate::blocks::gdn_qsa_moe::WeaverTreePlan::build_rollback_free(
                             cur_tok,
                             &df2_drafts,
                             p_d1,
@@ -8169,7 +8183,7 @@ pub(crate) struct GuidedRowMasks {
 
 /// Explicit guided verify payload (`#958`): keeps `is_guided = true` unambiguous even before
 /// deferred row masks are materialized behind an already-captured 40-layer body CUDA Graph.
-enum GuidedVerifyInput<'a> {
+pub(crate) enum GuidedVerifyInput<'a> {
     None,
     Prepared(GuidedRowMasks),
     Deferred {
@@ -8250,7 +8264,10 @@ pub(crate) fn build_guided_row_masks_958(
 }
 
 #[inline]
-fn materialize_guided_row_masks_958(guided: GuidedVerifyInput<'_>, d_len: usize) -> GuidedRowMasks {
+pub(crate) fn materialize_guided_row_masks_958(
+    guided: GuidedVerifyInput<'_>,
+    d_len: usize,
+) -> GuidedRowMasks {
     match guided {
         GuidedVerifyInput::Prepared(p) => p,
         GuidedVerifyInput::Deferred { plan, grammar } => {
@@ -8432,7 +8449,7 @@ pub(crate) fn match_guided_identical_window_mask_1019(
 }
 
 #[cfg(test)]
-mod tests_788 {
+pub(crate) mod tests_788 {
     use super::*;
 
     fn make_verbatim_repeat(span_len: usize, tail_len: usize) -> (Vec<u32>, u32, Vec<u32>) {
@@ -8895,7 +8912,12 @@ mod tests_788 {
 // Qwen4 tokenizer punctuation only. Repair a whitespace split after an opening
 // array, or combine two punctuation pieces after a confident prefix. These
 // are *drafts*: no token enters the history without target verification.
-fn adjust_json_draft(cur: u32, history: &[u32], draft: &mut Vec<u32>, raw: &[(u32, f32)]) {
+pub(crate) fn adjust_json_draft(
+    cur: u32,
+    history: &[u32],
+    draft: &mut Vec<u32>,
+    raw: &[(u32, f32)],
+) {
     const ARRAY: u32 = crate::generated_spec::Q4_JSON_TOK_ARRAY_SSOT; // [
     const NEWLINE: u32 = crate::generated_spec::Q4_JSON_TOK_NEWLINE_SSOT;
     const SPACE: u32 = crate::generated_spec::Q4_JSON_TOK_SPACE_SSOT;
@@ -8941,7 +8963,7 @@ fn adjust_json_draft(cur: u32, history: &[u32], draft: &mut Vec<u32>, raw: &[(u3
 }
 
 #[cfg(test)]
-mod draft_spacing_tests {
+pub(crate) mod draft_spacing_tests {
     use super::adjust_json_draft;
     #[test]
     fn indentation_keeps_the_predicted_key_and_limits_width() {
@@ -8984,23 +9006,23 @@ mod draft_spacing_tests {
 }
 
 // The engine owns one set of events. Its request reset clears only the feedback.
-pub(super) struct OnlineSpec {
-    feed: Feedback,
-    events: [usize; 4],
-    ctx: std::sync::Arc<CudaContextHandle>,
+pub(crate) struct OnlineSpec {
+    pub(crate) feed: Feedback,
+    pub(crate) events: [usize; 4],
+    pub(crate) ctx: std::sync::Arc<CudaContextHandle>,
 }
 impl OnlineSpec {
-    fn new(ctx: std::sync::Arc<CudaContextHandle>) -> Self {
+    pub(crate) fn new(ctx: std::sync::Arc<CudaContextHandle>) -> Self {
         Self {
             feed: Feedback::default(),
             events: [0; 4],
             ctx,
         }
     }
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.feed = Feedback::default();
     }
-    fn mark(&mut self, i: usize) -> Result<(), String> {
+    pub(crate) fn mark(&mut self, i: usize) -> Result<(), String> {
         unsafe {
             if self.events[i] == 0 {
                 let mut ev = std::ptr::null_mut();
@@ -9020,7 +9042,7 @@ impl OnlineSpec {
         }
         Ok(())
     }
-    fn elapsed(&self, a: usize, b: usize) -> Result<f32, String> {
+    pub(crate) fn elapsed(&self, a: usize, b: usize) -> Result<f32, String> {
         let mut ms = 0.;
         unsafe {
             check_cu(
@@ -9057,16 +9079,16 @@ impl Drop for OnlineSpec {
 }
 // All times in microseconds. A new controller is constructed for each request.
 #[derive(Clone, Copy)]
-struct Feedback {
-    steps: f32,
-    us: f32,
-    tokens: f32,
-    rows: f32,
-    accepts: f32,
-    cost: f32,
-    m: f32,
-    a: f32,
-    idle: usize,
+pub(crate) struct Feedback {
+    pub(crate) steps: f32,
+    pub(crate) us: f32,
+    pub(crate) tokens: f32,
+    pub(crate) rows: f32,
+    pub(crate) accepts: f32,
+    pub(crate) cost: f32,
+    pub(crate) m: f32,
+    pub(crate) a: f32,
+    pub(crate) idle: usize,
 }
 impl Default for Feedback {
     fn default() -> Self {
@@ -9084,18 +9106,18 @@ impl Default for Feedback {
     }
 }
 #[derive(Clone, Copy)]
-struct Action {
+pub(crate) struct Action {
     // Call MTP below mt. dc/ac/mc gate cumulative mass on the primary,
     // alternate and MTP chains, respectively. Width includes the anchor.
-    mt: f32,
-    dc: f32,
-    ac: f32,
-    mc: f32,
-    width: usize,
-    k: usize,
+    pub(crate) mt: f32,
+    pub(crate) dc: f32,
+    pub(crate) ac: f32,
+    pub(crate) mc: f32,
+    pub(crate) width: usize,
+    pub(crate) k: usize,
 }
 impl Feedback {
-    fn choose(&self) -> Action {
+    pub(crate) fn choose(&self) -> Action {
         let cold = self.m < 0.;
         let hit = self.accepts / self.rows.max(1.);
         let width = low_ir::mtp_feedback_width_1116_ir(cold, hit < 0.35, hit <= 0.56) as usize;
@@ -9143,7 +9165,7 @@ impl Feedback {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn update(
+    pub(crate) fn update(
         &mut self,
         n: usize,
         h: [usize; 3],
@@ -9192,7 +9214,7 @@ impl Feedback {
         }
     }
 }
-fn route_unique(chains: &[Vec<(u32, f32)>; 3], lens: [usize; 3]) -> [usize; 3] {
+pub(crate) fn route_unique(chains: &[Vec<(u32, f32)>; 3], lens: [usize; 3]) -> [usize; 3] {
     std::array::from_fn(|j| {
         let common = (0..3)
             .filter(|&k| j != k)
@@ -9211,11 +9233,11 @@ fn route_unique(chains: &[Vec<(u32, f32)>; 3], lens: [usize; 3]) -> [usize; 3] {
 }
 // Insert shared prefixes only once. The highest-scoring route is emitted last.
 #[derive(Default)]
-struct SelectNode {
-    tok: u32,
-    children: Vec<usize>,
+pub(crate) struct SelectNode {
+    pub(crate) tok: u32,
+    pub(crate) children: Vec<usize>,
 }
-fn select_dfs(
+pub(crate) fn select_dfs(
     nodes: &[SelectNode],
     node: usize,
     from: i32,
@@ -9232,7 +9254,7 @@ fn select_dfs(
         select_dfs(nodes, c, idx as i32, level + 1, out, parent, depth);
     }
 }
-fn select_tree(
+pub(crate) fn select_tree(
     root: u32,
     chains: &[Vec<(u32, f32)>; 3],
     cutoff: [f32; 3],
@@ -9310,7 +9332,7 @@ fn select_tree(
 }
 
 #[test]
-fn adaptive_q6_deduplicates_prefixes_and_bounds_tree_width() {
+pub(crate) fn adaptive_q6_deduplicates_prefixes_and_bounds_tree_width() {
     let chains = [
         vec![(1, 0.7), (2, 0.8), (3, 0.7)],
         vec![(4, 0.4)],
@@ -9329,7 +9351,7 @@ fn adaptive_q6_deduplicates_prefixes_and_bounds_tree_width() {
     assert_eq!(select_tree(9, &invalid, [0.; 3], 7, 8).0, vec![9]);
 }
 #[test]
-fn adaptive_q6_backs_off_then_retries_unprofitable_mtp() {
+pub(crate) fn adaptive_q6_backs_off_then_retries_unprofitable_mtp() {
     let mut feed = Feedback::default();
     for _ in 0..6 {
         feed.update(6, [0; 3], [2; 3], true, true, 8000., 800.);
@@ -9344,7 +9366,7 @@ fn adaptive_q6_backs_off_then_retries_unprofitable_mtp() {
 
 #[cfg(test)]
 #[test]
-fn test_1366_checked_verify_k_keep_fail_closed() {
+pub(crate) fn test_1366_checked_verify_k_keep_fail_closed() {
     assert_eq!(
         Qwen4GpuEngine::checked_verify_k_keep_1366(0, 8, 0, 4096).unwrap(),
         0

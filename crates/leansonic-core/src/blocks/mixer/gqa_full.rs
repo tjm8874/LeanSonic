@@ -48,6 +48,21 @@ impl GqaFullBlockSpec {
         }
     }
 
+    /// Canonical `Inkling-2-Mini` Global NoPE GQA specification (`16` Q / `8` KV, `D_h=128`).
+    pub const fn inkling2(max_ctx: usize) -> Self {
+        Self {
+            hidden_dim: crate::generated_spec::BLUEPRINT_INK2_HIDDEN_DIM_1555_SSOT,
+            num_q_heads: 16,
+            num_kv_heads: 8,
+            head_dim: 128,
+            max_ctx,
+            uses_rope: false,
+            kv_elem_bytes: 2,
+            weight_format: QuantFormat::W8A8,
+            pdl_edge: PdlEdge::WaitAndTrigger,
+        }
+    }
+
     #[inline]
     pub const fn bytes_per_token(&self) -> usize {
         2 * self.num_kv_heads * self.head_dim * self.kv_elem_bytes

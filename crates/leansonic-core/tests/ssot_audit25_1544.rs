@@ -76,7 +76,8 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         ),
     ];
 
-    for (name, src, syms) in &headers {
+    for (name, raw_src, syms) in &headers {
+        let src = leansonic_core::common_cuda::inline_common_cuda(raw_src);
         for sym in *syms {
             assert!(
                 src.contains(sym),
