@@ -85,6 +85,7 @@ import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
+import LeanSonic.Proofs.HardeningAudit1545_1546
 import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.SelfSsotAudit21_1465
 import LeanSonic.Proofs.SelfSsotAudit22_1481
@@ -1682,6 +1683,10 @@ private def emitRustSpecPart3 : List String :=
       ++ LeanSonic.Proofs.SelfSsotAudit20_1442.mgAtemOpenTag1442 ++ "\";"
     , "pub const MG_ATEM_CLOSE_TAG_1442_SSOT: &str = \""
       ++ LeanSonic.Proofs.SelfSsotAudit20_1442.mgAtemCloseTag1442 ++ "\";"
+    , "pub const MG_ATEM_INVOKE_OPEN_TAG_1545_SSOT: &str = \""
+      ++ LeanSonic.Proofs.HardeningAudit1545_1546.mgAtemInvokeOpenTag1545 ++ "\";"
+    , "pub const MG_ATEM_INVOKE_CLOSE_TAG_1545_SSOT: &str = \""
+      ++ LeanSonic.Proofs.HardeningAudit1545_1546.mgAtemInvokeCloseTag1545 ++ "\";"
     , "pub const Q4_PF_SPILLED_STAGE_MIN_TOKENS_1442_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfSpilledStageMinTokens1442 ++ ";"
     , "pub const Q4_PF_UNALIGNED_CAP_1442_SSOT: usize = "
@@ -3291,6 +3296,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4GpuCoreSsot.qwen4GpuCoreSsot1336Fns ++
         LeanSonic.Proofs.ModelOptSynthesis.modelOptSynthesis1374Fns ++
         LeanSonic.Proofs.ModelBlueprint.modelBlueprint1529Fns ++
+        LeanSonic.Proofs.HardeningAudit1545_1546.hardeningAudit1545_1546Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

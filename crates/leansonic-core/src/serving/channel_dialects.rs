@@ -407,6 +407,8 @@ pub fn classify_bare_header(s: &str) -> BareHeaderMatch {
 
 pub const ATEM_OPEN_TAG: &str = MG_ATEM_OPEN_TAG_1442_SSOT;
 pub const ATEM_CLOSE_TAG: &str = MG_ATEM_CLOSE_TAG_1442_SSOT;
+pub const ATEM_INVOKE_OPEN_TAG: &str = MG_ATEM_INVOKE_OPEN_TAG_1545_SSOT;
+pub const ATEM_INVOKE_CLOSE_TAG: &str = MG_ATEM_INVOKE_CLOSE_TAG_1545_SSOT;
 
 /// Extracts `to=<recipient>` from a channel header buffer (`assistant to=run.run constrain=json`).
 pub fn extract_header_recipient(header_buf: &str) -> Option<String> {
@@ -566,9 +568,65 @@ pub fn extract_xml_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
     None
 }
 
+fn format_atem_tool_call_from_body(body: &str, tool: &OpenAiToolDef) -> String {
+    let mut kv_pairs: Vec<String> = Vec::new();
+    let mut p_cur = 0usize;
+    while let Some(p_start) = find_ascii_ci(body, "<atem:parameter", p_cur) {
+        let Some(p_gt_rel) = body[p_start..].find('>') else {
+            break;
+        };
+        let p_open_end = p_start + p_gt_rel + 1;
+        let p_attrs = &body[p_start + "<atem:parameter".len()..p_start + p_gt_rel];
+        let p_close_opt = find_ascii_ci(body, "</atem:parameter>", p_open_end);
+        let p_next_open_opt = find_ascii_ci(body, "<atem:parameter", p_open_end);
+        let p_end = mg_atem_invoke_body_end_1467_ir(
+            p_close_opt.unwrap_or(0) as u64,
+            p_close_opt.is_some(),
+            p_next_open_opt.unwrap_or(0) as u64,
+            p_next_open_opt.is_some(),
+            body.len() as u64,
+        ) as usize;
+        let p_used_close = mg_atem_invoke_used_close_1467_ir(
+            p_close_opt.unwrap_or(0) as u64,
+            p_close_opt.is_some(),
+            p_next_open_opt.unwrap_or(0) as u64,
+            p_next_open_opt.is_some(),
+            body.len() as u64,
+        );
+        let p_val = &body[p_open_end..p_end];
+        p_cur = if p_used_close {
+            p_end + "</atem:parameter>".len()
+        } else {
+            p_end
+        };
+        if let Some(p_name) = extract_xml_attr(p_attrs, "name") {
+            let stype = lookup_tool_param_schema_type(tool, &p_name);
+            let json_v = coerce_atem_param_to_json(p_val, stype.as_deref());
+            kv_pairs.push(format!("\"{}\":{}", json_escape(&p_name), json_v));
+        }
+    }
+
+    let args_json = if !kv_pairs.is_empty() {
+        format!("{{{}}}", kv_pairs.join(","))
+    } else {
+        let b_trim = body.trim();
+        if matches!(parse_json(b_trim), Ok(JsonVal::Object(_))) {
+            b_trim.to_string()
+        } else {
+            "{}".to_string()
+        }
+    };
+    format!(
+        "{{\"name\":\"{}\",\"arguments\":{}}}",
+        json_escape(&tool.name),
+        args_json
+    )
+}
+
 /// Parses `<atem:invoke name="...">...</atem:invoke>` entries inside an ATEM block into
 /// canonical `{"name":"...","arguments":{...}}` JSON strings (`#1310`, hardened in `#1467`
-/// against omitted `</atem:invoke>` / `</atem:parameter>` tags via Lean 4 non-crossing bounds).
+/// against omitted `</atem:invoke>` / `</atem:parameter>` tags via Lean 4 non-crossing bounds,
+/// and in `#1545` against omitted `<atem:invoke>` openers inside `to=<tool>` channels).
 pub fn parse_atem_block_tool_calls(
     block: &str,
     tools: &[OpenAiToolDef],
@@ -582,18 +640,20 @@ pub fn parse_atem_block_tool_calls(
     };
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    while let Some(inv_start) = find_ascii_ci(effective_block, "<atem:invoke", cursor) {
+    let mut saw_invoke_open = false;
+    while let Some(inv_start) = find_ascii_ci(effective_block, ATEM_INVOKE_OPEN_TAG, cursor) {
+        saw_invoke_open = true;
         let Some(gt_rel) = effective_block[inv_start..].find('>') else {
             break;
         };
         let open_end = inv_start + gt_rel + 1;
-        let attrs = &effective_block[inv_start + "<atem:invoke".len()..inv_start + gt_rel];
+        let attrs = &effective_block[inv_start + ATEM_INVOKE_OPEN_TAG.len()..inv_start + gt_rel];
         let self_closing = attrs.trim_end().ends_with('/');
         let (body, next_cursor) = if self_closing {
             ("", open_end)
         } else {
-            let close_opt = find_ascii_ci(effective_block, "</atem:invoke>", open_end);
-            let next_open_opt = find_ascii_ci(effective_block, "<atem:invoke", open_end);
+            let close_opt = find_ascii_ci(effective_block, ATEM_INVOKE_CLOSE_TAG, open_end);
+            let next_open_opt = find_ascii_ci(effective_block, ATEM_INVOKE_OPEN_TAG, open_end);
             let body_end = mg_atem_invoke_body_end_1467_ir(
                 close_opt.unwrap_or(0) as u64,
                 close_opt.is_some(),
@@ -609,7 +669,7 @@ pub fn parse_atem_block_tool_calls(
                 effective_block.len() as u64,
             );
             let next_c = if used_close {
-                body_end + "</atem:invoke>".len()
+                body_end + ATEM_INVOKE_CLOSE_TAG.len()
             } else {
                 body_end
             };
@@ -624,58 +684,26 @@ pub fn parse_atem_block_tool_calls(
             continue;
         };
 
-        let mut kv_pairs: Vec<String> = Vec::new();
-        let mut p_cur = 0usize;
-        while let Some(p_start) = find_ascii_ci(body, "<atem:parameter", p_cur) {
-            let Some(p_gt_rel) = body[p_start..].find('>') else {
-                break;
-            };
-            let p_open_end = p_start + p_gt_rel + 1;
-            let p_attrs = &body[p_start + "<atem:parameter".len()..p_start + p_gt_rel];
-            let p_close_opt = find_ascii_ci(body, "</atem:parameter>", p_open_end);
-            let p_next_open_opt = find_ascii_ci(body, "<atem:parameter", p_open_end);
-            let p_end = mg_atem_invoke_body_end_1467_ir(
-                p_close_opt.unwrap_or(0) as u64,
-                p_close_opt.is_some(),
-                p_next_open_opt.unwrap_or(0) as u64,
-                p_next_open_opt.is_some(),
-                body.len() as u64,
-            ) as usize;
-            let p_used_close = mg_atem_invoke_used_close_1467_ir(
-                p_close_opt.unwrap_or(0) as u64,
-                p_close_opt.is_some(),
-                p_next_open_opt.unwrap_or(0) as u64,
-                p_next_open_opt.is_some(),
-                body.len() as u64,
-            );
-            let p_val = &body[p_open_end..p_end];
-            p_cur = if p_used_close {
-                p_end + "</atem:parameter>".len()
-            } else {
-                p_end
-            };
-            if let Some(p_name) = extract_xml_attr(p_attrs, "name") {
-                let stype = lookup_tool_param_schema_type(tool, &p_name);
-                let json_v = coerce_atem_param_to_json(p_val, stype.as_deref());
-                kv_pairs.push(format!("\"{}\":{}", json_escape(&p_name), json_v));
-            }
+        out.push(format_atem_tool_call_from_body(body, tool));
+    }
+    // Issue `#1545` (Strata#11818): inside `to=<declared_tool><|message|>`, models may omit the
+    // `<atem:invoke>` opener and jump straight to `<atem:parameter ...>...</atem:invoke>`.
+    let has_param_open = find_ascii_ci(effective_block, "<atem:parameter", 0).is_some();
+    if mg_atem_tool_channel_fallback_param_ok_1545_ir(
+        tools_active,
+        saw_invoke_open,
+        has_param_open,
+        fallback_tool.is_some(),
+    ) {
+        if let Some(tool) = fallback_tool {
+            let body =
+                if let Some(inv_close) = find_ascii_ci(effective_block, ATEM_INVOKE_CLOSE_TAG, 0) {
+                    &effective_block[..inv_close]
+                } else {
+                    effective_block
+                };
+            out.push(format_atem_tool_call_from_body(body, tool));
         }
-
-        let args_json = if !kv_pairs.is_empty() {
-            format!("{{{}}}", kv_pairs.join(","))
-        } else {
-            let b_trim = body.trim();
-            if matches!(parse_json(b_trim), Ok(JsonVal::Object(_))) {
-                b_trim.to_string()
-            } else {
-                "{}".to_string()
-            }
-        };
-        out.push(format!(
-            "{{\"name\":\"{}\",\"arguments\":{}}}",
-            json_escape(&tool.name),
-            args_json
-        ));
     }
     out
 }
@@ -855,6 +883,7 @@ pub struct MgChannelDecoder {
     fence: MarkdownFenceTracker,
     atem_hold: String,
     in_atem_block: bool,
+    atem_bare_invoke: bool,
     pub visible: String,
     pub reasoning: String,
     pub tool_calls_json: Vec<String>,
@@ -890,6 +919,7 @@ impl MgChannelDecoder {
             fence: MarkdownFenceTracker::new(),
             atem_hold: String::new(),
             in_atem_block: false,
+            atem_bare_invoke: false,
             visible: String::new(),
             reasoning: String::new(),
             tool_calls_json: Vec::new(),
@@ -1046,11 +1076,13 @@ impl MgChannelDecoder {
     {
         if self.atem_hold.is_empty() {
             self.in_atem_block = false;
+            self.atem_bare_invoke = false;
             return;
         }
         let was_in_atem_block = self.in_atem_block;
         let held = std::mem::take(&mut self.atem_hold);
         self.in_atem_block = false;
+        self.atem_bare_invoke = false;
         if was_in_atem_block && self.tools_active {
             let extracted =
                 parse_atem_block_tool_calls(&held, &self.tools, self.tools_active, None);
@@ -1091,14 +1123,34 @@ impl MgChannelDecoder {
         for ch in text.chars() {
             if self.in_atem_block {
                 self.atem_hold.push(ch);
-                if mg_atem_close_tag_fits_1442_ir(
-                    self.atem_hold.len() as u64,
-                    ATEM_CLOSE_TAG.len() as u64,
-                ) && self.atem_hold[self.atem_hold.len() - ATEM_CLOSE_TAG.len()..]
-                    .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
-                {
+                let closed = if self.atem_bare_invoke {
+                    let close_tag_hit = mg_atem_close_tag_fits_1442_ir(
+                        self.atem_hold.len() as u64,
+                        ATEM_INVOKE_CLOSE_TAG.len() as u64,
+                    ) && self.atem_hold
+                        [self.atem_hold.len() - ATEM_INVOKE_CLOSE_TAG.len()..]
+                        .eq_ignore_ascii_case(ATEM_INVOKE_CLOSE_TAG);
+                    let self_close_hit = ch == '>'
+                        && self.atem_hold.find('>').is_some_and(|gt_pos| {
+                            let prev_slash = self.atem_hold[..gt_pos].trim_end().ends_with('/');
+                            mg_atem_bare_invoke_self_close_1545_ir(
+                                gt_pos as u64,
+                                self.atem_hold.len() as u64,
+                                prev_slash,
+                            )
+                        });
+                    close_tag_hit || self_close_hit
+                } else {
+                    mg_atem_close_tag_fits_1442_ir(
+                        self.atem_hold.len() as u64,
+                        ATEM_CLOSE_TAG.len() as u64,
+                    ) && self.atem_hold[self.atem_hold.len() - ATEM_CLOSE_TAG.len()..]
+                        .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
+                };
+                if closed {
                     let block = std::mem::take(&mut self.atem_hold);
                     self.in_atem_block = false;
+                    self.atem_bare_invoke = false;
                     let extracted =
                         parse_atem_block_tool_calls(&block, &self.tools, self.tools_active, None);
                     if !extracted.is_empty() {
@@ -1128,8 +1180,37 @@ impl MgChannelDecoder {
                             plain_buf.clear();
                         }
                         self.in_atem_block = true;
+                        self.atem_bare_invoke = false;
                     }
                     continue;
+                }
+                // Issue `#1545` (TensorFold#12036): capture bare `<atem:invoke ...>` outside
+                // code fences when `<atem:function_calls>` wrapper was omitted.
+                if self.atem_hold.len() <= ATEM_INVOKE_OPEN_TAG.len()
+                    && ATEM_INVOKE_OPEN_TAG[..self.atem_hold.len()]
+                        .eq_ignore_ascii_case(&self.atem_hold)
+                {
+                    continue;
+                }
+                if self.atem_hold.len() == ATEM_INVOKE_OPEN_TAG.len() + 1 {
+                    let match_invoke_tag = self.atem_hold[..ATEM_INVOKE_OPEN_TAG.len()]
+                        .eq_ignore_ascii_case(ATEM_INVOKE_OPEN_TAG);
+                    let boundary_ok =
+                        (ch.is_ascii() && is_mg_ws_byte(ch as u8)) || ch == '>' || ch == '/';
+                    if mg_atem_bare_invoke_open_ok_1545_ir(
+                        self.tools_active,
+                        false,
+                        match_invoke_tag,
+                        boundary_ok,
+                    ) {
+                        if !plain_buf.is_empty() {
+                            self.emit_visible_raw(&plain_buf, on_event);
+                            plain_buf.clear();
+                        }
+                        self.in_atem_block = true;
+                        self.atem_bare_invoke = true;
+                        continue;
+                    }
                 }
                 // Prefix mismatch: flush all bytes before `ch`, then re-process `ch` normally
                 self.atem_hold.pop();

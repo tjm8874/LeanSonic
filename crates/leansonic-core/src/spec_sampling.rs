@@ -410,6 +410,17 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     cands
 }
 
+/// Proposal-only draft confidence summary `max_x q(x)` (`#1546`, `basalt#4933`).
+///
+/// Depends solely on the normalized proposal distribution `dist` and is strictly independent
+/// of any realized draw `d ~ dist`, preserving exact `0-TV` Leviathan target-distribution
+/// invariance (`HardeningAudit1545_1546.lean::independent_gate_preserves_target_0tv_1546`).
+#[inline]
+pub fn proposal_only_max_prob(dist: &[(u32, f64)]) -> f32 {
+    debug_assert!(crate::generated_low_ir::spec_width_proposal_only_ok_1546_ir(true, false));
+    dist.iter().fold(0.0f64, |acc, &(_, p)| acc.max(p)) as f32
+}
+
 /// Samples a single `(token_id, prob)` from a normalized sparse distribution using `u ∈ (0, 1)`.
 pub fn sample_from_sparse(dist: &[(u32, f64)], u: f64) -> (u32, f64) {
     debug_assert!(!dist.is_empty());
