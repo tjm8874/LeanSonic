@@ -35,7 +35,7 @@ use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
     eff_rem_at_admission, json_escape, select_next_pending_prefill, ChatToolCall, FinishReason,
     GenerationOutput, GenerationRequest, OpenAiToolDef, OpenAiUsage, PendingPrefillMeta,
-    PreStreamError, ReasoningBudgetGuard, ServingBackend, StreamDelta, ToolChoice,
+    PreStreamError, ServingBackend, ServingTurnPipeline, StreamDelta, ToolChoice,
     SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 
@@ -61,24 +61,26 @@ struct MgActiveSlot {
     cur_tok: u32,
     emitted: usize,
     max_new: usize,
-    budget_guard: ReasoningBudgetGuard,
-    budget_dec: Option<MgChannelDecoder>,
+    turn_pipe: ServingTurnPipeline<MuseAtemDialect>,
+    budget_active: bool,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
 
-/// Checks whether a single newly generated token triggers `ReasoningBudgetGuard` closure (`#1275`).
+/// Checks whether a single newly generated token triggers `ServingTurnPipeline` budget closure (`#1275`, `#1554`).
 fn observe_mg_budget_token(
     tok: &QwenBpeTokenizer,
-    dec: &mut MgChannelDecoder,
-    guard: &mut ReasoningBudgetGuard,
+    turn_pipe: &mut ServingTurnPipeline<MuseAtemDialect>,
     tok_id: u32,
 ) -> bool {
-    dec.push_token(tok, tok_id, |_| {});
-    if dec.is_reasoning() && !dec.budget_closed() && !mg_is_control_tok_1236_ir(tok_id as u64) {
-        let (_take, close_now) = guard.accept_thinking_batch(1);
+    turn_pipe.dialect.push_token(tok, tok_id, |_| {});
+    if turn_pipe.dialect.is_reasoning()
+        && !turn_pipe.dialect.budget_closed()
+        && !mg_is_control_tok_1236_ir(tok_id as u64)
+    {
+        let (_take, close_now) = turn_pipe.accept_thinking_step();
         if close_now {
-            dec.set_budget_closed(true);
+            turn_pipe.dialect.set_budget_closed(true);
             return true;
         }
     }
@@ -163,25 +165,25 @@ fn spawn_mg_batch_scheduler(
                             let _ = job.events.send(MgBatchEvent::Done(hit_stop));
                             free_slots.push(slot);
                         } else {
-                            let mut budget_guard =
-                                ReasoningBudgetGuard::new(job.reasoning_budget_tokens);
-                            let mut budget_dec =
-                                job.reasoning_budget_tokens.map(|_| MgChannelDecoder::new());
-                            if let Some(ref mut bdec) = budget_dec {
-                                let _ = observe_mg_budget_token(
-                                    &tok,
-                                    bdec,
-                                    &mut budget_guard,
-                                    first_tok,
-                                );
+                            let budget_active = job.reasoning_budget_tokens.is_some();
+                            let mut turn_pipe = ServingTurnPipeline::with_optional_controls(
+                                MuseAtemDialect::new(),
+                                job.reasoning_budget_tokens,
+                                None,
+                                false,
+                                job.max_new,
+                                Some(Arc::clone(&job.cancel)),
+                            );
+                            if budget_active {
+                                let _ = observe_mg_budget_token(&tok, &mut turn_pipe, first_tok);
                             }
                             active.push(MgActiveSlot {
                                 slot,
                                 cur_tok: first_tok,
                                 emitted: 1,
                                 max_new: job.max_new,
-                                budget_guard,
-                                budget_dec,
+                                turn_pipe,
+                                budget_active,
                                 events: job.events,
                                 cancel: job.cancel,
                             });
@@ -233,15 +235,14 @@ fn spawn_mg_batch_scheduler(
                             let mut budget_cut_at: Option<usize> = None;
                             let _cap = mg_budget_accept_cap_1275_ir(
                                 acc.len() as u64,
-                                active[i].budget_dec.is_some(),
+                                active[i].budget_active,
                                 active[i]
+                                    .turn_pipe
                                     .budget_guard
                                     .remaining_thinking()
                                     .unwrap_or(acc.len()) as u64,
-                                active[i]
-                                    .budget_dec
-                                    .as_ref()
-                                    .is_some_and(|d| d.is_reasoning()),
+                                active[i].budget_active
+                                    && active[i].turn_pipe.dialect.is_reasoning(),
                             );
                             for (k, &tid) in acc.iter().enumerate() {
                                 let hit_stop = mg_is_stop_tok_1236_ir(tid as u64);
@@ -259,18 +260,10 @@ fn spawn_mg_batch_scheduler(
                                     stopped = hit_stop;
                                     break;
                                 }
-                                let trigger_close = {
-                                    let slot_ref = &mut active[i];
-                                    if let Some(ref mut bdec) = slot_ref.budget_dec {
-                                        observe_mg_budget_token(
-                                            &tok,
-                                            bdec,
-                                            &mut slot_ref.budget_guard,
-                                            tid,
-                                        )
-                                    } else {
-                                        false
-                                    }
+                                let trigger_close = if active[i].budget_active {
+                                    observe_mg_budget_token(&tok, &mut active[i].turn_pipe, tid)
+                                } else {
+                                    false
                                 };
                                 if trigger_close {
                                     budget_cut_at = Some(k + 1);
@@ -282,7 +275,7 @@ fn spawn_mg_batch_scheduler(
                                     let slot_id = active[i].slot;
                                     let drop_n = acc.len().saturating_sub(keep);
                                     engine.rollback_slot(slot_id, drop_n);
-                                    active[i].budget_dec = None;
+                                    active[i].budget_active = false;
                                     if !engine.can_inject_budget_close_slot(
                                         slot_id,
                                         active[i].emitted,
@@ -380,22 +373,18 @@ fn spawn_mg_batch_scheduler(
                                 );
                                 let mut stop_now = hit_stop;
                                 if !done_now {
-                                    let trigger_close = {
-                                        let slot_ref = &mut active[i];
-                                        if let Some(ref mut bdec) = slot_ref.budget_dec {
-                                            observe_mg_budget_token(
-                                                &tok,
-                                                bdec,
-                                                &mut slot_ref.budget_guard,
-                                                tok_id,
-                                            )
-                                        } else {
-                                            false
-                                        }
+                                    let trigger_close = if active[i].budget_active {
+                                        observe_mg_budget_token(
+                                            &tok,
+                                            &mut active[i].turn_pipe,
+                                            tok_id,
+                                        )
+                                    } else {
+                                        false
                                     };
                                     if trigger_close {
                                         let slot_id = active[i].slot;
-                                        active[i].budget_dec = None;
+                                        active[i].budget_active = false;
                                         if !engine.can_inject_budget_close_slot(
                                             slot_id,
                                             active[i].emitted,
@@ -995,7 +984,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     None
                 };
-                let mut tool_enforcer_1502 = forced_tool_prefix_1502.as_ref().map(|pfx| {
+                let tool_enforcer_1502 = forced_tool_prefix_1502.as_ref().map(|pfx| {
                     let pfx_usize: Vec<usize> = pfx.iter().map(|&t| t as usize).collect();
                     leansonic_core::serving::ToolChoiceEnforcer::new(
                         req.tool_choice.clone(),
@@ -1006,9 +995,17 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     )
                     .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize])
                 });
+                let mut single_turn = ServingTurnPipeline::with_optional_controls(
+                    MuseAtemDialect::new(),
+                    req.reasoning_budget_tokens,
+                    tool_enforcer_1502,
+                    req.thinking_disabled(),
+                    max_new,
+                    Some(Arc::clone(&cancel)),
+                );
                 let mut forced_close_injected = false;
                 let (em, hs) = if req.reasoning_budget_tokens.is_none()
-                    && tool_enforcer_1502.is_none()
+                    && single_turn.tool_enforcer_ref().is_none()
                 {
                     let (em, hs, _acc, _cyc) = engine.decode_streaming(
                         first_tok,
@@ -1022,10 +1019,9 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         },
                     )?;
                     (em, hs)
-                } else if let Some(ref mut enf) = tool_enforcer_1502 {
-                    // Issue `#1502`: Allow internal `to=self` reasoning (`MG_TOK_HEADER_START..MG_TOK_EOM`)
-                    // to finish first when enabled, then enforce the required/named ATEM prefix via
-                    // Lean-governed `ToolChoiceEnforcer` (`0 B` extra VRAM) if the model did not open it.
+                } else if single_turn.tool_enforcer_ref().is_some() {
+                    // Issue `#1502` / `#1554`: Allow internal `to=self` reasoning to finish first
+                    // when enabled, then enforce the required/named ATEM prefix via `ServingTurnPipeline`.
                     let mut saw_reasoning = false;
                     let mut need_inject_tool = false;
                     let (mut em, mut hs, _acc, _cyc) = engine.decode_streaming_until(
@@ -1037,12 +1033,12 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         |tok_id| {
                             token_ids.push(tok_id as usize);
                             dec.push_token(&self.tok, tok_id, &mut *on_event);
-                            enf.observe_token(tok_id as usize);
+                            single_turn.observe_tool_token(tok_id);
                             if dec.is_reasoning() {
                                 saw_reasoning = true;
                                 return true;
                             }
-                            if enf.is_forcing_active()
+                            if single_turn.is_tool_forcing_active()
                                 && dec.tool_calls_json.is_empty()
                                 && (saw_reasoning
                                     || req.thinking_disabled()
@@ -1054,17 +1050,21 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             true
                         },
                     )?;
-                    if need_inject_tool && !hs && em < max_new && !cancel.load(Ordering::Relaxed) {
-                        let pfx: Vec<u32> = enf
-                            .remaining_forced_prefix()
-                            .iter()
-                            .map(|&t| t as u32)
-                            .collect();
+                    if need_inject_tool && !hs && em < max_new && !single_turn.is_cancelled() {
+                        let pfx: Vec<u32> = single_turn
+                            .tool_enforcer_ref()
+                            .map(|enf| {
+                                enf.remaining_forced_prefix()
+                                    .iter()
+                                    .map(|&t| t as u32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         if !pfx.is_empty() {
                             for &pt in &pfx {
                                 token_ids.push(pt as usize);
                                 dec.push_token(&self.tok, pt, &mut *on_event);
-                                enf.observe_token(pt as usize);
+                                single_turn.observe_tool_token(pt);
                             }
                             if let Ok(next_tok) = engine.prefill_tokens(&pfx) {
                                 forced_close_injected = true;
@@ -1089,7 +1089,6 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     }
                     (em, hs)
                 } else {
-                    let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
                     let mut need_force_close = false;
                     let (mut em, mut hs, _acc, _cyc) = engine.decode_streaming_until(
                         first_tok,
@@ -1104,7 +1103,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                                 && !dec.budget_closed()
                                 && !mg_is_control_tok_1236_ir(tok_id as u64)
                             {
-                                let (_take, close_now) = budget_guard.accept_thinking_batch(1);
+                                let (_take, close_now) = single_turn.accept_thinking_step();
                                 if close_now {
                                     dec.set_budget_closed(true);
                                     need_force_close = true;
@@ -1432,7 +1431,7 @@ mod tests {
         // 3. End-to-end decoder simulation: budget=2 closes Reasoning, forces `<|eom|><|start|>assistant to=user<|message|>`,
         //    and blocks a subsequent model-generated `<|eom|><|start|>assistant to=self<|message|>` re-entry!
         let mut dec = MgChannelDecoder::new();
-        let mut guard = ReasoningBudgetGuard::new(Some(2));
+        let mut guard = leansonic_core::serving::ReasoningBudgetGuard::new(Some(2));
         let mut vis_stream = String::new();
         let mut rea_stream = String::new();
         let feed = |dec: &mut MgChannelDecoder,

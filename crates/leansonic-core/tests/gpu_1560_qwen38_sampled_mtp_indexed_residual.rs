@@ -150,7 +150,8 @@ fn run_fixed_width_sampled_replay(
             if d_idx + 1 >= cap {
                 break;
             }
-            let _ = mtp.step(mtp.hc_out(), d, refs.0, refs.1)?;
+            let hc_out = mtp.hc_out();
+            let _ = mtp.step(hc_out, d, refs.0, refs.1)?;
             let t_d2h = Instant::now();
             let logits = mtp.read_logits()?;
             d2h_ms += t_d2h.elapsed().as_secs_f64() * 1e3;

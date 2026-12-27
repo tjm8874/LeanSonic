@@ -1441,3 +1441,177 @@ impl ChannelDialect for MgChannelDecoder {
         self.is_reasoning()
     }
 }
+
+/// Canonical `Muse-Glimmer-1.5` ATEM `ChannelDialect` adapter (`#1554` Wave 2A).
+pub type MuseAtemDialect = MgChannelDecoder;
+
+/// Token-ID-authoritative `Qwen4` / `Qwen3.8` `<think>...</think>` dialect (`#1554` Wave 2A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QwenDialect {
+    pub in_thinking: bool,
+    pub tok_think_open: u32,
+    pub tok_think_close: u32,
+}
+
+impl QwenDialect {
+    #[inline]
+    pub const fn new(in_thinking: bool, tok_think_open: u32, tok_think_close: u32) -> Self {
+        Self {
+            in_thinking,
+            tok_think_open,
+            tok_think_close,
+        }
+    }
+}
+
+impl ChannelDialect for QwenDialect {
+    #[inline]
+    fn is_stop_token(&self, token_id: u32) -> bool {
+        qwen4_should_stop_chat_token_1170_ir(token_id as u64, self.in_thinking)
+    }
+
+    #[inline]
+    fn is_think_open_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_open
+    }
+
+    #[inline]
+    fn is_think_close_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_close
+    }
+
+    #[inline]
+    fn in_thinking_channel(&self) -> bool {
+        self.in_thinking
+    }
+}
+
+/// Token-ID-authoritative `Inkling-2-Mini` `<|content_thinking|>...<|content_text|>` dialect (`#1554` Wave 2A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InklingDialect {
+    pub in_thinking: bool,
+    pub tok_end_sampling: u32,
+    pub tok_thinking: u32,
+    pub tok_text: u32,
+}
+
+impl InklingDialect {
+    #[inline]
+    pub const fn new(
+        in_thinking: bool,
+        tok_end_sampling: u32,
+        tok_thinking: u32,
+        tok_text: u32,
+    ) -> Self {
+        Self {
+            in_thinking,
+            tok_end_sampling,
+            tok_thinking,
+            tok_text,
+        }
+    }
+}
+
+impl ChannelDialect for InklingDialect {
+    #[inline]
+    fn is_stop_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_end_sampling
+    }
+
+    #[inline]
+    fn is_think_open_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_thinking
+    }
+
+    #[inline]
+    fn is_think_close_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_text
+    }
+
+    #[inline]
+    fn in_thinking_channel(&self) -> bool {
+        self.in_thinking
+    }
+}
+
+/// Token-ID-authoritative `Mistral-5-Nano (NemoChonk)` Tekken `[THINK]...[/THINK]` dialect (`#1554` Wave 2A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TekkenDialect {
+    pub in_thinking: bool,
+    pub tok_think_open: u32,
+    pub tok_think_close: u32,
+}
+
+impl TekkenDialect {
+    #[inline]
+    pub const fn new(in_thinking: bool, tok_think_open: u32, tok_think_close: u32) -> Self {
+        Self {
+            in_thinking,
+            tok_think_open,
+            tok_think_close,
+        }
+    }
+}
+
+impl ChannelDialect for TekkenDialect {
+    #[inline]
+    fn is_stop_token(&self, token_id: u32) -> bool {
+        nc_tekken_is_stop_tok_1285_ir(token_id as u64)
+    }
+
+    #[inline]
+    fn is_think_open_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_open
+    }
+
+    #[inline]
+    fn is_think_close_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_close
+    }
+
+    #[inline]
+    fn in_thinking_channel(&self) -> bool {
+        self.in_thinking
+    }
+}
+
+/// Token-ID-authoritative `Dory2.0-4B` `<think>...</think>` + XML tool-call dialect (`#1554` Wave 2A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dory2Dialect {
+    pub in_thinking: bool,
+    pub tok_think_open: u32,
+    pub tok_think_close: u32,
+}
+
+impl Dory2Dialect {
+    #[inline]
+    pub const fn new(in_thinking: bool, tok_think_open: u32, tok_think_close: u32) -> Self {
+        Self {
+            in_thinking,
+            tok_think_open,
+            tok_think_close,
+        }
+    }
+}
+
+impl ChannelDialect for Dory2Dialect {
+    #[inline]
+    fn is_stop_token(&self, token_id: u32) -> bool {
+        dory2_tok_is_stop_1465_ir(token_id as u64)
+    }
+
+    #[inline]
+    fn is_think_open_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_open
+    }
+
+    #[inline]
+    fn is_think_close_token(&self, token_id: u32) -> bool {
+        token_id == self.tok_think_close
+    }
+
+    #[inline]
+    fn in_thinking_channel(&self) -> bool {
+        self.in_thinking
+    }
+}

@@ -19,6 +19,33 @@ use crate::blocks::{
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CUstream, CudaContextHandle};
 use crate::cuda_graph_pool::{GraphCachePool, GraphExecOutcome};
 
+/// Shared zero-overhead Certified LM Head hook consumed by generic DFlash-2 host drafters
+/// (`#1554` Wave 2A), keeping `blocks/spec/` strictly inside `ModelDomain::Common`.
+pub trait Df2SharedCertHead {
+    fn max_m(&self) -> usize;
+    fn d_hat_d_ptr(&self) -> CUdeviceptr;
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    fn enqueue_proxy_logits(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    fn enqueue_proxy_logits_shortlist(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String>;
+}
+
 /// Env override for Muse-Glimmer DFlash-2 CUDA Graph capture (`LEANSONIC_MG_DF2_GRAPH`, default `1`).
 pub fn mg_df2_graph_env_enabled() -> bool {
     match std::env::var("LEANSONIC_MG_DF2_GRAPH") {

@@ -6,8 +6,11 @@ Enforces zero regression on LeanSonic's cross-model shared CUDA + Rust layer:
   2. Zero cross-model duplicate `ptx_sincos_rope` definitions outside `kernels/include/common/rope_dekker.cuh`.
   3. Zero cross-model duplicate `float_to_ord_u32` / `pack_lex_key` definitions outside
      `kernels/include/common/argmax_rank_key.cuh`.
-  4. Shared Rust non-generated LOC ratio >= 40.0% (both ALL `crates/**/src/**/*.rs` and PROD-only).
-  5. All 6 canonical Blackwell model families registered in Lean-generated `generated_opt_strategy.rs`
+  4. Shared Rust non-generated LOC ratio >= 50.0% (both ALL `crates/**/src/**/*.rs` and PROD-only,
+     ratcheted in Wave 2A `#1554`).
+  5. All 5 `crates/leansonic-cli/src/serve_*.rs` backends instantiate `ServingTurnPipeline` in
+     production code and contain zero standalone `ReasoningBudgetGuard::new(` in production code.
+  6. All 6 canonical Blackwell model families registered in Lean-generated `generated_opt_strategy.rs`
      with zero unaccounted missing optimization passes.
 
 Supports `--self-test` (Real Red->Green negative controls for every ratchet rule) and `--json`.
@@ -35,8 +38,16 @@ EXPECTED_CANONICAL_SLUGS = (
     "dory2",
 )
 
+EXPECTED_SERVING_BACKENDS = (
+    "serve_batch.rs",
+    "serve_dory2.rs",
+    "serve_muse_glimmer.rs",
+    "serve_nemochonk.rs",
+    "serve_qwen4.rs",
+)
+
 MIN_CUDA_SHARED_PCT = 10.0
-MIN_RUST_SHARED_PCT = 40.0
+MIN_RUST_SHARED_PCT = 50.0
 
 
 def is_shared_cuda_path(rel: str) -> bool:
@@ -148,6 +159,42 @@ def measure_rust(root: pathlib.Path) -> dict[str, object]:
     }
 
 
+def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
+    cli_src = root / "crates/leansonic-cli/src"
+    wired: list[str] = []
+    missing_pipeline: list[str] = []
+    standalone_budget_guard: list[str] = []
+
+    for name in EXPECTED_SERVING_BACKENDS:
+        p = cli_src / name
+        if not p.is_file():
+            missing_pipeline.append(name)
+            continue
+        lines = p.read_text(errors="replace").splitlines()
+        prod_end = len(lines)
+        for i, line in enumerate(lines):
+            if (
+                line.strip() == "#[cfg(test)]"
+                and i + 1 < len(lines)
+                and ("mod " in lines[i + 1] or (i + 2 < len(lines) and "mod " in lines[i + 2]))
+            ):
+                prod_end = i
+                break
+        prod_text = "\n".join(lines[:prod_end])
+        if "ServingTurnPipeline::" in prod_text:
+            wired.append(name)
+        else:
+            missing_pipeline.append(name)
+        if "ReasoningBudgetGuard::new(" in prod_text:
+            standalone_budget_guard.append(name)
+
+    return {
+        "serving_wired_backends": wired,
+        "serving_missing_pipeline": missing_pipeline,
+        "serving_standalone_budget_guard": standalone_budget_guard,
+    }
+
+
 def check_opt_strategy_catalog(root: pathlib.Path) -> dict[str, object]:
     gen_path = root / "crates/leansonic-core/src/generated_opt_strategy.rs"
     text = gen_path.read_text(errors="replace")
@@ -179,6 +226,15 @@ def evaluate_ratchet(report: dict[str, object]) -> list[str]:
         )
     if report["missing_models"]:
         errors.append(f"Missing canonical ModelOptSynthesis models: {report['missing_models']}")
+    if report.get("serving_missing_pipeline"):
+        errors.append(
+            f"Serving backends missing ServingTurnPipeline wiring: {report['serving_missing_pipeline']}"
+        )
+    if report.get("serving_standalone_budget_guard"):
+        errors.append(
+            f"Serving backends with standalone ReasoningBudgetGuard::new in prod: "
+            f"{report['serving_standalone_budget_guard']}"
+        )
     return errors
 
 
@@ -187,9 +243,11 @@ def run_self_test() -> int:
         "cuda_shared_pct": 11.97,
         "dup_rope_defs": [],
         "dup_rank_key_defs": [],
-        "rust_shared_pct": 40.30,
-        "rust_prod_shared_pct": 40.44,
+        "rust_shared_pct": 50.06,
+        "rust_prod_shared_pct": 54.85,
         "missing_models": [],
+        "serving_missing_pipeline": [],
+        "serving_standalone_budget_guard": [],
     }
     assert evaluate_ratchet(clean) == [], f"clean baseline unexpectedly failed: {evaluate_ratchet(clean)}"
 
@@ -197,9 +255,17 @@ def run_self_test() -> int:
         ("cuda_ratio_regression", {**clean, "cuda_shared_pct": 9.99}),
         ("dup_rope_mutant", {**clean, "dup_rope_defs": ["kernels/fake_model_sm120.cu"]}),
         ("dup_rank_key_mutant", {**clean, "dup_rank_key_defs": ["kernels/fake_model_sm120.cu"]}),
-        ("rust_ratio_regression", {**clean, "rust_shared_pct": 39.99}),
-        ("rust_prod_ratio_regression", {**clean, "rust_prod_shared_pct": 39.99}),
+        ("rust_ratio_regression", {**clean, "rust_shared_pct": 49.99}),
+        ("rust_prod_ratio_regression", {**clean, "rust_prod_shared_pct": 49.99}),
         ("missing_dory2_model", {**clean, "missing_models": ["dory2"]}),
+        (
+            "serving_missing_pipeline_mutant",
+            {**clean, "serving_missing_pipeline": ["serve_dory2.rs"]},
+        ),
+        (
+            "serving_standalone_budget_guard_mutant",
+            {**clean, "serving_standalone_budget_guard": ["serve_muse_glimmer.rs"]},
+        ),
     ]
     for name, mutated in mutants:
         errs = evaluate_ratchet(mutated)
@@ -232,6 +298,7 @@ def main() -> int:
     report.update(measure_cuda(root))
     report.update(measure_rust(root))
     report.update(check_opt_strategy_catalog(root))
+    report.update(check_serving_pipeline_wiring(root))
     errors = evaluate_ratchet(report)
     report["ratchet_ok"] = len(errors) == 0
     report["errors"] = errors
@@ -240,11 +307,12 @@ def main() -> int:
         print(json.dumps(report, indent=2))
     else:
         print(
-            f"[#1527 Shared-Layer Audit] "
+            f"[#1527/#1554 Shared-Layer Audit] "
             f"CUDA={report['cuda_shared_pct']}% ({report['cuda_shared_loc']}/{report['cuda_total_loc']} LOC, "
             f"dup_rope={len(report['dup_rope_defs'])}, dup_rank_key={len(report['dup_rank_key_defs'])}) | "
             f"Rust={report['rust_shared_pct']}% ALL / {report['rust_prod_shared_pct']}% PROD "
             f"({report['rust_shared_loc']}/{report['rust_total_loc']} LOC) | "
+            f"Serving={len(report['serving_wired_backends'])}/{len(EXPECTED_SERVING_BACKENDS)} | "
             f"Models={len(report['registered_models'])}/6"
         )
         for err in errors:

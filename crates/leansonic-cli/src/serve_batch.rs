@@ -27,9 +27,10 @@ use leansonic_core::generated_low_ir::{
 };
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS, MAX_SPEC_TOKENS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
+use leansonic_core::serving::channel_dialects::InklingDialect;
 use leansonic_core::serving::{
     eff_rem_at_admission, select_next_pending_prefill, FinishReason, GenerationOutput,
-    GenerationRequest, OpenAiUsage, PendingPrefillMeta, ReasoningBudgetGuard, ServingBackend,
+    GenerationRequest, OpenAiUsage, PendingPrefillMeta, ServingBackend, ServingTurnPipeline,
     StreamDelta, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::StickySlotTable;
@@ -85,16 +86,39 @@ struct Active {
     copy: ContextCopyIndex,
     /// Online EMA of speculative acceptance rate for MoE Coupon-Collector `choose_batch_k` (#347).
     accept_ema: f32,
-    /// Issue `#809`: Per-slot thinking-channel tracker, exact `ReasoningBudgetGuard`, and
-    /// `<|content_thinking|>` (`200_008`) forbid flag (independent across concurrent slots).
+    /// Issue `#809` / `#1502` / `#1554`: Per-slot thinking-channel tracker, exact
+    /// `ReasoningBudgetGuard`, `<|content_thinking|>` forbid flag, and `ToolChoiceEnforcer`
+    /// unified inside `ServingTurnPipeline<InklingDialect>`.
     in_thinking: bool,
-    budget_guard: ReasoningBudgetGuard,
     forbid_thinking: bool,
-    /// Issue `#1502`: Lean-governed `ToolChoice::Required` / `NamedFunction` enforcer.
-    tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
+    turn_pipe: ServingTurnPipeline<InklingDialect>,
 }
 
 impl Active {
+    #[allow(clippy::too_many_arguments)]
+    fn make_turn_pipe(
+        in_thinking: bool,
+        reasoning_budget_tokens: Option<usize>,
+        forbid_thinking: bool,
+        tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
+        max_new: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> ServingTurnPipeline<InklingDialect> {
+        ServingTurnPipeline::with_optional_controls(
+            InklingDialect::new(
+                in_thinking,
+                TOK_END_SAMPLING,
+                TOK_CONTENT_THINKING,
+                TOK_CONTENT_TEXT,
+            ),
+            reasoning_budget_tokens,
+            tool_enforcer,
+            forbid_thinking,
+            max_new,
+            Some(cancel),
+        )
+    }
+
     /// Moves on to the next pending token, keeping `hist` one token behind it.
     fn advance(&mut self, next: u32) {
         self.hist.push(self.cur);
@@ -274,31 +298,36 @@ impl InklingBatchServingBackend {
 /// stop immediately on client cancellation or dropped receiver, and finish once `max_new`
 /// tokens were emitted. Returns `true` while the sequence still needs a decode step.
 fn emit(a: &mut Active) -> bool {
-    if a.cancel.load(Ordering::Relaxed) {
+    if a.turn_pipe.is_cancelled() || a.cancel.load(Ordering::Relaxed) {
         return false;
     }
+    a.turn_pipe.dialect.in_thinking = a.in_thinking;
     if a.cur == TOK_END_SAMPLING {
         let _ = a.events.send(Event::Done(true));
         return false;
     }
     if a.cur == TOK_CONTENT_THINKING {
-        if a.forbid_thinking || a.budget_guard.is_closed() {
+        if a.forbid_thinking || a.turn_pipe.budget_guard.is_closed() {
             // Defense-in-depth alongside GPU `-inf` masking (`#809`): never enter thinking.
             a.forbid_thinking = true;
+            a.turn_pipe.forbid_thinking = true;
             a.in_thinking = false;
+            a.turn_pipe.dialect.in_thinking = false;
         } else {
             a.in_thinking = true;
+            a.turn_pipe.dialect.in_thinking = true;
         }
     } else if a.cur == TOK_CONTENT_TEXT {
         a.in_thinking = false;
+        a.turn_pipe.dialect.in_thinking = false;
     } else if a.in_thinking {
-        let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
+        let (take, close_now) = a.turn_pipe.accept_thinking_step();
         if close_now {
             if take == 1 {
                 // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking
                 // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
                 // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
-                if let Some(ref mut enf) = a.tool_enforcer {
+                if let Some(enf) = a.turn_pipe.tool_enforcer_mut() {
                     if enf.is_forcing_active() {
                         if let Some(ftok) = enf.forced_single_token() {
                             a.cur = ftok as u32;
@@ -310,6 +339,7 @@ fn emit(a: &mut Active) -> bool {
                     return false;
                 }
                 a.emitted += 1;
+                a.turn_pipe.generated_tokens = a.emitted;
                 if a.emitted >= a.max_new {
                     let _ = a.events.send(Event::Done(false));
                     return false;
@@ -318,13 +348,15 @@ fn emit(a: &mut Active) -> bool {
             }
             a.cur = TOK_CONTENT_TEXT;
             a.in_thinking = false;
+            a.turn_pipe.dialect.in_thinking = false;
             a.forbid_thinking = true;
+            a.turn_pipe.forbid_thinking = true;
         }
     }
     // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking
     // completes (or immediately at step 0 when `forbid_thinking == true`), while never corrupting
     // `<|content_thinking|>...<|content_text|>` reasoning when `enable_thinking == true`.
-    if let Some(ref mut enf) = a.tool_enforcer {
+    if let Some(enf) = a.turn_pipe.tool_enforcer_mut() {
         if enf.is_forcing_active() {
             if let Some(ftok) = enf.forced_single_token() {
                 a.cur = ftok as u32;
@@ -336,6 +368,7 @@ fn emit(a: &mut Active) -> bool {
         return false;
     }
     a.emitted += 1;
+    a.turn_pipe.generated_tokens = a.emitted;
     if a.emitted >= a.max_new {
         let _ = a.events.send(Event::Done(false));
         return false;
@@ -536,6 +569,14 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                             );
                         } else if p.cursor >= p.prompt.len() {
                             let t = t_opt.expect("final outer chunk always produces next token");
+                            let turn_pipe = Active::make_turn_pipe(
+                                false,
+                                p.reasoning_budget_tokens,
+                                p.forbid_thinking,
+                                p.tool_enforcer,
+                                p.max_new,
+                                Arc::clone(&p.cancel),
+                            );
                             let mut a = Active {
                                 seq: p.seq,
                                 cur: t,
@@ -547,9 +588,8 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                                 copy: ContextCopyIndex::new(copy_match),
                                 accept_ema: 0.65,
                                 in_thinking: false,
-                                budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                                 forbid_thinking: p.forbid_thinking,
-                                tool_enforcer: p.tool_enforcer,
+                                turn_pipe,
                             };
                             if emit(&mut a) {
                                 gpu.set_seq_forbid_thinking(a.seq, a.forbid_thinking);
@@ -631,7 +671,7 @@ fn truncate_draft_before_think_close_1523(draft: &mut Vec<u32>) -> bool {
 }
 
 fn inkling_spec_need_think_trunc_1523(a: &Active) -> bool {
-    let Some(enf) = a.tool_enforcer.as_ref() else {
+    let Some(enf) = a.turn_pipe.tool_enforcer_ref() else {
         return false;
     };
     ink2_tool_force_need_think_trunc_1523_ir(
@@ -639,13 +679,13 @@ fn inkling_spec_need_think_trunc_1523(a: &Active) -> bool {
         a.in_thinking,
         a.forbid_thinking,
         enf.step_mode(),
-        a.budget_guard.remaining_thinking().is_some(),
+        a.turn_pipe.budget_guard.remaining_thinking().is_some(),
     )
 }
 
 fn inkling_spec_rem_budget_1523(a: &Active, allow_tool_think_spec: bool) -> usize {
-    let rem_budget = a.budget_guard.remaining_thinking();
-    let (forcing_active, step_mode) = match a.tool_enforcer.as_ref() {
+    let rem_budget = a.turn_pipe.budget_guard.remaining_thinking();
+    let (forcing_active, step_mode) = match a.turn_pipe.tool_enforcer_ref() {
         Some(e) => (e.is_forcing_active(), e.step_mode()),
         None => (false, 0),
     };
@@ -686,10 +726,7 @@ fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usiz
         consumed += 1;
         let prev_forbid = a.forbid_thinking;
         let prev_thinking = a.in_thinking;
-        let forcing_active = a
-            .tool_enforcer
-            .as_ref()
-            .is_some_and(|e| e.is_forcing_active());
+        let forcing_active = a.turn_pipe.is_tool_forcing_active();
         a.advance(t);
         if !emit(a) {
             done_i = true;
@@ -718,7 +755,7 @@ pub(crate) const BUSY_COPY_MIN_ROWS: usize =
 /// Issue `#1540`: Leading prefix slice of `remaining_forced_prefix()` free of Inkling-2 control
 /// IDs (`TOK_END_SAMPLING`, `TOK_CONTENT_THINKING`, `TOK_CONTENT_TEXT`) and representable as `u32`.
 fn forced_prefix_non_ctrl_slice_1540(a: &Active) -> &[usize] {
-    let Some(enf) = a.tool_enforcer.as_ref() else {
+    let Some(enf) = a.turn_pipe.tool_enforcer_ref() else {
         return &[];
     };
     let rem = enf.remaining_forced_prefix();
@@ -786,8 +823,8 @@ fn consume_forced_prefix_verify_slot_1540(a: &mut Active, run: &[u32], p: &[u32]
         let next_row_exists = r + 1 < w;
         let cur_matches_next = next_row_exists && a.cur == run[r + 1];
         let still_mode4 = a
-            .tool_enforcer
-            .as_ref()
+            .turn_pipe
+            .tool_enforcer_ref()
             .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4);
         let same_forbid = a.forbid_thinking == prev_forbid;
         if !ink2_forced_prefix_continue_next_row_1540_ir(
@@ -916,9 +953,9 @@ fn spec_round_with_modes_1540(
         let spare_rows = total_cap.saturating_sub(used_rows);
         let no_normal_contender = active[..n].iter().all(|a| {
             !a.in_thinking
-                && a.budget_guard.remaining_thinking().is_none()
-                && a.tool_enforcer
-                    .as_ref()
+                && a.turn_pipe.budget_guard.remaining_thinking().is_none()
+                && a.turn_pipe
+                    .tool_enforcer_ref()
                     .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4)
         });
         if spare_rows >= 2 && no_normal_contender {
@@ -929,7 +966,7 @@ fn spec_round_with_modes_1540(
                 if !drafts[i].is_empty() {
                     continue;
                 }
-                let (forcing_active, step_mode) = match a.tool_enforcer.as_ref() {
+                let (forcing_active, step_mode) = match a.turn_pipe.tool_enforcer_ref() {
                     Some(e) => (e.is_forcing_active(), e.step_mode()),
                     None => (false, 0),
                 };
@@ -937,7 +974,7 @@ fn spec_round_with_modes_1540(
                     allow_forced_prefix_batch,
                     forcing_active,
                     a.in_thinking,
-                    a.budget_guard.remaining_thinking().is_some(),
+                    a.turn_pipe.budget_guard.remaining_thinking().is_some(),
                     no_normal_contender,
                     step_mode,
                 ) {
@@ -1372,9 +1409,15 @@ mod tests {
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
             in_thinking: false,
-            budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
-            tool_enforcer: None,
+            turn_pipe: Active::make_turn_pipe(
+                false,
+                None,
+                false,
+                None,
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
         assert!(
             !emit(&mut a),
@@ -1449,9 +1492,15 @@ mod tests {
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
             in_thinking: false,
-            budget_guard: ReasoningBudgetGuard::new(Some(2)),
             forbid_thinking: false,
-            tool_enforcer: None,
+            turn_pipe: Active::make_turn_pipe(
+                false,
+                Some(2),
+                false,
+                None,
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
         let mut s1 = Active {
             seq: 1,
@@ -1464,9 +1513,15 @@ mod tests {
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
             in_thinking: false,
-            budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
-            tool_enforcer: None,
+            turn_pipe: Active::make_turn_pipe(
+                false,
+                None,
+                false,
+                None,
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
 
         // Both enter thinking
@@ -1486,7 +1541,7 @@ mod tests {
         s1.advance(201);
         assert!(emit(&mut s0));
         assert!(emit(&mut s1));
-        assert!(!s0.in_thinking && s0.forbid_thinking && s0.budget_guard.is_closed());
+        assert!(!s0.in_thinking && s0.forbid_thinking && s0.turn_pipe.budget_guard.is_closed());
         assert_eq!(s0.cur, TOK_CONTENT_TEXT);
         // Slot 1 MUST remain completely unaffected in thinking mode!
         assert!(s1.in_thinking && !s1.forbid_thinking);
@@ -1523,9 +1578,15 @@ mod tests {
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.5,
             in_thinking: false,
-            budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
-            tool_enforcer: None,
+            turn_pipe: Active::make_turn_pipe(
+                false,
+                None,
+                false,
+                None,
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
         let (keep_len, done_i, closed_mid) =
             consume_spec_verify_slot_1210(&mut a, &[20, TOK_END_SAMPLING, 30, 40], 3);
@@ -1553,9 +1614,15 @@ mod tests {
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.5,
             in_thinking: true,
-            budget_guard: ReasoningBudgetGuard::new(Some(1)),
             forbid_thinking: false,
-            tool_enforcer: None,
+            turn_pipe: Active::make_turn_pipe(
+                true,
+                Some(1),
+                false,
+                None,
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
         assert_eq!(inkling_spec_rem_budget_1210(&a2), 0);
         let (keep_len2, done2, closed_mid2) =
@@ -1601,9 +1668,15 @@ mod tests {
             copy: ContextCopyIndex::new(4),
             accept_ema: 0.65,
             in_thinking: false,
-            budget_guard: ReasoningBudgetGuard::new(None),
             forbid_thinking: false,
-            tool_enforcer: Some(enforcer),
+            turn_pipe: Active::make_turn_pipe(
+                false,
+                None,
+                false,
+                Some(enforcer),
+                16,
+                Arc::new(AtomicBool::new(false)),
+            ),
         };
         // While forcing is active BEFORE `<|content_thinking|>`, speculative drafting pauses (`budget == 0`)
         assert_eq!(inkling_spec_rem_budget_1210(&a), 0);
@@ -1670,9 +1743,15 @@ mod tests {
                 copy: ContextCopyIndex::new(4),
                 accept_ema: 0.7,
                 in_thinking,
-                budget_guard: ReasoningBudgetGuard::new(budget),
                 forbid_thinking: forbid,
-                tool_enforcer: Some(enf),
+                turn_pipe: Active::make_turn_pipe(
+                    in_thinking,
+                    budget,
+                    forbid,
+                    Some(enf),
+                    64,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             (a, rx)
         };
@@ -1932,9 +2011,15 @@ mod tests {
                 copy: ContextCopyIndex::new(0),
                 accept_ema: 0.72,
                 in_thinking: false,
-                budget_guard: ReasoningBudgetGuard::new(None),
                 forbid_thinking: true,
-                tool_enforcer: Some(enf),
+                turn_pipe: Active::make_turn_pipe(
+                    false,
+                    None,
+                    true,
+                    Some(enf),
+                    max_new,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             // First token (`cur = 42`) replaced with `forced[0]` by initial `emit`
             assert!(emit(&mut a));
@@ -2406,9 +2491,15 @@ mod tests {
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
                 in_thinking: false,
-                budget_guard: ReasoningBudgetGuard::new(None),
                 forbid_thinking: true,
-                tool_enforcer: Some(enf),
+                turn_pipe: Active::make_turn_pipe(
+                    false,
+                    None,
+                    true,
+                    Some(enf),
+                    max_new,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             let t0 = Instant::now();
             let mut active = Vec::new();
@@ -2533,9 +2624,15 @@ mod tests {
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
                 in_thinking: false,
-                budget_guard: ReasoningBudgetGuard::new(None),
                 forbid_thinking: true,
-                tool_enforcer: None,
+                turn_pipe: Active::make_turn_pipe(
+                    false,
+                    None,
+                    true,
+                    None,
+                    48,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             let mut a1 = Active {
                 seq: 1,
@@ -2548,9 +2645,15 @@ mod tests {
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
                 in_thinking: false,
-                budget_guard: ReasoningBudgetGuard::new(None),
                 forbid_thinking: true,
-                tool_enforcer: Some(enf1),
+                turn_pipe: Active::make_turn_pipe(
+                    false,
+                    None,
+                    true,
+                    Some(enf1),
+                    fp.len() + 16,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             let t_start = Instant::now();
             let mut active = Vec::new();
@@ -2579,7 +2682,7 @@ mod tests {
                 let slot1_forcing_before = active
                     .iter()
                     .find(|x| x.seq == 1)
-                    .and_then(|x| x.tool_enforcer.as_ref())
+                    .and_then(|x| x.turn_pipe.tool_enforcer_ref())
                     .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4);
                 let rt0 = Instant::now();
                 spec_round_with_modes_1540(g, &mut active, &mut slots, 7, true, forced_batch)
@@ -3152,9 +3255,15 @@ mod tests {
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
                 in_thinking: false,
-                budget_guard: ReasoningBudgetGuard::new(None),
                 forbid_thinking: false,
-                tool_enforcer: Some(enf),
+                turn_pipe: Active::make_turn_pipe(
+                    false,
+                    None,
+                    false,
+                    Some(enf),
+                    max_new,
+                    Arc::new(AtomicBool::new(false)),
+                ),
             };
             let t0 = Instant::now();
             let mut active = Vec::new();

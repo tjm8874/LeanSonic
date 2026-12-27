@@ -1328,3 +1328,39 @@ impl Q4CertHeadGpu {
         }
     }
 }
+
+impl crate::blocks::spec::dflash2::Df2SharedCertHead for Q4CertHeadGpu {
+    #[inline]
+    fn max_m(&self) -> usize {
+        self.max_m()
+    }
+
+    #[inline]
+    fn d_hat_d_ptr(&self) -> CUdeviceptr {
+        self.d_hat_d_ptr()
+    }
+
+    fn enqueue_proxy_logits(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_proxy_logits(ctx, stream, pdl, x_ptr, m_rows, forbid_id)
+    }
+
+    fn enqueue_proxy_logits_shortlist(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        x_ptr: CUdeviceptr,
+        m_rows: usize,
+        forbid_id: i32,
+    ) -> Result<(), String> {
+        self.enqueue_proxy_logits_shortlist(ctx, stream, pdl, x_ptr, m_rows, forbid_id)
+    }
+}
