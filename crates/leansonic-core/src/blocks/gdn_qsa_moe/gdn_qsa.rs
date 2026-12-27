@@ -613,45 +613,136 @@ impl Qwen4GpuEngine {
                             (&mut ibk as *mut CUdeviceptr).cast(),
                         ];
                         self.launch_pdl(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
-                        if self.decode_sparse_active {
-                            let max_blocks = (self.max_ctx >> 2) + 16;
-                            let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
-                            let mut isc = self.d_idx_scores.ptr;
-                            let mut sa: [*mut c_void; 4] = [
-                                (&mut iqo as *mut CUdeviceptr).cast(),
+                        let qi_1567 = l / 4;
+                        if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                            let mut iq8 = q8.layers[qi_1567].ptr;
+                            let mut null_p: CUdeviceptr = 0;
+                            let mut qa: [*mut c_void; 5] = [
                                 (&mut ibk as *mut CUdeviceptr).cast(),
+                                (&mut iq8 as *mut CUdeviceptr).cast(),
+                                (&mut null_p as *mut CUdeviceptr).cast(),
+                                (&mut null_p as *mut CUdeviceptr).cast(),
                                 (&mut sm as *mut CUdeviceptr).cast(),
-                                (&mut isc as *mut CUdeviceptr).cast(),
                             ];
                             self.launch_pdl(
-                                self.fns.qsa_score_blocks_decode,
-                                score_ctas,
+                                self.fns.qsa_quant_idx_q8_decode_1567,
                                 1,
-                                256,
-                                &mut sa,
+                                1,
+                                32,
+                                &mut qa,
                             )?;
-                            let mut sp_zero = 0i32;
-                            let mut mstride = max_blocks as i32;
-                            let mut sb = self.d_sel_blocks.ptr;
-                            let mut ra: [*mut c_void; 5] = [
-                                (&mut isc as *mut CUdeviceptr).cast(),
-                                (&mut sp_zero as *mut i32).cast(),
-                                (&mut mstride as *mut i32).cast(),
-                                (&mut sb as *mut CUdeviceptr).cast(),
-                                (&mut sm as *mut CUdeviceptr).cast(),
-                            ];
-                            if self.decode_qsa_cluster_active {
-                                self.launch_qsa_select_top512(1, max_blocks, &mut ra)?;
-                            } else {
+                        }
+                        if self.decode_sparse_active {
+                            let max_blocks = (self.max_ctx >> 2) + 16;
+                            if self.decode_qsa_q8_active_1567 {
+                                if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                                    let mut iq8 = q8.layers[qi_1567].ptr;
+                                    let mut null_p: CUdeviceptr = 0;
+                                    let mut d_scale = self.qsa_q8_delta_scale_1567;
+                                    let mut meta_p = q8.d_meta.ptr;
+                                    let mut sblk_p = q8.d_surv_blk.ptr;
+                                    let mut slo_p = q8.d_surv_lo.ptr;
+                                    let mut shi_p = q8.d_surv_hi.ptr;
+                                    let mut isc = self.d_idx_scores.ptr;
+                                    let mut mstride = max_blocks as i32;
+                                    let mut sb = self.d_sel_blocks.ptr;
+                                    let mut fa: [*mut c_void; 6] = [
+                                        (&mut iqo as *mut CUdeviceptr).cast(),
+                                        (&mut iq8 as *mut CUdeviceptr).cast(),
+                                        (&mut null_p as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut d_scale as *mut f32).cast(),
+                                        (&mut meta_p as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.qsa_q8_sample_floor_1567,
+                                        16,
+                                        1,
+                                        256,
+                                        &mut fa,
+                                    )?;
+                                    let scan_ctas = ((self.sm_count as usize).max(16) * 2)
+                                        .min(q8.max_chunks)
+                                        as u32;
+                                    let mut sca: [*mut c_void; 8] = [
+                                        (&mut iqo as *mut CUdeviceptr).cast(),
+                                        (&mut iq8 as *mut CUdeviceptr).cast(),
+                                        (&mut null_p as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut meta_p as *mut CUdeviceptr).cast(),
+                                        (&mut sblk_p as *mut CUdeviceptr).cast(),
+                                        (&mut slo_p as *mut CUdeviceptr).cast(),
+                                        (&mut shi_p as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.qsa_q8_scan_filter_1567,
+                                        scan_ctas,
+                                        1,
+                                        256,
+                                        &mut sca,
+                                    )?;
+                                    let mut ba: [*mut c_void; 11] = [
+                                        (&mut iqo as *mut CUdeviceptr).cast(),
+                                        (&mut ibk as *mut CUdeviceptr).cast(),
+                                        (&mut null_p as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut meta_p as *mut CUdeviceptr).cast(),
+                                        (&mut sblk_p as *mut CUdeviceptr).cast(),
+                                        (&mut slo_p as *mut CUdeviceptr).cast(),
+                                        (&mut shi_p as *mut CUdeviceptr).cast(),
+                                        (&mut isc as *mut CUdeviceptr).cast(),
+                                        (&mut mstride as *mut i32).cast(),
+                                        (&mut sb as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.qsa_q8_bracket_rescore_emit_1567,
+                                        1,
+                                        1,
+                                        256,
+                                        &mut ba,
+                                    )?;
+                                    sel_ptr = self.d_sel_blocks.ptr;
+                                }
+                            }
+                            if sel_ptr == 0 {
+                                let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
+                                let mut isc = self.d_idx_scores.ptr;
+                                let mut sa: [*mut c_void; 4] = [
+                                    (&mut iqo as *mut CUdeviceptr).cast(),
+                                    (&mut ibk as *mut CUdeviceptr).cast(),
+                                    (&mut sm as *mut CUdeviceptr).cast(),
+                                    (&mut isc as *mut CUdeviceptr).cast(),
+                                ];
                                 self.launch_pdl(
-                                    self.fns.pf_qsa_select_top512_fast,
-                                    1,
+                                    self.fns.qsa_score_blocks_decode,
+                                    score_ctas,
                                     1,
                                     256,
-                                    &mut ra,
+                                    &mut sa,
                                 )?;
+                                let mut sp_zero = 0i32;
+                                let mut mstride = max_blocks as i32;
+                                let mut sb = self.d_sel_blocks.ptr;
+                                let mut ra: [*mut c_void; 5] = [
+                                    (&mut isc as *mut CUdeviceptr).cast(),
+                                    (&mut sp_zero as *mut i32).cast(),
+                                    (&mut mstride as *mut i32).cast(),
+                                    (&mut sb as *mut CUdeviceptr).cast(),
+                                    (&mut sm as *mut CUdeviceptr).cast(),
+                                ];
+                                if self.decode_qsa_cluster_active {
+                                    self.launch_qsa_select_top512(1, max_blocks, &mut ra)?;
+                                } else {
+                                    self.launch_pdl(
+                                        self.fns.pf_qsa_select_top512_fast,
+                                        1,
+                                        1,
+                                        256,
+                                        &mut ra,
+                                    )?;
+                                }
+                                sel_ptr = self.d_sel_blocks.ptr;
                             }
-                            sel_ptr = self.d_sel_blocks.ptr;
                         }
                     }
                 }
@@ -1826,6 +1917,31 @@ impl Qwen4GpuEngine {
                                 (&mut sb_i32 as *mut i32).cast(),
                             ];
                             self.launch(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                            if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                                let start_blk = (s_pos as usize) >> 2;
+                                let end_blk = (s_pos as usize + sb) >> 2;
+                                if end_blk > start_blk {
+                                    let n_new = end_blk - start_blk;
+                                    let mut ibk_q = ibk;
+                                    let mut iq8_q = q8.layers[l / 4].ptr;
+                                    let mut sb_i32 = start_blk as i32;
+                                    let mut nn_i32 = n_new as i32;
+                                    let q_ctas = n_new.div_ceil(8).min(512) as u32;
+                                    let mut qa: [*mut c_void; 4] = [
+                                        (&mut ibk_q as *mut CUdeviceptr).cast(),
+                                        (&mut iq8_q as *mut CUdeviceptr).cast(),
+                                        (&mut sb_i32 as *mut i32).cast(),
+                                        (&mut nn_i32 as *mut i32).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.qsa_quant_idx_q8_blocks_1567,
+                                        q_ctas,
+                                        1,
+                                        256,
+                                        &mut qa,
+                                    )?;
+                                }
+                            }
                             let max_n_blocks = ((s_pos as usize + sb) >> 2).max(1);
                             if max_n_blocks > 512 {
                                 let pf_sel = pf_z;
@@ -2344,11 +2460,62 @@ impl Qwen4GpuEngine {
                             (&mut bb as *mut i32).cast(),
                         ];
                         self.launch(self.fns.pf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                        if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                            let start_blk = (start_pos as usize) >> 2;
+                            let end_blk = (start_pos as usize + b) >> 2;
+                            if end_blk > start_blk {
+                                let n_new = end_blk - start_blk;
+                                let mut ibk_q = ibk_ptr;
+                                let mut iq8_q = q8.layers[l / 4].ptr;
+                                let mut sb_i32 = start_blk as i32;
+                                let mut nn_i32 = n_new as i32;
+                                let q_ctas = n_new.div_ceil(8).min(512) as u32;
+                                let mut qa: [*mut c_void; 4] = [
+                                    (&mut ibk_q as *mut CUdeviceptr).cast(),
+                                    (&mut iq8_q as *mut CUdeviceptr).cast(),
+                                    (&mut sb_i32 as *mut i32).cast(),
+                                    (&mut nn_i32 as *mut i32).cast(),
+                                ];
+                                self.launch_pdl(
+                                    self.fns.qsa_quant_idx_q8_blocks_1567,
+                                    q_ctas,
+                                    1,
+                                    256,
+                                    &mut qa,
+                                )?;
+                            }
+                        }
                     }
                     let max_n_blocks = ((start_pos as usize + b) >> 2).max(1);
                     if max_n_blocks > 512 {
                         let pf_sel = pf_z; // [B, 512] i32 inside dead [B, 4096] f32!
                         let pf_scores = pf_moe_down_out; // [B, 16384] f32!
+                                                         // Issue `#1567`: When `idx_block_k` is `DEVICEMAP` host-mapped (`-37.5%`
+                                                         // decode VRAM), stage this layer's active `[0..max_n_blocks)` ONCE into
+                                                         // the single reusable 1-layer GPU buffer (`cuMemcpyDtoDAsync_v2` DMA) so
+                                                         // `q4_pf_qsa_score_blocks_tc` runs at 100% GDDR7 speed with 0 allocs/syncs.
+                        let score_ibk_ptr = if idx_block_k.is_host_mapped() {
+                            if let Some(q8) = self.qsa_idx_q8_1567.as_ref() {
+                                let stg_bytes = max_n_blocks * 128 * 2;
+                                let p = q8.ensure_pf_ibk_stage(&self.ctx, stg_bytes)?;
+                                unsafe {
+                                    check_cu(
+                                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                            p,
+                                            ibk_ptr,
+                                            stg_bytes,
+                                            self.ctx.compute_stream,
+                                        ),
+                                        "cuMemcpyDtoDAsync(pf_ibk_stage_1567)",
+                                    )?;
+                                }
+                                p
+                            } else {
+                                ibk_ptr
+                            }
+                        } else {
+                            ibk_ptr
+                        };
                         let mstride = max_n_blocks.next_multiple_of(32);
                         // Keep `pf_scores` sub-batch inside 50% of L2 cache so `pf_qsa_select_top512_fast` hits 100% in L2 (`0` GDDR7 round-trip at 64K!)
                         let l2_sub_cap = ((self.l2_cache_bytes / 2).max(8 * 1024 * 1024)
@@ -2363,7 +2530,7 @@ impl Qwen4GpuEngine {
                         while t0 < b {
                             let sb_cnt = (b - t0).min(sub_cap);
                             let mut iqo_sub = pf_idx_q_fp16 + (t0 * 4 * 128 * 2) as u64;
-                            let mut ibk = ibk_ptr;
+                            let mut ibk = score_ibk_ptr;
                             let mut sp_sub = start_pos + t0 as i32;
                             let mut sb_i32 = sb_cnt as i32;
                             let mut ms_i32 = mstride as i32;

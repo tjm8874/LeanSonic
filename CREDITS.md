@@ -185,6 +185,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `serve_muse_glimmer.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
+  - Qwen4-35B-A3B exact `0-ULP` two-pass `INT8-g16` decode QSA block selector (`160 B/block`,
+    `-37.5%` QSA indexer GPU VRAM with `DEVICEMAP` FP16 rescore) (`jesdga95/basalt#4963`,
+    `MIT License` — Issue `#1567`): clean-room Lean 4 soundness & fail-closed fallback proofs
+    (`QsaInt8ExactSelect1567.lean`), 5 chunk-64 `cp.async.cg.16` + 1 KiB flat-histogram Blackwell
+    `sm_120a`/`sm_121a` kernels (`qsa_index_nvfp4_sm120.cuh`), and reusable 1-layer prefill DMA
+    staging + pinned host-mapped `idx_block_k` (`cuda_ffi.rs`, `blocks/gdn_qsa_moe/`); zero
+    external code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify
     pipeline chaining (`jesdga95/basalt` `cc48d62c` / `a4851c19`, MIT License — Issue `#686`):
     clean-room PDL chaining across all 8 multi-slot QSA decode/verify kernels (`norm_rope_kv_write`

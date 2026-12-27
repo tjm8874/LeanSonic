@@ -1661,6 +1661,8 @@ impl Drop for CudaContextHandle {
 enum DeviceBufBacking {
     ArenaSlice(Arc<DeviceBuf>),
     VmmCow(Box<VmmBuffer>),
+    /// Issue `#1567`: Zero-Copy `CU_MEMHOSTALLOC_DEVICEMAP` pinned host RAM mapped into GPU VA.
+    PinnedHostMapped(#[allow(dead_code)] PinnedHostBuf),
 }
 
 pub struct DeviceBuf {
@@ -1713,6 +1715,30 @@ impl DeviceBuf {
             }
         }
         Self::alloc_zeroed(ctx, byte_len)
+    }
+
+    /// Issue `#1567`: Allocate a Zero-Copy `CU_MEMHOSTALLOC_DEVICEMAP` pinned host buffer wrapped
+    /// as a `DeviceBuf` (`0 B` GPU VRAM; device pointer accessible directly from GPU kernels).
+    pub fn alloc_host_mapped_zeroed(
+        ctx: &Arc<CudaContextHandle>,
+        byte_len: usize,
+    ) -> Result<Self, String> {
+        let pinned = PinnedHostBuf::alloc_zeroed(ctx, byte_len)?;
+        let ptr = pinned.dev_ptr;
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            ptr,
+            byte_len,
+            backing: Some(Box::new(DeviceBufBacking::PinnedHostMapped(pinned))),
+        })
+    }
+
+    #[inline]
+    pub fn is_host_mapped(&self) -> bool {
+        matches!(
+            self.backing.as_deref(),
+            Some(DeviceBufBacking::PinnedHostMapped(_))
+        )
     }
 
     #[inline]

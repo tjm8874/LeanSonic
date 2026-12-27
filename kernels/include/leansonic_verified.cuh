@@ -385,6 +385,20 @@ static constexpr uint32_t kFlistWeylMult1565       = 1640531527u;
 static_assert(kQ38DmtpD1565 == kQ38DmtpGroups1565 * 16 && kQ38DmtpDyn1565 == 4 * kQ38DmtpGroups1565, "#1565 qwen38_dmtp group/dyn SSOT");
 static_assert(kQ38MtpHcD1565 == 4 * kQ38MtpD1565 && kQ38MtpVocab4_1565 * 4 == kQ38DmtpVocab1565, "#1565 qwen38_mtp SSOT");
 
+// Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT
+static constexpr int kQsaDecQ8MinBlocks1567        = 16384;
+static constexpr int kQsaDecQ8BlockBytes1567       = 160;
+static constexpr int kQsaDecQ8ChunkBlocks1567      = 64;
+static constexpr int kQsaDecQ8ChunkBytes1567       = 10240;
+static constexpr int kQsaDecQ8ChunkActiveBytes1567 = 9472;
+static constexpr int kQsaDecQ8Groups1567           = 8;
+static constexpr int kQsaDecQ8GroupSize1567        = 16;
+static constexpr int kQsaDecQ8SampleBlocks1567     = 2048;
+static constexpr int kQsaDecQ8MaxSurvivors1567     = 16384;
+static constexpr int kQsaDecQ8MaxUncertain1567     = 4096;
+static constexpr int kQsaDecQ8TopK1567             = 512;
+static_assert(kQsaDecQ8ChunkBlocks1567 * kQsaDecQ8BlockBytes1567 == kQsaDecQ8ChunkBytes1567 && (kQsaDecQ8ChunkActiveBytes1567 % 16) == 0, "#1567 INT8-g16 QSA chunk alignment SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

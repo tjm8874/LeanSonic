@@ -10537,6 +10537,14 @@ pub const fn grammar_lit_union_second_byte_eligible_1574_ir(mode: u64, min_rem_l
     (((2u64) <= (mode)) && (((2u64) <= (min_rem_len)) && has_sb_index))
 }
 
+/// SSOT #1567: authorize exact 0-ULP two-pass INT8-g16 decode QSA block selector iff n_blocks >= 16384, !bounded_kv_active, and !has_non_finite.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qsa_dec_q8_eligible_1567_ir(n_blocks: u64, bounded_kv_active: bool, has_non_finite: bool) -> bool {
+    (((16384u64) <= (n_blocks)) && ((!(bounded_kv_active)) && (!(has_non_finite))))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

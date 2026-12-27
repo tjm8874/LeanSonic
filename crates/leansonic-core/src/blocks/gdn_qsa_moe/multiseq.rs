@@ -124,6 +124,9 @@ impl Qwen4GpuEngine {
         // Issue #664 Track 2: Drain any in-flight async GDN commit before modifying slot state.
         self.sync_pending_gdn_commit()?;
         self.validate_decode_slots(n_slots)?;
+        if let Some(q8) = self.qsa_idx_q8_1567.as_mut() {
+            q8.ensure_slots(&self.ctx, n_slots)?;
+        }
         if self.ctx.compute_capability().is_some_and(|(maj, _)| {
             low_ir::ms_tc_moe_decode_eligible_1115_ir(n_slots as u64, maj as u64)
         }) && std::env::var("LEANSONIC_Q4_TC_MOE").ok().as_deref() != Some("0")
@@ -143,6 +146,12 @@ impl Qwen4GpuEngine {
                 Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
             let mut qsa_idx_blk =
                 Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_idx_q8_1567 =
+                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let q8_layer_bytes = self
+                .qsa_idx_q8_1567
+                .as_ref()
+                .map(|q8| q8.max_chunks * crate::generated_spec::QSA_DEC_Q8_CHUNK_BYTES_1567_SSOT);
             let kv_bytes =
                 self.max_ctx * (low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize);
             let kv_scale_bytes = self.max_ctx
@@ -170,9 +179,21 @@ impl Qwen4GpuEngine {
                             &self.ctx,
                             4 * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 4,
                         )?);
-                        qsa_idx_blk.push(alloc_kv(
-                            max_idx_blocks * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 2,
-                        )?);
+                        if let Some(q8_bytes) = q8_layer_bytes {
+                            qsa_idx_blk.push(DeviceBuf::alloc_host_mapped_zeroed(
+                                &self.ctx,
+                                max_idx_blocks
+                                    * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT
+                                    * 2,
+                            )?);
+                            qsa_idx_q8_1567.push(DeviceBuf::alloc_zeroed(&self.ctx, q8_bytes)?);
+                        } else {
+                            qsa_idx_blk.push(alloc_kv(
+                                max_idx_blocks
+                                    * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT
+                                    * 2,
+                            )?);
+                        }
                         if low_ir::ms_count_pos_1403_ir(kv_scale_bytes as u64) {
                             qsa_ks.push(Some(alloc_kv(kv_scale_bytes)?));
                             qsa_vs.push(Some(alloc_kv(kv_scale_bytes)?));
@@ -197,6 +218,7 @@ impl Qwen4GpuEngine {
                 qsa_vs,
                 qsa_idx_ring,
                 qsa_idx_blk,
+                qsa_idx_q8_1567,
                 mtp_k: None,
                 mtp_v: None,
                 mtp_ks: None,
@@ -362,6 +384,11 @@ impl Qwen4GpuEngine {
                     core::mem::swap(v_scales, &mut s.qsa_vs[qi]);
                     core::mem::swap(idx_raw_k_ring, &mut s.qsa_idx_ring[qi]);
                     core::mem::swap(idx_block_k, &mut s.qsa_idx_blk[qi]);
+                    if let Some(q8) = self.qsa_idx_q8_1567.as_mut() {
+                        if let Some(slot_q8) = s.qsa_idx_q8_1567.get_mut(qi) {
+                            core::mem::swap(&mut q8.layers[qi], slot_q8);
+                        }
+                    }
                     qi += 1;
                 }
             }
