@@ -34,6 +34,21 @@ pub enum MixerBlock {
     GqaFull(GqaFullBlock),
 }
 
+impl MixerBlock {
+    /// Model hidden dimension enforced by this sequence mixer block (`#1570`).
+    #[inline]
+    pub const fn hidden_dim(&self) -> usize {
+        match self {
+            Self::Gdn(b) => b.spec().hidden_dim,
+            Self::Gdp(b) => b.spec().hidden_dim,
+            Self::Qsa(b) => b.spec().hidden_dim,
+            Self::Dsa(b) => b.spec().hidden_dim,
+            Self::Swa(b) => b.spec().hidden_dim,
+            Self::GqaFull(b) => b.spec().hidden_dim,
+        }
+    }
+}
+
 impl BlockStateOps for MixerBlock {
     #[inline]
     fn state_layout(&self) -> BlockStateLayout {

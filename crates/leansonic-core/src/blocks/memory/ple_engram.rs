@@ -65,6 +65,11 @@ impl PleEngramBlock {
             slot_pos: vec![0; max_slots],
         })
     }
+
+    #[inline]
+    pub const fn spec(&self) -> PleEngramSpec {
+        self.spec
+    }
 }
 
 impl BlockStateOps for PleEngramBlock {

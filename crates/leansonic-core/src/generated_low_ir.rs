@@ -10505,6 +10505,30 @@ pub const fn spec_runner_accept_prefix_valid_1554_ir(accepted: u64, drafted: u64
     ((accepted) <= (drafted))
 }
 
+/// SSOT #1566: true iff byte `b` is ASCII whitespace (space 32, tab 9, CR 13, LF 10).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn is_ascii_ws_byte_1566_ir(b: u64) -> bool {
+    (((((b) == (32u64)) || ((b) == (9u64))) || ((b) == (13u64))) || ((b) == (10u64)))
+}
+
+/// SSOT #1566: fail-closed ATEM parameter gap check; accepts iff non_ws_count == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_param_gap_ws_only_1566_ir(non_ws_count: u64) -> bool {
+    ((non_ws_count) == (0u64))
+}
+
+/// SSOT #1566: fail-closed Qwen4 XML parameter gap check; accepts iff non_ws_count == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_xml_param_gap_ws_only_1566_ir(non_ws_count: u64) -> bool {
+    ((non_ws_count) == (0u64))
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

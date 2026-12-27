@@ -25,6 +25,9 @@ impl Qwen38GpuEngine {
         enable_cuda_graph: bool,
         reserve_for_mtp: bool,
     ) -> Result<Self, String> {
+        // Structural & cliff validation of the declarative Qwen3.8 ModelBlueprint (`#1555`, `#1570`).
+        // Actual free-VRAM residency/offload admission is enforced below against live CUDA `mem_info`
+        // via `VramAdmission` / `VramBudgetLedger` (`usize::MAX` here isolates structural checks).
         let bp_desc = crate::blueprint_engine::qwen38_blueprint_descriptor(1, max_ctx.max(1))?;
         let _bp_validated =
             crate::blueprint_engine::BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;

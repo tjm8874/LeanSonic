@@ -21,6 +21,17 @@ pub enum SpecBlock {
     Mtp(MtpBlock),
 }
 
+impl SpecBlock {
+    /// Model hidden dimension enforced by this speculative drafter block (`#1570`).
+    #[inline]
+    pub const fn hidden_dim(&self) -> usize {
+        match self {
+            Self::DFlash2(b) => b.spec().hidden_dim,
+            Self::Mtp(b) => b.spec().hidden_dim,
+        }
+    }
+}
+
 impl BlockStateOps for SpecBlock {
     #[inline]
     fn state_layout(&self) -> BlockStateLayout {

@@ -568,13 +568,26 @@ pub fn extract_xml_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn format_atem_tool_call_from_body(body: &str, tool: &OpenAiToolDef) -> String {
+#[inline]
+fn count_non_ascii_ws_bytes_1566(s: &str) -> u64 {
+    s.bytes()
+        .filter(|&b| !is_ascii_ws_byte_1566_ir(b as u64))
+        .count() as u64
+}
+
+fn format_atem_tool_call_from_body(body: &str, tool: &OpenAiToolDef) -> Option<String> {
     let mut kv_pairs: Vec<String> = Vec::new();
     let mut p_cur = 0usize;
+    let mut saw_param = false;
     while let Some(p_start) = find_ascii_ci(body, "<atem:parameter", p_cur) {
-        let Some(p_gt_rel) = body[p_start..].find('>') else {
-            break;
-        };
+        // Issue `#1566` (basalt#4956/#4958): reject stray non-whitespace text before the first
+        // `<atem:parameter>` or between consecutive parameters (e.g. a literal `</atem:parameter>`
+        // inside a string value leaving trailing text before the next parameter).
+        if !mg_atem_param_gap_ws_only_1566_ir(count_non_ascii_ws_bytes_1566(&body[p_cur..p_start]))
+        {
+            return None;
+        }
+        let p_gt_rel = body[p_start..].find('>')?;
         let p_open_end = p_start + p_gt_rel + 1;
         let p_attrs = &body[p_start + "<atem:parameter".len()..p_start + p_gt_rel];
         let p_close_opt = find_ascii_ci(body, "</atem:parameter>", p_open_end);
@@ -599,11 +612,22 @@ fn format_atem_tool_call_from_body(body: &str, tool: &OpenAiToolDef) -> String {
         } else {
             p_end
         };
+        saw_param = true;
         if let Some(p_name) = extract_xml_attr(p_attrs, "name") {
             let stype = lookup_tool_param_schema_type(tool, &p_name);
             let json_v = coerce_atem_param_to_json(p_val, stype.as_deref());
             kv_pairs.push(format!("\"{}\":{}", json_escape(&p_name), json_v));
         }
+    }
+
+    if saw_param {
+        // Issue `#1566`: reject any non-whitespace trailing text or duplicate `</atem:parameter>`
+        // after the final closed parameter up to `</atem:invoke>`.
+        if !mg_atem_param_gap_ws_only_1566_ir(count_non_ascii_ws_bytes_1566(&body[p_cur..])) {
+            return None;
+        }
+    } else if find_ascii_ci(body, "</atem:parameter>", 0).is_some() {
+        return None;
     }
 
     let args_json = if !kv_pairs.is_empty() {
@@ -616,11 +640,11 @@ fn format_atem_tool_call_from_body(body: &str, tool: &OpenAiToolDef) -> String {
             "{}".to_string()
         }
     };
-    format!(
+    Some(format!(
         "{{\"name\":\"{}\",\"arguments\":{}}}",
         json_escape(&tool.name),
         args_json
-    )
+    ))
 }
 
 /// Parses `<atem:invoke name="...">...</atem:invoke>` entries inside an ATEM block into
@@ -684,7 +708,12 @@ pub fn parse_atem_block_tool_calls(
             continue;
         };
 
-        out.push(format_atem_tool_call_from_body(body, tool));
+        let Some(formatted) = format_atem_tool_call_from_body(body, tool) else {
+            // Issue `#1566`: fail closed on malformed/truncated invocation while preserving
+            // previously completed valid invocations in `out`.
+            break;
+        };
+        out.push(formatted);
     }
     // Issue `#1545` (Strata#11818): inside `to=<declared_tool><|message|>`, models may omit the
     // `<atem:invoke>` opener and jump straight to `<atem:parameter ...>...</atem:invoke>`.
@@ -702,7 +731,9 @@ pub fn parse_atem_block_tool_calls(
                 } else {
                     effective_block
                 };
-            out.push(format_atem_tool_call_from_body(body, tool));
+            if let Some(formatted) = format_atem_tool_call_from_body(body, tool) {
+                out.push(formatted);
+            }
         }
     }
     out
@@ -1054,6 +1085,17 @@ impl MgChannelDecoder {
             parse_atem_block_tool_calls(trimmed, &self.tools, self.tools_active, Some(&tool));
         if !parsed.is_empty() {
             self.tool_calls_json.extend(parsed);
+            return;
+        }
+        // Issue `#1566`: if the tool channel contained ATEM markup that failed closed in
+        // `parse_atem_block_tool_calls` (e.g., literal `</atem:parameter>` or stray post-parameter
+        // text), never synthesize a fallback `{"_raw":...}` tool_call that would falsely emit
+        // `finish_reason: "tool_calls"`.
+        if find_ascii_ci(trimmed, "<atem:parameter", 0).is_some()
+            || find_ascii_ci(trimmed, "</atem:parameter>", 0).is_some()
+            || find_ascii_ci(trimmed, ATEM_INVOKE_OPEN_TAG, 0).is_some()
+            || find_ascii_ci(trimmed, ATEM_OPEN_TAG, 0).is_some()
+        {
             return;
         }
         let args_json = if trimmed.is_empty() {

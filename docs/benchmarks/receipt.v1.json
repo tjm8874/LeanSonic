@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11679,
-  "module_count": 192,
+  "theorem_count": 11699,
+  "module_count": 193,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1302,7 +1302,13 @@
     "BLUEPRINT_NC_VOCAB_1555_SSOT",
     "BLUEPRINT_GDN_SMEM_MAX_1555_SSOT",
     "BLUEPRINT_QSA_SMEM_MAX_1555_SSOT",
-    "BLUEPRINT_MOE_SMEM_MAX_1555_SSOT"
+    "BLUEPRINT_MOE_SMEM_MAX_1555_SSOT",
+    "BLUEPRINT_MG_PER_SLOT_STATE_BYTES_4096_1571_SSOT",
+    "BLUEPRINT_DORY2_PER_SLOT_STATE_BYTES_4096_1571_SSOT",
+    "BLUEPRINT_Q4_PER_SLOT_STATE_BYTES_4096_1571_SSOT",
+    "BLUEPRINT_Q38_PER_SLOT_STATE_BYTES_4096_1571_SSOT",
+    "BLUEPRINT_INK2_PER_SLOT_STATE_BYTES_4096_1571_SSOT",
+    "BLUEPRINT_NC_PER_SLOT_STATE_BYTES_4096_1571_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

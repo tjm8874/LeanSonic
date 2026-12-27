@@ -17,15 +17,16 @@ use std::time::Instant;
 use crate::bytecode::VisitProgram;
 use crate::engine::MinimalEngine;
 use crate::generated_low_ir::{
-    enable_thinking_forces_none_1129_ir, json_byte_eq_1129_ir, json_is_digit_1129_ir,
-    json_is_exp_1129_ir, json_is_sign_1129_ir, logit_mask_should_suppress_non_forced_1129_ir,
-    logit_mask_tid_in_bounds_1129_ir, msg_has_usable_payload_1129_ir,
-    parallel_tool_group_bijective_1129_ir, parallel_tool_is_candidate_assistant_1129_ir,
-    parallel_tool_run_matches_declared_1129_ir, parallel_tool_vecs_aligned_1129_ir,
-    qwen_should_recover_reasoning_tool_calls_1172_ir, reasoning_budget_can_keep_thinking_1129_ir,
-    reasoning_cache_apply_eligible_1129_ir, render_should_emit_no_think_1129_ir,
-    request_exceeds_context_budget_1129_ir, serving_idx_in_bounds_1129_ir,
-    serving_len_non_empty_1129_ir, should_run_parallel_tool_align_1129_ir,
+    enable_thinking_forces_none_1129_ir, is_ascii_ws_byte_1566_ir, json_byte_eq_1129_ir,
+    json_is_digit_1129_ir, json_is_exp_1129_ir, json_is_sign_1129_ir,
+    logit_mask_should_suppress_non_forced_1129_ir, logit_mask_tid_in_bounds_1129_ir,
+    msg_has_usable_payload_1129_ir, parallel_tool_group_bijective_1129_ir,
+    parallel_tool_is_candidate_assistant_1129_ir, parallel_tool_run_matches_declared_1129_ir,
+    parallel_tool_vecs_aligned_1129_ir, qwen_should_recover_reasoning_tool_calls_1172_ir,
+    reasoning_budget_can_keep_thinking_1129_ir, reasoning_cache_apply_eligible_1129_ir,
+    render_should_emit_no_think_1129_ir, request_exceeds_context_budget_1129_ir,
+    serving_idx_in_bounds_1129_ir, serving_len_non_empty_1129_ir,
+    serving_xml_param_gap_ws_only_1566_ir, should_run_parallel_tool_align_1129_ir,
     slot_decode_has_next_step_1129_ir, slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
     stream_include_usage_effective_1129_ir, tool_choice_is_satisfied_1502_ir,
     tool_choice_next_thinking_active_1502_ir, tool_choice_step_mode_1502_ir,
@@ -1239,14 +1240,29 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
 
         let mut raw_params = Vec::new();
         let mut p_cursor = body;
+        let mut saw_param = false;
+        let mut malformed_param = false;
+        let count_non_ws = |s: &str| -> u64 {
+            s.bytes()
+                .filter(|&b| !is_ascii_ws_byte_1566_ir(b as u64))
+                .count() as u64
+        };
         while let Some(p_idx) = p_cursor.find("<parameter=") {
+            // Issue `#1566`: reject non-whitespace stray text before/between `<parameter=...>`
+            // tags (e.g., literal `</parameter>` inside a string value followed by remaining text).
+            if !serving_xml_param_gap_ws_only_1566_ir(count_non_ws(&p_cursor[..p_idx])) {
+                malformed_param = true;
+                break;
+            }
             let after_p = &p_cursor[p_idx + "<parameter=".len()..];
             let Some(p_name_end) = after_p.find('>') else {
+                malformed_param = true;
                 break;
             };
             let p_name = after_p[..p_name_end].trim();
             let after_tag = &after_p[p_name_end + 1..];
             let Some(p_close) = after_tag.find("</parameter>") else {
+                malformed_param = true;
                 break;
             };
             let mut raw_val = &after_tag[..p_close];
@@ -1259,7 +1275,14 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
             if serving_len_non_empty_1129_ir(p_name.len() as u64) {
                 raw_params.push((p_name.to_string(), raw_val.to_string()));
             }
+            saw_param = true;
             p_cursor = &after_tag[p_close + "</parameter>".len()..];
+        }
+        if malformed_param
+            || (saw_param && !serving_xml_param_gap_ws_only_1566_ir(count_non_ws(p_cursor)))
+            || (!saw_param && p_cursor.contains("</parameter>"))
+        {
+            continue;
         }
 
         let canonical_args = canonicalize_tool_call_args(&raw_params);

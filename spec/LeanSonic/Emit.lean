@@ -86,6 +86,7 @@ import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
 import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
+import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.KrakenBitVecAndBf16Deadzone1533
 import LeanSonic.Proofs.HardeningAudit1502
 import LeanSonic.Proofs.HardeningAudit1503
@@ -2065,6 +2066,19 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintQsaSmemMax1555 ++ ";"
     , "pub const BLUEPRINT_MOE_SMEM_MAX_1555_SSOT: usize = "
       ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMoeSmemMax1555 ++ ";"
+    , "// Issue `#1571` (Drift-Audit): Exact 6-Model Canonical Per-Slot State Bytes @ max_ctx=4096"
+    , "pub const BLUEPRINT_MG_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintMgPerSlotStateBytes4096_1571 ++ ";"
+    , "pub const BLUEPRINT_DORY2_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintDory2PerSlotStateBytes4096_1571 ++ ";"
+    , "pub const BLUEPRINT_Q4_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintQ4PerSlotStateBytes4096_1571 ++ ";"
+    , "pub const BLUEPRINT_Q38_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintQ38PerSlotStateBytes4096_1571 ++ ";"
+    , "pub const BLUEPRINT_INK2_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintInk2PerSlotStateBytes4096_1571 ++ ";"
+    , "pub const BLUEPRINT_NC_PER_SLOT_STATE_BYTES_4096_1571_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.ModelBlueprint.blueprintNcPerSlotStateBytes4096_1571 ++ ";"
     , ""
     ]
 
@@ -3411,6 +3425,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549.mgSwaLiveExactAndBlockShare1548_1549Fns ++
         LeanSonic.Proofs.SpecSamplingIndexedResidual1560.specSamplingIndexedResidual1560Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
+        LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

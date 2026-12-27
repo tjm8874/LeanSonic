@@ -17,6 +17,14 @@ pub enum MemoryBlock {
 
 impl MemoryBlock {
     #[inline]
+    pub const fn hidden_dim(&self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::PleEngram(b) => Some(b.spec().hidden_dim),
+        }
+    }
+
+    #[inline]
     pub fn state_layout(&self) -> Option<BlockStateLayout> {
         match self {
             Self::None => None,
