@@ -91,6 +91,7 @@ import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Proofs.SpecDecodeClusterSsot1366
 import LeanSonic.Proofs.SpecDecodeClusterTree1366
 import LeanSonic.Proofs.ModelOptSynthesis
+import LeanSonic.Proofs.ModelBlueprint
 import LeanSonic.Proofs.NemoChonkClusterSsot1387
 import LeanSonic.Proofs.NemoChonkLongCertHead1398
 import LeanSonic.Proofs.MultiseqClusterSsot1403
