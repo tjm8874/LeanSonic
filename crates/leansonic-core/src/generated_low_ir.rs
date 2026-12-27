@@ -10521,6 +10521,22 @@ pub const fn nc_exact_resend_live_gdp_republish_1568_ir(slot_valid: bool, allow_
     (slot_valid && (allow_reuse && (not_cancelled && (not_step_loop && (((clamped_max_new) == (1u64)) && (((0u64) < (gpu_gen)) && ((gpu_gen) == (slot_gen))))))))
 }
 
+/// SSOT #1574: authorize O(log M) binary search on non-accepting top LiteralUnion iff mode > 0, !awaiting_ctrl, !is_accepting, and n_alts >= 8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_lit_union_bsearch_eligible_1574_ir(mode: u64, awaiting_ctrl: bool, is_accepting: bool, n_alts: u64) -> bool {
+    (((0u64) < (mode)) && ((!(awaiting_ctrl)) && ((!(is_accepting)) && ((8u64) <= (n_alts)))))
+}
+
+/// SSOT #1574: authorize 2nd-byte index pruning for a LiteralUnion b0 group iff mode >= 2, min_rem_len >= 2, and second_byte_index[b0] exists.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_lit_union_second_byte_eligible_1574_ir(mode: u64, min_rem_len: u64, has_sb_index: bool) -> bool {
+    (((2u64) <= (mode)) && (((2u64) <= (min_rem_len)) && has_sb_index))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
