@@ -364,14 +364,12 @@ impl Inkling2GpuEngine {
 
     /// Issue `#1540`: Remaining context headroom (`max_ctx - pos`) for sequence `seq`.
     pub fn seq_rem_ctx_1540(&self, seq: usize) -> usize {
-        let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
-            seq as u64,
-            self.cur_seq as u64,
-        ) {
-            self.host_pos
-        } else {
-            self.seq_pos.get(seq).copied().unwrap_or(0)
-        };
+        let pos =
+            if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(seq as u64, self.cur_seq as u64) {
+                self.host_pos
+            } else {
+                self.seq_pos.get(seq).copied().unwrap_or(0)
+            };
         self.max_ctx.saturating_sub(pos)
     }
 
