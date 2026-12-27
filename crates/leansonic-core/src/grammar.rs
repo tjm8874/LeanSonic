@@ -21,9 +21,10 @@ use std::sync::Arc;
 
 use crate::generated_low_ir::{
     grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
-    grammar_idx_in_bounds_1153_ir, grammar_nonzero_len_1153_ir, grammar_reached_limit_1153_ir,
-    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
-    grammar_within_limit_1153_ir,
+    grammar_idx_in_bounds_1153_ir, grammar_lit_union_bsearch_eligible_1574_ir,
+    grammar_lit_union_second_byte_eligible_1574_ir, grammar_nonzero_len_1153_ir,
+    grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
+    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -2253,6 +2254,12 @@ pub struct CompiledGrammar {
     /// `#1033` `Union` mixed 1 unescaped `StringBody` + 1+ `Literal`/`LiteralUnion` complement
     /// re-evaluation toggle (`true` = default complement fast path, `false` = legacy general scan).
     union_mixed_string_body_enabled_1033: bool,
+    /// `#1574` multi-value JSON `LiteralUnion` (`M >= 8`, non-empty, prefix-free) mask mode:
+    /// `0` = legacy Arm A, `1` = binary search only Arm B, `2` = binary search + existing
+    /// `SecondByteBucket` index Arm C (`+0 B` resident RAM).
+    literal_union_bsearch_mode_1574: u8,
+    /// `#1574` independent toggle for `unique_allowed_token_in_state` (`0` = legacy, `1` = B, `2` = C).
+    literal_union_unique_mode_1574: u8,
     /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
     any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
     /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
@@ -2312,6 +2319,8 @@ impl CompiledGrammar {
             union_one_byte_literal_mode_1002: 2,
             union_multi_byte_literal_mode_1018: 2,
             union_mixed_string_body_enabled_1033: true,
+            literal_union_bsearch_mode_1574: 2,
+            literal_union_unique_mode_1574: 2,
             any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: true,
@@ -2370,6 +2379,8 @@ impl CompiledGrammar {
             union_one_byte_literal_mode_1002: self.union_one_byte_literal_mode_1002,
             union_multi_byte_literal_mode_1018: self.union_multi_byte_literal_mode_1018,
             union_mixed_string_body_enabled_1033: self.union_mixed_string_body_enabled_1033,
+            literal_union_bsearch_mode_1574: self.literal_union_bsearch_mode_1574,
+            literal_union_unique_mode_1574: self.literal_union_unique_mode_1574,
             any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
@@ -2443,6 +2454,152 @@ impl CompiledGrammar {
     /// complement-filtered mask fast path (`true` = fast path, `false` = legacy scan).
     pub fn set_union_mixed_string_body_enabled_1033(&mut self, enabled: bool) {
         self.union_mixed_string_body_enabled_1033 = enabled;
+    }
+
+    /// Issue `#1574`: Select multi-value `LiteralUnion` enum mask mode (`0` = legacy Arm A,
+    /// `1` = binary search Arm B, `2` = binary search + existing 2nd-byte index Arm C).
+    pub fn set_literal_union_bsearch_mode_1574(&mut self, mode: u8) {
+        self.literal_union_bsearch_mode_1574 = mode.min(2);
+    }
+
+    /// Issue `#1574`: Independently select multi-value `LiteralUnion` uniqueness-check mode
+    /// (`0` = legacy, `1` = Arm B, `2` = Arm C).
+    pub fn set_literal_union_unique_mode_1574(&mut self, mode: u8) {
+        self.literal_union_unique_mode_1574 = mode.min(2);
+    }
+
+    /// Issue `#1574`: Prepare sorted, deduplicated, non-empty, prefix-free `&alt[pos..]` tails
+    /// for a non-accepting top-level `Frame::LiteralUnion` (`M >= 8`). Returns `None` (fail-closed
+    /// fallback to legacy) on any empty tail, `< 8` unique tails, or proper-prefix conflict (`[1, 10]`).
+    fn prepare_literal_union_sorted_tails_1574<'a>(
+        alts: &'a [Vec<u8>],
+        pos: usize,
+        mode: u8,
+        awaiting_ctrl: bool,
+        is_accepting: bool,
+    ) -> Option<Vec<&'a [u8]>> {
+        if !grammar_lit_union_bsearch_eligible_1574_ir(
+            mode as u64,
+            awaiting_ctrl,
+            is_accepting,
+            alts.len() as u64,
+        ) {
+            return None;
+        }
+        let mut tails: Vec<&'a [u8]> = Vec::with_capacity(alts.len());
+        for alt in alts {
+            if pos >= alt.len() {
+                return None;
+            }
+            tails.push(&alt[pos..]);
+        }
+        tails.sort_unstable();
+        tails.dedup();
+        if !grammar_lit_union_bsearch_eligible_1574_ir(
+            mode as u64,
+            awaiting_ctrl,
+            is_accepting,
+            tails.len() as u64,
+        ) {
+            return None;
+        }
+        // Adjacent-pair check certifies global prefix-freeness on a strictly sorted slice
+        // (`GrammarLiteralUnionBsearch1574.lean::prefix_sandwiched_1574`).
+        for pair in tails.windows(2) {
+            if pair[1].starts_with(pair[0]) {
+                return None;
+            }
+        }
+        Some(tails)
+    }
+
+    /// Issue `#1574`: Enumerate every allowed token ID for a verified prefix-free sorted
+    /// `LiteralUnion` tail slice using `O(log M)` binary search (Arm B) and optional existing
+    /// `SecondByteBucket` index pruning (Arm C) with lazy single-pop parent state construction.
+    fn visit_literal_union_bsearch_allowed_1574(
+        &self,
+        state: &GrammarState,
+        tails: &[&[u8]],
+        mode: u8,
+        mut on_allowed: impl FnMut(u32) -> bool,
+    ) {
+        let mut parent_cache: Option<(GrammarState, [u64; 4])> = None;
+        let check_token =
+            |bytes: &[u8], group: &[&[u8]], parent_cache: &mut Option<(GrammarState, [u64; 4])>| {
+                let idx = group.partition_point(|s| *s < bytes);
+                if idx < group.len() && group[idx].starts_with(bytes) {
+                    return true;
+                }
+                if idx > 0 && bytes.starts_with(group[idx - 1]) {
+                    let rem = &bytes[group[idx - 1].len()..];
+                    if rem.is_empty() {
+                        return true;
+                    }
+                    let (p_state, p_allowed) = parent_cache.get_or_insert_with(|| {
+                        let mut next = state.clone();
+                        next.stack.pop();
+                        next.normalize();
+                        let allowed = next.allowed_bytes();
+                        (next, allowed)
+                    });
+                    let b_next = rem[0];
+                    return ((p_allowed[(b_next >> 6) as usize] >> (b_next & 63)) & 1) != 0
+                        && p_state.can_accept_bytes(rem);
+                }
+                false
+            };
+
+        let mut g_start = 0usize;
+        while g_start < tails.len() {
+            let b0 = tails[g_start][0];
+            let mut g_end = g_start + 1;
+            let mut min_len = tails[g_start].len();
+            while g_end < tails.len() && tails[g_end][0] == b0 {
+                min_len = min_len.min(tails[g_end].len());
+                g_end += 1;
+            }
+            let group = &tails[g_start..g_end];
+            let sb_opt = self.second_byte_index[b0 as usize].as_ref();
+            if grammar_lit_union_second_byte_eligible_1574_ir(
+                mode as u64,
+                min_len as u64,
+                sb_opt.is_some(),
+            ) {
+                let sb = sb_opt.unwrap();
+                for &tid in &sb.len1_tids {
+                    if !on_allowed(tid) {
+                        return;
+                    }
+                }
+                let mut b1_mask = [0u64; 4];
+                for s in group {
+                    let b1 = s[1];
+                    b1_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+                }
+                for (wi, &word) in b1_mask.iter().enumerate() {
+                    let mut w = word;
+                    while grammar_nonzero_len_1153_ir(w) {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let b1 = ((wi << 6) + bit) as u8;
+                        for &tid in sb.slice_for_second_byte(b1) {
+                            let bytes = &self.vocab_bytes[tid as usize];
+                            if check_token(bytes, group, &mut parent_cache) && !on_allowed(tid) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &tid in &self.first_byte_buckets[b0 as usize] {
+                    let bytes = &self.vocab_bytes[tid as usize];
+                    if check_token(bytes, group, &mut parent_cache) && !on_allowed(tid) {
+                        return;
+                    }
+                }
+            }
+            g_start = g_end;
+        }
     }
 
     /// Shared `#1018` enumerator for a normalized, non-accepting `Frame::Union(branches)` whose
@@ -2963,6 +3120,52 @@ impl CompiledGrammar {
                 },
             );
             bs
+        } else if let Some(Frame::LiteralUnion { alts, pos }) = state.stack.last() {
+            // Issue #1574 (`GrammarLiteralUnionBsearch1574.lean`):
+            // Multi-value JSON enum (`M >= 8`, non-empty, prefix-free) binary search (Arm B)
+            // + existing `SecondByteBucket` pruning (Arm C) with lazy single-pop parent state.
+            if let Some(tails) = Self::prepare_literal_union_sorted_tails_1574(
+                alts,
+                *pos,
+                self.literal_union_bsearch_mode_1574,
+                awaiting_control_opener,
+                state.is_accepting(),
+            ) {
+                let mut bs = AllowBitset::new_empty(n_vocab);
+                self.visit_literal_union_bsearch_allowed_1574(
+                    state,
+                    &tails,
+                    self.literal_union_bsearch_mode_1574,
+                    |tid| {
+                        bs.allow(tid as usize);
+                        true
+                    },
+                );
+                bs
+            } else {
+                let mut bs = AllowBitset::new_empty(n_vocab);
+                if state.is_accepting() {
+                    for &eos in &self.eos_token_ids {
+                        bs.allow(eos as usize);
+                    }
+                }
+                let allowed_first = state.allowed_bytes();
+                for (wi, &word) in allowed_first.iter().enumerate() {
+                    let mut w = word;
+                    while grammar_nonzero_len_1153_ir(w) {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let b0 = (wi << 6) + bit;
+                        for &tid in &self.first_byte_buckets[b0] {
+                            let bytes = &self.vocab_bytes[tid as usize];
+                            if state.can_accept_bytes(bytes) {
+                                bs.allow(tid as usize);
+                            }
+                        }
+                    }
+                }
+                bs
+            }
         } else if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
             // Issue #957 (`literal_one_byte_second_byte_split_equiv_957` &
             // `literal_prefix_shared_next_state_equiv_957`): hoist post-literal state `S'` and
@@ -3324,6 +3527,35 @@ impl CompiledGrammar {
                     branches,
                     rem,
                     self.union_multi_byte_literal_mode_1018 >= 2,
+                    |tid| {
+                        if let Some(prev) = found {
+                            if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
+                                multiple = true;
+                                return false;
+                            }
+                        } else {
+                            found = Some(tid);
+                        }
+                        true
+                    },
+                );
+                return if multiple { None } else { found };
+            }
+        }
+        if let Some(Frame::LiteralUnion { alts, pos }) = state.stack.last() {
+            if let Some(tails) = Self::prepare_literal_union_sorted_tails_1574(
+                alts,
+                *pos,
+                self.literal_union_unique_mode_1574,
+                awaiting_control_opener,
+                state.is_accepting(),
+            ) {
+                let mut found: Option<u32> = None;
+                let mut multiple = false;
+                self.visit_literal_union_bsearch_allowed_1574(
+                    state,
+                    &tails,
+                    self.literal_union_unique_mode_1574,
                     |tid| {
                         if let Some(prev) = found {
                             if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
