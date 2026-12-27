@@ -676,6 +676,7 @@ struct NcChannelDecoder {
     vis_utf8: Vec<u8>,
     cur_tool_name: Vec<u8>,
     cur_tool_args: Vec<u8>,
+    live_streamer: leansonic_core::serving::JsonLiveToolStreamer,
     tool_calls_json: Vec<String>,
 }
 
@@ -693,6 +694,7 @@ impl NcChannelDecoder {
             vis_utf8: Vec::new(),
             cur_tool_name: Vec::new(),
             cur_tool_args: Vec::new(),
+            live_streamer: leansonic_core::serving::JsonLiveToolStreamer::new(),
             tool_calls_json: Vec::new(),
         }
     }
@@ -783,11 +785,25 @@ impl NcChannelDecoder {
         if self.tools_active && tok_id == self.tok_tool_calls {
             flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
             flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
+            self.live_streamer.close_call(&mut *on_ev);
             self.flush_current_tool_call();
             self.state = next_state;
             return;
         }
         if self.state == NC_CH_TOOL_NAME_1367_SSOT && tok_id == self.tok_args {
+            let name_str = String::from_utf8_lossy(&self.cur_tool_name);
+            let name = name_str.trim();
+            let is_declared = match &self.declared_tools {
+                Some(declared) => declared.iter().any(|t| t == name),
+                None => true,
+            };
+            if leansonic_core::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                self.tools_active,
+                is_declared,
+            ) && !name.is_empty()
+            {
+                self.live_streamer.open_call(name, &mut *on_ev);
+            }
             self.state = next_state;
             return;
         }
@@ -800,6 +816,7 @@ impl NcChannelDecoder {
             self.cur_tool_name.extend_from_slice(raw);
         } else if self.state == NC_CH_TOOL_ARGS_1367_SSOT {
             self.cur_tool_args.extend_from_slice(raw);
+            self.live_streamer.push_args_bytes(raw, &mut *on_ev);
         } else {
             self.visible_ids.push(tok_id);
             self.vis_utf8.extend_from_slice(raw);
@@ -810,6 +827,7 @@ impl NcChannelDecoder {
     fn finish(&mut self, on_ev: &mut dyn FnMut(StreamDelta<'_>)) {
         flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
         flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
+        self.live_streamer.close_call(&mut |ev| on_ev(ev));
         self.flush_current_tool_call();
     }
 }

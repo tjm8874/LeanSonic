@@ -110,18 +110,27 @@ pub enum SseFrameKind {
     /// Thinking/reasoning delta chunk (`delta.reasoning_content`, Issue `#747`).
     ReasoningDelta,
     ContentDelta,
+    /// Incremental OpenAI tool-call delta chunk (`delta.tool_calls`, Issue `#1583`).
+    ToolCallDelta,
     FinishChunk(FinishReason),
     UsageChunk,
     DoneSentinel,
 }
 
-/// Structured streaming event emitted by `ServingBackend::generate_stream_cancellable` (`#747`).
+/// Structured streaming event emitted by `ServingBackend::generate_stream_cancellable` (`#747`, `#1583`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamDelta<'a> {
     /// Visible assistant output (`delta.content` on chat, `text` on completions).
     Visible(&'a str),
     /// Thinking-channel output (`delta.reasoning_content` on chat, `: keepalive` on completions).
     Reasoning(&'a str),
+    /// Incremental OpenAI tool-call start header (`delta.tool_calls[index]` with `id` + `name`, `#1583`).
+    ToolCallStart { index: usize, name: &'a str },
+    /// Incremental OpenAI tool-call JSON arguments fragment (`delta.tool_calls[index].function.arguments`, `#1583`).
+    ToolCallArgs {
+        index: usize,
+        arguments_delta: &'a str,
+    },
     /// Transport-level SSE comment heartbeat (`: keepalive\n\n`) during long prefill / stalls.
     Keepalive,
 }
@@ -151,7 +160,9 @@ impl SseProtocolGuard {
             }
             (
                 SseAutomatonState::StreamingDeltas,
-                SseFrameKind::ContentDelta | SseFrameKind::ReasoningDelta,
+                SseFrameKind::ContentDelta
+                | SseFrameKind::ReasoningDelta
+                | SseFrameKind::ToolCallDelta,
             ) => SseAutomatonState::StreamingDeltas,
             (SseAutomatonState::StreamingDeltas, SseFrameKind::FinishChunk(_)) => {
                 SseAutomatonState::AwaitingDone
@@ -3590,7 +3601,9 @@ pub fn parse_openai_generation_request(
 }
 
 pub mod channel_dialects;
-pub use channel_dialects::{ActiveChannel, InklingChannelDecoder, QwenChannelDecoder};
+pub use channel_dialects::{
+    ActiveChannel, InklingChannelDecoder, JsonLiveToolStreamer, QwenChannelDecoder,
+};
 pub mod http_server;
 pub mod pipeline;
 pub mod prefill_yield;

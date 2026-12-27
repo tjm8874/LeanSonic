@@ -1206,7 +1206,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 (em, hs)
             }
         };
-        dec.finish(on_event);
+        dec.finish_with_stop(hit_stop, on_event);
 
         let finish_reason = if !dec.tool_calls_json.is_empty() {
             FinishReason::ToolCalls
@@ -1248,13 +1248,17 @@ mod tests {
             dec.push_token_bytes(id, bytes, |ev| match ev {
                 StreamDelta::Visible(s) => streamed_vis.push_str(s),
                 StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
-                StreamDelta::Keepalive => {}
+                StreamDelta::Keepalive
+                | StreamDelta::ToolCallStart { .. }
+                | StreamDelta::ToolCallArgs { .. } => {}
             });
         }
         dec.finish(|ev| match ev {
             StreamDelta::Visible(s) => streamed_vis.push_str(s),
             StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
-            StreamDelta::Keepalive => {}
+            StreamDelta::Keepalive
+            | StreamDelta::ToolCallStart { .. }
+            | StreamDelta::ToolCallArgs { .. } => {}
         });
         assert_eq!(dec.visible, streamed_vis);
         assert_eq!(dec.reasoning, streamed_rea);
@@ -1448,7 +1452,9 @@ mod tests {
             dec.push_token_bytes(id, bytes, |ev| match ev {
                 StreamDelta::Visible(s) => vs.push_str(s),
                 StreamDelta::Reasoning(s) => rs.push_str(s),
-                StreamDelta::Keepalive => {}
+                StreamDelta::Keepalive
+                | StreamDelta::ToolCallStart { .. }
+                | StreamDelta::ToolCallArgs { .. } => {}
             });
         };
         feed(
@@ -1543,7 +1549,9 @@ mod tests {
         dec.finish(|ev| match ev {
             StreamDelta::Visible(s) => vis_stream.push_str(s),
             StreamDelta::Reasoning(s) => rea_stream.push_str(s),
-            StreamDelta::Keepalive => {}
+            StreamDelta::Keepalive
+            | StreamDelta::ToolCallStart { .. }
+            | StreamDelta::ToolCallArgs { .. } => {}
         });
         assert_eq!(dec.reasoning, "step1 step2");
         assert_eq!(dec.visible, "Final answer.");
@@ -1613,13 +1621,17 @@ mod tests {
             dec.push_token_bytes(id, bytes, |ev| match ev {
                 StreamDelta::Visible(s) => streamed_vis.push_str(s),
                 StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
-                StreamDelta::Keepalive => {}
+                StreamDelta::Keepalive
+                | StreamDelta::ToolCallStart { .. }
+                | StreamDelta::ToolCallArgs { .. } => {}
             });
         }
         dec.finish(|ev| match ev {
             StreamDelta::Visible(s) => streamed_vis.push_str(s),
             StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
-            StreamDelta::Keepalive => {}
+            StreamDelta::Keepalive
+            | StreamDelta::ToolCallStart { .. }
+            | StreamDelta::ToolCallArgs { .. } => {}
         });
         assert_eq!(dec.visible, streamed_vis);
         assert_eq!(dec.reasoning, streamed_rea);

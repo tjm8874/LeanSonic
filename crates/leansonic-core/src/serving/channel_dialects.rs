@@ -894,6 +894,993 @@ pub fn build_mg_budget_close_tokens(tok: &QwenBpeTokenizer) -> Vec<u32> {
     seq
 }
 
+/// Helper to locate the largest valid UTF-8 char boundary `<= idx` inside `s`.
+#[inline]
+fn floor_utf8_boundary_1583(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Incremental state machine for live ATEM / tool-channel `StreamDelta::ToolCallStart` +
+/// `StreamDelta::ToolCallArgs` emission (`#1583`).
+///
+/// Streams string/untyped `<atem:parameter>` payloads in ~16-byte chunks with a 22-byte
+/// closing-tag holdback (`"</atem:function_calls>"`.len() == 22) so concatenated
+/// `ToolCallArgs` deltas are byte-for-byte identical to `parse_atem_block_tool_calls`
+/// (`stream: true == stream: false`), while keeping undeclared tools fail-closed (`#1483`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AtemLiveState {
+    Idle {
+        lookahead: String,
+    },
+    InInvokeTag {
+        tag_buf: String,
+    },
+    BetweenParams {
+        lookahead: String,
+    },
+    InParamOpenTag {
+        tag_buf: String,
+    },
+    InParamStringVal {
+        hold: String,
+    },
+    InParamBufferedVal {
+        schema_type: String,
+        buf: String,
+    },
+    RawJson {
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+        pending: String,
+    },
+}
+
+impl Default for AtemLiveState {
+    fn default() -> Self {
+        Self::Idle {
+            lookahead: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtemLiveToolStreamer {
+    next_call_index: usize,
+    active_index: Option<usize>,
+    active_tool: Option<OpenAiToolDef>,
+    emitted_params: usize,
+    state: AtemLiveState,
+}
+
+impl AtemLiveToolStreamer {
+    const HOLD_TAIL_BYTES: usize = 22; // "</atem:function_calls>".len()
+    const FLUSH_STEP_BYTES: usize = 16;
+
+    fn close_active_call<F>(&mut self, emit_closing_brace: bool, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if let Some(idx) = self.active_index.take() {
+            if emit_closing_brace {
+                let tail = if self.emitted_params == 0 { "{}" } else { "}" };
+                on_event(StreamDelta::ToolCallArgs {
+                    index: idx,
+                    arguments_delta: tail,
+                });
+            }
+        }
+        self.active_tool = None;
+        self.emitted_params = 0;
+        self.state = AtemLiveState::Idle {
+            lookahead: String::new(),
+        };
+    }
+
+    fn open_call<F>(&mut self, tool: OpenAiToolDef, on_event: &mut F) -> usize
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        let idx = self.next_call_index;
+        self.next_call_index += 1;
+        on_event(StreamDelta::ToolCallStart {
+            index: idx,
+            name: &tool.name,
+        });
+        self.active_index = Some(idx);
+        self.active_tool = Some(tool);
+        self.emitted_params = 0;
+        idx
+    }
+
+    fn begin_param_from_tag<F>(&mut self, tag_buf: &str, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        let (Some(idx), Some(tool)) = (self.active_index, self.active_tool.as_ref()) else {
+            self.state = AtemLiveState::BetweenParams {
+                lookahead: String::new(),
+            };
+            return;
+        };
+        let Some(p_name) = extract_xml_attr(tag_buf, "name") else {
+            self.state = AtemLiveState::BetweenParams {
+                lookahead: String::new(),
+            };
+            return;
+        };
+        let stype = lookup_tool_param_schema_type(tool, &p_name);
+        let prefix = if self.emitted_params == 0 {
+            format!("{{\"{}\":", json_escape(&p_name))
+        } else {
+            format!(",\"{}\":", json_escape(&p_name))
+        };
+        self.emitted_params += 1;
+        match stype.as_deref() {
+            None | Some("string") => {
+                let open_str = format!("{prefix}\"");
+                on_event(StreamDelta::ToolCallArgs {
+                    index: idx,
+                    arguments_delta: &open_str,
+                });
+                self.state = AtemLiveState::InParamStringVal {
+                    hold: String::new(),
+                };
+            }
+            Some(other) => {
+                on_event(StreamDelta::ToolCallArgs {
+                    index: idx,
+                    arguments_delta: &prefix,
+                });
+                self.state = AtemLiveState::InParamBufferedVal {
+                    schema_type: other.to_string(),
+                    buf: String::new(),
+                };
+            }
+        }
+    }
+
+    fn match_param_val_delimiter(buf: &str) -> Option<(usize, u8)> {
+        // Returns `(delimiter_len, kind)`:
+        // 1 = </atem:parameter>, 2 = </atem:invoke>, 3 = </atem:function_calls>,
+        // 4 = <atem:parameter<ws/gt> (omitted closing tag)
+        const CLOSE_PARAM: &str = "</atem:parameter>";
+        const CLOSE_INVOKE: &str = "</atem:invoke>";
+        const CLOSE_FC: &str = "</atem:function_calls>";
+        const NEXT_PARAM: &str = "<atem:parameter";
+        if buf.len() >= CLOSE_PARAM.len()
+            && buf[buf.len() - CLOSE_PARAM.len()..].eq_ignore_ascii_case(CLOSE_PARAM)
+        {
+            return Some((CLOSE_PARAM.len(), 1));
+        }
+        if buf.len() >= CLOSE_INVOKE.len()
+            && buf[buf.len() - CLOSE_INVOKE.len()..].eq_ignore_ascii_case(CLOSE_INVOKE)
+        {
+            return Some((CLOSE_INVOKE.len(), 2));
+        }
+        if buf.len() >= CLOSE_FC.len()
+            && buf[buf.len() - CLOSE_FC.len()..].eq_ignore_ascii_case(CLOSE_FC)
+        {
+            return Some((CLOSE_FC.len(), 3));
+        }
+        if buf.len() > NEXT_PARAM.len() {
+            let last = buf.as_bytes()[buf.len() - 1];
+            if (is_mg_ws_byte(last) || last == b'>')
+                && buf[buf.len() - NEXT_PARAM.len() - 1..buf.len() - 1]
+                    .eq_ignore_ascii_case(NEXT_PARAM)
+            {
+                return Some((NEXT_PARAM.len() + 1, 4));
+            }
+        }
+        None
+    }
+
+    fn push_str<F>(
+        &mut self,
+        s: &str,
+        tools: &[OpenAiToolDef],
+        tools_active: bool,
+        fallback_tool: Option<&OpenAiToolDef>,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamDelta<'_>),
+    {
+        for ch in s.chars() {
+            self.push_char(ch, tools, tools_active, fallback_tool, on_event);
+        }
+    }
+
+    fn push_char<F>(
+        &mut self,
+        ch: char,
+        tools: &[OpenAiToolDef],
+        tools_active: bool,
+        fallback_tool: Option<&OpenAiToolDef>,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if !tools_active {
+            return;
+        }
+        let cur = std::mem::take(&mut self.state);
+        match cur {
+            AtemLiveState::Idle { mut lookahead } => {
+                if lookahead.is_empty() && ch == '{' {
+                    if let Some(fb) = fallback_tool {
+                        let idx = self.open_call(fb.clone(), on_event);
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: "{",
+                        });
+                        self.state = AtemLiveState::RawJson {
+                            depth: 1,
+                            in_string: false,
+                            escape: false,
+                            pending: String::new(),
+                        };
+                        return;
+                    }
+                }
+                if lookahead.is_empty() && ch.is_ascii() && is_mg_ws_byte(ch as u8) {
+                    self.state = AtemLiveState::Idle { lookahead };
+                    return;
+                }
+                lookahead.push(ch);
+                const INV: &str = ATEM_INVOKE_OPEN_TAG;
+                const PAR: &str = "<atem:parameter";
+                if lookahead.len() > INV.len() {
+                    let tail_start = lookahead.len() - INV.len() - 1;
+                    let last = lookahead.as_bytes()[lookahead.len() - 1];
+                    if (is_mg_ws_byte(last) || last == b'>' || last == b'/')
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(INV)
+                    {
+                        if last == b'>' {
+                            let resolved = fallback_tool.cloned();
+                            if let Some(tool) = resolved {
+                                self.open_call(tool, on_event);
+                                self.state = AtemLiveState::BetweenParams {
+                                    lookahead: String::new(),
+                                };
+                            } else {
+                                self.state = AtemLiveState::Idle {
+                                    lookahead: String::new(),
+                                };
+                            }
+                        } else {
+                            let mut tag_buf = String::new();
+                            tag_buf.push(ch);
+                            self.state = AtemLiveState::InInvokeTag { tag_buf };
+                        }
+                        return;
+                    }
+                }
+                if fallback_tool.is_some() && lookahead.len() > PAR.len() {
+                    let tail_start = lookahead.len() - PAR.len() - 1;
+                    let last = lookahead.as_bytes()[lookahead.len() - 1];
+                    if (is_mg_ws_byte(last) || last == b'>')
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(PAR)
+                    {
+                        if let Some(fb) = fallback_tool {
+                            self.open_call(fb.clone(), on_event);
+                            if last == b'>' {
+                                self.state = AtemLiveState::BetweenParams {
+                                    lookahead: String::new(),
+                                };
+                            } else {
+                                let mut tag_buf = String::new();
+                                tag_buf.push(ch);
+                                self.state = AtemLiveState::InParamOpenTag { tag_buf };
+                            }
+                            return;
+                        }
+                    }
+                }
+                if lookahead.len() > 64 {
+                    let keep = floor_utf8_boundary_1583(&lookahead, lookahead.len() - 32);
+                    lookahead.drain(..keep);
+                }
+                self.state = AtemLiveState::Idle { lookahead };
+            }
+            AtemLiveState::InInvokeTag { mut tag_buf } => {
+                if ch == '>' {
+                    let self_closing = tag_buf.trim_end().ends_with('/');
+                    let resolved = extract_xml_attr(&tag_buf, "name")
+                        .and_then(|n| resolve_declared_tool_name(&n, tools, tools_active, false))
+                        .or(fallback_tool)
+                        .cloned();
+                    if let Some(tool) = resolved {
+                        let idx = self.open_call(tool, on_event);
+                        if self_closing {
+                            on_event(StreamDelta::ToolCallArgs {
+                                index: idx,
+                                arguments_delta: "{}",
+                            });
+                            self.active_index = None;
+                            self.active_tool = None;
+                            self.emitted_params = 0;
+                            self.state = AtemLiveState::Idle {
+                                lookahead: String::new(),
+                            };
+                        } else {
+                            self.state = AtemLiveState::BetweenParams {
+                                lookahead: String::new(),
+                            };
+                        }
+                    } else {
+                        self.state = AtemLiveState::Idle {
+                            lookahead: String::new(),
+                        };
+                    }
+                } else {
+                    tag_buf.push(ch);
+                    self.state = AtemLiveState::InInvokeTag { tag_buf };
+                }
+            }
+            AtemLiveState::BetweenParams { mut lookahead } => {
+                lookahead.push(ch);
+                const PAR: &str = "<atem:parameter";
+                const INV: &str = ATEM_INVOKE_OPEN_TAG;
+                if lookahead.len() > PAR.len() {
+                    let tail_start = lookahead.len() - PAR.len() - 1;
+                    let last = lookahead.as_bytes()[lookahead.len() - 1];
+                    if (is_mg_ws_byte(last) || last == b'>')
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(PAR)
+                    {
+                        if last == b'>' {
+                            self.state = AtemLiveState::BetweenParams {
+                                lookahead: String::new(),
+                            };
+                        } else {
+                            let mut tag_buf = String::new();
+                            tag_buf.push(ch);
+                            self.state = AtemLiveState::InParamOpenTag { tag_buf };
+                        }
+                        return;
+                    }
+                }
+                if lookahead.len() >= ATEM_INVOKE_CLOSE_TAG.len()
+                    && lookahead[lookahead.len() - ATEM_INVOKE_CLOSE_TAG.len()..]
+                        .eq_ignore_ascii_case(ATEM_INVOKE_CLOSE_TAG)
+                {
+                    self.close_active_call(true, on_event);
+                    return;
+                }
+                if lookahead.len() >= ATEM_CLOSE_TAG.len()
+                    && lookahead[lookahead.len() - ATEM_CLOSE_TAG.len()..]
+                        .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
+                {
+                    self.close_active_call(true, on_event);
+                    return;
+                }
+                if lookahead.len() > INV.len() {
+                    let tail_start = lookahead.len() - INV.len() - 1;
+                    let last = lookahead.as_bytes()[lookahead.len() - 1];
+                    if (is_mg_ws_byte(last) || last == b'>' || last == b'/')
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(INV)
+                    {
+                        self.close_active_call(true, on_event);
+                        let mut tag_buf = String::new();
+                        if last != b'>' {
+                            tag_buf.push(ch);
+                            self.state = AtemLiveState::InInvokeTag { tag_buf };
+                        }
+                        return;
+                    }
+                }
+                if lookahead.len() > 64 {
+                    let keep = floor_utf8_boundary_1583(&lookahead, lookahead.len() - 32);
+                    lookahead.drain(..keep);
+                }
+                self.state = AtemLiveState::BetweenParams { lookahead };
+            }
+            AtemLiveState::InParamOpenTag { mut tag_buf } => {
+                if ch == '>' {
+                    self.begin_param_from_tag(&tag_buf, on_event);
+                } else {
+                    tag_buf.push(ch);
+                    self.state = AtemLiveState::InParamOpenTag { tag_buf };
+                }
+            }
+            AtemLiveState::InParamStringVal { mut hold } => {
+                hold.push(ch);
+                if let Some((dlen, kind)) = Self::match_param_val_delimiter(&hold) {
+                    let body = &hold[..hold.len() - dlen];
+                    if let Some(idx) = self.active_index {
+                        let closing = format!("{}\"", json_escape(body));
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: &closing,
+                        });
+                    }
+                    match kind {
+                        1 => {
+                            self.state = AtemLiveState::BetweenParams {
+                                lookahead: String::new(),
+                            };
+                        }
+                        2 | 3 => {
+                            self.close_active_call(true, on_event);
+                        }
+                        _ => {
+                            let mut tag_buf = String::new();
+                            if ch != '>' {
+                                tag_buf.push(ch);
+                                self.state = AtemLiveState::InParamOpenTag { tag_buf };
+                            } else {
+                                self.state = AtemLiveState::BetweenParams {
+                                    lookahead: String::new(),
+                                };
+                            }
+                        }
+                    }
+                    return;
+                }
+                if hold.len() >= Self::HOLD_TAIL_BYTES + Self::FLUSH_STEP_BYTES {
+                    let split = floor_utf8_boundary_1583(&hold, hold.len() - Self::HOLD_TAIL_BYTES);
+                    if split > 0 {
+                        if let Some(idx) = self.active_index {
+                            let esc = json_escape(&hold[..split]);
+                            if !esc.is_empty() {
+                                on_event(StreamDelta::ToolCallArgs {
+                                    index: idx,
+                                    arguments_delta: &esc,
+                                });
+                            }
+                        }
+                        hold.drain(..split);
+                    }
+                }
+                self.state = AtemLiveState::InParamStringVal { hold };
+            }
+            AtemLiveState::InParamBufferedVal {
+                schema_type,
+                mut buf,
+            } => {
+                buf.push(ch);
+                if let Some((dlen, kind)) = Self::match_param_val_delimiter(&buf) {
+                    let raw_val = &buf[..buf.len() - dlen];
+                    let coerced = coerce_atem_param_to_json(raw_val, Some(&schema_type));
+                    if let Some(idx) = self.active_index {
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: &coerced,
+                        });
+                    }
+                    match kind {
+                        1 => {
+                            self.state = AtemLiveState::BetweenParams {
+                                lookahead: String::new(),
+                            };
+                        }
+                        2 | 3 => {
+                            self.close_active_call(true, on_event);
+                        }
+                        _ => {
+                            let mut tag_buf = String::new();
+                            if ch != '>' {
+                                tag_buf.push(ch);
+                                self.state = AtemLiveState::InParamOpenTag { tag_buf };
+                            } else {
+                                self.state = AtemLiveState::BetweenParams {
+                                    lookahead: String::new(),
+                                };
+                            }
+                        }
+                    }
+                    return;
+                }
+                self.state = AtemLiveState::InParamBufferedVal { schema_type, buf };
+            }
+            AtemLiveState::RawJson {
+                mut depth,
+                mut in_string,
+                mut escape,
+                mut pending,
+            } => {
+                if depth == 0 {
+                    self.state = AtemLiveState::RawJson {
+                        depth: 0,
+                        in_string: false,
+                        escape: false,
+                        pending,
+                    };
+                    return;
+                }
+                pending.push(ch);
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_string = true,
+                        '{' => depth += 1,
+                        '}' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if depth == 0 || pending.len() >= Self::FLUSH_STEP_BYTES {
+                    if let Some(idx) = self.active_index {
+                        if !pending.is_empty() {
+                            on_event(StreamDelta::ToolCallArgs {
+                                index: idx,
+                                arguments_delta: &pending,
+                            });
+                            pending.clear();
+                        }
+                    }
+                }
+                if depth == 0 {
+                    self.active_index = None;
+                    self.active_tool = None;
+                    self.emitted_params = 0;
+                    self.state = AtemLiveState::Idle {
+                        lookahead: String::new(),
+                    };
+                } else {
+                    self.state = AtemLiveState::RawJson {
+                        depth,
+                        in_string,
+                        escape,
+                        pending,
+                    };
+                }
+            }
+        }
+    }
+
+    fn finish_block<F>(&mut self, allow_unclosed_recovery: bool, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        let cur = std::mem::take(&mut self.state);
+        match cur {
+            AtemLiveState::InParamStringVal { hold } => {
+                if allow_unclosed_recovery {
+                    if let Some(idx) = self.active_index {
+                        let tail = format!("{}\"", json_escape(&hold));
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: &tail,
+                        });
+                    }
+                    self.close_active_call(true, on_event);
+                } else {
+                    self.close_active_call(false, on_event);
+                }
+            }
+            AtemLiveState::InParamBufferedVal { schema_type, buf } => {
+                if allow_unclosed_recovery {
+                    if let Some(idx) = self.active_index {
+                        let coerced = coerce_atem_param_to_json(&buf, Some(&schema_type));
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: &coerced,
+                        });
+                    }
+                    self.close_active_call(true, on_event);
+                } else {
+                    self.close_active_call(false, on_event);
+                }
+            }
+            AtemLiveState::BetweenParams { .. } => {
+                self.close_active_call(allow_unclosed_recovery, on_event);
+            }
+            AtemLiveState::RawJson { pending, .. } => {
+                if allow_unclosed_recovery && !pending.is_empty() {
+                    if let Some(idx) = self.active_index {
+                        on_event(StreamDelta::ToolCallArgs {
+                            index: idx,
+                            arguments_delta: &pending,
+                        });
+                    }
+                }
+                self.active_index = None;
+                self.active_tool = None;
+                self.emitted_params = 0;
+                self.state = AtemLiveState::Idle {
+                    lookahead: String::new(),
+                };
+            }
+            _ => {
+                self.close_active_call(false, on_event);
+            }
+        }
+    }
+}
+
+/// Incremental JSON tool-call streamer shared by `NemoChonk` (`[TOOL_CALLS]name[ARGS]{...}`)
+/// and `Inkling-2` (`{"name":"...","arguments":{...}}`) (`#1583`).
+#[derive(Debug, Default)]
+pub struct JsonLiveToolStreamer {
+    next_call_index: usize,
+    active_index: Option<usize>,
+    utf8_buf: Vec<u8>,
+    env_buf: String,
+    env_scan_pos: usize,
+    env_name_checked: bool,
+    env_rejected: bool,
+    env_in_args: bool,
+    env_args_is_string: bool,
+    env_args_depth: usize,
+    env_args_in_str: bool,
+    env_args_escape: bool,
+    env_args_done: bool,
+}
+
+impl JsonLiveToolStreamer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn opened_calls(&self) -> usize {
+        self.next_call_index
+    }
+
+    /// Direct mode (used by `NcChannelDecoder` once `[ARGS]` terminates the tool name):
+    /// emits `StreamDelta::ToolCallStart` at the next monotonic index.
+    pub fn open_call<F>(&mut self, name: &str, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        self.close_call(on_event);
+        if name.is_empty() {
+            return;
+        }
+        let idx = self.next_call_index;
+        self.next_call_index += 1;
+        self.active_index = Some(idx);
+        self.utf8_buf.clear();
+        on_event(StreamDelta::ToolCallStart { index: idx, name });
+    }
+
+    /// Direct mode: streams raw UTF-8 argument bytes as live `StreamDelta::ToolCallArgs`.
+    pub fn push_args_bytes<F>(&mut self, bytes: &[u8], on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        let Some(idx) = self.active_index else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        self.utf8_buf.extend_from_slice(bytes);
+        Self::drain_utf8(&mut self.utf8_buf, |s| {
+            on_event(StreamDelta::ToolCallArgs {
+                index: idx,
+                arguments_delta: s,
+            });
+        });
+    }
+
+    /// Direct mode: flushes any pending UTF-8 bytes and closes the active call slot.
+    pub fn close_call<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        if let Some(idx) = self.active_index.take() {
+            if !self.utf8_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&self.utf8_buf).into_owned();
+                self.utf8_buf.clear();
+                if !tail.is_empty() {
+                    on_event(StreamDelta::ToolCallArgs {
+                        index: idx,
+                        arguments_delta: &tail,
+                    });
+                }
+            }
+        } else {
+            self.utf8_buf.clear();
+        }
+    }
+
+    /// Envelope mode (used by `Inkling-2`): begins a new `{"name":"...","arguments":{...}}` block.
+    pub fn begin_envelope<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        self.finish_envelope(on_event);
+        self.env_buf.clear();
+        self.env_scan_pos = 0;
+        self.env_name_checked = false;
+        self.env_rejected = false;
+        self.env_in_args = false;
+        self.env_args_is_string = false;
+        self.env_args_depth = 0;
+        self.env_args_in_str = false;
+        self.env_args_escape = false;
+        self.env_args_done = false;
+    }
+
+    /// Envelope mode: incrementally parses `{"name":"...","arguments":{...}}` and emits
+    /// `ToolCallStart` as soon as the declared name closes, then streams `ToolCallArgs` live.
+    pub fn push_envelope_bytes<F>(
+        &mut self,
+        bytes: &[u8],
+        tools: &[OpenAiToolDef],
+        tools_active: bool,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        if !tools_active || self.env_rejected || self.env_args_done || bytes.is_empty() {
+            return;
+        }
+        self.utf8_buf.extend_from_slice(bytes);
+        let mut decoded = String::new();
+        Self::drain_utf8(&mut self.utf8_buf, |s| decoded.push_str(s));
+        if decoded.is_empty() {
+            return;
+        }
+        self.env_buf.push_str(&decoded);
+
+        if !self.env_name_checked {
+            if let Some((raw_name, end_pos)) =
+                Self::extract_complete_json_string_field(&self.env_buf, "name")
+            {
+                self.env_name_checked = true;
+                let allowed = crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                    tools_active,
+                    crate::serving::is_declared_openai_tool_name(&raw_name, tools),
+                );
+                if allowed && !raw_name.is_empty() {
+                    let idx = self.next_call_index;
+                    self.next_call_index += 1;
+                    self.active_index = Some(idx);
+                    self.env_scan_pos = end_pos;
+                    on_event(StreamDelta::ToolCallStart {
+                        index: idx,
+                        name: &raw_name,
+                    });
+                } else {
+                    self.env_rejected = true;
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        if !self.env_in_args {
+            if let Some(val_start) = Self::find_json_field_value_start(&self.env_buf, "arguments") {
+                let first = self.env_buf.as_bytes()[val_start];
+                if first == b'{' {
+                    self.env_in_args = true;
+                    self.env_args_is_string = false;
+                    self.env_args_depth = 0;
+                    self.env_args_in_str = false;
+                    self.env_args_escape = false;
+                    self.env_scan_pos = val_start;
+                } else if first == b'"' {
+                    self.env_in_args = true;
+                    self.env_args_is_string = true;
+                    self.env_args_escape = false;
+                    self.env_scan_pos = val_start + 1;
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        if self.env_in_args && !self.env_args_done {
+            let Some(idx) = self.active_index else {
+                return;
+            };
+            let slice = &self.env_buf[self.env_scan_pos..];
+            if slice.is_empty() {
+                return;
+            }
+            if !self.env_args_is_string {
+                let mut emit_end = 0usize;
+                for (rel, ch) in slice.char_indices() {
+                    let ch_end = rel + ch.len_utf8();
+                    if self.env_args_in_str {
+                        if self.env_args_escape {
+                            self.env_args_escape = false;
+                        } else if ch == '\\' {
+                            self.env_args_escape = true;
+                        } else if ch == '"' {
+                            self.env_args_in_str = false;
+                        }
+                        emit_end = ch_end;
+                    } else {
+                        match ch {
+                            '"' => {
+                                self.env_args_in_str = true;
+                                emit_end = ch_end;
+                            }
+                            '{' => {
+                                self.env_args_depth += 1;
+                                emit_end = ch_end;
+                            }
+                            '}' => {
+                                self.env_args_depth = self.env_args_depth.saturating_sub(1);
+                                emit_end = ch_end;
+                                if self.env_args_depth == 0 {
+                                    self.env_args_done = true;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                emit_end = ch_end;
+                            }
+                        }
+                    }
+                }
+                if emit_end > 0 {
+                    let chunk = &slice[..emit_end];
+                    on_event(StreamDelta::ToolCallArgs {
+                        index: idx,
+                        arguments_delta: chunk,
+                    });
+                    self.env_scan_pos += emit_end;
+                }
+            } else {
+                let mut out = String::new();
+                let mut consumed = 0usize;
+                let mut chars = slice.char_indices().peekable();
+                while let Some((rel, ch)) = chars.next() {
+                    if self.env_args_escape {
+                        match ch {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'b' => out.push('\u{0008}'),
+                            'f' => out.push('\u{000C}'),
+                            'u' => {
+                                // Wait until 4 hex digits are available
+                                let rem = &slice[rel + 1..];
+                                if rem.len() < 4 {
+                                    break;
+                                }
+                                let hex = &rem[..4];
+                                if let Ok(code) = u32::from_str_radix(hex, 16) {
+                                    if let Some(c) = char::from_u32(code) {
+                                        out.push(c);
+                                    }
+                                }
+                                for _ in 0..4 {
+                                    chars.next();
+                                }
+                                consumed = rel + 5;
+                                self.env_args_escape = false;
+                                continue;
+                            }
+                            other => out.push(other),
+                        }
+                        self.env_args_escape = false;
+                        consumed = rel + ch.len_utf8();
+                    } else if ch == '\\' {
+                        self.env_args_escape = true;
+                        consumed = rel + 1;
+                    } else if ch == '"' {
+                        self.env_args_done = true;
+                        consumed = rel + 1;
+                        break;
+                    } else {
+                        out.push(ch);
+                        consumed = rel + ch.len_utf8();
+                    }
+                }
+                self.env_scan_pos += consumed;
+                if !out.is_empty() {
+                    on_event(StreamDelta::ToolCallArgs {
+                        index: idx,
+                        arguments_delta: &out,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn finish_envelope<F>(&mut self, _on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>) + ?Sized,
+    {
+        self.active_index = None;
+        self.utf8_buf.clear();
+        self.env_buf.clear();
+        self.env_scan_pos = 0;
+    }
+
+    fn drain_utf8(buf: &mut Vec<u8>, mut emit: impl FnMut(&str)) {
+        loop {
+            match std::str::from_utf8(buf) {
+                Ok(s) => {
+                    if !s.is_empty() {
+                        emit(s);
+                    }
+                    buf.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(s) = std::str::from_utf8(&buf[..valid]) {
+                            emit(s);
+                        }
+                        buf.drain(..valid);
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        emit("\u{FFFD}");
+                        buf.drain(..err_len);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_json_field_value_start(src: &str, key: &str) -> Option<usize> {
+        let needle = format!("\"{key}\"");
+        let idx = src.find(&needle)?;
+        let bytes = src.as_bytes();
+        let mut p = idx + needle.len();
+        while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b':' {
+            return None;
+        }
+        p += 1;
+        while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+            p += 1;
+        }
+        if p < bytes.len() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    fn extract_complete_json_string_field(src: &str, key: &str) -> Option<(String, usize)> {
+        let val_start = Self::find_json_field_value_start(src, key)?;
+        if src.as_bytes()[val_start] != b'"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut esc = false;
+        for (rel, ch) in src[val_start + 1..].char_indices() {
+            if esc {
+                match ch {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                return Some((out, val_start + 1 + rel + 1));
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+}
+
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:
 /// separates `to=self<|message|>...<|eom|>` (`Reasoning`), `to=<tool><|message|>...<|eom|>` and
 /// inline `<atem:function_calls>...</atem:function_calls>` (`ToolCall`, `#1310`), and
@@ -915,6 +1902,7 @@ pub struct MgChannelDecoder {
     atem_hold: String,
     in_atem_block: bool,
     atem_bare_invoke: bool,
+    atem_streamer: AtemLiveToolStreamer,
     pub visible: String,
     pub reasoning: String,
     pub tool_calls_json: Vec<String>,
@@ -951,6 +1939,7 @@ impl MgChannelDecoder {
             atem_hold: String::new(),
             in_atem_block: false,
             atem_bare_invoke: false,
+            atem_streamer: AtemLiveToolStreamer::default(),
             visible: String::new(),
             reasoning: String::new(),
             tool_calls_json: Vec::new(),
@@ -1075,12 +2064,41 @@ impl MgChannelDecoder {
     }
 
     pub fn finalize_tool_channel(&mut self) {
+        self.finalize_tool_channel_with_event(true, &mut |_| {});
+    }
+
+    pub fn finalize_tool_channel_with_event<F>(
+        &mut self,
+        allow_unclosed_recovery: bool,
+        on_event: &mut F,
+    ) where
+        F: FnMut(StreamDelta<'_>),
+    {
+        self.atem_streamer
+            .finish_block(allow_unclosed_recovery, on_event);
         let Some(tool) = self.active_tool.take() else {
             self.tool_payload_buf.clear();
             return;
         };
         let payload = std::mem::take(&mut self.tool_payload_buf);
         let trimmed = payload.trim();
+        let has_atem_markup = find_ascii_ci(trimmed, "<atem:parameter", 0).is_some()
+            || find_ascii_ci(trimmed, "</atem:parameter>", 0).is_some()
+            || find_ascii_ci(trimmed, ATEM_INVOKE_OPEN_TAG, 0).is_some()
+            || find_ascii_ci(trimmed, ATEM_OPEN_TAG, 0).is_some();
+        if !allow_unclosed_recovery {
+            let atem_closed = find_ascii_ci(trimmed, ATEM_INVOKE_CLOSE_TAG, 0).is_some()
+                || find_ascii_ci(trimmed, ATEM_CLOSE_TAG, 0).is_some();
+            if has_atem_markup && !atem_closed {
+                return;
+            }
+            if !has_atem_markup
+                && !trimmed.is_empty()
+                && !matches!(parse_json(trimmed), Ok(JsonVal::Object(_)))
+            {
+                return;
+            }
+        }
         let parsed =
             parse_atem_block_tool_calls(trimmed, &self.tools, self.tools_active, Some(&tool));
         if !parsed.is_empty() {
@@ -1091,11 +2109,7 @@ impl MgChannelDecoder {
         // `parse_atem_block_tool_calls` (e.g., literal `</atem:parameter>` or stray post-parameter
         // text), never synthesize a fallback `{"_raw":...}` tool_call that would falsely emit
         // `finish_reason: "tool_calls"`.
-        if find_ascii_ci(trimmed, "<atem:parameter", 0).is_some()
-            || find_ascii_ci(trimmed, "</atem:parameter>", 0).is_some()
-            || find_ascii_ci(trimmed, ATEM_INVOKE_OPEN_TAG, 0).is_some()
-            || find_ascii_ci(trimmed, ATEM_OPEN_TAG, 0).is_some()
-        {
+        if has_atem_markup {
             return;
         }
         let args_json = if trimmed.is_empty() {
@@ -1116,6 +2130,13 @@ impl MgChannelDecoder {
     where
         F: FnMut(StreamDelta<'_>),
     {
+        self.flush_atem_hold_with_stop(true, on_event);
+    }
+
+    pub fn flush_atem_hold_with_stop<F>(&mut self, allow_unclosed_recovery: bool, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
         if self.atem_hold.is_empty() {
             self.in_atem_block = false;
             self.atem_bare_invoke = false;
@@ -1125,6 +2146,15 @@ impl MgChannelDecoder {
         let held = std::mem::take(&mut self.atem_hold);
         self.in_atem_block = false;
         self.atem_bare_invoke = false;
+        if was_in_atem_block {
+            self.atem_streamer
+                .finish_block(allow_unclosed_recovery, on_event);
+            if !allow_unclosed_recovery {
+                // Issue `#1583`: mid-call `max_tokens` truncation must fail closed and never
+                // promote an unclosed ATEM block into `tool_calls_json`.
+                return;
+            }
+        }
         if was_in_atem_block && self.tools_active {
             let extracted =
                 parse_atem_block_tool_calls(&held, &self.tools, self.tools_active, None);
@@ -1165,6 +2195,8 @@ impl MgChannelDecoder {
         for ch in text.chars() {
             if self.in_atem_block {
                 self.atem_hold.push(ch);
+                self.atem_streamer
+                    .push_char(ch, &self.tools, self.tools_active, None, on_event);
                 let closed = if self.atem_bare_invoke {
                     let close_tag_hit = mg_atem_close_tag_fits_1442_ir(
                         self.atem_hold.len() as u64,
@@ -1190,6 +2222,7 @@ impl MgChannelDecoder {
                         .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
                 };
                 if closed {
+                    self.atem_streamer.finish_block(true, on_event);
                     let block = std::mem::take(&mut self.atem_hold);
                     self.in_atem_block = false;
                     self.atem_bare_invoke = false;
@@ -1251,6 +2284,14 @@ impl MgChannelDecoder {
                         }
                         self.in_atem_block = true;
                         self.atem_bare_invoke = true;
+                        let seed = self.atem_hold.clone();
+                        self.atem_streamer.push_str(
+                            &seed,
+                            &self.tools,
+                            self.tools_active,
+                            None,
+                            on_event,
+                        );
                         continue;
                     }
                 }
@@ -1296,7 +2337,7 @@ impl MgChannelDecoder {
             }
             self.flush_bare_hold(&mut on_event);
             if self.state == MgChannelState::ToolCall {
-                self.finalize_tool_channel();
+                self.finalize_tool_channel_with_event(true, &mut on_event);
             } else if self.state == MgChannelState::Visible {
                 self.flush_atem_hold(&mut on_event);
             }
@@ -1407,7 +2448,7 @@ impl MgChannelDecoder {
             }
             self.flush_bare_hold(&mut on_event);
             if self.state == MgChannelState::ToolCall {
-                self.finalize_tool_channel();
+                self.finalize_tool_channel_with_event(true, &mut on_event);
             } else if self.state == MgChannelState::Visible {
                 self.flush_atem_hold(&mut on_event);
             }
@@ -1426,7 +2467,14 @@ impl MgChannelDecoder {
         }
     }
 
-    pub fn finish<F>(&mut self, mut on_event: F)
+    pub fn finish<F>(&mut self, on_event: F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        self.finish_with_stop(true, on_event);
+    }
+
+    pub fn finish_with_stop<F>(&mut self, hit_stop: bool, mut on_event: F)
     where
         F: FnMut(StreamDelta<'_>),
     {
@@ -1436,9 +2484,9 @@ impl MgChannelDecoder {
         }
         self.flush_bare_hold(&mut on_event);
         if self.state == MgChannelState::ToolCall {
-            self.finalize_tool_channel();
+            self.finalize_tool_channel_with_event(hit_stop, &mut on_event);
         } else if self.state == MgChannelState::Visible {
-            self.flush_atem_hold(&mut on_event);
+            self.flush_atem_hold_with_stop(hit_stop, &mut on_event);
         }
     }
 
@@ -1456,6 +2504,13 @@ impl MgChannelDecoder {
             }
             MgChannelState::ToolCall => {
                 self.tool_payload_buf.push_str(text);
+                self.atem_streamer.push_str(
+                    text,
+                    &self.tools,
+                    self.tools_active,
+                    self.active_tool.as_ref(),
+                    on_event,
+                );
             }
             MgChannelState::Header => {}
         }
