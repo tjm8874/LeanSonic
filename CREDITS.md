@@ -157,6 +157,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     clean-room zero-copy `take_longest_prefix_respelled_matching` pop before evicted-slot park,
     preventing mutual eviction whenever `max(size(A), size(B)) <= budget < size(A) + size(B)`;
     zero external code copied.
+  - Muse-Glimmer ATEM omitted `<atem:invoke>` opener & bare `<atem:invoke>` streaming recovery
+    (`Niko1221/Strata#11818` MIT License, `ashhart/TensorFold#12036` Apache-2.0 License — Issue `#1545`):
+    clean-room conceptual problem identification; Lean 4 `LowRustIR` guards and Rust ATEM decoder
+    implemented from scratch in `HardeningAudit1545_1546.lean` and `channel_dialects.rs`; zero
+    external code copied.
+  - Qwen3.8 sampled speculative decoding proposal-only width gating (`jesdga95/basalt#4933`,
+    MIT License — Issue `#1546`): clean-room conceptual problem identification; Lean 4 `0-TV`
+    width-independence proofs and `proposal_only_max_prob` gating implemented from scratch in
+    `HardeningAudit1545_1546.lean`, `spec_sampling.rs`, and `qwen38_mtp.rs`; zero external code copied.
     preservation across `StickySlotTable`, `GdnPromptEndStore`, and `PromptParkPool`; zero external
     code copied.
   - Multi-slot `--kv nvfp4` QSA parallel KV resolve & Blackwell PDL (`griddepcontrol`) decode/verify

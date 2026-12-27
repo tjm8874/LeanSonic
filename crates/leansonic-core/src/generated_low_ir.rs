@@ -10313,6 +10313,46 @@ pub const fn blueprint_rollback_pos_1529_ir(pos: u64, n_drop: u64) -> u64 {
     (pos).saturating_sub(n_drop)
 }
 
+/// SSOT #1545: recover <atem:parameter> inside to=<tool> channel when <atem:invoke> opener is omitted.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_tool_channel_fallback_param_ok_1545_ir(tools_active: bool, has_invoke_open: bool, has_param_open: bool, has_fallback_tool: bool) -> bool {
+    (tools_active && ((!(has_invoke_open)) && (has_param_open && has_fallback_tool)))
+}
+
+/// SSOT #1545: allow capturing bare <atem:invoke ...> outside markdown fences when tools are active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_bare_invoke_open_ok_1545_ir(tools_active: bool, inside_code: bool, match_invoke_tag: bool, boundary_ok: bool) -> bool {
+    (tools_active && ((!(inside_code)) && (match_invoke_tag && boundary_ok)))
+}
+
+/// SSOT #1545: detect self-closing bare <atem:invoke .../> at first '>' closing the opener.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_bare_invoke_self_close_1545_ir(first_gt_pos: u64, hold_len: u64, prev_is_slash: bool) -> bool {
+    (((0u64) < (hold_len)) && (((first_gt_pos) == ((hold_len).saturating_sub(1u64))) && prev_is_slash))
+}
+
+/// SSOT #1546: under sampling (temp > 0), speculative width gating must not depend on realized draft token d.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_width_proposal_only_ok_1546_ir(sampling_active: bool, depends_on_realized_token: bool) -> bool {
+    ((!(sampling_active)) || (!(depends_on_realized_token)))
+}
+
+/// SSOT #1546: draw realized draft token d ~ q_k only after cap and proposal-only policy keep succeed.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_sampled_should_draw_draft_1546_ir(within_cap: bool, policy_keep: bool) -> bool {
+    (within_cap && policy_keep)
+}
+
 /// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
 #[inline]
 #[rustfmt::skip]

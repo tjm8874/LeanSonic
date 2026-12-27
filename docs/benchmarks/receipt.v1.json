@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 11525,
-  "module_count": 186,
+  "theorem_count": 11569,
+  "module_count": 187,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1130,6 +1130,8 @@
     "MG_FUSED_SCALE_ARGMAX_MAX_B_1442_SSOT",
     "MG_ATEM_OPEN_TAG_1442_SSOT",
     "MG_ATEM_CLOSE_TAG_1442_SSOT",
+    "MG_ATEM_INVOKE_OPEN_TAG_1545_SSOT",
+    "MG_ATEM_INVOKE_CLOSE_TAG_1545_SSOT",
     "Q4_PF_SPILLED_STAGE_MIN_TOKENS_1442_SSOT",
     "Q4_PF_UNALIGNED_CAP_1442_SSOT",
     "Q4_PF_CHUNK_32G_MAX_B_1442_SSOT",

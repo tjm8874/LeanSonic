@@ -3135,7 +3135,8 @@ pub fn spec_decode_tokens_sampled(
     use crate::qwen38_gpu::{Q38_MAX_VERIFY_BATCH, Q38_VOCAB};
     use crate::qwen38_suffix_drafter::{CycleDrafts, DraftPolicy};
     use crate::spec_sampling::{
-        counter_uniform_f64, leviathan_verify_step, sample_from_sparse, truncated_distribution,
+        counter_uniform_f64, leviathan_verify_step, proposal_only_max_prob, sample_from_sparse,
+        truncated_distribution,
     };
 
     if !low_ir::q38_mtp_spec_k_valid_1117_ir(k_max as u64) {
@@ -3164,10 +3165,11 @@ pub fn spec_decode_tokens_sampled(
     let mut step_counter: u64 = 0;
 
     // Draw initial probabilistic draft distribution from the already-computed first MTP step.
+    // Issue `#1546` (`basalt#4933`): width gating MUST use proposal-only distribution summary
+    // `proposal_only_max_prob(&cur_q)` BEFORE sampling any realized draft token `d_k ~ q_k`,
+    // preserving exact `0-TV` Leviathan marginal invariance (`HardeningAudit1545_1546.lean`).
     let first_mtp_logits = mtp.read_logits()?;
     let mut cur_q = truncated_distribution(&first_mtp_logits, sampling);
-    let (mut cur_d, mut cur_q_prob) =
-        sample_from_sparse(&cur_q, counter_uniform_f64(sampling.seed, step_counter, 0));
     let mut push_emit = |out: &mut Vec<u32>, tok: u32| -> bool {
         if !low_ir::q38_spec_can_run_1366_ir(
             max_new_tokens as u64,
@@ -3200,17 +3202,21 @@ pub fn spec_decode_tokens_sampled(
         let mut drafts = CycleDrafts::default();
 
         let (mut tokens, mut p_all) = (1.0f64, 1.0f64);
-        let mut d = cur_d;
         let mut q_dist = std::mem::take(&mut cur_q);
-        let mut c = cur_q_prob as f32;
+        let mut c = proposal_only_max_prob(&q_dist);
         loop {
             let k = drafts.mtp_confs.len() + 1;
             let p = policy.mtp_p(k - 1, c);
-            if !low_ir::q38_spec_draft_within_cap_1366_ir(drafts.mtp_confs.len() as u64, cap as u64)
-                || !policy.keep_mtp_draft(k, tokens, p_all * p)
-            {
+            let within_cap = low_ir::q38_spec_draft_within_cap_1366_ir(
+                drafts.mtp_confs.len() as u64,
+                cap as u64,
+            );
+            let policy_keep = policy.keep_mtp_draft(k, tokens, p_all * p);
+            if !low_ir::spec_sampled_should_draw_draft_1546_ir(within_cap, policy_keep) {
                 break;
             }
+            let u_d = counter_uniform_f64(sampling.seed, step_counter + (k - 1) as u64, 0);
+            let (d, _) = sample_from_sparse(&q_dist, u_d);
             p_all *= p;
             tokens += p_all;
             seq.push(d);
@@ -3224,10 +3230,7 @@ pub fn spec_decode_tokens_sampled(
             let _ = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
             let logits = mtp.read_logits()?;
             q_dist = truncated_distribution(&logits, sampling);
-            let u_d = counter_uniform_f64(sampling.seed, step_counter + k as u64, 0);
-            let (next_d, next_prob) = sample_from_sparse(&q_dist, u_d);
-            d = next_d;
-            c = next_prob as f32;
+            c = proposal_only_max_prob(&q_dist);
         }
 
         stats.drafted += seq.len() - 1;
@@ -3307,10 +3310,6 @@ pub fn spec_decode_tokens_sampled(
         let _ = mtp.step(row(eng, a)?, next, embed, lm_head)?;
         let next_logits = mtp.read_logits()?;
         cur_q = truncated_distribution(&next_logits, sampling);
-        let (nd, nprob) =
-            sample_from_sparse(&cur_q, counter_uniform_f64(sampling.seed, step_counter, 0));
-        cur_d = nd;
-        cur_q_prob = nprob;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
         let cycle_ms = if low_ir::df2_nonzero_len_1153_ir(low_ir::q4_vf_select_u64_1366_ir(
             verify_was_cold,
