@@ -295,6 +295,29 @@ pub const MODEL_TRAITS_CATALOG: &[ModelTraitsSpec] = &[
         known_backlog_mask: 0,
         required_mask_union: 326399,
     },
+    ModelTraitsSpec {
+        slug: "dory2",
+        display_name: "Dory2.0-4B (Nemotron-Labs Loop-GDP)",
+        num_layers: 52,
+        has_recurrent_mixer: true,
+        has_sparse_topk_attn: false,
+        has_sliding_window_attn: false,
+        has_full_global_gqa: true,
+        residual_kind: 0,
+        residual_streams: 1,
+        residual_rank: 0,
+        is_routed_moe: false,
+        num_experts: 0,
+        top_k_experts: 0,
+        vocab_size: 131072,
+        has_ple_engram: false,
+        has_native_mtp: true,
+        has_dflash2: false,
+        total_weight_bytes: 4617089843,
+        implemented_mask: 291615,
+        known_backlog_mask: 2048,
+        required_mask_union: 293407,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,8 +355,8 @@ pub const REFERENCE_4_SKUS_1374: &[RefSkuSpec] = &[
     },
 ];
 
-/// Lean-evaluated 60-cell (`5 models x 4 SKUs x 3 KV modes`) reference parity table (`#1374`).
-pub const LEAN_60_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = &[
+/// Lean-evaluated 72-cell (`6 models x 4 SKUs x 3 KV modes`) reference parity table (`#1374`, `#1527`).
+pub const LEAN_72_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = &[
     (0, 0, 0, 524015),
     (0, 0, 1, 524015),
     (0, 0, 2, 524031),
@@ -394,4 +417,19 @@ pub const LEAN_60_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = &[
     (4, 3, 0, 31471),
     (4, 3, 1, 31471),
     (4, 3, 2, 31487),
+    (5, 0, 0, 293391),
+    (5, 0, 1, 293391),
+    (5, 0, 2, 293407),
+    (5, 1, 0, 31247),
+    (5, 1, 1, 31247),
+    (5, 1, 2, 31263),
+    (5, 2, 0, 31247),
+    (5, 2, 1, 31247),
+    (5, 2, 2, 31263),
+    (5, 3, 0, 31247),
+    (5, 3, 1, 31247),
+    (5, 3, 2, 31263),
 ];
+
+/// Backwards-compatible alias pointing to all canonical cells (`6 models x 4 SKUs x 3 KV modes`).
+pub const LEAN_60_CELL_PARITY_TABLE: &[(usize, usize, u64, u64)] = LEAN_72_CELL_PARITY_TABLE;

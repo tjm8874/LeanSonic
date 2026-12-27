@@ -1,6 +1,6 @@
 //! Lossless BF16 frequency ranks. Eight adjacent low ranks occupy `bits` bytes.
 //! The high ranks use the existing byte rANS matrix and decode into bounded scratch.
-use crate::inkling_mxfp8::{Matrix, TILE};
+use crate::mxfp8_rans::{Matrix, TILE};
 use std::mem::MaybeUninit;
 
 pub fn unpack_rank_embedding(frame: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<(), String> {
@@ -81,7 +81,7 @@ pub fn unpack_rank_embedding(frame: &[u8], dst: &mut [MaybeUninit<u8>]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inkling_mxfp8::pack;
+    use crate::mxfp8_rans::pack;
 
     #[test]
     fn splits_ranks_and_preserves_bf16_bits() {

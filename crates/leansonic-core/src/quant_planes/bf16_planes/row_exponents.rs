@@ -1,7 +1,7 @@
 //! Lossless encoding of the 256-wide DSpark BF16 Markov head.
 //! Two little-endian u64 frame lengths precede rANS streams of row means,
 //! sign plus fraction, and wrapping exponent differences from the row means.
-use crate::inkling_mxfp8::{self, Matrix};
+use crate::mxfp8_rans::{self, Matrix};
 use std::io;
 
 const WIDTH: usize = 256;
@@ -28,9 +28,9 @@ pub fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
         }
     }
     let mut dst = vec![0; 16];
-    let a = inkling_mxfp8::pack(&means, &mut dst)?;
-    let b = inkling_mxfp8::pack(&fractions, &mut dst)?;
-    inkling_mxfp8::pack(&residuals, &mut dst)?;
+    let a = mxfp8_rans::pack(&means, &mut dst)?;
+    let b = mxfp8_rans::pack(&fractions, &mut dst)?;
+    mxfp8_rans::pack(&residuals, &mut dst)?;
     dst[..8].copy_from_slice(&(a as u64).to_le_bytes());
     dst[8..16].copy_from_slice(&(b as u64).to_le_bytes());
     Ok(dst)

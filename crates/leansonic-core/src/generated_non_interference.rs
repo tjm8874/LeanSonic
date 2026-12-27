@@ -159,6 +159,7 @@ pub const REPO_PATH_RULES: &[PathRuleSpec] = &[
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "kernels/qwen38_", component: ComponentId::Qwen38Kernels },
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "kernels/qwen4_", component: ComponentId::Qwen4Kernels },
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "kernels/", component: ComponentId::CommonHeaders },
+    PathRuleSpec { kind: PathMatchKind::Exact, pattern: "crates/leansonic-core/src/flist_codec.rs", component: ComponentId::CommonFlist },
     PathRuleSpec { kind: PathMatchKind::Exact, pattern: "crates/leansonic-core/src/flist_quant.rs", component: ComponentId::CommonFlist },
     PathRuleSpec { kind: PathMatchKind::Exact, pattern: "crates/leansonic-core/src/flist_quant_gpu.rs", component: ComponentId::CommonFlist },
     PathRuleSpec { kind: PathMatchKind::Exact, pattern: "crates/leansonic-core/src/inkling2_flist.rs", component: ComponentId::CommonFlist },

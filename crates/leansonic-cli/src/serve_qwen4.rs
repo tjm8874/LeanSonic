@@ -109,36 +109,7 @@ pub(crate) fn clamp_respelled_max_new(
 /// Unified Qwen4 serving slot cache manager connecting `StickySlotTable`, `PromptParkPool`,
 /// and `GdnPromptEndStore` with `<think>`-strip branch recovery and orphan landmark purging
 /// (Issue #668 Tracks 1–3).
-/// Cold single-flight shared prefix boundary mode (`#1058`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SingleFlightPosMode {
-    /// Legacy `#829` raw `H = min(lcp, len_a - 1, len_b - 1)` (Arm A baseline for ABBA).
-    LegacyUnaligned,
-    /// `#1058` Arm B: pre-wait `0-ULP`-aligned `K` selection using existing `gdn_mode`.
-    AlignedPosOnly,
-    /// `#1058` Arm C: pre-wait `0-ULP`-aligned `K` selection + `ExactFp32` for the shared
-    /// single-flight interior checkpoint when `LEANSONIC_GDN_REST_QUANT` was not explicitly
-    /// pinned to compressed INT8 (default).
-    AlignedPosAndExactFp32,
-}
-
-impl SingleFlightPosMode {
-    pub fn from_env() -> Self {
-        match std::env::var("LEANSONIC_SINGLE_FLIGHT_MODE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some(s) if s.eq_ignore_ascii_case("legacy") || s.eq_ignore_ascii_case("a") => {
-                Self::LegacyUnaligned
-            }
-            Some(s) if s.eq_ignore_ascii_case("pos") || s.eq_ignore_ascii_case("b") => {
-                Self::AlignedPosOnly
-            }
-            _ => Self::AlignedPosAndExactFp32,
-        }
-    }
-}
+pub use leansonic_core::serving::channel_dialects::SingleFlightPosMode;
 
 pub(crate) struct Q4SlotCacheManager {
     pub slots: StickySlotTable,
