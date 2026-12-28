@@ -97,6 +97,7 @@ import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.GrammarEosAndDeadEndFreedom
 import LeanSonic.Proofs.CacheSaltIsolation1616
+import LeanSonic.Proofs.IncrementalDiskRepark1617
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
@@ -2288,6 +2289,13 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.posixMadvDontneed1597 ++ ";"
     , "pub const RANS_TILE_BYTES_1597_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransTileBytes1597 ++ ";"
+    , "// Issue `#1617`: Incremental Immutable-Prefix Disk Re-Park SSOT constants"
+    , "pub const INC_REPARK_QSA_BLOCK_TOKENS_1617_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.IncrementalDiskRepark1617.incReparkQsaBlockTokens1617 ++ ";"
+    , "pub const INC_REPARK_MAX_DELTA_DEPTH_1617_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.IncrementalDiskRepark1617.incReparkMaxDeltaDepth1617 ++ ";"
+    , "pub const INC_REPARK_DELTA_HEADER_BYTES_1617_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.IncrementalDiskRepark1617.incReparkDeltaHeaderBytes1617 ++ ";"
     , "pub const RANS_PRECISION_BITS_1597_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransPrecisionBits1597 ++ ";"
     , "pub const RANS_TOTAL_FREQ_1597_SSOT: u32 = "
@@ -3709,6 +3717,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.GrammarOptionalFields1595.grammarOptionalFields1595Fns ++
         LeanSonic.Proofs.GrammarEosAndDeadEndFreedom.grammarEosAndDeadEndFreedom1609Fns ++
         LeanSonic.Proofs.CacheSaltIsolation1616.cacheSaltIsolation1616Fns ++
+        LeanSonic.Proofs.IncrementalDiskRepark1617.incrementalDiskRepark1617Fns ++
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++
