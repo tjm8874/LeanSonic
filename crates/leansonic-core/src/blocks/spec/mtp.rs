@@ -5,7 +5,8 @@ use crate::blocks::{BlockStateKind, BlockStateLayout, BlockStateOps, QuantFormat
 use crate::cuda_ffi::CUdeviceptr;
 use crate::generated_low_ir::{
     blueprint_rollback_pos_1529_ir, spec_runner_accept_prefix_valid_1554_ir,
-    spec_runner_draft_width_1554_ir,
+    spec_runner_draft_width_1554_ir, spec_verify_par_row01_adaptive_allow_1596_ir,
+    spec_verify_par_row01_eligible_1596_ir,
 };
 use crate::spec_sampling::{
     counter_uniform_f64, leviathan_verify_step_bounded_unique_1560, proposal_only_max_prob,
@@ -82,6 +83,19 @@ pub trait SpecTargetModel {
     fn commit_or_rollback_verify_row(&mut self, commit_row: usize) -> Result<(), String>;
 }
 
+/// Issue `#1596`: Parallel CPU row 0 + row 1 distribution build mode for full-vocab
+/// (`T=1, k=0, p=1`) sampled MTP verification (`0-ULP` identical to serial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelRow01Mode1596 {
+    /// Arm A: strict serial row-by-row D2H -> distribution -> Leviathan verify.
+    Serial,
+    /// Arm B: overlap row 0 and row 1 CPU distribution builds whenever eligible.
+    AlwaysParallel,
+    /// Arm C (default): first 8 eligible windows serial, then parallel iff `>= 4/8`
+    /// recent eligible windows accepted row 0 (suppresses overhead on low-accept workloads).
+    AdaptiveGated,
+}
+
 /// Unified Lean 4–verified speculative verification runner (`#1554` Wave 2A).
 ///
 /// Enforces:
@@ -90,9 +104,17 @@ pub trait SpecTargetModel {
 /// 2. Unbiased `0-ULP` Leviathan rejection sampling with `#1560` `O(V + |p| + |q|)` indexed
 ///    residual lookup via a single reusable `scratch_q` buffer (`0 B` GPU VRAM).
 /// 3. Greedy `0-ULP` prefix matching (`spec_runner_accept_prefix_valid_1554_ir`).
+/// 4. Optional `#1596` 2-thread CPU overlap of row 0 + row 1 full-vocab distribution builds.
 pub struct SpecVerifyRunner {
     scratch_q: Vec<f64>,
     sort_mode: TruncatedDistSortMode,
+    par_mode_1596: ParallelRow01Mode1596,
+    row1_logits_1596: Vec<f32>,
+    par1596_eligible_windows: u64,
+    par1596_recent_acc_mask: u8,
+    par1596_parallel_launches: u64,
+    par1596_row1_discarded: u64,
+    par1596_avail_cores_override: Option<usize>,
 }
 
 impl Default for SpecVerifyRunner {
@@ -107,7 +129,36 @@ impl SpecVerifyRunner {
         Self {
             scratch_q: Vec::new(),
             sort_mode: TruncatedDistSortMode::Auto,
+            par_mode_1596: ParallelRow01Mode1596::AdaptiveGated,
+            row1_logits_1596: Vec::new(),
+            par1596_eligible_windows: 0,
+            par1596_recent_acc_mask: 0,
+            par1596_parallel_launches: 0,
+            par1596_row1_discarded: 0,
+            par1596_avail_cores_override: None,
         }
+    }
+
+    /// Issue `#1596`: Select parallel row 0 + row 1 distribution build mode (A / B / C).
+    #[inline]
+    pub fn set_parallel_row01_mode_1596(&mut self, mode: ParallelRow01Mode1596) {
+        self.par_mode_1596 = mode;
+    }
+
+    /// Issue `#1596`: Override detected core count (for single-core control testing).
+    #[inline]
+    pub fn set_avail_cores_override_1596(&mut self, cores: Option<usize>) {
+        self.par1596_avail_cores_override = cores;
+    }
+
+    /// Issue `#1596`: Telemetry `(eligible_windows, parallel_launches, row1_discarded)`.
+    #[inline]
+    pub fn par1596_stats(&self) -> (u64, u64, u64) {
+        (
+            self.par1596_eligible_windows,
+            self.par1596_parallel_launches,
+            self.par1596_row1_discarded,
+        )
     }
 
     /// Selects verify draft width purely from pre-draw `(cap, remaining, policy_allowed)`
@@ -143,6 +194,11 @@ impl SpecVerifyRunner {
 
     /// Exact Leviathan rejection-sampling verification over `draft_qs` with `#1560` indexed
     /// residual lookup and reusable `scratch_q`, returning `(accepted_count, next_token)`.
+    ///
+    /// When `#1596` is eligible (`T=1, k=0, p=1`, `draft_qs.len() >= 1`, `seq.len() >= 2`,
+    /// `avail_cores >= 2`) and active, overlaps CPU distribution construction of row 0 and
+    /// row 1 across a single scoped worker thread while keeping all CUDA D2H, RNG, and
+    /// sequential Leviathan acceptance/rejection strictly on the owner thread (`0-ULP` exact).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_sampled_batch<M: SpecTargetModel>(
         &mut self,
@@ -155,11 +211,109 @@ impl SpecVerifyRunner {
     ) -> Result<(usize, u32), String> {
         let vocab = target.vocab_size();
         let max_b = target.max_verify_batch();
+        let is_full_vocab = sampling.temperature > 0.0
+            && (sampling.temperature - 1.0).abs() < 1e-6
+            && sampling.top_k == 0
+            && sampling.top_p >= 1.0;
+        let avail_cores = self
+            .par1596_avail_cores_override
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let eligible = spec_verify_par_row01_eligible_1596_ir(
+            draft_qs.len() as u64,
+            seq.len() as u64,
+            max_b as u64,
+            is_full_vocab,
+            avail_cores as u64,
+        );
+        let run_parallel = if eligible {
+            match self.par_mode_1596 {
+                ParallelRow01Mode1596::Serial => false,
+                ParallelRow01Mode1596::AlwaysParallel => true,
+                ParallelRow01Mode1596::AdaptiveGated => {
+                    spec_verify_par_row01_adaptive_allow_1596_ir(
+                        self.par1596_eligible_windows,
+                        self.par1596_recent_acc_mask.count_ones() as u64,
+                    )
+                }
+            }
+        } else {
+            false
+        };
+
+        let mut prebuilt_row1: Option<Vec<(u32, f64)>> = None;
+        let mut p0_prebuilt: Option<Vec<(u32, f64)>> = None;
+
+        if run_parallel {
+            target.copy_verify_logits_row(0, row_logits)?;
+            if self.row1_logits_1596.len() < vocab {
+                self.row1_logits_1596.resize(vocab, 0.0);
+            }
+            let row0_ro: &[f32] = &row_logits[..vocab];
+            let row1_rw: &mut [f32] = &mut self.row1_logits_1596[..vocab];
+            let sort_mode = self.sort_mode;
+            type DistVec1596 = Vec<(u32, f64)>;
+            let par_res: Result<Option<(DistVec1596, DistVec1596)>, String> =
+                std::thread::scope(|s| {
+                    let spawned = std::thread::Builder::new().spawn_scoped(s, move || {
+                        truncated_distribution_with_mode(row0_ro, sampling, sort_mode)
+                    });
+                    let handle = match spawned {
+                        Ok(h) => h,
+                        Err(_) => return Ok(None),
+                    };
+                    // Owner thread performs row 1 D2H and builds p1 concurrently with worker's p0.
+                    let copy1_res = target.copy_verify_logits_row(1, row1_rw);
+                    let p1_opt = if copy1_res.is_ok() {
+                        Some(truncated_distribution_with_mode(
+                            row1_rw, sampling, sort_mode,
+                        ))
+                    } else {
+                        None
+                    };
+                    // Always join worker before propagating any GPU error or reusing buffers.
+                    let p0 = handle
+                        .join()
+                        .map_err(|_| "row-0 distribution worker thread panicked".to_string())?;
+                    copy1_res?;
+                    Ok(Some((p0, p1_opt.expect("copy1_res succeeded"))))
+                });
+            if let Some((p0, p1)) = par_res? {
+                self.par1596_parallel_launches += 1;
+                p0_prebuilt = Some(p0);
+                prebuilt_row1 = Some(p1);
+            } else {
+                // Thread spawn failed cleanly -> build p0 serially on already-copied row_logits.
+                p0_prebuilt = Some(truncated_distribution_with_mode(
+                    &row_logits[..vocab],
+                    sampling,
+                    self.sort_mode,
+                ));
+            }
+        }
+
         let mut a = 0usize;
         let mut next_tok = None;
-        for (pos, q_pos) in draft_qs.iter().take(max_b).enumerate() {
-            target.copy_verify_logits_row(pos, row_logits)?;
-            let p_pos = truncated_distribution_with_mode(row_logits, sampling, self.sort_mode);
+        let limit = draft_qs.len().min(max_b);
+        for (pos, q_pos) in draft_qs.iter().take(limit).enumerate() {
+            let p_pos = if pos == 0 {
+                if let Some(p0) = p0_prebuilt.take() {
+                    p0
+                } else {
+                    target.copy_verify_logits_row(0, row_logits)?;
+                    truncated_distribution_with_mode(row_logits, sampling, self.sort_mode)
+                }
+            } else if pos == 1 {
+                if let Some(p1) = prebuilt_row1.take() {
+                    row_logits[..vocab].copy_from_slice(&self.row1_logits_1596[..vocab]);
+                    p1
+                } else {
+                    target.copy_verify_logits_row(1, row_logits)?;
+                    truncated_distribution_with_mode(row_logits, sampling, self.sort_mode)
+                }
+            } else {
+                target.copy_verify_logits_row(pos, row_logits)?;
+                truncated_distribution_with_mode(row_logits, sampling, self.sort_mode)
+            };
             let u_acc = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 1);
             let u_res = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 2);
             let (ok, emit) = leviathan_verify_step_bounded_unique_1560(
@@ -171,6 +325,14 @@ impl SpecVerifyRunner {
                 vocab,
                 &mut self.scratch_q,
             );
+            if pos == 0 && eligible {
+                self.par1596_eligible_windows = self.par1596_eligible_windows.saturating_add(1);
+                self.par1596_recent_acc_mask = (self.par1596_recent_acc_mask << 1) | u8::from(ok);
+                if !ok && prebuilt_row1.is_some() {
+                    self.par1596_row1_discarded += 1;
+                    prebuilt_row1 = None;
+                }
+            }
             if ok {
                 a += 1;
             } else {
@@ -185,9 +347,18 @@ impl SpecVerifyRunner {
         let next = match next_tok {
             Some(t) => t,
             None => {
-                target.copy_verify_logits_row(a, row_logits)?;
-                let p_bonus =
-                    truncated_distribution_with_mode(row_logits, sampling, self.sort_mode);
+                let p_bonus = if a == 1 {
+                    if let Some(p1) = prebuilt_row1.take() {
+                        row_logits[..vocab].copy_from_slice(&self.row1_logits_1596[..vocab]);
+                        p1
+                    } else {
+                        target.copy_verify_logits_row(a, row_logits)?;
+                        truncated_distribution_with_mode(row_logits, sampling, self.sort_mode)
+                    }
+                } else {
+                    target.copy_verify_logits_row(a, row_logits)?;
+                    truncated_distribution_with_mode(row_logits, sampling, self.sort_mode)
+                };
                 let u_b = counter_uniform_f64(sampling.seed, step_counter + a as u64, 3);
                 sample_from_sparse(&p_bonus, u_b).0
             }

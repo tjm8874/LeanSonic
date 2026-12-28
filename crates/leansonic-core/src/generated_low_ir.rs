@@ -10729,6 +10729,22 @@ pub const fn tiktoken_short_merge_lookup_bound_1600_ir(piece_len: u64, merges: u
     ((piece_len).saturating_sub(1u64)).saturating_add((2u64).saturating_mul(merges))
 }
 
+/// Lean #1596 LowRustIR: true iff full-vocab sampled MTP verify may overlap row 0 + row 1 CPU distribution builds.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_verify_par_row01_eligible_1596_ir(drafts_len: u64, verify_rows: u64, max_b: u64, is_full_vocab: bool, avail_cores: u64) -> bool {
+    ((((((1u64) <= (drafts_len)) && ((2u64) <= (verify_rows))) && ((1u64) <= (max_b))) && is_full_vocab) && ((2u64) <= (avail_cores)))
+}
+
+/// Lean #1596 LowRustIR: Arm C adaptive acceptance gate (`eligible_windows >= 8 && recent_acc_count >= 4`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_verify_par_row01_adaptive_allow_1596_ir(eligible_windows: u64, recent_acc_count: u64) -> bool {
+    (((8u64) <= (eligible_windows)) && ((4u64) <= (recent_acc_count)))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

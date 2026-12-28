@@ -810,6 +810,39 @@ pub fn spec_decode_tokens_auto(
 pub fn spec_decode_tokens_sampled(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
     mtp: &mut Qwen38MtpDrafter,
+    refs: (Q4Ref, Q4Ref),
+    history: &[u32],
+    first_tok: u32,
+    first_draft: u32,
+    max_new_tokens: usize,
+    k_max: usize,
+    sampling: crate::spec_sampling::SamplingConfig,
+    stop_tokens: &[u32],
+    stats: &mut SpecStats,
+    on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    spec_decode_tokens_sampled_with_par_mode_1596(
+        eng,
+        mtp,
+        refs,
+        history,
+        first_tok,
+        first_draft,
+        max_new_tokens,
+        k_max,
+        sampling,
+        stop_tokens,
+        crate::blocks::spec::mtp::ParallelRow01Mode1596::AdaptiveGated,
+        stats,
+        on_token,
+    )
+}
+
+/// Issue `#1596`: Sampled MTP verification with explicit row 0+1 CPU parallel mode (`A / B / C`).
+#[allow(clippy::too_many_arguments)]
+pub fn spec_decode_tokens_sampled_with_par_mode_1596(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
     (embed, lm_head): (Q4Ref, Q4Ref),
     history: &[u32],
     first_tok: u32,
@@ -818,6 +851,7 @@ pub fn spec_decode_tokens_sampled(
     k_max: usize,
     sampling: crate::spec_sampling::SamplingConfig,
     stop_tokens: &[u32],
+    par_mode: crate::blocks::spec::mtp::ParallelRow01Mode1596,
     stats: &mut SpecStats,
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
@@ -866,6 +900,7 @@ pub fn spec_decode_tokens_sampled(
     let mut draft_qs: Vec<Vec<(u32, f64)>> = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let mut row_logits = vec![0.0f32; Q38_VOCAB];
     let mut verify_runner = SpecVerifyRunner::new();
+    verify_runner.set_parallel_row01_mode_1596(par_mode);
     let mut step_counter: u64 = 0;
 
     // Issue `#1569`: when `max_new_tokens == 1`, `first_tok` is already known and the first loop
