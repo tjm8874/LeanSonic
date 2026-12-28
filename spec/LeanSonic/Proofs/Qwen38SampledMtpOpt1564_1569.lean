@@ -258,10 +258,80 @@ def irQ38SampledSkipNextQ1569Fn : FnDecl :=
     params := [("out_len", .u64), ("max_new_tokens", .u64)]
     body := .retBool (.le (.var "max_new_tokens") (.satAdd (.var "out_len") (.lit 1))) }
 
+-- ============================================================================
+-- 4. `#1612` Combined `top_k` (`1..=128`) + `top_p` (`0 < p <= 1`) Partial Select
+-- ============================================================================
+
+/-- Issue `#1612` (Arm B2, KEPT after RTX PRO 5000 N=6 ABBA):
+    Extend `#1564` `select_nth_unstable_by(k) + sort(prefix k)` to ALL `top_p` values
+    (`0 < p <= 1.0`) and ALL candidate counts `n > k` (`1 <= k <= 128`).
+    Streaming bounded-`2k` selection (Arm C) was measured and rejected (+2.03%..+2.39%
+    slower dist build vs Arm B2 on real Qwen3.8 logits where median candidates = 39..904). -/
+def samplingSortPathBTopPEligible1612 (topK n : Nat) : Bool :=
+  decide (1 ≤ topK) &&
+  decide (topK ≤ specSortPathBMaxK1564) &&
+  decide (topK < n)
+
+/-- **Theorem 12 (`path_b_topp_strictly_in_bounds_1612`)**:
+    Whenever `samplingSortPathBTopPEligible1612 topK n = true`, `1 ≤ topK ≤ 128` and strictly
+    `topK < n`, guaranteeing `select_nth_unstable_by(topK, cmp)` is in-bounds and preserves
+    `pre_topk_len = n > topK` (so `#1013` tail exclusion count is identically 0). -/
+theorem path_b_topp_strictly_in_bounds_1612 (topK n : Nat)
+    (h : samplingSortPathBTopPEligible1612 topK n = true) :
+    1 ≤ topK ∧ topK ≤ specSortPathBMaxK1564 ∧ topK < n := by
+  unfold samplingSortPathBTopPEligible1612 specSortPathBMaxK1564 at *
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  omega
+
+/-- **Theorem 13 (`path_b_topp_strict_tie_break_no_over_retain_1612`, `vLLM #67953`)**:
+    For any two tied-weight candidates `(idA, w)` and `(idB, w)` with `idA < idB`,
+    `candLt1564 (idA, w) (idB, w)` holds strictly and its converse is false. Hence
+    partitioning at index `topK` retains strictly `topK` elements even under mass ties
+    (zero tie-over-retention). -/
+theorem path_b_topp_strict_tie_break_no_over_retain_1612 (idA idB w : Nat) (hLt : idA < idB) :
+    candLt1564 (idA, w) (idB, w) ∧ ¬ candLt1564 (idB, w) (idA, w) := by
+  unfold candLt1564
+  constructor <;> omega
+
+/-- **Theorem 14 (`path_b_topp_concrete_boundaries_1612`)**:
+    Concrete boundary checks (`k=0`, `k=1`, `k=32`, `k=64`, `k=128`, `k=129`, `n=k`, `n=k+1`). -/
+theorem path_b_topp_concrete_boundaries_1612 :
+    samplingSortPathBTopPEligible1612 0 248320 = false ∧
+    samplingSortPathBTopPEligible1612 1 1 = false ∧
+    samplingSortPathBTopPEligible1612 1 2 = true ∧
+    samplingSortPathBTopPEligible1612 32 32 = false ∧
+    samplingSortPathBTopPEligible1612 32 33 = true ∧
+    samplingSortPathBTopPEligible1612 64 400 = true ∧
+    samplingSortPathBTopPEligible1612 128 128 = false ∧
+    samplingSortPathBTopPEligible1612 128 129 = true ∧
+    samplingSortPathBTopPEligible1612 129 248320 = false := by
+  decide
+
+def irSamplingSortPathBTopPEligible1612Expr : BoolExpr :=
+  .and (.le (.lit 1) (.var "top_k"))
+    (.and (.le (.var "top_k") (.lit specSortPathBMaxK1564))
+          (.lt (.var "top_k") (.var "n")))
+
+theorem ir_sampling_sort_path_b_topp_eligible_1612_equiv (topK n : Nat) :
+    evalBool
+      { u64Val := fun k => match k with | "top_k" => topK | "n" => n | _ => 0
+        boolVal := fun _ => false }
+      irSamplingSortPathBTopPEligible1612Expr =
+      samplingSortPathBTopPEligible1612 topK n := by
+  simp [irSamplingSortPathBTopPEligible1612Expr, samplingSortPathBTopPEligible1612,
+    specSortPathBMaxK1564, evalBool, evalU64, u64MaxNat, Bool.and_assoc]
+
+def irSamplingSortPathBTopPEligible1612Fn : FnDecl :=
+  { name := "sampling_sort_path_b_topp_eligible_1612_ir"
+    doc := "SSOT #1612 (Arm B2): authorize O(n + k log k) select_nth + prefix sort for 1 <= top_k <= 128 and top_k < n across all 0 < top_p <= 1.0."
+    params := [("top_k", .u64), ("n", .u64)]
+    body := .retBool irSamplingSortPathBTopPEligible1612Expr }
+
 def qwen38SampledMtpOpt1564_1569Fns : List FnDecl :=
   [ irSamplingSortPathBEligible1564Fn
   , irSamplingSortPathCEligible1564Fn
   , irSamplingSortPathCBucketOverflow1564Fn
-  , irQ38SampledSkipNextQ1569Fn ]
+  , irQ38SampledSkipNextQ1569Fn
+  , irSamplingSortPathBTopPEligible1612Fn ]
 
 end LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569

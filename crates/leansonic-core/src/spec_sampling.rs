@@ -167,43 +167,46 @@ fn exact_dyadic_nucleus_keep_count_1020(cands: &[(u32, f64)], top_p: f64) -> usi
     cands.len().max(1)
 }
 
-/// Sort strategy for [`truncated_distribution_with_mode`] (`#1564`).
+/// Sort strategy for [`truncated_distribution_with_mode`] (`#1564`, `#1612`).
 ///
 /// Honest Keep-or-Revert on `RTX PRO 5000 72 GB` (`qwen38-z24`, `N=6` ABBA):
-/// - **Path B (`select_nth_unstable_by(k) + sort(prefix k)`, `1 <= k <= 128 && n >= 4096 && top_p == 1.0`)**:
-///   KEPT (`Auto`) — real-logits sort `-91.54%` (`16.85 -> 1.43 ms`, `6/6`), 128-gen E2E `-24.10%` (`6/6`),
-///   `p95 ITL -18.28%`, `+0 B` VRAM / `+0 B` extra host buffer.
-/// - **Path C (16-bit bucket partition, `k == 0 && n == 248320`)**:
+/// - **Path B (`select_nth_unstable_by(k) + sort(prefix k)`, extended in `#1612` Arm B2 to
+///   `1 <= k <= 128 && n > k` across ALL `0 < top_p <= 1.0`)**:
+///   KEPT (`Auto`) — `k=32/64, p=0.95` E2E `-7.84% / -8.28%` (`6/6` wins), dist build
+///   `-56.67% / -60.45%`, `p95 ITL -4.22% / -5.77%`; `k=32, p=1.00` E2E `-16.30%` (`6/6`),
+///   `+0 B` VRAM, `0 KiB` 1,000-iter RSS delta, `0-ULP` exact parity.
+/// - **`#1612` Arm C (streaming bounded-`2k` selection during scan)**:
+///   REVERTED from runtime — `+2.03%..+2.39%` slower dist build than Arm B2 on real Qwen3.8
+///   logits (median `39..904` candidates/row; fails `>= 10%` dist & `>= 2%` E2E hurdle vs B2).
+/// - **`#1564` Path C (16-bit bucket partition, `k == 0 && n == 248320`)**:
 ///   REVERTED from runtime — real-logits sort `-8.76% < -20%` and E2E `-4.04% < -5%` vs Rust `sort_unstable_by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TruncatedDistSortMode {
     /// Reference full `sort_unstable_by` over all candidates (Arm A).
     Reference,
-    /// Path B: `select_nth_unstable_by(k) + sort(prefix k)` when `1 <= k <= 128 && n >= 4096 && top_p == 1.0`.
+    /// Path B (`#1564`/`#1612` Arm B2): `select_nth_unstable_by(k) + sort(prefix k)` when `1 <= k <= 128 && n > k`.
     #[default]
     Auto,
 }
 
-/// Issue `#1564`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
+/// Issue `#1564` & `#1612`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
 ///
 /// Always returns the original `pre_topk_len = n` prior to any `top_k` truncation so `#1013`
 /// tail exclusion receives the exact un-truncated count.
 fn sort_and_truncate_cands_1564(
     cands: &mut Vec<(u32, f64)>,
     top_k: usize,
-    top_p_bits: u64,
-    one_bits: u64,
+    _top_p_bits: u64,
+    _one_bits: u64,
     sort_mode: TruncatedDistSortMode,
 ) -> u64 {
     let pre_topk_len = cands.len() as u64;
     let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let allow_b = sort_mode == TruncatedDistSortMode::Auto;
     if allow_b
-        && crate::generated_low_ir::sampling_sort_path_b_eligible_1564_ir(
+        && crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(
             top_k as u64,
             pre_topk_len,
-            top_p_bits,
-            one_bits,
         )
     {
         cands.select_nth_unstable_by(top_k, cmp);
@@ -2929,5 +2932,116 @@ mod tests {
         assert_eq!(res_dup.len(), 2);
         assert!((res_dup[0].1 - 0.4).abs() < 1e-15);
         assert!((z_dup - 0.8).abs() < 1e-15);
+    }
+
+    #[test]
+    fn red_green_1612_topk_topp_partial_select_0ulp_and_vllm67953_ties() {
+        let assert_dist_0ulp = |logits: &[f32], cfg: SamplingConfig, tag: &str| {
+            let want =
+                truncated_distribution_with_mode(logits, cfg, TruncatedDistSortMode::Reference);
+            let got = truncated_distribution_with_mode(logits, cfg, TruncatedDistSortMode::Auto);
+            assert_eq!(want.len(), got.len(), "{tag}: len mismatch");
+            if cfg.top_k > 0 && !cfg.is_greedy() {
+                assert!(
+                    got.len() <= cfg.top_k,
+                    "{tag}: tie over-retention (vLLM #67953) len={} > top_k={}",
+                    got.len(),
+                    cfg.top_k
+                );
+            }
+            for (i, (a, b)) in want.iter().zip(got.iter()).enumerate() {
+                assert_eq!(a.0, b.0, "{tag} idx={i}: token id mismatch");
+                assert_eq!(
+                    a.1.to_bits(),
+                    b.1.to_bits(),
+                    "{tag} idx={i}: f64 prob bit mismatch"
+                );
+            }
+        };
+
+        // 1. vLLM #67953 tie-over-retention: all-equal logits & split ties across k boundary
+        for k in [1usize, 2, 32, 64, 128] {
+            for p in [0.5f32, 0.9, 0.95, 0.9999, 1.0] {
+                let cfg = SamplingConfig {
+                    temperature: 0.8,
+                    top_k: k,
+                    top_p: p,
+                    seed: 1612,
+                };
+                // All tied (0.0 and -0.0 mixed)
+                let all_tied: Vec<f32> = (0..(k * 3 + 5))
+                    .map(|i| if i % 2 == 0 { 0.0 } else { -0.0 })
+                    .collect();
+                assert_dist_0ulp(&all_tied, cfg, "all_tied_pm0");
+
+                // Half higher, half tied at boundary
+                let mut boundary_ties = vec![1.0f32; k * 2 + 7];
+                for x in boundary_ties.iter_mut().take(k / 2) {
+                    *x = 2.0;
+                }
+                assert_dist_0ulp(&boundary_ties, cfg, "boundary_ties");
+
+                // k-1, k, k+1, 2k-1, 2k, 2k+1 lengths
+                for len in [
+                    k.saturating_sub(1).max(1),
+                    k,
+                    k + 1,
+                    (2 * k).saturating_sub(1).max(1),
+                    2 * k,
+                    2 * k + 1,
+                ] {
+                    let asc: Vec<f32> = (0..len).map(|i| -5.0 + (i as f32) * 0.01).collect();
+                    assert_dist_0ulp(&asc, cfg, "ascending_edges");
+                }
+            }
+        }
+
+        // 2. NaN / +-Inf / sparse / force_all tail-recompute trigger / dyadic boundary / controls
+        let mut special = vec![f32::NEG_INFINITY; 512];
+        special[0] = f32::NAN;
+        special[1] = 10.0;
+        special[2] = 9.9;
+        special[3] = -0.0;
+        special[4] = 0.0;
+        special[5] = -30.0; // dropped by prefilter (max - 20T)
+        special[6] = f32::INFINITY;
+        for (k, p, t) in [
+            (32, 0.95, 0.8),
+            (64, 0.95, 0.8),
+            (0, 0.95, 0.8),
+            (129, 0.95, 0.8),
+            (32, 0.95, 0.0),
+        ] {
+            let cfg = SamplingConfig {
+                temperature: t,
+                top_k: k,
+                top_p: p,
+                seed: 1612,
+            };
+            assert_dist_0ulp(&special, cfg, "special_nan_inf");
+        }
+
+        // 3. Sparse (< k) with prefilter tail triggering force_all recompute
+        let mut force_all_logits = vec![-25.0f32; 4096];
+        for (i, x) in force_all_logits.iter_mut().take(5).enumerate() {
+            *x = 0.0 - (i as f32) * 0.05;
+        }
+        assert_dist_0ulp(
+            &force_all_logits,
+            SamplingConfig {
+                temperature: 1.0,
+                top_k: 32,
+                top_p: 0.99999,
+                seed: 1612,
+            },
+            "force_all_recompute",
+        );
+
+        // 4. Lean SSOT boundary checks
+        assert!(!crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(0, 248_320));
+        assert!(!crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(32, 32));
+        assert!(crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(32, 33));
+        assert!(crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(128, 129));
+        assert!(!crate::generated_low_ir::sampling_sort_path_b_topp_eligible_1612_ir(129, 248_320));
     }
 }
