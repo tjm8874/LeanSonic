@@ -10729,6 +10729,14 @@ pub const fn grammar_opt_fields_close_allowed_1595_ir(any_later_required: bool) 
     (!(any_later_required))
 }
 
+/// Issue #1609: EOS-priority token mask & advance_token admission (blocks non-empty EOS tokens in unclosed grammar frames).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_token_allowed_eos_priority_1609_ir(is_accepting: bool, awaiting_opener: bool, is_eos: bool, is_control_opener: bool, normal_byte_match: bool) -> bool {
+    ((awaiting_opener && (is_control_opener && (!(is_eos)))) || ((!(awaiting_opener)) && ((is_eos && is_accepting) || ((!(is_eos)) && normal_byte_match))))
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

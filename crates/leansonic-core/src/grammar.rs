@@ -2595,6 +2595,9 @@ impl CompiledGrammar {
                     _ => None,
                 };
                 for &tid in &self.first_byte_buckets[b0] {
+                    if self.eos_token_ids.contains(&tid) {
+                        continue;
+                    }
                     let bytes = &self.vocab_bytes[tid as usize];
                     let rest = &bytes[1..];
                     let ok = if rest.is_empty() {
@@ -2798,6 +2801,9 @@ impl CompiledGrammar {
                 }
 
                 for &tid in &self.first_byte_buckets[b0] {
+                    if self.eos_token_ids.contains(&tid) {
+                        continue;
+                    }
                     let bytes = &self.vocab_bytes[tid as usize];
                     let mut cur_st = st_id;
                     let mut ok = true;
@@ -3262,7 +3268,12 @@ impl CompiledGrammar {
             self.cache_misses += 1;
             let mut bs = AllowBitset::new_empty(n_vocab);
             for &(tid, _) in &self.control_token_transitions {
-                bs.allow(tid as usize);
+                let is_eos = self.eos_token_ids.contains(&tid);
+                if crate::generated_low_ir::grammar_token_allowed_eos_priority_1609_ir(
+                    false, true, is_eos, true, false,
+                ) {
+                    bs.allow(tid as usize);
+                }
             }
             self.insert_cache(key, bs);
             return &self.cache.get(&key).unwrap().1;
@@ -3693,6 +3704,21 @@ impl CompiledGrammar {
             }
             bs
         };
+        // Issue `#1609` (`eos_accepts_iff_frame_closed`): Enforce strict EOS priority across
+        // ALL fast and reference mask paths so a non-empty EOS token (e.g. `"<|im_end|>"` or
+        // a single printable byte) is NEVER admitted via normal character matching when
+        // `!state.is_accepting()`, and is ALWAYS admitted iff `state.is_accepting()`.
+        let mut bs = bs;
+        let is_acc = state.is_accepting();
+        for &eos in &self.eos_token_ids {
+            if crate::generated_low_ir::grammar_token_allowed_eos_priority_1609_ir(
+                is_acc, false, true, false, false,
+            ) {
+                bs.allow(eos as usize);
+            } else {
+                bs.disallow(eos as usize);
+            }
+        }
         self.insert_cache(key, bs);
         &self.cache.get(&key).unwrap().1
     }
@@ -3727,6 +3753,9 @@ impl CompiledGrammar {
     /// Advance grammar state by one emitted token ID. Returns `false` if invalid.
     pub fn advance_token(&mut self, token_id: u32) -> bool {
         if self.awaiting_control_opener {
+            if self.eos_token_ids.contains(&token_id) {
+                return false;
+            }
             if let Some((_, target)) = self
                 .control_token_transitions
                 .iter()
@@ -3739,8 +3768,16 @@ impl CompiledGrammar {
             }
             return false;
         }
-        if self.state.is_accepting() && self.eos_token_ids.contains(&token_id) {
-            return true;
+        // Issue `#1609` (`eos_accepts_iff_frame_closed`): EOS token IDs take strict priority
+        // over ordinary `vocab_bytes` matching so non-empty EOS tokens cannot advance unclosed frames.
+        if self.eos_token_ids.contains(&token_id) {
+            return crate::generated_low_ir::grammar_token_allowed_eos_priority_1609_ir(
+                self.state.is_accepting(),
+                false,
+                true,
+                false,
+                false,
+            );
         }
         let Some(bytes) = self.vocab_bytes.get(token_id as usize) else {
             return false;
@@ -4077,6 +4114,9 @@ impl CompiledGrammar {
                 w &= w - 1;
                 let b0 = (wi << 6) + bit;
                 for &tid in &self.first_byte_buckets[b0] {
+                    if self.eos_token_ids.contains(&tid) {
+                        continue;
+                    }
                     let bytes = &self.vocab_bytes[tid as usize];
                     if state.can_accept_bytes(bytes) {
                         if let Some(prev) = found {
@@ -4191,6 +4231,9 @@ impl CompiledGrammar {
         let mut awaiting = self.awaiting_control_opener;
         for &tid in draft_tokens {
             if awaiting {
+                if self.eos_token_ids.contains(&tid) {
+                    break;
+                }
                 if let Some((_, target)) = self
                     .control_token_transitions
                     .iter()
@@ -4203,8 +4246,16 @@ impl CompiledGrammar {
                 }
                 break;
             }
-            if cur_state.is_accepting() && self.eos_token_ids.contains(&tid) {
-                valid.push(tid);
+            if self.eos_token_ids.contains(&tid) {
+                if crate::generated_low_ir::grammar_token_allowed_eos_priority_1609_ir(
+                    cur_state.is_accepting(),
+                    false,
+                    true,
+                    false,
+                    false,
+                ) {
+                    valid.push(tid);
+                }
                 break;
             }
             let Some(bytes) = self.vocab_bytes.get(tid as usize) else {

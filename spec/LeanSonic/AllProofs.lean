@@ -137,6 +137,7 @@ import LeanSonic.Proofs.GrammarNumericDirect1584
 import LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599
 import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.GrammarOptionalFields1595
+import LeanSonic.Proofs.GrammarEosAndDeadEndFreedom
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
