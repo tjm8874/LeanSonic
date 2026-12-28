@@ -1,7 +1,7 @@
 //! Issue `#1595` Real Blackwell Verification: Qwen4-35B-A3B JSON Optional `ObjectFields`
 //! Direct First-Byte (Arm B) & Single-Step Bucket Scan (Arm C).
 //!
-//! Run on `RTX PRO 5000 72 GB` (`cuda01`, `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`):
+//! Run on `RTX PRO 5000 72 GB` (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`):
 //! ```bash
 //! Q4_1595_MODEL=/models/canonical/qwen4-35b-a3b-nvfp4 \
 //! Q4_1595_DF2=/models/canonical/qwen4-35b-a3b-dflash2 \
