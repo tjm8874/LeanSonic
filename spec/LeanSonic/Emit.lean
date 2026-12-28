@@ -95,6 +95,7 @@ import LeanSonic.Proofs.GrammarNumericDirect1584
 import LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599
 import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.GrammarOptionalFields1595
+import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.CommonCudaSsot1565
@@ -3680,6 +3681,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599.slotSpreadAndReasoningOptOut1599Fns ++
         LeanSonic.Proofs.SelfSsotAudit28_1597.selfSsotAudit28_1597Fns ++
         LeanSonic.Proofs.GrammarOptionalFields1595.grammarOptionalFields1595Fns ++
+        LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

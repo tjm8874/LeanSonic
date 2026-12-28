@@ -10713,6 +10713,22 @@ pub const fn grammar_opt_fields_close_allowed_1595_ir(any_later_required: bool) 
     (!(any_later_required))
 }
 
+/// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tiktoken_short_merge_eligible_1600_ir(piece_len: u64) -> bool {
+    (((2u64) <= (piece_len)) && ((piece_len) < (128u64)))
+}
+
+/// Lean #1600 LowRustIR: exact upper bound `(n - 1) + 2*m` on candidate dictionary lookups.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tiktoken_short_merge_lookup_bound_1600_ir(piece_len: u64, merges: u64) -> u64 {
+    ((piece_len).saturating_sub(1u64)).saturating_add((2u64).saturating_mul(merges))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
