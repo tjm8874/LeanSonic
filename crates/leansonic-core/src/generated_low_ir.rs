@@ -10745,6 +10745,30 @@ pub const fn spec_verify_par_row01_adaptive_allow_1596_ir(eligible_windows: u64,
     (((8u64) <= (eligible_windows)) && ((4u64) <= (recent_acc_count)))
 }
 
+/// Lean 4 SSOT (#1601): true iff verified target token ends unconstrained thinking (`</think>` = 248069 or `<|im_end|>` = 248046; `<|endoftext|>` = 248044 continues).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_batch_think_cut_is_boundary_1601_ir(tok: u64) -> bool {
+    (((tok) == (248069u64)) || ((tok) == (248046u64)))
+}
+
+/// Lean 4 SSOT (#1601): closed-form commit prefix `min(orig_keep, first_boundary_idx + 1)` when a verified thinking boundary is present.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_batch_think_cut_keep_1601_ir(orig_keep: u64, first_boundary_idx: u64, has_boundary: bool) -> u64 {
+    (if has_boundary { ({ let _a = orig_keep; let _b = (first_boundary_idx).saturating_add(1u64); if _a <= _b { _a } else { _b } }) } else { orig_keep })
+}
+
+/// Lean 4 SSOT (#1601): opt-in continuous-batch pre-JSON thinking DFlash-2 gate (default OFF, C in 2..=4, all thinking, greedy, DFlash-2, no tool/static/slot masks, VRAM headroom, batch_k in 1..=7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_batch_think_spec_eligible_1601_ir(opt_in_enabled: bool, any_guided: bool, all_in_thinking: bool, is_greedy: bool, has_dflash2: bool, no_tool_enforcer: bool, no_static_constraint: bool, no_slot_masks: bool, has_vram_headroom: bool, c: u64, batch_k: u64) -> bool {
+    (opt_in_enabled && (any_guided && (all_in_thinking && (is_greedy && (has_dflash2 && (no_tool_enforcer && (no_static_constraint && (no_slot_masks && (has_vram_headroom && ((((2u64) <= (c)) && ((c) <= (4u64))) && (((1u64) <= (batch_k)) && ((batch_k) <= (7u64)))))))))))))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
