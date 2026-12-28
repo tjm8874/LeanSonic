@@ -626,3 +626,320 @@ fn http_sse_loopback_incremental_tool_calls_zero_double_emit_and_parity() {
         "truncated call must NEVER finish with tool_calls"
     );
 }
+
+// ============================================================================
+// Issue #1604 — Gate 3/5 Real Red->Green Parity Tests (Inkling JSON Envelope
+//               Nested `name`, Array Multi-Call, `parameters` Alias & Chunking)
+// ============================================================================
+
+struct MockInklingEnvelopeBackend {
+    blocks: Vec<String>,
+    chunk_size: usize,
+}
+
+impl ServingBackend for MockInklingEnvelopeBackend {
+    fn model_ids(&self) -> Vec<String> {
+        vec!["inkling-2-mini".to_string()]
+    }
+
+    fn backend_label(&self) -> String {
+        "mock-inkling-envelope-1604".to_string()
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(AtomicBool::new(false)),
+            &mut |ev| {
+                if let StreamDelta::Visible(s) = ev {
+                    on_token(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        _cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        let tools_active = !req.tools.is_empty();
+        let mut streamer = JsonLiveToolStreamer::new();
+        for blk in &self.blocks {
+            streamer.begin_envelope(&mut *on_event);
+            for chunk in blk.as_bytes().chunks(self.chunk_size.max(1)) {
+                streamer.push_envelope_bytes(chunk, &req.tools, tools_active, &mut *on_event);
+            }
+        }
+        streamer.finish_envelope(&mut *on_event);
+        let tool_calls_json: Vec<String> = if tools_active {
+            leansonic_core::serving::parse_inkling_json_tool_calls_filtered(
+                &self.blocks,
+                &req.tools,
+            )
+            .into_iter()
+            .map(|c| {
+                format!(
+                    r#"{{"name":"{}","arguments":{}}}"#,
+                    c.name, c.arguments_json
+                )
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let finish_reason = if !tool_calls_json.is_empty() {
+            FinishReason::ToolCalls
+        } else {
+            FinishReason::Stop
+        };
+        Ok(GenerationOutput {
+            model: "inkling-2-mini".to_string(),
+            text: String::new(),
+            reasoning_content: String::new(),
+            tool_calls_json,
+            token_ids: vec![1; 24],
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: 1,
+            finish_reason,
+            usage: OpenAiUsage::new(12, 24),
+            elapsed_ms: 1.0,
+        })
+    }
+}
+
+fn parse_sse_tool_calls(sse_resp: &str) -> (Vec<(String, String)>, bool, usize) {
+    let mut by_idx: std::collections::BTreeMap<usize, (String, String)> =
+        std::collections::BTreeMap::new();
+    let mut saw_tool_calls_finish = false;
+    let mut args_frame_count = 0usize;
+    let mut seen_start_indices = std::collections::BTreeSet::new();
+
+    for line in sse_resp.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let JsonVal::Object(root) = parse_json(data).expect("valid SSE json") else {
+            continue;
+        };
+        let Some((_, JsonVal::Array(choices))) = root.into_iter().find(|(k, _)| k == "choices")
+        else {
+            continue;
+        };
+        let Some(JsonVal::Object(c0)) = choices.into_iter().next() else {
+            continue;
+        };
+        if let Some((_, JsonVal::Str(fr))) = c0.iter().find(|(k, _)| k == "finish_reason") {
+            if fr == "tool_calls" {
+                saw_tool_calls_finish = true;
+            }
+        }
+        if let Some((_, JsonVal::Object(delta))) = c0.into_iter().find(|(k, _)| k == "delta") {
+            if let Some((_, JsonVal::Array(tcs))) =
+                delta.into_iter().find(|(k, _)| k == "tool_calls")
+            {
+                for tc in tcs {
+                    let JsonVal::Object(tco) = tc else { continue };
+                    let idx = tco
+                        .iter()
+                        .find_map(|(k, v)| match (k.as_str(), v) {
+                            ("index", JsonVal::Int(n)) => Some(*n as usize),
+                            _ => None,
+                        })
+                        .expect("tool_call index");
+                    let has_id = tco.iter().any(|(k, _)| k == "id");
+                    let Some((_, JsonVal::Object(func))) =
+                        tco.into_iter().find(|(k, _)| k == "function")
+                    else {
+                        continue;
+                    };
+                    let entry = by_idx.entry(idx).or_default();
+                    if has_id {
+                        assert!(
+                            seen_start_indices.insert(idx),
+                            "duplicate start frame for tool_call index {idx}"
+                        );
+                        if let Some((_, JsonVal::Str(n))) = func.iter().find(|(k, _)| k == "name") {
+                            entry.0 = n.clone();
+                        }
+                    }
+                    if let Some((_, JsonVal::Str(a))) = func.iter().find(|(k, _)| k == "arguments")
+                    {
+                        if !a.is_empty() {
+                            args_frame_count += 1;
+                            entry.1.push_str(a);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = by_idx.into_values().collect();
+    (out, saw_tool_calls_finish, args_frame_count)
+}
+
+fn parse_batch_tool_calls(batch_resp: &str) -> (Vec<(String, String)>, bool) {
+    let body = batch_resp
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(batch_resp);
+    let JsonVal::Object(root) = parse_json(body).expect("valid batch json") else {
+        panic!("batch root");
+    };
+    let Some((_, JsonVal::Array(choices))) = root.into_iter().find(|(k, _)| k == "choices") else {
+        panic!("batch choices");
+    };
+    let Some(JsonVal::Object(c0)) = choices.into_iter().next() else {
+        panic!("batch c0");
+    };
+    let finish_tc = c0
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("finish_reason", JsonVal::Str(s)) => Some(s == "tool_calls"),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let Some((_, JsonVal::Object(msg))) = c0.into_iter().find(|(k, _)| k == "message") else {
+        panic!("batch message");
+    };
+    let mut out = Vec::new();
+    if let Some((_, JsonVal::Array(tcs))) = msg.into_iter().find(|(k, _)| k == "tool_calls") {
+        for tc in tcs {
+            let JsonVal::Object(tco) = tc else { continue };
+            let Some((_, JsonVal::Object(func))) = tco.into_iter().find(|(k, _)| k == "function")
+            else {
+                continue;
+            };
+            let name = func
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("name", JsonVal::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let args = func
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("arguments", JsonVal::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            out.push((name, args));
+        }
+    }
+    (out, finish_tc)
+}
+
+#[test]
+fn http_sse_inkling_envelope_1604_nested_name_array_parameters_and_live_stream_parity() {
+    let tools_json = r#"[{"type":"function","function":{"name":"write","description":"Write","parameters":{"type":"object"}}},{"type":"function","function":{"name":"describe","description":"Describe","parameters":{"type":"object"}}}]"#;
+    let long_val = "x".repeat(2048);
+    let long_case = format!(r#"{{"name":"write","arguments":{{"body":"{long_val}"}}}}"#);
+
+    // All 4 #1604 audit inputs + long live-streaming case + mixed 2-block turn (live then array)!
+    let cases: Vec<(&str, Vec<String>, bool)> = vec![
+        (
+            "nested_name_inside_arguments_first",
+            vec![r#"{"arguments":{"name":"describe"},"name":"write"}"#.to_string()],
+            false,
+        ),
+        (
+            "array_two_calls",
+            vec![
+                r#"[{"name":"write","arguments":{"id":1}},{"name":"describe","arguments":{"id":2}}]"#
+                    .to_string(),
+            ],
+            false,
+        ),
+        (
+            "parameters_alias",
+            vec![r#"{"name":"write","parameters":{"id":1}}"#.to_string()],
+            true,
+        ),
+        (
+            "standard_name_then_arguments",
+            vec![r#"{"name":"write","arguments":{"id":1}}"#.to_string()],
+            true,
+        ),
+        ("long_live_arguments", vec![long_case], true),
+        (
+            "mixed_live_then_array_two_blocks",
+            vec![
+                r#"{"name":"write","arguments":{"id":1}}"#.to_string(),
+                r#"[{"name":"describe","arguments":{"id":2}},{"name":"write","arguments":{"id":3}}]"#
+                    .to_string(),
+            ],
+            true,
+        ),
+    ];
+
+    for chunk_size in [1usize, 7, 256] {
+        for (label, blocks, expect_multi_chunk_if_long) in &cases {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let backend: Arc<dyn ServingBackend> = Arc::new(MockInklingEnvelopeBackend {
+                blocks: blocks.clone(),
+                chunk_size,
+            });
+            let salt = Arc::new(SaltAdmissionController::new(
+                AdmissionPolicy::default(),
+                4096,
+            ));
+            let sd = Arc::clone(&shutdown);
+            let srv = thread::spawn(move || {
+                let _ = serve_openai_http_with_listener_backend_and_admission(
+                    listener,
+                    "inkling-2-mini".to_string(),
+                    backend,
+                    salt,
+                    sd,
+                );
+            });
+
+            let body_stream = format!(
+                r#"{{"model":"inkling-2-mini","stream":true,"messages":[{{"role":"user","content":"go"}}],"tools":{tools_json}}}"#
+            );
+            let body_batch = format!(
+                r#"{{"model":"inkling-2-mini","stream":false,"messages":[{{"role":"user","content":"go"}}],"tools":{tools_json}}}"#
+            );
+            let sse_resp = post_http(addr, &body_stream);
+            let batch_resp = post_http(addr, &body_batch);
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(addr);
+            let _ = srv.join();
+
+            let (sse_calls, sse_ftc, args_frames) = parse_sse_tool_calls(&sse_resp);
+            let (batch_calls, batch_ftc) = parse_batch_tool_calls(&batch_resp);
+            assert_eq!(
+                sse_ftc, batch_ftc,
+                "{label} (chunk={chunk_size}): finish_reason mismatch"
+            );
+            assert!(
+                sse_ftc,
+                "{label} (chunk={chunk_size}): expected finish_reason=tool_calls"
+            );
+            assert_eq!(
+                sse_calls, batch_calls,
+                "{label} (chunk={chunk_size}): stream:true calls diverged from stream:false"
+            );
+            if *expect_multi_chunk_if_long && *label == "long_live_arguments" && chunk_size == 7 {
+                assert!(
+                    args_frames >= 20,
+                    "long arguments must continue streaming incrementally (got {args_frames} frames)"
+                );
+            }
+        }
+    }
+}
