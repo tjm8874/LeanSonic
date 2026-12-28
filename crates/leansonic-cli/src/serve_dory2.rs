@@ -20,17 +20,16 @@ use leansonic_core::generated_low_ir::{
     dory2_cold_long_short_out_skip_draft_1491_ir, dory2_gamma_clamp_1465_ir,
     dory2_max1_host_answer_eligible_1485_ir, dory2_serve_max_new_clamp_1465_ir,
     dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
-    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tok_is_stop_1465_ir,
-    dory2_tool_none_spec_eligible_1473_ir, dory2_tool_none_spec_worth_draft_1473_ir,
-    dory2_valid_num_loops_1423_ir, serving_tool_choice_none_mask_active_1443_ir,
-    serving_tools_allow_call_1443_ir,
+    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tool_none_spec_eligible_1473_ir,
+    dory2_tool_none_spec_worth_draft_1473_ir, dory2_valid_num_loops_1423_ir,
+    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::serving::channel_dialects::Dory2Dialect;
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
-    ServingTurnPipeline, StreamDelta, ToolChoice, ToolChoiceEnforcer,
+    ServingTurnPipeline, StreamDelta, ToolChoice, ToolChoiceEnforcer, TurnStepDecision,
 };
 
 struct Dory2ServeState {
@@ -362,6 +361,7 @@ impl ServingBackend for Dory2ServingBackend {
         // answer directly from the host snapshot with `0` GPU transfers, `0` syncs, and `0`
         // mutations to GPU `pos` / `last_prompt_tokens` / `live_kv` / cache LRU order.
         let max1_host_enabled = turn_pipe.tool_enforcer_ref().is_none()
+            && !(in_think && req.reasoning_budget_tokens == Some(0))
             && std::env::var("DORY2_MAX1_HOST_ANSWER")
                 .map(|v| v != "0")
                 .unwrap_or(true);
@@ -407,21 +407,21 @@ impl ServingBackend for Dory2ServingBackend {
         let (all_generated, hit_stop, cached_tokens) = if let Some(first_tok_host) = max1_host_sel {
             let mut gen = Vec::with_capacity(1);
             let mut stopped = false;
-            if !cancel.load(Ordering::Relaxed) {
-                if dory2_tok_is_stop_1465_ir(first_tok_host as u64) {
-                    stopped = true;
-                } else {
-                    if first_tok_host != DORY2_TOK_THINK && first_tok_host != DORY2_TOK_THINK_END {
-                        if in_think {
-                            reasoning_ids.push(first_tok_host);
-                        } else {
-                            if let Some(ref mut cg) = grammar {
-                                let _ = cg.advance_token(first_tok_host);
-                            }
-                            visible_ids.push(first_tok_host);
-                        }
+            let (dec, keep_tok) = dory2_observe_committed_token_1605(
+                &mut turn_pipe,
+                first_tok_host,
+                &mut in_think,
+                &mut reasoning_ids,
+                &mut visible_ids,
+                grammar.as_mut(),
+            );
+            match dec {
+                TurnStepDecision::StopEos => stopped = true,
+                TurnStepDecision::Cancelled => {}
+                _ => {
+                    if keep_tok {
+                        gen.push(first_tok_host);
                     }
-                    gen.push(first_tok_host);
                 }
             }
             (gen, stopped, prompt_len)
@@ -456,21 +456,72 @@ impl ServingBackend for Dory2ServingBackend {
                 };
                 let mut stopped = false;
                 while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
-                    if dory2_tok_is_stop_1465_ir(cur as u64) {
-                        stopped = true;
-                        break;
+                    let (dec, keep_tok) = dory2_observe_committed_token_1605(
+                        &mut turn_pipe,
+                        cur,
+                        &mut in_think,
+                        &mut reasoning_ids,
+                        &mut visible_ids,
+                        Some(cg),
+                    );
+                    match dec {
+                        TurnStepDecision::StopEos => {
+                            stopped = true;
+                            break;
+                        }
+                        TurnStepDecision::Cancelled => break,
+                        TurnStepDecision::ForceCloseThinking => {
+                            if keep_tok {
+                                gen.push(cur);
+                                if gen.len() >= max_new {
+                                    break;
+                                }
+                                let _ = guard.gpu.forward_token(cur)?;
+                            }
+                            let close_dec = dory2_observe_committed_token_1605(
+                                &mut turn_pipe,
+                                DORY2_TOK_THINK_END,
+                                &mut in_think,
+                                &mut reasoning_ids,
+                                &mut visible_ids,
+                                None,
+                            )
+                            .0;
+                            gen.push(DORY2_TOK_THINK_END);
+                            if gen.len() >= max_new
+                                || matches!(
+                                    close_dec,
+                                    TurnStepDecision::StopLength | TurnStepDecision::Cancelled
+                                )
+                            {
+                                break;
+                            }
+                            cur = if suppress_tool_call_tok {
+                                let mut bs = cg.allow_bitset().clone();
+                                bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                                guard
+                                    .gpu
+                                    .forward_token_sparse_masked_1484(DORY2_TOK_THINK_END, &bs)?
+                            } else {
+                                guard.gpu.forward_token_sparse_masked_1484(
+                                    DORY2_TOK_THINK_END,
+                                    cg.allow_bitset(),
+                                )?
+                            };
+                            continue;
+                        }
+                        TurnStepDecision::StopLength => {
+                            if keep_tok {
+                                gen.push(cur);
+                            }
+                            break;
+                        }
+                        TurnStepDecision::Continue => {
+                            if keep_tok {
+                                gen.push(cur);
+                            }
+                        }
                     }
-                    if cur == DORY2_TOK_THINK {
-                        in_think = true;
-                    } else if cur == DORY2_TOK_THINK_END {
-                        in_think = false;
-                    } else if in_think {
-                        reasoning_ids.push(cur);
-                    } else {
-                        let _ = cg.advance_token(cur);
-                        visible_ids.push(cur);
-                    }
-                    gen.push(cur);
                     if gen.len() >= max_new {
                         break;
                     }
@@ -491,15 +542,30 @@ impl ServingBackend for Dory2ServingBackend {
                             {
                                 let last_idx = emitted.len() - 1;
                                 for &tok in &emitted[..last_idx] {
-                                    if dory2_tok_is_stop_1465_ir(tok as u64) {
+                                    let (b_dec, b_keep) = dory2_observe_committed_token_1605(
+                                        &mut turn_pipe,
+                                        tok,
+                                        &mut in_think,
+                                        &mut reasoning_ids,
+                                        &mut visible_ids,
+                                        Some(cg),
+                                    );
+                                    if b_dec == TurnStepDecision::StopEos {
                                         stopped = true;
                                         break;
                                     }
-                                    let _ = cg.advance_token(tok);
-                                    visible_ids.push(tok);
-                                    gen.push(tok);
+                                    if b_dec == TurnStepDecision::Cancelled {
+                                        break;
+                                    }
+                                    if b_keep {
+                                        gen.push(tok);
+                                    }
+                                    if b_dec == TurnStepDecision::StopLength {
+                                        break;
+                                    }
                                 }
-                                if stopped || gen.len() >= max_new {
+                                if stopped || gen.len() >= max_new || cancel.load(Ordering::Relaxed)
+                                {
                                     break;
                                 }
                                 cur = emitted[last_idx];
@@ -560,23 +626,71 @@ impl ServingBackend for Dory2ServingBackend {
                         && pre_gen.len() < max_new
                         && !turn_pipe.is_cancelled()
                     {
-                        if dory2_tok_is_stop_1465_ir(cur_tok as u64) {
-                            stopped_early = true;
-                            break;
+                        let (dec, keep_tok) = dory2_observe_committed_token_1605(
+                            &mut turn_pipe,
+                            cur_tok,
+                            &mut in_think,
+                            &mut reasoning_ids,
+                            &mut visible_ids,
+                            None,
+                        );
+                        match dec {
+                            TurnStepDecision::StopEos => {
+                                stopped_early = true;
+                                break;
+                            }
+                            TurnStepDecision::Cancelled => break,
+                            TurnStepDecision::ForceCloseThinking => {
+                                if keep_tok {
+                                    pre_gen.push(cur_tok);
+                                    if pre_gen.len() >= max_new {
+                                        break;
+                                    }
+                                    let _ = guard.gpu.forward_token(cur_tok)?;
+                                }
+                                let close_dec = dory2_observe_committed_token_1605(
+                                    &mut turn_pipe,
+                                    DORY2_TOK_THINK_END,
+                                    &mut in_think,
+                                    &mut reasoning_ids,
+                                    &mut visible_ids,
+                                    None,
+                                )
+                                .0;
+                                pre_gen.push(DORY2_TOK_THINK_END);
+                                if pre_gen.len() >= max_new
+                                    || matches!(
+                                        close_dec,
+                                        TurnStepDecision::StopLength | TurnStepDecision::Cancelled
+                                    )
+                                {
+                                    break;
+                                }
+                                let bs_opt = turn_pipe
+                                    .tool_enforcer_ref()
+                                    .and_then(|enf| enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT));
+                                cur_tok = if let Some(bs) = bs_opt {
+                                    guard.gpu.forward_token_sparse_masked_1484(
+                                        DORY2_TOK_THINK_END,
+                                        &bs,
+                                    )?
+                                } else {
+                                    guard.gpu.forward_token(DORY2_TOK_THINK_END)?
+                                };
+                                continue;
+                            }
+                            TurnStepDecision::StopLength => {
+                                if keep_tok {
+                                    pre_gen.push(cur_tok);
+                                }
+                                break;
+                            }
+                            TurnStepDecision::Continue => {
+                                if keep_tok {
+                                    pre_gen.push(cur_tok);
+                                }
+                            }
                         }
-                        if cur_tok == DORY2_TOK_THINK {
-                            in_think = true;
-                            turn_pipe.dialect.in_thinking = true;
-                        } else if cur_tok == DORY2_TOK_THINK_END {
-                            in_think = false;
-                            turn_pipe.dialect.in_thinking = false;
-                        } else if in_think {
-                            reasoning_ids.push(cur_tok);
-                        } else {
-                            visible_ids.push(cur_tok);
-                        }
-                        turn_pipe.observe_tool_token(cur_tok);
-                        pre_gen.push(cur_tok);
                         if pre_gen.len() >= max_new {
                             break;
                         }
@@ -604,25 +718,30 @@ impl ServingBackend for Dory2ServingBackend {
                         )? {
                             let n_em = emitted.len();
                             for &tok in &emitted[..n_em - 1] {
-                                if dory2_tok_is_stop_1465_ir(tok as u64) {
+                                let (b_dec, b_keep) = dory2_observe_committed_token_1605(
+                                    &mut turn_pipe,
+                                    tok,
+                                    &mut in_think,
+                                    &mut reasoning_ids,
+                                    &mut visible_ids,
+                                    None,
+                                );
+                                if b_dec == TurnStepDecision::StopEos {
                                     stopped_early = true;
                                     break;
                                 }
-                                if tok == DORY2_TOK_THINK {
-                                    in_think = true;
-                                    turn_pipe.dialect.in_thinking = true;
-                                } else if tok == DORY2_TOK_THINK_END {
-                                    in_think = false;
-                                    turn_pipe.dialect.in_thinking = false;
-                                } else if in_think {
-                                    reasoning_ids.push(tok);
-                                } else {
-                                    visible_ids.push(tok);
+                                if b_dec == TurnStepDecision::Cancelled {
+                                    break;
                                 }
-                                turn_pipe.observe_tool_token(tok);
-                                pre_gen.push(tok);
+                                if b_keep {
+                                    pre_gen.push(tok);
+                                }
+                                if b_dec == TurnStepDecision::StopLength {
+                                    break;
+                                }
                             }
-                            if stopped_early || pre_gen.len() >= max_new {
+                            if stopped_early || pre_gen.len() >= max_new || turn_pipe.is_cancelled()
+                            {
                                 break;
                             }
                             cur_tok = emitted[n_em - 1];
@@ -641,30 +760,138 @@ impl ServingBackend for Dory2ServingBackend {
                 if stopped_early || pre_gen.len() >= max_new {
                     (pre_gen, stopped_early)
                 } else {
-                    let rem_max = max_new - pre_gen.len();
-                    let (mut rest_gen, stopped, _stats) =
-                        guard.gpu.decode_loop_draft_streaming_with_options_1473(
-                            cur_tok,
-                            rem_max,
-                            self.gamma,
-                            &DORY2_STOP_TOKENS,
-                            &cancel,
-                            use_spec,
-                            forbidden_tok,
-                            |tok| {
-                                if tok == DORY2_TOK_THINK {
-                                    in_think = true;
-                                } else if tok == DORY2_TOK_THINK_END {
-                                    in_think = false;
-                                } else if in_think {
-                                    reasoning_ids.push(tok);
-                                } else {
-                                    visible_ids.push(tok);
-                                }
-                            },
-                        )?;
-                    pre_gen.append(&mut rest_gen);
-                    (pre_gen, stopped)
+                    // Issue `#1605`: Enforce Lean-verified `ServingTurnPipeline::observe_token`
+                    // reasoning budget across both speculative `loop_draft` and Solo decode.
+                    // When a thinking budget is active while `in_think`, cap each speculative
+                    // phase to `rem_budget.min(rem_max)` so multi-token verify rounds can never
+                    // overshoot `reasoning_budget_tokens`, then force-inject `DORY2_TOK_THINK_END`
+                    // with draft-state sync so answer tokens resume cleanly at full speed.
+                    let mut stopped_final = false;
+                    while pre_gen.len() < max_new && !turn_pipe.is_cancelled() {
+                        let rem_max = max_new - pre_gen.len();
+                        let rem_budget_opt = if in_think {
+                            turn_pipe.budget_guard.remaining_thinking()
+                        } else {
+                            None
+                        };
+                        if rem_budget_opt == Some(0) {
+                            let (dec, _keep) = dory2_observe_committed_token_1605(
+                                &mut turn_pipe,
+                                cur_tok,
+                                &mut in_think,
+                                &mut reasoning_ids,
+                                &mut visible_ids,
+                                None,
+                            );
+                            if dec == TurnStepDecision::StopEos {
+                                stopped_final = true;
+                                break;
+                            }
+                            let close_dec = dory2_observe_committed_token_1605(
+                                &mut turn_pipe,
+                                DORY2_TOK_THINK_END,
+                                &mut in_think,
+                                &mut reasoning_ids,
+                                &mut visible_ids,
+                                None,
+                            )
+                            .0;
+                            pre_gen.push(DORY2_TOK_THINK_END);
+                            if pre_gen.len() >= max_new
+                                || matches!(
+                                    close_dec,
+                                    TurnStepDecision::StopLength | TurnStepDecision::Cancelled
+                                )
+                            {
+                                break;
+                            }
+                            cur_tok = guard.gpu.forward_token_with_draft_sync_1605(
+                                DORY2_TOK_THINK_END,
+                                use_spec,
+                                forbidden_tok,
+                            )?;
+                            continue;
+                        }
+                        let phase_max = match rem_budget_opt {
+                            Some(b) => b.min(rem_max),
+                            None => rem_max,
+                        };
+                        let mut force_close_pending = false;
+                        let (mut rest_gen, stopped, _stats) =
+                            guard.gpu.decode_loop_draft_streaming_with_options_1473(
+                                cur_tok,
+                                phase_max,
+                                self.gamma,
+                                &DORY2_STOP_TOKENS,
+                                &cancel,
+                                use_spec,
+                                forbidden_tok,
+                                |tok| {
+                                    let (dec, _keep) = dory2_observe_committed_token_1605(
+                                        &mut turn_pipe,
+                                        tok,
+                                        &mut in_think,
+                                        &mut reasoning_ids,
+                                        &mut visible_ids,
+                                        None,
+                                    );
+                                    if dec == TurnStepDecision::ForceCloseThinking {
+                                        force_close_pending = true;
+                                    }
+                                },
+                            )?;
+                        let last_emitted = rest_gen.last().copied();
+                        pre_gen.append(&mut rest_gen);
+                        if stopped {
+                            stopped_final = true;
+                            break;
+                        }
+                        if pre_gen.len() >= max_new || turn_pipe.is_cancelled() {
+                            break;
+                        }
+                        let Some(last_tok) = last_emitted else {
+                            break;
+                        };
+                        if force_close_pending {
+                            let _ = guard
+                                .gpu
+                                .forward_token_with_draft_sync_1605(last_tok, use_spec, None)?;
+                            let close_dec = dory2_observe_committed_token_1605(
+                                &mut turn_pipe,
+                                DORY2_TOK_THINK_END,
+                                &mut in_think,
+                                &mut reasoning_ids,
+                                &mut visible_ids,
+                                None,
+                            )
+                            .0;
+                            pre_gen.push(DORY2_TOK_THINK_END);
+                            if pre_gen.len() >= max_new
+                                || matches!(
+                                    close_dec,
+                                    TurnStepDecision::StopLength | TurnStepDecision::Cancelled
+                                )
+                            {
+                                break;
+                            }
+                            cur_tok = guard.gpu.forward_token_with_draft_sync_1605(
+                                DORY2_TOK_THINK_END,
+                                use_spec,
+                                forbidden_tok,
+                            )?;
+                        } else if rem_budget_opt.is_some() {
+                            // Model closed `</think>` naturally before hitting `rem_budget` and
+                            // completed the bounded phase; advance `last_tok` and resume full decode.
+                            cur_tok = guard.gpu.forward_token_with_draft_sync_1605(
+                                last_tok,
+                                use_spec,
+                                forbidden_tok,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    (pre_gen, stopped_final)
                 }
             };
             (all_generated, hit_stop, cached_tokens)
@@ -715,6 +942,62 @@ impl ServingBackend for Dory2ServingBackend {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+/// Issue `#1605`: Unified Lean-governed per-token observation & thinking-budget enforcement
+/// shared across all Dory2 decode paths (normal/speculative, grammar-constrained, forced
+/// `ToolChoice`, and `max_tokens == 1` host answer).
+///
+/// Returns `(decision, keep_token)`. When `budget == Some(0)` triggers `ForceCloseThinking`
+/// before emitting any thinking token, `keep_token` is `false` so callers inject
+/// `DORY2_TOK_THINK_END` immediately with `reasoning_ids.len() == 0`.
+fn dory2_observe_committed_token_1605(
+    turn_pipe: &mut ServingTurnPipeline<Dory2Dialect>,
+    tok: u32,
+    in_think: &mut bool,
+    reasoning_ids: &mut Vec<u32>,
+    visible_ids: &mut Vec<u32>,
+    grammar: Option<&mut CompiledGrammar>,
+) -> (TurnStepDecision, bool) {
+    turn_pipe.dialect.in_thinking = *in_think;
+    let prev_emitted = turn_pipe.budget_guard.emitted_thinking_tokens();
+    let dec = turn_pipe.observe_token(tok);
+    if matches!(dec, TurnStepDecision::Cancelled | TurnStepDecision::StopEos) {
+        return (dec, false);
+    }
+    if *in_think
+        && tok != DORY2_TOK_THINK
+        && tok != DORY2_TOK_THINK_END
+        && dec == TurnStepDecision::ForceCloseThinking
+        && turn_pipe.budget_guard.emitted_thinking_tokens() == prev_emitted
+    {
+        // `reasoning_budget_tokens == Some(0)`: zero thinking tokens permitted.
+        turn_pipe.generated_tokens = turn_pipe.generated_tokens.saturating_sub(1);
+        *in_think = false;
+        turn_pipe.dialect.in_thinking = false;
+        return (TurnStepDecision::ForceCloseThinking, false);
+    }
+    if tok == DORY2_TOK_THINK {
+        if !turn_pipe.forbid_thinking && !turn_pipe.budget_guard.is_closed() {
+            *in_think = true;
+            turn_pipe.dialect.in_thinking = true;
+        }
+    } else if tok == DORY2_TOK_THINK_END {
+        *in_think = false;
+        turn_pipe.dialect.in_thinking = false;
+    } else if *in_think {
+        reasoning_ids.push(tok);
+    } else {
+        if let Some(cg) = grammar {
+            let _ = cg.advance_token(tok);
+        }
+        visible_ids.push(tok);
+    }
+    if dec == TurnStepDecision::ForceCloseThinking {
+        *in_think = false;
+        turn_pipe.dialect.in_thinking = false;
+    }
+    (dec, true)
 }
 
 /// Issue `#1485`: Pure host-side first-token selection from an immutable `FullState` snapshot
@@ -889,5 +1172,162 @@ mod tests {
         assert!(!dory2_cold_long_short_out_skip_draft_1491_ir(
             19_600, 1, 4, 1, true, false, false, false, true, false, true, true
         ));
+    }
+
+    #[test]
+    fn red_green_1605_dory2_reasoning_budget_normal_and_grammar_paths() {
+        use leansonic_core::grammar::{GrammarState, JsonSchema};
+
+        // Synthetic 1-byte ASCII vocab + Dory2 special tokens so CompiledGrammar advances on visible tokens.
+        let mut vocab = vec![Vec::new(); 128];
+        for b in 0u8..128 {
+            vocab[b as usize] = vec![b];
+        }
+        let shared_vocab = SharedGrammarVocab::from_vocab_bytes(vocab);
+
+        for (budget, expected_reasoning_len, expected_close_at) in [
+            (Some(0usize), 0usize, Some(0usize)),
+            (Some(1usize), 1usize, Some(1usize)),
+            (Some(8usize), 8usize, Some(8usize)),
+            (None, 9usize, None),
+        ] {
+            // 1. Normal decode path simulation calling production `dory2_observe_committed_token_1605`
+            let mut pipe = ServingTurnPipeline::with_optional_controls(
+                Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+                budget,
+                None,
+                false,
+                16,
+                None,
+            );
+            let mut in_think = true;
+            let mut reasoning_ids = Vec::new();
+            let mut visible_ids = Vec::new();
+            let mut gen = Vec::new();
+            let mut close_step = None;
+
+            for step in 0..9usize {
+                let tok = if in_think { 100u32 } else { b'a' as u32 };
+                let (dec, keep) = dory2_observe_committed_token_1605(
+                    &mut pipe,
+                    tok,
+                    &mut in_think,
+                    &mut reasoning_ids,
+                    &mut visible_ids,
+                    None,
+                );
+                if keep {
+                    gen.push(tok);
+                }
+                if dec == TurnStepDecision::ForceCloseThinking {
+                    close_step = Some(if keep { step + 1 } else { step });
+                    let _ = dory2_observe_committed_token_1605(
+                        &mut pipe,
+                        DORY2_TOK_THINK_END,
+                        &mut in_think,
+                        &mut reasoning_ids,
+                        &mut visible_ids,
+                        None,
+                    );
+                    gen.push(DORY2_TOK_THINK_END);
+                }
+            }
+            assert_eq!(
+                reasoning_ids.len(),
+                expected_reasoning_len,
+                "normal path budget={budget:?}"
+            );
+            assert_eq!(
+                close_step, expected_close_at,
+                "normal path close_step budget={budget:?}"
+            );
+            if budget.is_some() {
+                assert!(
+                    !in_think,
+                    "normal path must leave thinking after budget={budget:?}"
+                );
+                assert!(
+                    !visible_ids.is_empty(),
+                    "normal path must transition to visible answer tokens after budget={budget:?}"
+                );
+                assert!(
+                    gen.contains(&DORY2_TOK_THINK_END),
+                    "normal path must inject DORY2_TOK_THINK_END on budget={budget:?}"
+                );
+                // Re-opening `<think>` must be ignored once budget is exhausted.
+                let _ = dory2_observe_committed_token_1605(
+                    &mut pipe,
+                    DORY2_TOK_THINK,
+                    &mut in_think,
+                    &mut reasoning_ids,
+                    &mut visible_ids,
+                    None,
+                );
+                assert!(
+                    !in_think,
+                    "re-opening <think> after budget close must be blocked"
+                );
+            }
+
+            // 2. Grammar-constrained decode path simulation (`JsonSchema::Integer`)
+            let mut g_pipe = ServingTurnPipeline::with_optional_controls(
+                Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+                budget,
+                None,
+                false,
+                16,
+                None,
+            );
+            let mut cg = CompiledGrammar::with_shared_vocab(
+                GrammarState::from_json_schema(JsonSchema::Integer),
+                &shared_vocab,
+                vec![DORY2_TOK_IM_END],
+                32,
+            );
+            let mut g_in_think = true;
+            let mut g_reasoning = Vec::new();
+            let mut g_visible = Vec::new();
+            let mut g_close_step = None;
+
+            for step in 0..9usize {
+                let tok = if g_in_think { 100u32 } else { b'7' as u32 };
+                let (dec, keep) = dory2_observe_committed_token_1605(
+                    &mut g_pipe,
+                    tok,
+                    &mut g_in_think,
+                    &mut g_reasoning,
+                    &mut g_visible,
+                    Some(&mut cg),
+                );
+                if dec == TurnStepDecision::ForceCloseThinking {
+                    g_close_step = Some(if keep { step + 1 } else { step });
+                    let _ = dory2_observe_committed_token_1605(
+                        &mut g_pipe,
+                        DORY2_TOK_THINK_END,
+                        &mut g_in_think,
+                        &mut g_reasoning,
+                        &mut g_visible,
+                        None,
+                    );
+                }
+            }
+            assert_eq!(
+                g_reasoning.len(),
+                expected_reasoning_len,
+                "grammar path budget={budget:?}"
+            );
+            assert_eq!(
+                g_close_step, expected_close_at,
+                "grammar path close_step budget={budget:?}"
+            );
+            if budget.is_some() {
+                assert!(!g_in_think);
+                assert!(!g_visible.is_empty());
+                assert!(
+                    cg.is_accepting(),
+                    "grammar must advance on visible digits after forced </think> for budget={budget:?}"
+                );
+            }
+        }
     }
 }

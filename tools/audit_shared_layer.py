@@ -207,6 +207,7 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
     cli_src = root / "crates/leansonic-cli/src"
     wired: list[str] = []
     missing_pipeline: list[str] = []
+    missing_budget_enforcement: list[str] = []
     standalone_budget_guard: list[str] = []
 
     for name in EXPECTED_SERVING_BACKENDS:
@@ -227,6 +228,10 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
         prod_text = "\n".join(lines[:prod_end])
         if "ServingTurnPipeline::" in prod_text:
             wired.append(name)
+            # Issue #1605: Constructing ServingTurnPipeline is insufficient unless the decode loop
+            # actually consumes thinking budget via observe_token(...) or accept_thinking_step(...).
+            if ".observe_token(" not in prod_text and ".accept_thinking_step(" not in prod_text:
+                missing_budget_enforcement.append(name)
         else:
             missing_pipeline.append(name)
         if "ReasoningBudgetGuard::new(" in prod_text:
@@ -235,6 +240,7 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
     return {
         "serving_wired_backends": wired,
         "serving_missing_pipeline": missing_pipeline,
+        "serving_missing_budget_enforcement": missing_budget_enforcement,
         "serving_standalone_budget_guard": standalone_budget_guard,
     }
 
@@ -297,6 +303,11 @@ def evaluate_ratchet(report: dict[str, object]) -> list[str]:
         errors.append(
             f"Serving backends missing ServingTurnPipeline wiring: {report['serving_missing_pipeline']}"
         )
+    if report.get("serving_missing_budget_enforcement"):
+        errors.append(
+            f"Serving backends constructing ServingTurnPipeline without observe_token/accept_thinking_step (#1605): "
+            f"{report['serving_missing_budget_enforcement']}"
+        )
     if report.get("serving_standalone_budget_guard"):
         errors.append(
             f"Serving backends with standalone ReasoningBudgetGuard::new in prod: "
@@ -318,6 +329,7 @@ def run_self_test() -> int:
         "missing_models": [],
         "missing_blueprints": [],
         "serving_missing_pipeline": [],
+        "serving_missing_budget_enforcement": [],
         "serving_standalone_budget_guard": [],
     }
     assert evaluate_ratchet(clean) == [], f"clean baseline unexpectedly failed: {evaluate_ratchet(clean)}"
@@ -336,6 +348,10 @@ def run_self_test() -> int:
         (
             "serving_missing_pipeline_mutant",
             {**clean, "serving_missing_pipeline": ["serve_dory2.rs"]},
+        ),
+        (
+            "serving_missing_budget_enforcement_mutant",
+            {**clean, "serving_missing_budget_enforcement": ["serve_dory2.rs"]},
         ),
         (
             "serving_standalone_budget_guard_mutant",

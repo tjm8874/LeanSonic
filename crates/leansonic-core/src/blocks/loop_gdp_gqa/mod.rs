@@ -3076,6 +3076,41 @@ impl LoopGdpGqaEngine {
         )
     }
 
+    /// Issue `#1605`: Single-token target step that optionally synchronizes `draft_loops`
+    /// recurrent/KV state in lockstep (`step_boundary_solo_with_draft_sync_1490`) so a forced
+    /// `</think>` injection mid-turn preserves `0-ULP` draft alignment for subsequent speculative
+    /// answer generation.
+    pub fn forward_token_with_draft_sync_1605(
+        &mut self,
+        tok: u32,
+        sync_draft: bool,
+        forbidden_tok: Option<u32>,
+    ) -> Result<u32, String> {
+        let mut stats = Dory2SpecStats::default();
+        if sync_draft
+            && dory2_loop_draft_enabled_1423_ir(
+                self.num_loops as u64,
+                self.draft_loops as u64,
+                true,
+            )
+        {
+            let p = self.pos;
+            let tier = Self::gqa_tier_for_pos(p);
+            self.step_boundary_solo_with_draft_sync_1490(
+                tok,
+                p,
+                tier,
+                self.draft_loops,
+                forbidden_tok,
+                &mut stats,
+            )
+        } else {
+            let mut next = self.forward_token(tok)?;
+            self.sanitize_target_row_1473(0, &mut next, forbidden_tok, &mut stats)?;
+            Ok(next)
+        }
+    }
+
     /// Issue `#1473`: Unified `loop_draft` + `Suffix` streaming decode with explicit `allow_spec`
     /// (`--spec 0` stays Solo) and pre-acceptance `forbidden_tok` exclusion across every verify
     /// row (including the final bonus row) and Solo boundary step (`0` extra VRAM, `0` new graphs).
