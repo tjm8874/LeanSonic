@@ -10745,6 +10745,46 @@ pub const fn grammar_token_allowed_eos_priority_1609_ir(is_accepting: bool, awai
     ((awaiting_opener && (is_control_opener && (!(is_eos)))) || ((!(awaiting_opener)) && ((is_eos && is_accepting) || ((!(is_eos)) && normal_byte_match))))
 }
 
+/// SSOT #1616: validate cache_salt byte length in 1..=256.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cache_salt_len_valid_1616_ir(len: u64) -> bool {
+    (((1u64) <= (len)) && ((len) <= (256u64)))
+}
+
+/// SSOT #1616: reject NUL (0), C0 control bytes (1..=31), and DEL (127) in cache_salt.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cache_salt_byte_valid_1616_ir(b: u64) -> bool {
+    (((32u64) <= (b)) && (((b) != (127u64)) && ((b) <= (255u64))))
+}
+
+/// SSOT #1616: exact canonical cache_salt_tag equality across shared prefix-cache tiers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cache_salt_tag_matches_1616_ir(tag_a: u64, tag_b: u64) -> bool {
+    ((tag_a) == (tag_b))
+}
+
+/// SSOT #1616: tenant-isolated prefix reuse gate (prefix_match && cached_tag == req_tag).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cache_salt_prefix_match_1616_ir(prefix_match: bool, cached_tag: u64, req_tag: u64) -> bool {
+    (prefix_match && ((cached_tag) == (req_tag)))
+}
+
+/// SSOT #1616: normalize non-None cache_salt digest to >= 1 so salted requests never collide with unsalted tag 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cache_salt_normalize_nonzero_1616_ir(raw_hash: u64) -> u64 {
+    (if ((raw_hash) == (0u64)) { 1u64 } else { raw_hash })
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

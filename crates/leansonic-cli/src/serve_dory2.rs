@@ -34,9 +34,10 @@ use leansonic_core::serving::{
 
 struct Dory2ServeState {
     gpu: Dory2GpuEngine,
-    /// Last live prompt+gen salt `(num_loops, kv_mode)` to prevent cross-loop state reuse.
-    last_salt: (usize, Dory2KvMode),
-    /// `(num_loops, kv_mode)`-salted multi-turn prefix snapshot cache (`#1447` Phase 5).
+    /// Last live prompt+gen salt `(num_loops, kv_mode, cache_salt_tag)` (`#1447`, `#1616`)
+    /// to prevent cross-loop and cross-tenant live GPU KV/GDP state reuse.
+    last_salt: (usize, Dory2KvMode, u64),
+    /// `(num_loops, kv_mode, cache_salt_tag)`-salted multi-turn prefix snapshot cache (`#1447`, `#1616`).
     prefix_cache: Dory2PrefixCache,
 }
 
@@ -82,7 +83,7 @@ impl Dory2ServingBackend {
         Ok(Self {
             state: Mutex::new(Dory2ServeState {
                 gpu,
-                last_salt: (default_num_loops, kv_mode),
+                last_salt: (default_num_loops, kv_mode, 0),
                 prefix_cache: Dory2PrefixCache::new(4),
             }),
             grammar_vocab,
@@ -168,12 +169,15 @@ impl ServingBackend for Dory2ServingBackend {
             .map_err(|_| "Dory2ServingBackend mutex poisoned".to_string())?;
         guard.gpu.bind_cuda_ctx()?;
 
-        // Salt check: switch loop count dynamically with zero reload and isolated KV/GDP state
-        let cur_salt = (req_loops, self.kv_mode);
+        // Salt check: switch loop count or tenant `cache_salt` dynamically with zero reload
+        // and strict live GPU KV/GDP isolation (`#1447`, `#1616`).
+        let req_salt_tag = req.cache_salt_tag();
+        let cur_salt = (req_loops, self.kv_mode, req_salt_tag);
         let salt_changed = guard.last_salt != cur_salt;
         if salt_changed {
             guard.gpu.set_num_loops(req_loops)?;
             guard.gpu.set_kv_mode(self.kv_mode);
+            guard.gpu.reset()?;
             guard.last_salt = cur_salt;
         }
 
@@ -233,10 +237,11 @@ impl ServingBackend for Dory2ServingBackend {
         // and Row-7 long-resend eligibility predicates used during execution.
         let est_cached_host = guard
             .prefix_cache
-            .find_best_for_grammar(
+            .find_best_for_grammar_with_salt(
                 &prompt_ids,
                 req_loops,
                 self.kv_mode,
+                req_salt_tag,
                 true,
                 need_first_logits,
             )
@@ -367,10 +372,11 @@ impl ServingBackend for Dory2ServingBackend {
                 .unwrap_or(true);
         let max1_host_sel = if max1_host_enabled {
             let eng_id = guard.gpu.engine_id();
-            let snap_opt = guard.prefix_cache.find_exact_full_for_grammar(
+            let snap_opt = guard.prefix_cache.find_exact_full_for_grammar_with_salt(
                 &prompt_ids,
                 req_loops,
                 self.kv_mode,
+                req_salt_tag,
                 use_spec,
                 need_first_logits,
             );
@@ -428,10 +434,11 @@ impl ServingBackend for Dory2ServingBackend {
         } else {
             let (first_tok, cached_tokens, first_logits_opt) = {
                 let st = &mut *guard;
-                st.gpu.prefill_with_prefix_cache_for_grammar(
+                st.gpu.prefill_with_prefix_cache_for_grammar_with_salt(
                     &prompt_ids,
                     use_spec,
                     need_first_logits,
+                    req_salt_tag,
                     &mut st.prefix_cache,
                 )?
             };

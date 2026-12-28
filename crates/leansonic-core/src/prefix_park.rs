@@ -85,6 +85,7 @@ pub fn enforce_private_park_file_0600(path: &Path) -> Result<(), String> {
 
 struct ParkedEntry<S: ParkedSnapshot> {
     tokens: Vec<u32>,
+    cache_salt_tag: u64,
     snapshot: S,
     last_used: u64,
 }
@@ -164,18 +165,31 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
     /// (`min_tokens <= e.tokens.len() < prompt_ids.len()`, `prompt_ids.starts_with(&e.tokens)`,
     /// and passing Lean 4 `#1582` pure-prefill provenance).
     pub fn pop_longest_strict_prefix(&mut self, prompt_ids: &[u32]) -> Option<(Vec<u32>, S)> {
+        self.pop_longest_strict_prefix_with_salt(prompt_ids, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated strict-prefix pop matching `cache_salt_tag`.
+    pub fn pop_longest_strict_prefix_with_salt(
+        &mut self,
+        prompt_ids: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<(Vec<u32>, S)> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             let plen = e.tokens.len();
-            if plen >= self.min_tokens
+            let prefix_ok = plen >= self.min_tokens
                 && plen < prompt_ids.len()
                 && prompt_ids.starts_with(&e.tokens)
                 && park_snapshot_pos_invariant_1582_ir(
                     plen as u64,
                     e.snapshot.snap_pos() as u64,
                     e.snapshot.is_pure_prefill(),
-                )
-                && best.is_none_or(|(_, bl)| plen > bl)
+                );
+            if crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                prefix_ok,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            ) && best.is_none_or(|(_, bl)| plen > bl)
             {
                 best = Some((idx, plen));
             }
@@ -191,13 +205,23 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
 
     /// Pops and returns an exact-token parked entry if present and provenance-valid (`#1582`).
     pub fn pop_exact(&mut self, prompt_ids: &[u32]) -> Option<S> {
+        self.pop_exact_with_salt(prompt_ids, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated exact-match pop matching `cache_salt_tag`.
+    pub fn pop_exact_with_salt(&mut self, prompt_ids: &[u32], cache_salt_tag: u64) -> Option<S> {
         let idx = self.entries.iter().position(|e| {
-            e.tokens == prompt_ids
+            let exact_ok = e.tokens == prompt_ids
                 && park_snapshot_pos_invariant_1582_ir(
                     e.tokens.len() as u64,
                     e.snapshot.snap_pos() as u64,
                     e.snapshot.is_pure_prefill(),
-                )
+                );
+            crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                exact_ok,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            )
         })?;
         let entry = self.entries.swap_remove(idx);
         self.used_bytes = self
@@ -211,11 +235,27 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
     /// (`unified_park_is_superseded_1582_ir`, `#1582` / `basalt#5072`) BEFORE unrelated
     /// conversations are evicted via LRU. Returns `(dropped_count, freed_bytes)`.
     pub fn drop_superseded(&mut self, incoming_tokens: &[u32]) -> (usize, usize) {
+        self.drop_superseded_with_salt(incoming_tokens, 0)
+    }
+
+    /// Issue `#1616`: Tenant-scoped superseded reclamation (never drops another tenant's entry).
+    pub fn drop_superseded_with_salt(
+        &mut self,
+        incoming_tokens: &[u32],
+        cache_salt_tag: u64,
+    ) -> (usize, usize) {
         let new_len = incoming_tokens.len();
         let mut dropped = 0usize;
         let mut freed_bytes = 0usize;
         let mut idx = 0usize;
         while idx < self.entries.len() {
+            if !crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                self.entries[idx].cache_salt_tag,
+                cache_salt_tag,
+            ) {
+                idx += 1;
+                continue;
+            }
             let old_len = self.entries[idx].tokens.len();
             let lcp_len = self.entries[idx]
                 .tokens
@@ -242,6 +282,11 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
     /// superseded strict-prefix prior turns (`#1582`, `basalt#5072`) BEFORE evicting
     /// unrelated LRU entries. Triggers threshold-gated Linux `malloc_trim(0)` (`#830`).
     pub fn park(&mut self, tokens: Vec<u32>, snapshot: S) -> bool {
+        self.park_with_salt(tokens, 0, snapshot)
+    }
+
+    /// Issue `#1616`: Tenant-isolated park recording `cache_salt_tag`.
+    pub fn park_with_salt(&mut self, tokens: Vec<u32>, cache_salt_tag: u64, snapshot: S) -> bool {
         let entry_bytes = snapshot.stored_bytes();
         if !park_snapshot_pos_invariant_1582_ir(
             tokens.len() as u64,
@@ -260,13 +305,18 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
             return false;
         }
         let mut freed = 0usize;
-        if let Some(dup_idx) = self.entries.iter().position(|e| e.tokens == tokens) {
+        if let Some(dup_idx) = self.entries.iter().position(|e| {
+            crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                e.cache_salt_tag,
+                cache_salt_tag,
+            ) && e.tokens == tokens
+        }) {
             let old = self.entries.swap_remove(dup_idx);
             let old_bytes = old.snapshot.stored_bytes();
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
             freed = freed.saturating_add(old_bytes);
         }
-        let (_, sup_freed) = self.drop_superseded(&tokens);
+        let (_, sup_freed) = self.drop_superseded_with_salt(&tokens, cache_salt_tag);
         freed = freed.saturating_add(sup_freed);
         while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
             let Some((lru_idx, _)) = self
@@ -292,6 +342,7 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         self.parks = self.parks.saturating_add(1);
         self.entries.push(ParkedEntry {
             tokens,
+            cache_salt_tag,
             snapshot,
             last_used: self.tick,
         });

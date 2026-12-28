@@ -4371,6 +4371,7 @@ struct CachedChatTurn {
 #[derive(Debug, Clone)]
 struct PrefixTokenCacheEntry {
     effort: String,
+    cache_salt_tag: u64,
     turns: Vec<CachedChatTurn>,
     tokens: Vec<u32>,
     key_bytes: usize,
@@ -4643,6 +4644,16 @@ impl PrefixTokenCache {
         effort: &str,
         turns: &[crate::serving::ChatTurnRef<'_>],
     ) -> (usize, Vec<u32>) {
+        self.lookup_longest_prefix_structured_with_salt(effort, 0, turns)
+    }
+
+    /// Issue `#1616`: Tenant-isolated structured prefix lookup matching `cache_salt_tag`.
+    pub fn lookup_longest_prefix_structured_with_salt(
+        &mut self,
+        effort: &str,
+        cache_salt_tag: u64,
+        turns: &[crate::serving::ChatTurnRef<'_>],
+    ) -> (usize, Vec<u32>) {
         let fps = compute_prefix_fingerprints(effort, turns);
         let mut best_idx: Option<usize> = None;
         let mut best_k = 0usize;
@@ -4650,7 +4661,10 @@ impl PrefixTokenCache {
         // on the first check and skip all shorter prefix entries in O(1).
         for (i, e) in self.entries.iter().enumerate().rev() {
             let k = e.turns.len();
-            if k == 0
+            if !crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                e.cache_salt_tag,
+                cache_salt_tag,
+            ) || k == 0
                 || k > turns.len()
                 || k <= best_k
                 || e.fingerprint != fps[k - 1]
@@ -4699,6 +4713,17 @@ impl PrefixTokenCache {
     pub fn insert_structured(
         &mut self,
         effort: &str,
+        turns: &[crate::serving::ChatTurnRef<'_>],
+        tokens: &[u32],
+    ) -> bool {
+        self.insert_structured_with_salt(effort, 0, turns, tokens)
+    }
+
+    /// Issue `#1616`: Tenant-isolated structured prefix insert recording `cache_salt_tag`.
+    pub fn insert_structured_with_salt(
+        &mut self,
+        effort: &str,
+        cache_salt_tag: u64,
         turns: &[crate::serving::ChatTurnRef<'_>],
         tokens: &[u32],
     ) -> bool {
@@ -4763,6 +4788,7 @@ impl PrefixTokenCache {
         self.total_key_bytes += key_bytes;
         self.entries.push(PrefixTokenCacheEntry {
             effort: effort_owned,
+            cache_salt_tag,
             turns: owned_turns,
             tokens: tokens.to_vec(),
             key_bytes,

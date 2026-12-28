@@ -5024,6 +5024,68 @@ impl StreamingDiskParkStore {
         )
     }
 
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::peek_longest_prefix_len_filtered`]
+    /// enforcing exact `cache_salt_tag` equality via `cache_salt_prefix_match_1616_ir`.
+    pub fn peek_longest_prefix_len_with_salt(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        cache_salt_tag: u64,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+    ) -> usize {
+        self.peek_longest_prefix_len_filtered(
+            model_sha,
+            quant_mode,
+            prompt,
+            loop_adapter_sha,
+            loop_passes,
+            |e| {
+                crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                    e.key.cache_salt_tag,
+                    cache_salt_tag,
+                )
+            },
+        )
+    }
+
+    /// Issue `#1616`: Tenant-isolated streaming disk-park restore enforcing `cache_salt_tag`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn restore_longest_prefix_with_salt(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        cache_salt_tag: u64,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+    ) -> Result<
+        Option<(
+            usize,
+            crate::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        String,
+    > {
+        self.restore_longest_prefix_respelled_matching_with_post_filter(
+            model_sha,
+            quant_mode,
+            prompt,
+            loop_adapter_sha,
+            loop_passes,
+            dec,
+            |e| {
+                crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                    e.key.cache_salt_tag,
+                    cache_salt_tag,
+                )
+            },
+            |_, _| true,
+        )
+    }
+
     /// Peeks the longest matching prefix length stored in this streaming NVMe park store (`#846`).
     pub fn peek_longest_prefix_len(
         &self,

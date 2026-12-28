@@ -509,6 +509,8 @@ pub struct Dory2PrefixSnapshot {
     pub tokens: Vec<u32>,
     pub num_loops: usize,
     pub kv_mode: Dory2KvMode,
+    /// Canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
+    pub cache_salt_tag: u64,
     pub has_draft: bool,
     pub first_tok: u32,
     /// Optional exact prompt-end FP32 logits (`512 KiB`) for `#1454` grammar exact-hit safety.
@@ -581,6 +583,8 @@ impl Dory2PrefixSnapshot {
 /// Reusable across any `K ∈ {1, 2, 3, 4}` and `per_loop` / `last_loop` KV mode at `100% 0-ULP`!
 pub struct Dory2Input14Checkpoint {
     pub tokens: Vec<u32>,
+    /// Canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
+    pub cache_salt_tag: u64,
     pub gdp_slots: Vec<(usize, Vec<u8>)>,  // slots 0..6
     pub conv_slots: Vec<(usize, Vec<u8>)>, // slots 0..6
     pub k_slots: Vec<(usize, Vec<u8>)>,    // slots 0..2
@@ -676,15 +680,40 @@ impl Dory2PrefixCache {
         need_draft: bool,
         need_first_logits: bool,
     ) -> Option<usize> {
+        self.find_best_idx_for_grammar_with_salt(
+            tokens,
+            num_loops,
+            kv_mode,
+            0,
+            need_draft,
+            need_first_logits,
+        )
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::find_best_idx_for_grammar`] matching
+    /// `cache_salt_tag` via Lean 4 `cache_salt_prefix_match_1616_ir`.
+    pub fn find_best_idx_for_grammar_with_salt(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        cache_salt_tag: u64,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<usize> {
         let last_req = kv_mode == Dory2KvMode::LastLoop;
         let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             let last_ent = entry.kv_mode == Dory2KvMode::LastLoop;
-            let salt_ok = dory2_prefix_salt_match_1447_ir(
-                entry.num_loops as u64,
-                num_loops as u64,
-                last_ent,
-                last_req,
+            let salt_ok = crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                dory2_prefix_salt_match_1447_ir(
+                    entry.num_loops as u64,
+                    num_loops as u64,
+                    last_ent,
+                    last_req,
+                ),
+                entry.cache_salt_tag,
+                cache_salt_tag,
             );
             let n = entry.tokens.len();
             if !dory2_prefix_candidate_eligible_1477_ir(
@@ -724,8 +753,35 @@ impl Dory2PrefixCache {
         need_draft: bool,
         need_first_logits: bool,
     ) -> Option<&Dory2PrefixSnapshot> {
-        self.find_best_idx_for_grammar(tokens, num_loops, kv_mode, need_draft, need_first_logits)
-            .map(|i| &self.entries[i])
+        self.find_best_for_grammar_with_salt(
+            tokens,
+            num_loops,
+            kv_mode,
+            0,
+            need_draft,
+            need_first_logits,
+        )
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::find_best_for_grammar`].
+    pub fn find_best_for_grammar_with_salt(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        cache_salt_tag: u64,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<&Dory2PrefixSnapshot> {
+        self.find_best_idx_for_grammar_with_salt(
+            tokens,
+            num_loops,
+            kv_mode,
+            cache_salt_tag,
+            need_draft,
+            need_first_logits,
+        )
+        .map(|i| &self.entries[i])
     }
 
     pub fn find_exact_full(
@@ -746,21 +802,61 @@ impl Dory2PrefixCache {
         need_draft: bool,
         need_first_logits: bool,
     ) -> Option<&Dory2PrefixSnapshot> {
-        self.find_best_idx_for_grammar(tokens, num_loops, kv_mode, need_draft, need_first_logits)
-            .and_then(|i| {
-                let e = &self.entries[i];
-                if e.tokens.len() == tokens.len() {
-                    Some(e)
-                } else {
-                    None
-                }
-            })
+        self.find_exact_full_for_grammar_with_salt(
+            tokens,
+            num_loops,
+            kv_mode,
+            0,
+            need_draft,
+            need_first_logits,
+        )
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::find_exact_full_for_grammar`].
+    pub fn find_exact_full_for_grammar_with_salt(
+        &self,
+        tokens: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        cache_salt_tag: u64,
+        need_draft: bool,
+        need_first_logits: bool,
+    ) -> Option<&Dory2PrefixSnapshot> {
+        self.find_best_idx_for_grammar_with_salt(
+            tokens,
+            num_loops,
+            kv_mode,
+            cache_salt_tag,
+            need_draft,
+            need_first_logits,
+        )
+        .and_then(|i| {
+            let e = &self.entries[i];
+            if e.tokens.len() == tokens.len() {
+                Some(e)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn find_exact_input14_idx(&self, tokens: &[u32]) -> Option<usize> {
-        self.input14_entries
-            .iter()
-            .position(|e| e.tokens.as_slice() == tokens)
+        self.find_exact_input14_idx_with_salt(tokens, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated `Input-14` checkpoint lookup matching `cache_salt_tag`.
+    pub fn find_exact_input14_idx_with_salt(
+        &self,
+        tokens: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<usize> {
+        self.input14_entries.iter().position(|e| {
+            crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                e.tokens.as_slice() == tokens,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            )
+        })
     }
 
     pub fn insert(&mut self, snap: Dory2PrefixSnapshot) {
@@ -854,6 +950,7 @@ mod tests {
             tokens: vec![1; len],
             num_loops,
             kv_mode,
+            cache_salt_tag: 0,
             has_draft: true,
             first_tok: 42,
             first_logits,
@@ -1033,6 +1130,7 @@ mod tests {
             tokens: vec![10, 20, 30, 40],
             num_loops: 4,
             kv_mode: Dory2KvMode::PerLoop,
+            cache_salt_tag: 0,
             has_draft: true,
             first_tok: 50,
             first_logits: None,
@@ -1228,6 +1326,7 @@ mod tests {
             tokens: prompt_ids.to_vec(),
             num_loops: 4,
             kv_mode: Dory2KvMode::PerLoop,
+            cache_salt_tag: 0,
             has_draft,
             first_tok: 100,
             first_logits,
