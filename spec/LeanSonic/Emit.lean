@@ -98,6 +98,7 @@ import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
+import LeanSonic.Proofs.CertifiedHeadBf16Tc1602
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.CommonCudaSsot1565
@@ -194,6 +195,13 @@ private def emitRustSpecPart1 : List String :=
     , "pub const CERT_HEAD_TILE_K: usize = " ++ toString certHeadTileK ++ ";"
     , "pub const CERT_HEAD_SEED_ROWS: usize = " ++ toString certHeadSeedRows ++ ";"
     , "pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = " ++ toString certHeadMaxSuspectRows ++ ";"
+    , "pub const CERT_HEAD_BF16TC_GS_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcGs1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_TILE_V_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcTileV1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_VEC_K_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcVecK1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_Q4_MAX_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ4Max1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_Q5_MAX_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ5Max1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_MAX_M_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcMaxM1602 ++ ";"
+    , "pub const CERT_HEAD_BF16TC_MAX_REGS_1602_SSOT: usize = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcMaxRegs1602 ++ ";"
     , ""
     , "pub const BYTES_PER_MIB: usize = " ++ toString bytesPerMiB ++ ";"
     , "pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = " ++ toString flistQ38VramReserveMiB ++ ";"
@@ -2314,6 +2322,12 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kCertHeadTileK          = " ++ toString certHeadTileK ++ "u;"
     , "static constexpr uint32_t kCertHeadSeedRows       = " ++ toString certHeadSeedRows ++ "u;"
     , "static constexpr uint32_t kCertHeadMaxSuspectRows = " ++ toString certHeadMaxSuspectRows ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcGs1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcGs1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcTileV1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcTileV1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcVecK1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcVecK1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcQ4Max1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ4Max1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ5Max1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcMaxM1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcMaxM1602 ++ "u;"
     , ""
     , "// `attn_blocklist_tc` verified SMEM slice offsets (30,720 B total, 128B aligned, stage-disjoint)"
     , "static constexpr uint32_t kAttnThreadsPerCta      = " ++ toString kAttnBlocklistTc.threadsPerCta ++ "u;"
@@ -3686,6 +3700,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++
+        LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certifiedHeadBf16Tc1602Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

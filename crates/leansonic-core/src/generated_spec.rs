@@ -44,6 +44,13 @@ pub const CERT_HEAD_TILE_M: usize = 16;
 pub const CERT_HEAD_TILE_K: usize = 64;
 pub const CERT_HEAD_SEED_ROWS: usize = 8;
 pub const CERT_HEAD_MAX_SUSPECT_ROWS: usize = 16384;
+pub const CERT_HEAD_BF16TC_GS_1602_SSOT: usize = 64;
+pub const CERT_HEAD_BF16TC_TILE_V_1602_SSOT: usize = 8;
+pub const CERT_HEAD_BF16TC_VEC_K_1602_SSOT: usize = 32;
+pub const CERT_HEAD_BF16TC_Q4_MAX_1602_SSOT: usize = 15;
+pub const CERT_HEAD_BF16TC_Q5_MAX_1602_SSOT: usize = 31;
+pub const CERT_HEAD_BF16TC_MAX_M_1602_SSOT: usize = 16;
+pub const CERT_HEAD_BF16TC_MAX_REGS_1602_SSOT: usize = 64;
 
 pub const BYTES_PER_MIB: usize = 1048576;
 pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;

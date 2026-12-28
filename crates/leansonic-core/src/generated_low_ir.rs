@@ -10769,6 +10769,14 @@ pub const fn q4_batch_think_spec_eligible_1601_ir(opt_in_enabled: bool, any_guid
     (opt_in_enabled && (any_guided && (all_in_thinking && (is_greedy && (has_dflash2 && (no_tool_enforcer && (no_static_constraint && (no_slot_masks && (has_vram_headroom && ((((2u64) <= (c)) && ((c) <= (4u64))) && (((1u64) <= (batch_k)) && ((batch_k) <= (7u64)))))))))))))
 }
 
+/// Lean 4 SSOT (#1602): deterministic CertHeadProxyMode selector (0=Nvfp4Mxf4, 1=Bf16TcQ4Gs64, 2=Bf16TcQ5Gs64) across sm_80..sm_121.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_mode_select_1602_ir(sm_arch: u64, use_min_p: bool, batch_m: u64, free_vram_mib: u64, q5_extra_mib: u64) -> u64 {
+    (if ((sm_arch) < (120u64)) { (if ((use_min_p || ((8u64) <= (batch_m))) && ((q5_extra_mib) <= (free_vram_mib))) { 2u64 } else { 1u64 }) } else { (if (use_min_p && ((q5_extra_mib) <= (free_vram_mib))) { 2u64 } else { 0u64 }) })
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
