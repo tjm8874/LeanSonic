@@ -52,7 +52,7 @@ pub const MG_TOK_EOT: u32 = MG_TOK_EOT_SSOT; // <|eot|>
 pub const MG_TOK_START: u32 = MG_TOK_START_SSOT; // <|start|>
 pub const MG_TOK_MESSAGE: u32 = MG_TOK_MESSAGE_SSOT; // <|message|>
 
-pub const MG_STOP_TOKENS: [u32; 2] = [MG_TOK_EOS, MG_TOK_EOT];
+pub const MG_STOP_TOKENS: [u32; 2] = MG_STOP_TOKENS_1597_SSOT;
 
 pub fn escape_mg_text(s: &str) -> String {
     s.replace("<|", "< |")
@@ -409,6 +409,8 @@ pub const ATEM_OPEN_TAG: &str = MG_ATEM_OPEN_TAG_1442_SSOT;
 pub const ATEM_CLOSE_TAG: &str = MG_ATEM_CLOSE_TAG_1442_SSOT;
 pub const ATEM_INVOKE_OPEN_TAG: &str = MG_ATEM_INVOKE_OPEN_TAG_1545_SSOT;
 pub const ATEM_INVOKE_CLOSE_TAG: &str = MG_ATEM_INVOKE_CLOSE_TAG_1545_SSOT;
+pub const ATEM_PARAM_OPEN_TAG: &str = MG_ATEM_PARAM_OPEN_TAG_1597_SSOT;
+pub const ATEM_PARAM_CLOSE_TAG: &str = MG_ATEM_PARAM_CLOSE_TAG_1597_SSOT;
 
 /// Extracts `to=<recipient>` from a channel header buffer (`assistant to=run.run constrain=json`).
 pub fn extract_header_recipient(header_buf: &str) -> Option<String> {
@@ -958,8 +960,8 @@ struct AtemLiveToolStreamer {
 }
 
 impl AtemLiveToolStreamer {
-    const HOLD_TAIL_BYTES: usize = 22; // "</atem:function_calls>".len()
-    const FLUSH_STEP_BYTES: usize = 16;
+    const HOLD_TAIL_BYTES: usize = MG_ATEM_HOLD_TAIL_BYTES_1597_SSOT;
+    const FLUSH_STEP_BYTES: usize = MG_ATEM_FLUSH_STEP_BYTES_1597_SSOT;
 
     fn close_active_call<F>(&mut self, emit_closing_brace: bool, on_event: &mut F)
     where
@@ -1048,32 +1050,32 @@ impl AtemLiveToolStreamer {
         // Returns `(delimiter_len, kind)`:
         // 1 = </atem:parameter>, 2 = </atem:invoke>, 3 = </atem:function_calls>,
         // 4 = <atem:parameter<ws/gt> (omitted closing tag)
-        const CLOSE_PARAM: &str = "</atem:parameter>";
-        const CLOSE_INVOKE: &str = "</atem:invoke>";
-        const CLOSE_FC: &str = "</atem:function_calls>";
-        const NEXT_PARAM: &str = "<atem:parameter";
-        if buf.len() >= CLOSE_PARAM.len()
-            && buf[buf.len() - CLOSE_PARAM.len()..].eq_ignore_ascii_case(CLOSE_PARAM)
+        let close_param = ATEM_PARAM_CLOSE_TAG;
+        let close_invoke = ATEM_INVOKE_CLOSE_TAG;
+        let close_fc = ATEM_CLOSE_TAG;
+        let next_param = ATEM_PARAM_OPEN_TAG;
+        if buf.len() >= close_param.len()
+            && buf[buf.len() - close_param.len()..].eq_ignore_ascii_case(close_param)
         {
-            return Some((CLOSE_PARAM.len(), 1));
+            return Some((close_param.len(), 1));
         }
-        if buf.len() >= CLOSE_INVOKE.len()
-            && buf[buf.len() - CLOSE_INVOKE.len()..].eq_ignore_ascii_case(CLOSE_INVOKE)
+        if buf.len() >= close_invoke.len()
+            && buf[buf.len() - close_invoke.len()..].eq_ignore_ascii_case(close_invoke)
         {
-            return Some((CLOSE_INVOKE.len(), 2));
+            return Some((close_invoke.len(), 2));
         }
-        if buf.len() >= CLOSE_FC.len()
-            && buf[buf.len() - CLOSE_FC.len()..].eq_ignore_ascii_case(CLOSE_FC)
+        if buf.len() >= close_fc.len()
+            && buf[buf.len() - close_fc.len()..].eq_ignore_ascii_case(close_fc)
         {
-            return Some((CLOSE_FC.len(), 3));
+            return Some((close_fc.len(), 3));
         }
-        if buf.len() > NEXT_PARAM.len() {
+        if buf.len() > next_param.len() {
             let last = buf.as_bytes()[buf.len() - 1];
             if (is_mg_ws_byte(last) || last == b'>')
-                && buf[buf.len() - NEXT_PARAM.len() - 1..buf.len() - 1]
-                    .eq_ignore_ascii_case(NEXT_PARAM)
+                && buf[buf.len() - next_param.len() - 1..buf.len() - 1]
+                    .eq_ignore_ascii_case(next_param)
             {
-                return Some((NEXT_PARAM.len() + 1, 4));
+                return Some((next_param.len() + 1, 4));
             }
         }
         None
@@ -1131,13 +1133,13 @@ impl AtemLiveToolStreamer {
                     return;
                 }
                 lookahead.push(ch);
-                const INV: &str = ATEM_INVOKE_OPEN_TAG;
-                const PAR: &str = "<atem:parameter";
-                if lookahead.len() > INV.len() {
-                    let tail_start = lookahead.len() - INV.len() - 1;
+                let inv = ATEM_INVOKE_OPEN_TAG;
+                let par = ATEM_PARAM_OPEN_TAG;
+                if lookahead.len() > inv.len() {
+                    let tail_start = lookahead.len() - inv.len() - 1;
                     let last = lookahead.as_bytes()[lookahead.len() - 1];
                     if (is_mg_ws_byte(last) || last == b'>' || last == b'/')
-                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(INV)
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(inv)
                     {
                         if last == b'>' {
                             let resolved = fallback_tool.cloned();
@@ -1159,11 +1161,11 @@ impl AtemLiveToolStreamer {
                         return;
                     }
                 }
-                if fallback_tool.is_some() && lookahead.len() > PAR.len() {
-                    let tail_start = lookahead.len() - PAR.len() - 1;
+                if fallback_tool.is_some() && lookahead.len() > par.len() {
+                    let tail_start = lookahead.len() - par.len() - 1;
                     let last = lookahead.as_bytes()[lookahead.len() - 1];
                     if (is_mg_ws_byte(last) || last == b'>')
-                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(PAR)
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(par)
                     {
                         if let Some(fb) = fallback_tool {
                             self.open_call(fb.clone(), on_event);
@@ -1223,13 +1225,13 @@ impl AtemLiveToolStreamer {
             }
             AtemLiveState::BetweenParams { mut lookahead } => {
                 lookahead.push(ch);
-                const PAR: &str = "<atem:parameter";
-                const INV: &str = ATEM_INVOKE_OPEN_TAG;
-                if lookahead.len() > PAR.len() {
-                    let tail_start = lookahead.len() - PAR.len() - 1;
+                let par = ATEM_PARAM_OPEN_TAG;
+                let inv = ATEM_INVOKE_OPEN_TAG;
+                if lookahead.len() > par.len() {
+                    let tail_start = lookahead.len() - par.len() - 1;
                     let last = lookahead.as_bytes()[lookahead.len() - 1];
                     if (is_mg_ws_byte(last) || last == b'>')
-                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(PAR)
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(par)
                     {
                         if last == b'>' {
                             self.state = AtemLiveState::BetweenParams {
@@ -1257,11 +1259,11 @@ impl AtemLiveToolStreamer {
                     self.close_active_call(true, on_event);
                     return;
                 }
-                if lookahead.len() > INV.len() {
-                    let tail_start = lookahead.len() - INV.len() - 1;
+                if lookahead.len() > inv.len() {
+                    let tail_start = lookahead.len() - inv.len() - 1;
                     let last = lookahead.as_bytes()[lookahead.len() - 1];
                     if (is_mg_ws_byte(last) || last == b'>' || last == b'/')
-                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(INV)
+                        && lookahead[tail_start..lookahead.len() - 1].eq_ignore_ascii_case(inv)
                     {
                         self.close_active_call(true, on_event);
                         let mut tag_buf = String::new();
@@ -1320,7 +1322,11 @@ impl AtemLiveToolStreamer {
                     }
                     return;
                 }
-                if hold.len() >= Self::HOLD_TAIL_BYTES + Self::FLUSH_STEP_BYTES {
+                if mg_atem_should_flush_streaming_1597_ir(
+                    hold.len() as u64,
+                    Self::HOLD_TAIL_BYTES as u64,
+                    Self::FLUSH_STEP_BYTES as u64,
+                ) {
                     let split = floor_utf8_boundary_1583(&hold, hold.len() - Self::HOLD_TAIL_BYTES);
                     if split > 0 {
                         if let Some(idx) = self.active_index {

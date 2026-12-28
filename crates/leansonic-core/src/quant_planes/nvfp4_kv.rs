@@ -10,21 +10,28 @@
 //! Attribution: clean-room distillation credited to Basalt (<https://github.com/jesdga95/basalt>,
 //! MIT License, PR `#675`). No code was copied. See `CREDITS.md`.
 
-/// QSA head dimension (`256` = `2^8`).
-pub const QSA_HEAD_DIM: usize = 256;
-/// Number of `NVFP4` (`E2M1`) elements per `E4M3` block scale (`16`).
-pub const NVFP4_BLOCK: usize = 16;
-/// Packed `E2M1` nibble bytes per 256-dim head (`128 B`).
-pub const NVFP4_DATA_BYTES: usize = QSA_HEAD_DIM / 2;
-/// `E4M3` block-16 scale bytes per 256-dim head (`16 B`).
-pub const NVFP4_SCALE_BYTES: usize = QSA_HEAD_DIM / NVFP4_BLOCK;
+use crate::generated_spec::{
+    INT8_KV_BYTES_PER_TOK_LAYER_1597_SSOT, NVFP4_BLOCK_1597_SSOT, NVFP4_DATA_BYTES_1597_SSOT,
+    NVFP4_E2M1_MAG_1597_SSOT, NVFP4_HEAD_BYTES_1597_SSOT, NVFP4_INV_SQRT_256_1597_SSOT,
+    NVFP4_KV_BYTES_PER_TOK_LAYER_1597_SSOT, NVFP4_QSA_HEAD_DIM_1597_SSOT,
+    NVFP4_SCALE_BYTES_1597_SSOT,
+};
+
+/// QSA head dimension (`256` = `2^8`, Lean #1597 SSOT).
+pub const QSA_HEAD_DIM: usize = NVFP4_QSA_HEAD_DIM_1597_SSOT;
+/// Number of `NVFP4` (`E2M1`) elements per `E4M3` block scale (`16`, Lean #1597 SSOT).
+pub const NVFP4_BLOCK: usize = NVFP4_BLOCK_1597_SSOT;
+/// Packed `E2M1` nibble bytes per 256-dim head (`128 B`, Lean #1597 SSOT).
+pub const NVFP4_DATA_BYTES: usize = NVFP4_DATA_BYTES_1597_SSOT;
+/// `E4M3` block-16 scale bytes per 256-dim head (`16 B`, Lean #1597 SSOT).
+pub const NVFP4_SCALE_BYTES: usize = NVFP4_SCALE_BYTES_1597_SSOT;
 /// Total bytes per 256-dim head (`144 B`), or `576 B/tok` across `2 KV heads × (K + V)`.
-pub const NVFP4_HEAD_BYTES: usize = NVFP4_DATA_BYTES + NVFP4_SCALE_BYTES;
-pub const NVFP4_KV_BYTES_PER_TOK_LAYER: usize = NVFP4_HEAD_BYTES * 2 * 2;
-pub const INT8_KV_BYTES_PER_TOK_LAYER: usize = (QSA_HEAD_DIM + QSA_HEAD_DIM / 32) * 2 * 2;
+pub const NVFP4_HEAD_BYTES: usize = NVFP4_HEAD_BYTES_1597_SSOT;
+pub const NVFP4_KV_BYTES_PER_TOK_LAYER: usize = NVFP4_KV_BYTES_PER_TOK_LAYER_1597_SSOT;
+pub const INT8_KV_BYTES_PER_TOK_LAYER: usize = INT8_KV_BYTES_PER_TOK_LAYER_1597_SSOT;
 
 /// Exact 8-level positive `FP4 E2M1` representable magnitudes (`[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]`).
-pub const E2M1_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+pub const E2M1_MAG: [f32; 8] = NVFP4_E2M1_MAG_1597_SSOT;
 
 /// Returns `true` when the user opted into Hadamard `NVFP4` KV cache via `LEANSONIC_KV=nvfp4`.
 #[inline]
@@ -54,7 +61,7 @@ pub fn fwht_256_inplace(v: &mut [f32; QSA_HEAD_DIM]) {
         }
         len = step;
     }
-    const INV_SQRT_256: f32 = 1.0 / 16.0;
+    const INV_SQRT_256: f32 = NVFP4_INV_SQRT_256_1597_SSOT;
     for x in v.iter_mut() {
         *x *= INV_SQRT_256;
     }

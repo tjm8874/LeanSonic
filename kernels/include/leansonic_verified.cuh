@@ -399,6 +399,13 @@ static constexpr int kQsaDecQ8MaxUncertain1567     = 4096;
 static constexpr int kQsaDecQ8TopK1567             = 512;
 static_assert(kQsaDecQ8ChunkBlocks1567 * kQsaDecQ8BlockBytes1567 == kQsaDecQ8ChunkBytes1567 && (kQsaDecQ8ChunkActiveBytes1567 % 16) == 0, "#1567 INT8-g16 QSA chunk alignment SSOT");
 
+// Issue `#1597`: Self-SSOT % Audit #28 Remaining CUDA Non-Guard Constants
+static constexpr float kFlistInvSqrt128_1597       = 0.08838834764831845f;
+static constexpr int kQsaDecQ8MetaStride1597       = 1056;
+static constexpr int kQ38PrefillBitsPerVec1597     = 4;
+static constexpr int kQ38PrefillGroupElems1597     = 32;
+static_assert(kQsaDecQ8MetaStride1597 == 1056 && kQ38PrefillBitsPerVec1597 == 4 && kQ38PrefillGroupElems1597 == 32, "#1597 Audit #28 CUDA SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

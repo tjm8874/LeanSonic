@@ -10657,6 +10657,38 @@ pub const fn serving_should_strip_historical_reasoning_1599_ir(opt_out_discard: 
     (opt_out_discard && (is_assistant && has_later_user_or_tool))
 }
 
+/// Lean #1597 LowRustIR: ATEM live streamer flush step strictly below hold-tail length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_flush_window_ok_1597_ir(flush_step: u64, hold_tail: u64) -> bool {
+    (((0u64) < (flush_step)) && ((flush_step) < (hold_tail)))
+}
+
+/// Lean #1597 LowRustIR: ATEM live streamer flush threshold (`buf_len >= hold_tail + flush_step`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_should_flush_streaming_1597_ir(buf_len: u64, hold_tail: u64, flush_step: u64) -> bool {
+    (((hold_tail).saturating_add(flush_step)) <= (buf_len))
+}
+
+/// Lean #1597 LowRustIR: 4-lane byte rANS parameter bounds (`0 < precision <= 14`, `total == 1 << precision`, `lower * total <= 2^35`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn rans_params_ok_1597_ir(precision: u64, total: u64, lower: u64) -> bool {
+    ((((((0u64) < (precision)) && ((precision) <= (14u64))) && ((total) == (({ let _s = precision; if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } })))) && ((0u64) < (lower))) && (((lower).saturating_mul(total)) <= (34359738368u64)))
+}
+
+/// Lean #1597 LowRustIR: Inkling-2 control token ID strict ascending non-collision guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_control_tokens_strict_order_1597_ir(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64, t6: u64, t7: u64, t8: u64, t9: u64) -> bool {
+    ((((((((((t0) < (t1)) && ((t1) < (t2))) && ((t2) < (t3))) && ((t3) < (t4))) && ((t4) < (t5))) && ((t5) < (t6))) && ((t6) < (t7))) && ((t7) < (t8))) && ((t8) < (t9)))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

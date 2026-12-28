@@ -3864,7 +3864,7 @@ extern "C" __global__ void __launch_bounds__(32, 4) q4_qsa_quant_idx_q8_decode_1
 //   [0]: Q_bound_bits, [1]: surv_cnt (0), [2]: fallback_flag (0), [3]: diag (n_def<<16 | n_unc)
 //   [4 .. 1028): sample_lo[1024]
 //   [1028 .. 1044): sample_bad[16] (1 per CTA -> race-free!)
-constexpr int kQsaDecQ8MetaStride1567 = 1056;
+constexpr int kQsaDecQ8MetaStride1567 = leansonic::verified::kQsaDecQ8MetaStride1597;
 
 extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_q8_sample_floor_1567(
     const float* __restrict__ idx_q_b,            // [B_or_1, 4, 128] F32
