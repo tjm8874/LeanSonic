@@ -23,8 +23,9 @@ const FLIST_QUANT_KERNEL_SRC: &str = include_str!("../../../kernels/flist_quant_
 /// Dynamic shared memory bytes for `flist_quant_trellis_group128_wide`:
 /// - `beam <= 64` (`max_next <= 1024`): `42,752 B` (`2 CTAs/SM` inside Blackwell `99 KiB`!)
 /// - `beam <= 128` (`max_next <= 2048`): `82,688 B` (`1 CTA/SM` inside Blackwell `99 KiB`).
-const WIDE_TRELLIS_SMEM_64_BYTES: u32 = 42_752;
-const WIDE_TRELLIS_SMEM_128_BYTES: u32 = 82_688;
+const WIDE_TRELLIS_SMEM_64_BYTES: u32 = crate::generated_spec::WIDE_TRELLIS_SMEM_64_BYTES_1615_SSOT;
+const WIDE_TRELLIS_SMEM_128_BYTES: u32 =
+    crate::generated_spec::WIDE_TRELLIS_SMEM_128_BYTES_1615_SSOT;
 
 /// Quantized matrix output produced identically by CPU or CUDA GPU.
 pub struct FlistMatrixQuantOut {

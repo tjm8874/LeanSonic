@@ -108,7 +108,11 @@ pub const fn encode_q4kvpk01_header(h: Q4Kvpk01Header) -> [u8; Q4KVPK01_HEADER_B
 /// Mirrors Lean 4 `q4kvpk01_header_roundtrip_and_golden`.
 #[inline]
 pub fn decode_q4kvpk01_header(bytes: &[u8]) -> Option<Q4Kvpk01Header> {
-    if bytes.len() < Q4KVPK01_HEADER_BYTES || bytes[..8] != Q4KVPK01_MAGIC {
+    if !crate::generated_low_ir::bitexact_header_len_ok_1615_ir(
+        bytes.len() as u64,
+        Q4KVPK01_HEADER_BYTES as u64,
+    ) || bytes[..8] != Q4KVPK01_MAGIC
+    {
         return None;
     }
     let pos = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
@@ -127,7 +131,7 @@ pub fn decode_q4kvpk01_header(bytes: &[u8]) -> Option<Q4Kvpk01Header> {
 /// Mirrors Lean 4 `floatBitsToOrderedU32_bijection` and `floatBitsToOrderedU32_non_nan_order`.
 #[inline]
 pub const fn float_bits_to_ordered_u32(bits: u32) -> u32 {
-    if (bits & 0x8000_0000) != 0 {
+    if !crate::generated_low_ir::bitexact_align_pow2_1615_ir(bits as u64, 0x8000_0000) {
         !bits
     } else {
         bits ^ 0x8000_0000
@@ -139,7 +143,7 @@ pub const fn float_bits_to_ordered_u32(bits: u32) -> u32 {
 /// Mirrors Lean 4 `floatBitsToOrderedU32_bijection`.
 #[inline]
 pub const fn ordered_u32_to_float_bits(ord: u32) -> u32 {
-    if (ord & 0x8000_0000) != 0 {
+    if !crate::generated_low_ir::bitexact_align_pow2_1615_ir(ord as u64, 0x8000_0000) {
         ord ^ 0x8000_0000
     } else {
         !ord
@@ -152,7 +156,7 @@ pub const fn ordered_u32_to_float_bits(ord: u32) -> u32 {
 /// Mirrors Lean 4 `floatBitsToOrderedU32_non_nan_order`.
 #[inline]
 pub const fn canonicalize_neg_zero_f32_bits(bits: u32) -> u32 {
-    if bits == 0x8000_0000 {
+    if crate::generated_low_ir::audit29_u64_eq_1615_ir(bits as u64, 0x8000_0000) {
         0
     } else {
         bits
@@ -189,7 +193,7 @@ pub const fn qsa_block_and_ring(pos: u32) -> (u32, u32) {
 /// Mirrors Lean 4 `bitvec64_align16_mask_iff`.
 #[inline]
 pub const fn is_aligned_16(addr: u64) -> bool {
-    (addr & 15) == 0
+    crate::generated_low_ir::bitexact_align_pow2_1615_ir(addr, 15)
 }
 
 /// 64-byte alignment test via bitmask (strictly implies 16-byte alignment).
@@ -197,7 +201,7 @@ pub const fn is_aligned_16(addr: u64) -> bool {
 /// Mirrors Lean 4 `bitvec64_align64_implies_align16`.
 #[inline]
 pub const fn is_aligned_64(addr: u64) -> bool {
-    (addr & 63) == 0
+    crate::generated_low_ir::bitexact_align_pow2_1615_ir(addr, 63)
 }
 
 /// Supported 4-bit FP4 tile quantization formats (`#832`, supporting `#805` FlipQuant).
@@ -374,7 +378,7 @@ impl StreamingUtf8Cursor {
 
     /// Flush any incomplete trailing sequence at EOF.
     pub fn finish(&mut self) -> String {
-        if self.pending_len > 0 {
+        if !crate::generated_low_ir::audit29_u64_eq_1615_ir(self.pending_len as u64, 0) {
             self.pending_len = 0;
             "\u{FFFD}".to_string()
         } else {
@@ -389,13 +393,13 @@ impl StreamingUtf8Cursor {
 
 #[inline]
 const fn utf8_lead_len(b: u8) -> usize {
-    if b < 0x80 {
+    if crate::generated_low_ir::audit29_u64_lt_1615_ir(b as u64, 0x80) {
         1
-    } else if (b & 0xE0) == 0xC0 {
+    } else if crate::generated_low_ir::audit29_u64_eq_1615_ir((b & 0xE0) as u64, 0xC0) {
         2
-    } else if (b & 0xF0) == 0xE0 {
+    } else if crate::generated_low_ir::audit29_u64_eq_1615_ir((b & 0xF0) as u64, 0xE0) {
         3
-    } else if (b & 0xF8) == 0xF0 {
+    } else if crate::generated_low_ir::audit29_u64_eq_1615_ir((b & 0xF8) as u64, 0xF0) {
         4
     } else {
         0
@@ -422,7 +426,13 @@ impl CursorSeparation {
     }
 
     pub fn advance_restored(&mut self, matched: usize) -> Result<(), String> {
-        if matched < self.restored_cursor || matched > self.prompt_len {
+        if crate::generated_low_ir::audit29_u64_lt_1615_ir(
+            matched as u64,
+            self.restored_cursor as u64,
+        ) || !crate::generated_low_ir::audit29_u64_le_1615_ir(
+            matched as u64,
+            self.prompt_len as u64,
+        ) {
             return Err(format!(
                 "invalid restored cursor {matched} (cur={}, prompt={})",
                 self.restored_cursor, self.prompt_len

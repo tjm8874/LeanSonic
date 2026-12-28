@@ -32,9 +32,9 @@ pub const CERT_HEAD_MAX_M: usize = CERT_HEAD_TILE_M;
 
 /// Maximum lossless `0-ULP` certified Top-`K` shortlist cutoff matching Lean 4
 /// `ConfigSchema.lean` (`speculative.sampling_top_k`, `domain := .natRange 1 64`, `#837`).
-pub const SAMPLING_TOP_K_MIN: usize = 1;
-pub const SAMPLING_TOP_K_MAX: usize = 64;
-pub const SAMPLING_TOP_K_DEFAULT: usize = 64;
+pub const SAMPLING_TOP_K_MIN: usize = crate::generated_spec::SAMPLING_TOP_K_MIN_1615_SSOT;
+pub const SAMPLING_TOP_K_MAX: usize = crate::generated_spec::SAMPLING_TOP_K_MAX_1615_SSOT;
+pub const SAMPLING_TOP_K_DEFAULT: usize = crate::generated_spec::SAMPLING_TOP_K_DEFAULT_1615_SSOT;
 
 /// Fail-closed parser for `--top-k` / `LEANSONIC_TOP_K` matching Lean 4 `ConfigSchema.lean`
 /// (`speculative.sampling_top_k`: integer in `1..=64`, `#837`).

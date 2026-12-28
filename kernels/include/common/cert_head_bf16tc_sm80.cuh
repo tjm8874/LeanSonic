@@ -39,7 +39,7 @@ static constexpr uint32_t kVecK = leansonic::verified::kCertHeadBf16TcVecK1602; 
 static constexpr uint32_t kMaxM = leansonic::verified::kCertHeadBf16TcMaxM1602;   // 16
 static_assert(kGs == 64u && kTileV == 8u && kVecK == 32u && kMaxM == 16u, "Lean #1602 SSOT geometry");
 static constexpr uint32_t kMaxSuspects = leansonic::verified::kCertHeadMaxSuspectRows; // 16384
-static constexpr uint32_t kMaxSmemXVec4 = 1024u; // 16 KiB -> K <= 8,192 in SMEM
+static constexpr uint32_t kMaxSmemXVec4 = leansonic::verified::kCertHeadBf16TcMaxSmemXVec4_1615; // 16 KiB -> K <= 8,192 in SMEM
 
 __device__ __forceinline__ float add_ru(float a, float b) { return leansonic::common::add_ru(a, b); }
 __device__ __forceinline__ float mul_ru(float a, float b) { return leansonic::common::mul_ru(a, b); }

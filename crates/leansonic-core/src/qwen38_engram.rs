@@ -77,14 +77,16 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "linux")]
-const PROT_READ_WRITE: core::ffi::c_int = 0x1 | 0x2;
+const PROT_READ_WRITE: core::ffi::c_int = crate::generated_spec::POSIX_PROT_READ_WRITE_1615_SSOT;
 #[cfg(target_os = "linux")]
-const MAP_PRIVATE_ANON: core::ffi::c_int = 0x02 | 0x20;
+const MAP_PRIVATE_ANON: core::ffi::c_int = crate::generated_spec::POSIX_MAP_PRIVATE_ANON_1615_SSOT;
 #[cfg(target_os = "linux")]
-const MADV_HUGEPAGE: core::ffi::c_int = 14;
+const MADV_HUGEPAGE: core::ffi::c_int = crate::generated_spec::POSIX_MADV_HUGEPAGE_1615_SSOT;
 
-const CU_MEMHOSTREGISTER_PORTABLE: core::ffi::c_uint = 0x01;
-const CU_MEMHOSTREGISTER_DEVICEMAP: core::ffi::c_uint = 0x02;
+const CU_MEMHOSTREGISTER_PORTABLE: core::ffi::c_uint =
+    crate::generated_spec::CU_MEMHOSTREGISTER_PORTABLE_1615_SSOT;
+const CU_MEMHOSTREGISTER_DEVICEMAP: core::ffi::c_uint =
+    crate::generated_spec::CU_MEMHOSTREGISTER_DEVICEMAP_1615_SSOT;
 
 #[inline]
 fn thp_env_enabled() -> bool {

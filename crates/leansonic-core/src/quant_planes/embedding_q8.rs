@@ -8,8 +8,8 @@ pub use rank::unpack_rank_embedding;
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 
-const TILE: usize = 128 * 1024;
-const COMMON: [u8; 7] = [63, 62, 61, 64, 60, 59, 58];
+const TILE: usize = crate::generated_spec::QP_EMBED_Q8_TILE_1615_SSOT;
+const COMMON: [u8; 7] = crate::generated_spec::QP_EMBED_Q8_COMMON_1615_SSOT;
 
 pub fn pack_embedding(
     mut input: impl Read,
@@ -77,8 +77,8 @@ struct PrefixGroup {
 
 // Decode four frequent magnitudes with one table lookup when all prefixes
 // fit in twelve bits. An escape or a longer group uses the scalar decoder.
-const LOOKUP_BITS: usize = 12;
-const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
+const LOOKUP_BITS: usize = crate::generated_spec::QP_EMBED_Q8_LOOKUP_BITS_1615_SSOT;
+const LOOKUP_SIZE: usize = crate::generated_spec::QP_EMBED_Q8_LOOKUP_SIZE_1615_SSOT;
 
 const fn prefix_table() -> [PrefixGroup; LOOKUP_SIZE] {
     let empty = PrefixGroup {

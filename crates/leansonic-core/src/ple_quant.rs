@@ -47,9 +47,12 @@ impl ThpPleBuf {
         #[cfg(target_os = "linux")]
         {
             use core::ffi::c_void;
-            const PROT_READ_WRITE: core::ffi::c_int = 0x1 | 0x2;
-            const MAP_PRIVATE_ANON: core::ffi::c_int = 0x02 | 0x20;
-            const MADV_HUGEPAGE: core::ffi::c_int = 14;
+            const PROT_READ_WRITE: core::ffi::c_int =
+                crate::generated_spec::POSIX_PROT_READ_WRITE_1615_SSOT;
+            const MAP_PRIVATE_ANON: core::ffi::c_int =
+                crate::generated_spec::POSIX_MAP_PRIVATE_ANON_1615_SSOT;
+            const MADV_HUGEPAGE: core::ffi::c_int =
+                crate::generated_spec::POSIX_MADV_HUGEPAGE_1615_SSOT;
             extern "C" {
                 fn mmap(
                     addr: *mut c_void,
@@ -455,7 +458,8 @@ pub fn dequant_row_iq4_nl(src: &[u8], dst: &mut [f32]) {
 #[cfg(target_os = "linux")]
 fn advise_file_dontneed(file: &File, offset: u64, len: usize) {
     use std::os::unix::io::AsRawFd;
-    const POSIX_FADV_DONTNEED: core::ffi::c_int = 4;
+    const POSIX_FADV_DONTNEED: core::ffi::c_int =
+        crate::generated_spec::POSIX_FADV_DONTNEED_1597_SSOT;
     extern "C" {
         fn posix_fadvise(
             fd: core::ffi::c_int,

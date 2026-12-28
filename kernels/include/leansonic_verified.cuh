@@ -26,6 +26,8 @@ static constexpr uint32_t kCertHeadBf16TcVecK1602 = 32u;
 static constexpr uint32_t kCertHeadBf16TcQ4Max1602 = 15u;
 static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = 31u;
 static constexpr uint32_t kCertHeadBf16TcMaxM1602 = 16u;
+static constexpr uint32_t kCertHeadBf16TcMaxSmemXVec4_1615 = 1024u;
+static constexpr uint32_t kNvfp4E2m1MagBits1615[8] = {0x00000000u, 0x3F000000u, 0x3F800000u, 0x3FC00000u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40C00000u};
 static constexpr uint32_t kQ4QsaFusedI8TileKeys1598 = 16u;
 static constexpr uint32_t kQ4QsaFusedXorMask1598 = 7u;
 

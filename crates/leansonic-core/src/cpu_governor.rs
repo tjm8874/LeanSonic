@@ -45,12 +45,11 @@ impl CpuGovernorConfig {
 /// Exact 3-sample median (`0` allocations).
 #[inline]
 pub fn median3(a: u32, b: u32, c: u32) -> u32 {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    c.clamp(lo, hi)
+    crate::generated_low_ir::cpu_gov_median3_1615_ir(a as u64, b as u64, c as u64) as u32
 }
 
-/// Pure 1-step hysteresis worker update matching `cpu_governor_bounds_and_step` in `CpuAvxMoe.lean`.
+/// Pure 1-step hysteresis worker update matching `cpu_governor_bounds_and_step` in `CpuAvxMoe.lean`
+/// and `cpu_gov_step_workers_bounded_and_1step_1615` in `SelfSsotAudit29_1615.lean`.
 ///
 /// - `external_busy_x100`: median external busy cores scaled by 100 (e.g. `250` = 2.50 cores).
 /// - Yields 1 worker per tick when `desired < current`.
@@ -64,25 +63,12 @@ pub fn step_governor_workers(
     max_workers: usize,
     external_busy_x100: u32,
 ) -> usize {
-    let max_w = max_workers.max(1);
-    let fl = floor.clamp(1, max_w);
-    let cur = current.clamp(fl, max_w);
-    let ext_cores = ((external_busy_x100 + 50) / 100) as usize;
-    let desired = max_w.saturating_sub(ext_cores).clamp(fl, max_w);
-    if desired < cur {
-        cur.saturating_sub(1).max(fl)
-    } else if desired > cur {
-        // Hysteresis: require 0.50 core extra headroom before ramping back up
-        let ext_with_margin = ((external_busy_x100.saturating_add(50) + 50) / 100) as usize;
-        let calm_desired = max_w.saturating_sub(ext_with_margin).clamp(fl, max_w);
-        if calm_desired > cur {
-            (cur + 1).min(max_w)
-        } else {
-            cur
-        }
-    } else {
-        cur
-    }
+    crate::generated_low_ir::cpu_gov_step_workers_1615_ir(
+        current as u64,
+        floor as u64,
+        max_workers as u64,
+        external_busy_x100 as u64,
+    ) as usize
 }
 
 /// Returns `true` for Linux kernel page-reclaim / compaction thread names that should be excluded

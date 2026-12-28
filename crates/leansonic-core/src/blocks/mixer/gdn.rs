@@ -54,14 +54,20 @@ impl GdnBlockSpec {
     /// Recurrent state matrix bytes per slot (`num_heads * key_dim * value_dim * 4` FP32).
     #[inline]
     pub const fn ssm_state_bytes(&self) -> usize {
-        self.num_heads * self.key_dim * self.value_dim * 4
+        crate::generated_low_ir::gdn_ssm_state_bytes_1615_ir(
+            self.num_heads as u64,
+            self.key_dim as u64,
+            self.value_dim as u64,
+        ) as usize
     }
 
     /// Depthwise Conv1D rolling history bytes per slot (`(conv_kernel - 1) * conv_channels * 4`).
     #[inline]
     pub const fn conv_state_bytes(&self) -> usize {
-        let hist = self.conv_kernel.saturating_sub(1);
-        hist * self.conv_channels * 4
+        crate::generated_low_ir::gdn_conv_state_bytes_1615_ir(
+            self.conv_kernel as u64,
+            self.conv_channels as u64,
+        ) as usize
     }
 
     /// Per-slot total persistent state bytes (SSM matrix + Conv1D history).
@@ -74,7 +80,11 @@ impl GdnBlockSpec {
     #[inline]
     pub const fn replay_step_bytes(&self) -> usize {
         // Per head: key_dim + value_dim + 2 scalars (beta, alpha), FP32
-        self.num_heads * (self.key_dim + self.value_dim + 2) * 4
+        crate::generated_low_ir::gdn_replay_step_bytes_1615_ir(
+            self.num_heads as u64,
+            self.key_dim as u64,
+            self.value_dim as u64,
+        ) as usize
     }
 
     /// Blackwell physical contract layout for `GdnBlockSpec`.
@@ -102,7 +112,7 @@ pub struct GdnBlock {
 
 impl GdnBlock {
     pub fn new(spec: GdnBlockSpec, max_slots: usize) -> Result<Self, String> {
-        if max_slots == 0 {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(max_slots as u64, 0) {
             return Err("GdnBlock::new: max_slots must be > 0".to_string());
         }
         if !spec.layout().respects_blackwell_cliffs() {
@@ -123,7 +133,7 @@ impl GdnBlock {
 
     /// Advances `slot` by `n_tokens` after a committed prefill/decode step.
     pub fn advance_slot(&mut self, slot: usize, n_tokens: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "GdnBlock::advance_slot: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -137,13 +147,18 @@ impl GdnBlock {
     /// Marks the pre-verify checkpoint position for `slot` so speculative verification can
     /// replay exact accepted tokens (`0-ULP` reversible rollback).
     pub fn begin_spec_verify(&mut self, slot: usize, verify_k: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "GdnBlock::begin_spec_verify: slot {slot} >= max_slots {}",
                 self.max_slots
             ));
         }
-        if verify_k == 0 || verify_k > self.spec.max_verify_batch {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(verify_k as u64, 0)
+            || !crate::generated_low_ir::audit29_u64_le_1615_ir(
+                verify_k as u64,
+                self.spec.max_verify_batch as u64,
+            )
+        {
             return Err(format!(
                 "GdnBlock::begin_spec_verify: verify_k {verify_k} out of 1..={}",
                 self.spec.max_verify_batch
@@ -172,7 +187,7 @@ impl BlockStateOps for GdnBlock {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "GdnBlock::reset_slot: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -184,14 +199,14 @@ impl BlockStateOps for GdnBlock {
     }
 
     fn rollback_slot(&mut self, slot: usize, n_drop: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "GdnBlock::rollback_slot: slot {slot} >= max_slots {}",
                 self.max_slots
             ));
         }
         let cur = self.slot_pos[slot];
-        if n_drop > cur {
+        if !crate::generated_low_ir::audit29_u64_le_1615_ir(n_drop as u64, cur as u64) {
             return Err(format!(
                 "GdnBlock::rollback_slot: n_drop {n_drop} > slot_pos {cur}"
             ));

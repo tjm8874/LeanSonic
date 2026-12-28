@@ -139,7 +139,9 @@ impl<K: Eq + Hash + Clone> GraphCachePool<K> {
             });
         }
 
-        if !allow_capture || self.max_entries == 0 {
+        if !allow_capture
+            || crate::generated_low_ir::audit29_u64_eq_1615_ir(self.max_entries as u64, 0)
+        {
             record_fn(ctx.compute_stream)?;
             self.eager_runs = self.eager_runs.saturating_add(1);
             return Ok(GraphExecOutcome {
@@ -150,7 +152,10 @@ impl<K: Eq + Hash + Clone> GraphCachePool<K> {
         }
 
         // Evict LRU entry before inserting when at capacity (with #913 pre-drop stream sync).
-        if self.entries.len() >= self.max_entries {
+        if crate::generated_low_ir::graph_pool_needs_evict_1615_ir(
+            self.entries.len() as u64,
+            self.max_entries as u64,
+        ) {
             if let Some(victim_key) = self
                 .entries
                 .iter()
@@ -243,7 +248,8 @@ impl<const N: usize> GraphBucketCache<N> {
 
     #[inline]
     pub fn is_warm(&self, bucket_idx: usize) -> bool {
-        bucket_idx < N && self.slots[bucket_idx].is_some()
+        crate::generated_low_ir::graph_bucket_in_bounds_1615_ir(bucket_idx as u64, N as u64)
+            && self.slots[bucket_idx].is_some()
     }
 
     #[inline]
@@ -268,7 +274,9 @@ impl<const N: usize> GraphBucketCache<N> {
     where
         F: FnOnce(CUstream) -> Result<(), String>,
     {
-        if bucket_idx < N {
+        let in_bounds =
+            crate::generated_low_ir::graph_bucket_in_bounds_1615_ir(bucket_idx as u64, N as u64);
+        if in_bounds {
             if let Some(exec) = self.slots[bucket_idx].as_ref() {
                 exec.replay()?;
                 self.hits = self.hits.saturating_add(1);
@@ -278,7 +286,11 @@ impl<const N: usize> GraphBucketCache<N> {
                     capture_gen: self.capture_gen,
                 });
             }
-            if allow_capture {
+            if crate::generated_low_ir::graph_pool_should_capture_1615_ir(
+                in_bounds,
+                false,
+                allow_capture,
+            ) {
                 let exec = CapturedGraphExec::capture(ctx, record_fn)?;
                 exec.replay()?;
                 self.slots[bucket_idx] = Some(exec);

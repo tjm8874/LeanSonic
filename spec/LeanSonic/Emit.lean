@@ -98,6 +98,7 @@ import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.GrammarEosAndDeadEndFreedom
 import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.IncrementalDiskRepark1617
+import LeanSonic.Proofs.SelfSsotAudit29_1615
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
@@ -2296,6 +2297,68 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.IncrementalDiskRepark1617.incReparkMaxDeltaDepth1617 ++ ";"
     , "pub const INC_REPARK_DELTA_HEADER_BYTES_1617_SSOT: usize = "
       ++ toString LeanSonic.Proofs.IncrementalDiskRepark1617.incReparkDeltaHeaderBytes1617 ++ ";"
+    , "// Issue `#1615`: Self-SSOT % Audit #29 (NVTX / POSIX / CUDA HostReg / Sampling / Canary / Trellis / QuantPlanes)"
+    , "pub const NVTX_ETID_CALLBACKS_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxEtidCallbacks1615 ++ ";"
+    , "pub const NVTX_ETID_VERSIONINFO_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxEtidVersionInfo1615 ++ ";"
+    , "pub const NVTX_CB_MODULE_CORE_1615_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxCbModuleCore1615 ++ ";"
+    , "pub const NVTX_CBID_CORE_RANGE_PUSH_A_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxCbidCoreRangePushA1615 ++ ";"
+    , "pub const NVTX_CBID_CORE_RANGE_POP_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxCbidCoreRangePop1615 ++ ";"
+    , "pub const NVTX_TABLE_SLOTS_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxTableSlots1615 ++ ";"
+    , "pub const NVTX_RTLD_LAZY_LOCAL_1615_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.nvtxRtldLazyLocal1615 ++ ";"
+    , "pub const POSIX_PROT_READ_WRITE_1615_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.posixProtReadWrite1615 ++ ";"
+    , "pub const POSIX_MAP_PRIVATE_ANON_1615_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.posixMapPrivateAnon1615 ++ ";"
+    , "pub const POSIX_MADV_HUGEPAGE_1615_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.posixMadvHugepage1615 ++ ";"
+    , "pub const CU_MEMHOSTREGISTER_PORTABLE_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.cuMemHostRegisterPortable1615 ++ ";"
+    , "pub const CU_MEMHOSTREGISTER_DEVICEMAP_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.cuMemHostRegisterDeviceMap1615 ++ ";"
+    , "pub const SAMPLING_TOP_K_MIN_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.samplingTopKMin1615 ++ ";"
+    , "pub const SAMPLING_TOP_K_MAX_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.samplingTopKMax1615 ++ ";"
+    , "pub const SAMPLING_TOP_K_DEFAULT_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.samplingTopKDefault1615 ++ ";"
+    , "pub const QWEN_CANARY_K_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qwenCanaryK1615 ++ ";"
+    , "pub const INKLING_CANARY_K_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.inklingCanaryK1615 ++ ";"
+    , "pub const CANARY_SHORT_MAX_NEW_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.canaryShortMaxNew1615 ++ ";"
+    , "pub const CANARY_NEEDLE_MAX_NEW_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.canaryNeedleMaxNew1615 ++ ";"
+    , "pub const WIDE_TRELLIS_SMEM_64_BYTES_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.wideTrellisSmem64Bytes1615 ++ ";"
+    , "pub const WIDE_TRELLIS_SMEM_128_BYTES_1615_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.wideTrellisSmem128Bytes1615 ++ ";"
+    , "pub const QP_EMBED_Q8_TILE_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpEmbedQ8Tile1615 ++ ";"
+    , "pub const QP_EMBED_Q8_LOOKUP_BITS_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpEmbedQ8LookupBits1615 ++ ";"
+    , "pub const QP_EMBED_Q8_LOOKUP_SIZE_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpEmbedQ8LookupSize1615 ++ ";"
+    , "pub const QP_EMBED_Q8_COMMON_1615_SSOT: [u8; 7] = [63, 62, 61, 64, 60, 59, 58];"
+    , "pub const QP_PACK_U4_HEADER_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpPackU4Header1615 ++ ";"
+    , "pub const QP_PACK_U4_PAD_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpPackU4Pad1615 ++ ";"
+    , "pub const QP_Q8_SCALES_ESC_1615_SSOT: u8 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpQ8ScalesEsc1615 ++ ";"
+    , "pub const QP_SCALES_BYTE_ONES_1615_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpScalesByteOnes1615 ++ ";"
+    , "pub const QP_SCALES_TILE_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpScalesTile1615 ++ ";"
+    , "pub const QP_BF16_ROW_WIDTH_1615_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpBf16RowWidth1615 ++ ";"
     , "pub const RANS_PRECISION_BITS_1597_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransPrecisionBits1597 ++ ";"
     , "pub const RANS_TOTAL_FREQ_1597_SSOT: u32 = "
@@ -2344,6 +2407,8 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kCertHeadBf16TcQ4Max1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ4Max1602 ++ "u;"
     , "static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcQ5Max1602 ++ "u;"
     , "static constexpr uint32_t kCertHeadBf16TcMaxM1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcMaxM1602 ++ "u;"
+    , "static constexpr uint32_t kCertHeadBf16TcMaxSmemXVec4_1615 = " ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.certHeadBf16TcMaxSmemXVec4_1615 ++ "u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits1615[8] = {0x00000000u, 0x3F000000u, 0x3F800000u, 0x3FC00000u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40C00000u};"
     , "static constexpr uint32_t kQ4QsaFusedI8TileKeys1598 = " ++ toString LeanSonic.Proofs.QsaFusedVerify1598.q4QsaFusedI8TileKeys1598 ++ "u;"
     , "static constexpr uint32_t kQ4QsaFusedXorMask1598 = " ++ toString LeanSonic.Proofs.QsaFusedVerify1598.q4QsaFusedXorMask1598 ++ "u;"
     , ""
@@ -3718,6 +3783,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.GrammarEosAndDeadEndFreedom.grammarEosAndDeadEndFreedom1609Fns ++
         LeanSonic.Proofs.CacheSaltIsolation1616.cacheSaltIsolation1616Fns ++
         LeanSonic.Proofs.IncrementalDiskRepark1617.incrementalDiskRepark1617Fns ++
+        LeanSonic.Proofs.SelfSsotAudit29_1615.selfSsotAudit29_1615Fns ++
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++

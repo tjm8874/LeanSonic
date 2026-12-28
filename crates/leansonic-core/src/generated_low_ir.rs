@@ -10817,6 +10817,166 @@ pub const fn plan_incremental_repark_rec_retransfer_1617_ir(has_recurrent_state:
     has_recurrent_state
 }
 
+/// SSOT #1615: GDN SSM recurrent state matrix bytes per slot (FP32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ssm_state_bytes_1615_ir(num_heads: u64, key_dim: u64, value_dim: u64) -> u64 {
+    (((num_heads).saturating_mul(key_dim)).saturating_mul(value_dim)).saturating_mul(4u64)
+}
+
+/// SSOT #1615: GDN Conv1D rolling history bytes per slot (FP32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_conv_state_bytes_1615_ir(conv_kernel: u64, conv_channels: u64) -> u64 {
+    (((conv_kernel).saturating_sub(1u64)).saturating_mul(conv_channels)).saturating_mul(4u64)
+}
+
+/// SSOT #1615: GDN speculative replay scratch bytes per step.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_replay_step_bytes_1615_ir(num_heads: u64, key_dim: u64, value_dim: u64) -> u64 {
+    ((num_heads).saturating_mul(((key_dim).saturating_add(value_dim)).saturating_add(2u64))).saturating_mul(4u64)
+}
+
+/// SSOT #1615: ceil(pos / block_size) QSA pooled blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qsa_num_blocks_for_pos_1615_ir(pos: u64, block_size: u64) -> u64 {
+    (if ((block_size) == (0u64)) { 0u64 } else { ({ let _d = block_size; if _d == 0u64 { 0u64 } else { (pos).div_ceil(_d) } }) })
+}
+
+/// SSOT #1615: min(num_blocks, top_k_blocks) selected QSA blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qsa_selected_blocks_for_pos_1615_ir(num_blocks: u64, top_k_blocks: u64) -> u64 {
+    ({ let _a = num_blocks; let _b = top_k_blocks; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1615: QSA KV bytes per token per head by mode (0=Fp16, 1=Int8, 2=Nvfp4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qsa_kv_bytes_per_tok_head_1615_ir(mode_code: u64, head_dim: u64) -> u64 {
+    (if ((mode_code) == (0u64)) { (head_dim).saturating_mul(2u64) } else { (if ((mode_code) == (1u64)) { head_dim } else { (match (head_dim).checked_div(2u64) { Some(v) => v, None => 0u64 }) }) })
+}
+
+/// SSOT #1615: DFlash-2 / DMTP per-slot SWA ring KV byte footprint.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_per_slot_kv_bytes_1615_ir(num_layers: u64, ring_cap: u64, num_kv_heads: u64, head_dim: u64, elem_bytes: u64) -> u64 {
+    (((((num_layers).saturating_mul(2u64)).saturating_mul(ring_cap)).saturating_mul(num_kv_heads)).saturating_mul(head_dim)).saturating_mul(elem_bytes)
+}
+
+/// SSOT #1615: DFlash-2 draft tokens per block (block_size - 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_draft_tokens_per_block_1615_ir(block_size: u64) -> u64 {
+    (block_size).saturating_sub(1u64)
+}
+
+/// SSOT #1615: GraphBucketCache index bounds predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn graph_bucket_in_bounds_1615_ir(bucket_idx: u64, capacity: u64) -> bool {
+    ((bucket_idx) < (capacity))
+}
+
+/// SSOT #1615: GraphCachePool LRU eviction trigger predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn graph_pool_needs_evict_1615_ir(len: u64, max_entries: u64) -> bool {
+    (((0u64) < (max_entries)) && ((max_entries) <= (len)))
+}
+
+/// SSOT #1615: GraphBucketCache capture eligibility predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn graph_pool_should_capture_1615_ir(in_bounds: bool, is_warm: bool, allow_capture: bool) -> bool {
+    ((in_bounds && (!(is_warm))) && allow_capture)
+}
+
+/// SSOT #1615: Exact speculative rollback KV/SWA/GDN cursor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cascade_rollback_cursor_1615_ir(committed_pos: u64, draft_len: u64, accepted: u64) -> u64 {
+    ((committed_pos).saturating_add(draft_len)).saturating_sub((draft_len).saturating_sub(accepted))
+}
+
+/// SSOT #1615: 2DSD Stage-1 truncation prefix limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cascade_r1_limit_1615_ir(draft_len: u64, conf_len: u64, max_r2_draft: u64) -> u64 {
+    ({ let _a = ({ let _a = draft_len; let _b = conf_len; if _a <= _b { _a } else { _b } }); let _b = max_r2_draft; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1615: Power-of-two address alignment check (addr & mask == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bitexact_align_pow2_1615_ir(addr: u64, mask: u64) -> bool {
+    ((((addr) & (mask))) == (0u64))
+}
+
+/// SSOT #1615: Fail-closed minimum wire header length guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bitexact_header_len_ok_1615_ir(len: u64, min_len: u64) -> bool {
+    ((min_len) <= (len))
+}
+
+/// SSOT #1615: Exact 3-sample median for dynamic CPU governor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cpu_gov_median3_1615_ir(a: u64, b: u64, c: u64) -> u64 {
+    ({ let lo: u64 = ({ let _a = a; let _b = b; if _a <= _b { _a } else { _b } }); ({ let hi: u64 = ({ let _a = a; let _b = b; if _a >= _b { _a } else { _b } }); ({ let _a = ({ let _a = c; let _b = lo; if _a >= _b { _a } else { _b } }); let _b = hi; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1615: Bounded 1-step hysteresis worker adjustment.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cpu_gov_step_workers_1615_ir(current: u64, floor: u64, max_workers: u64, ext_busy_x100: u64) -> u64 {
+    ({ let max_w: u64 = ({ let _a = max_workers; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let fl: u64 = ({ let _a = ({ let _a = floor; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = max_w; if _a <= _b { _a } else { _b } }); ({ let cur: u64 = ({ let _a = ({ let _a = current; let _b = fl; if _a >= _b { _a } else { _b } }); let _b = max_w; if _a <= _b { _a } else { _b } }); ({ let ext_cores: u64 = (match ((ext_busy_x100).saturating_add(50u64)).checked_div(100u64) { Some(v) => v, None => 0u64 }); ({ let desired: u64 = ({ let _a = ({ let _a = (max_w).saturating_sub(ext_cores); let _b = fl; if _a >= _b { _a } else { _b } }); let _b = max_w; if _a <= _b { _a } else { _b } }); (if ((desired) < (cur)) { ({ let _a = (cur).saturating_sub(1u64); let _b = fl; if _a >= _b { _a } else { _b } }) } else { (if ((cur) < (desired)) { ({ let ext_m: u64 = (match ((ext_busy_x100).saturating_add(100u64)).checked_div(100u64) { Some(v) => v, None => 0u64 }); ({ let calm: u64 = ({ let _a = ({ let _a = (max_w).saturating_sub(ext_m); let _b = fl; if _a >= _b { _a } else { _b } }); let _b = max_w; if _a <= _b { _a } else { _b } }); (if ((cur) < (calm)) { ({ let _a = (cur).saturating_add(1u64); let _b = max_w; if _a <= _b { _a } else { _b } }) } else { cur }) }) }) } else { cur }) }) }) }) }) }) })
+}
+
+/// SSOT #1615: Lean-guarded unsigned `<` predicate for shared blocks & runtime.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn audit29_u64_lt_1615_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1615: Lean-guarded unsigned `<=` predicate for shared blocks & runtime.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn audit29_u64_le_1615_ir(a: u64, b: u64) -> bool {
+    ((a) <= (b))
+}
+
+/// SSOT #1615: Lean-guarded unsigned `==` predicate for shared blocks & runtime.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn audit29_u64_eq_1615_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

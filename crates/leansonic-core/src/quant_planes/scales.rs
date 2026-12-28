@@ -92,7 +92,7 @@ fn expand<const B: usize>(
     tail: &mut &[u8],
     out: &mut [u8],
 ) -> Result<(), String> {
-    const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
+    const BYTE_ONES: u64 = crate::generated_spec::QP_SCALES_BYTE_ONES_1615_SSOT;
     let code_mask = (1u64 << B) - 1;
     let four_codes = (1u64 << (4 * B)) - 1;
     let two_codes = ((1u64 << (2 * B)) - 1) * 0x0000_0001_0000_0001;
@@ -156,7 +156,7 @@ pub fn unpack_scales(
         return Err("invalid packed scale length or padding".into());
     }
     let mut tail = &data[groups_end..end];
-    const TILE: usize = 1 << 20;
+    const TILE: usize = crate::generated_spec::QP_SCALES_TILE_1615_SSOT;
     let mut scratch = vec![0; count.min(TILE)];
     for first in (0..count).step_by(TILE) {
         let tile = &mut scratch[..TILE.min(count - first)];
@@ -186,7 +186,7 @@ pub(crate) fn pack_gpu_tile<const BITS: usize, const BASE: u8>(
     values: &[u8],
     out: &mut Vec<u8>,
 ) -> bool {
-    const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
+    const BYTE_ONES: u64 = crate::generated_spec::QP_SCALES_BYTE_ONES_1615_SSOT;
     let low_mask = (1u64 << BITS) - 1;
     let fixed_bits = BYTE_ONES * (255 - low_mask);
     let (groups, rem) = values.as_chunks::<8>();
