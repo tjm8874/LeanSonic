@@ -1914,35 +1914,147 @@ impl Qwen4GpuEngine {
                             let max_blocks = (self.max_ctx >> 2) + 16;
                             let score_ctas = (max_blocks.div_ceil(8)).min(512) as u32;
                             let m_u = (m_i32 as usize).max(1);
-                            let chunk_cap = if any_sparse { 32 } else { ms_scr.split_rows };
-                            let rows_per_chunk = (chunk_cap / m_u).max(1) * m_u;
-                            let mut r0 = 0usize;
-                            while low_ir::ms_lt_u64_1403_ir(r0 as u64, b as u64) {
-                                let sub = (b - r0).min(rows_per_chunk);
-                                let mut sel_ptr: CUdeviceptr = 0;
+                            let use_fused_qsa_1598 = self.qsa_fused_verify
+                                && low_ir::q4_ms_qsa_fused_eligible_1598_ir(
+                                    b as u64,
+                                    2,
+                                    self.sm_count as u64,
+                                    self.kv_mode as u64,
+                                    false,
+                                );
+                            if use_fused_qsa_1598 {
+                                // #1598: Zero-scratch single-CTA fused multi-span QSA verify (`+0 B` extra VRAM).
+                                // Alias unused `ms_scr.d_split_out` (`>= 16 MiB`) for `sel_blocks[b, 512]` (`<= 1 MiB`),
+                                // then launch ONE single fused attention + q_gate (+ optional INT8 quant) kernel
+                                // across all `b` rows (`Grid = (2, 1, b)`), eliminating `split_out`/`split_ml` DRAM
+                                // traffic and all `q4_qsa_attn_reduce_s32_*` launches!
+                                let mut sel_all_ptr: CUdeviceptr = 0;
                                 if any_sparse && index_qk_proj.is_some() {
-                                    let mut iqo = qsa_idx_q_b_ptr;
-                                    let mut sm = d_metas_base;
-                                    let mut r0_i = r0 as i32;
-                                    let mut mm = m_i32;
-                                    let mut mstride = max_blocks as i32;
-                                    let mut isc = ms_scr.d_idx_scores.ptr;
-                                    let mut sa: [*mut c_void; 7] = [
-                                        (&mut iqo as *mut CUdeviceptr).cast(),
-                                        (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut sm as *mut CUdeviceptr).cast(),
-                                        (&mut r0_i as *mut i32).cast(),
-                                        (&mut mm as *mut i32).cast(),
-                                        (&mut mstride as *mut i32).cast(),
-                                        (&mut isc as *mut CUdeviceptr).cast(),
-                                    ];
-                                    let n_slots_sub = sub / m_u;
-                                    let q_groups_per_slot = m_u.div_ceil(8);
+                                    let rows_per_chunk = (32usize / m_u).max(1) * m_u;
+                                    let mut r0 = 0usize;
+                                    while low_ir::ms_lt_u64_1403_ir(r0 as u64, b as u64) {
+                                        let sub = (b - r0).min(rows_per_chunk);
+                                        let mut iqo = qsa_idx_q_b_ptr;
+                                        let mut sm = d_metas_base;
+                                        let mut r0_i = r0 as i32;
+                                        let mut mm = m_i32;
+                                        let mut mstride = max_blocks as i32;
+                                        let mut isc = ms_scr.d_idx_scores.ptr;
+                                        let n_slots_sub = sub / m_u;
+                                        let q_groups_per_slot = m_u.div_ceil(8);
+                                        if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                            let (_, _, _, _, mut pfx_ibk) =
+                                                self.qsa_prefix_ptrs(pfx_owner, qi);
+                                            let mut pfx_blks = (pfx_len / 4) as i32;
+                                            let mut sap: [*mut c_void; 9] = [
+                                                (&mut iqo as *mut CUdeviceptr).cast(),
+                                                (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut sm as *mut CUdeviceptr).cast(),
+                                                (&mut r0_i as *mut i32).cast(),
+                                                (&mut mm as *mut i32).cast(),
+                                                (&mut mstride as *mut i32).cast(),
+                                                (&mut isc as *mut CUdeviceptr).cast(),
+                                                (&mut pfx_ibk as *mut CUdeviceptr).cast(),
+                                                (&mut pfx_blks as *mut i32).cast(),
+                                            ];
+                                            self.launch_pdl(
+                                                self.fns.ms_qsa_score_blocks_prefix_m,
+                                                score_ctas,
+                                                (n_slots_sub * q_groups_per_slot) as u32,
+                                                256,
+                                                &mut sap,
+                                            )?;
+                                        } else {
+                                            let mut sa: [*mut c_void; 7] = [
+                                                (&mut iqo as *mut CUdeviceptr).cast(),
+                                                (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut sm as *mut CUdeviceptr).cast(),
+                                                (&mut r0_i as *mut i32).cast(),
+                                                (&mut mm as *mut i32).cast(),
+                                                (&mut mstride as *mut i32).cast(),
+                                                (&mut isc as *mut CUdeviceptr).cast(),
+                                            ];
+                                            self.launch_pdl(
+                                                self.fns.ms_qsa_score_blocks_m,
+                                                score_ctas,
+                                                (n_slots_sub * q_groups_per_slot) as u32,
+                                                256,
+                                                &mut sa,
+                                            )?;
+                                        }
+                                        let mut sm_sub = d_metas_base + (r0 * 2 * 4) as u64;
+                                        let mut sp_zero = 0i32;
+                                        let mut sb = ms_scr.d_split_out.ptr + (r0 * 512 * 4) as u64;
+                                        let mut ra: [*mut c_void; 5] = [
+                                            (&mut isc as *mut CUdeviceptr).cast(),
+                                            (&mut sp_zero as *mut i32).cast(),
+                                            (&mut mstride as *mut i32).cast(),
+                                            (&mut sb as *mut CUdeviceptr).cast(),
+                                            (&mut sm_sub as *mut CUdeviceptr).cast(),
+                                        ];
+                                        self.launch_qsa_select_top512(
+                                            sub as u32, max_blocks, &mut ra,
+                                        )?;
+                                        r0 += rows_per_chunk;
+                                    }
+                                    sel_all_ptr = ms_scr.d_split_out.ptr;
+                                }
+                                let (mut pk, mut pv, mut pks, mut pvs, _) =
                                     if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
-                                        let (_, _, _, _, mut pfx_ibk) =
-                                            self.qsa_prefix_ptrs(pfx_owner, qi);
-                                        let mut pfx_blks = (pfx_len / 4) as i32;
-                                        let mut sap: [*mut c_void; 9] = [
+                                        self.qsa_prefix_ptrs(pfx_owner, qi)
+                                    } else {
+                                        (0, 0, 0, 0, 0)
+                                    };
+                                let mut qo = pf_q_rot;
+                                let mut qg = pf_q_gate;
+                                let mut sm = d_metas_base;
+                                let mut plen_i32 = pfx_len as i32;
+                                let mut mm = m_i32;
+                                let mut ki8 = self.qsa_kv_flags();
+                                let mut out = pf_attn_out;
+                                let mut oq = if fuse_qsa_i8 { pf_flist_xq } else { 0 };
+                                let mut osc = if fuse_qsa_i8 { pf_flist_xsc } else { 0 };
+                                let mut af: [*mut c_void; 18] = [
+                                    (&mut qo as *mut CUdeviceptr).cast(),
+                                    (&mut qg as *mut CUdeviceptr).cast(),
+                                    (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                    (&mut sm as *mut CUdeviceptr).cast(),
+                                    (&mut sel_all_ptr as *mut CUdeviceptr).cast(),
+                                    (&mut pk as *mut CUdeviceptr).cast(),
+                                    (&mut pv as *mut CUdeviceptr).cast(),
+                                    (&mut pks as *mut CUdeviceptr).cast(),
+                                    (&mut pvs as *mut CUdeviceptr).cast(),
+                                    (&mut plen_i32 as *mut i32).cast(),
+                                    (&mut mm as *mut i32).cast(),
+                                    (&mut ki8 as *mut i32).cast(),
+                                    (&mut out as *mut CUdeviceptr).cast(),
+                                    (&mut oq as *mut CUdeviceptr).cast(),
+                                    (&mut osc as *mut CUdeviceptr).cast(),
+                                ];
+                                let f = if fuse_qsa_i8 {
+                                    self.fns.ms_qsa_attn_i8_fused_i8
+                                } else {
+                                    self.fns.ms_qsa_attn_i8_fused_f32
+                                };
+                                self.launch_pdl_3d(f, 2, 1, b as u32, 64, &mut af)?;
+                            } else {
+                                let chunk_cap = if any_sparse { 32 } else { ms_scr.split_rows };
+                                let rows_per_chunk = (chunk_cap / m_u).max(1) * m_u;
+                                let mut r0 = 0usize;
+                                while low_ir::ms_lt_u64_1403_ir(r0 as u64, b as u64) {
+                                    let sub = (b - r0).min(rows_per_chunk);
+                                    let mut sel_ptr: CUdeviceptr = 0;
+                                    if any_sparse && index_qk_proj.is_some() {
+                                        let mut iqo = qsa_idx_q_b_ptr;
+                                        let mut sm = d_metas_base;
+                                        let mut r0_i = r0 as i32;
+                                        let mut mm = m_i32;
+                                        let mut mstride = max_blocks as i32;
+                                        let mut isc = ms_scr.d_idx_scores.ptr;
+                                        let mut sa: [*mut c_void; 7] = [
                                             (&mut iqo as *mut CUdeviceptr).cast(),
                                             (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
                                             (&mut sm as *mut CUdeviceptr).cast(),
@@ -1950,68 +2062,166 @@ impl Qwen4GpuEngine {
                                             (&mut mm as *mut i32).cast(),
                                             (&mut mstride as *mut i32).cast(),
                                             (&mut isc as *mut CUdeviceptr).cast(),
-                                            (&mut pfx_ibk as *mut CUdeviceptr).cast(),
-                                            (&mut pfx_blks as *mut i32).cast(),
                                         ];
-                                        self.launch_pdl(
-                                            self.fns.ms_qsa_score_blocks_prefix_m,
-                                            score_ctas,
-                                            (n_slots_sub * q_groups_per_slot) as u32,
-                                            256,
-                                            &mut sap,
+                                        let n_slots_sub = sub / m_u;
+                                        let q_groups_per_slot = m_u.div_ceil(8);
+                                        if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                            let (_, _, _, _, mut pfx_ibk) =
+                                                self.qsa_prefix_ptrs(pfx_owner, qi);
+                                            let mut pfx_blks = (pfx_len / 4) as i32;
+                                            let mut sap: [*mut c_void; 9] = [
+                                                (&mut iqo as *mut CUdeviceptr).cast(),
+                                                (&mut ibk_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut sm as *mut CUdeviceptr).cast(),
+                                                (&mut r0_i as *mut i32).cast(),
+                                                (&mut mm as *mut i32).cast(),
+                                                (&mut mstride as *mut i32).cast(),
+                                                (&mut isc as *mut CUdeviceptr).cast(),
+                                                (&mut pfx_ibk as *mut CUdeviceptr).cast(),
+                                                (&mut pfx_blks as *mut i32).cast(),
+                                            ];
+                                            self.launch_pdl(
+                                                self.fns.ms_qsa_score_blocks_prefix_m,
+                                                score_ctas,
+                                                (n_slots_sub * q_groups_per_slot) as u32,
+                                                256,
+                                                &mut sap,
+                                            )?;
+                                        } else {
+                                            self.launch_pdl(
+                                                self.fns.ms_qsa_score_blocks_m,
+                                                score_ctas,
+                                                (n_slots_sub * q_groups_per_slot) as u32,
+                                                256,
+                                                &mut sa,
+                                            )?;
+                                        }
+                                        let mut sm_sub = d_metas_base + (r0 * 2 * 4) as u64;
+                                        let mut sp_zero = 0i32;
+                                        let mut sb = ms_scr.d_sel_blocks.ptr;
+                                        let mut ra: [*mut c_void; 5] = [
+                                            (&mut isc as *mut CUdeviceptr).cast(),
+                                            (&mut sp_zero as *mut i32).cast(),
+                                            (&mut mstride as *mut i32).cast(),
+                                            (&mut sb as *mut CUdeviceptr).cast(),
+                                            (&mut sm_sub as *mut CUdeviceptr).cast(),
+                                        ];
+                                        self.launch_qsa_select_top512(
+                                            sub as u32, max_blocks, &mut ra,
                                         )?;
-                                    } else {
-                                        self.launch_pdl(
-                                            self.fns.ms_qsa_score_blocks_m,
-                                            score_ctas,
-                                            (n_slots_sub * q_groups_per_slot) as u32,
-                                            256,
-                                            &mut sa,
-                                        )?;
+                                        sel_ptr = ms_scr.d_sel_blocks.ptr;
                                     }
-                                    let mut sm_sub = d_metas_base + (r0 * 2 * 4) as u64;
-                                    let mut sp_zero = 0i32;
-                                    let mut sb = ms_scr.d_sel_blocks.ptr;
-                                    let mut ra: [*mut c_void; 5] = [
-                                        (&mut isc as *mut CUdeviceptr).cast(),
-                                        (&mut sp_zero as *mut i32).cast(),
-                                        (&mut mstride as *mut i32).cast(),
-                                        (&mut sb as *mut CUdeviceptr).cast(),
-                                        (&mut sm_sub as *mut CUdeviceptr).cast(),
+                                    let mut qo = pf_q_rot;
+                                    let mut so = ms_scr.d_split_out.ptr;
+                                    let mut sml = ms_scr.d_split_ml.ptr;
+                                    let mut sm = d_metas_base;
+                                    let mut r0_i = r0 as i32;
+                                    let mut mm = m_i32;
+                                    let mut ki8 = self.qsa_kv_flags();
+                                    let mut a2: [*mut c_void; 12] = [
+                                        (&mut qo as *mut CUdeviceptr).cast(),
+                                        (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                        (&mut so as *mut CUdeviceptr).cast(),
+                                        (&mut sml as *mut CUdeviceptr).cast(),
+                                        (&mut sm as *mut CUdeviceptr).cast(),
+                                        (&mut r0_i as *mut i32).cast(),
+                                        (&mut mm as *mut i32).cast(),
+                                        (&mut ki8 as *mut i32).cast(),
+                                        (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch_qsa_select_top512(sub as u32, max_blocks, &mut ra)?;
-                                    sel_ptr = ms_scr.d_sel_blocks.ptr;
-                                }
-                                let mut qo = pf_q_rot;
-                                let mut so = ms_scr.d_split_out.ptr;
-                                let mut sml = ms_scr.d_split_ml.ptr;
-                                let mut sm = d_metas_base;
-                                let mut r0_i = r0 as i32;
-                                let mut mm = m_i32;
-                                let mut ki8 = self.qsa_kv_flags();
-                                let mut a2: [*mut c_void; 12] = [
-                                    (&mut qo as *mut CUdeviceptr).cast(),
-                                    (&mut kc_ptrs as *mut CUdeviceptr).cast(),
-                                    (&mut vc_ptrs as *mut CUdeviceptr).cast(),
-                                    (&mut ks_ptrs as *mut CUdeviceptr).cast(),
-                                    (&mut vs_ptrs as *mut CUdeviceptr).cast(),
-                                    (&mut so as *mut CUdeviceptr).cast(),
-                                    (&mut sml as *mut CUdeviceptr).cast(),
-                                    (&mut sm as *mut CUdeviceptr).cast(),
-                                    (&mut r0_i as *mut i32).cast(),
-                                    (&mut mm as *mut i32).cast(),
-                                    (&mut ki8 as *mut i32).cast(),
-                                    (&mut sel_ptr as *mut CUdeviceptr).cast(),
-                                ];
-                                let (mut pk, mut pv, mut pks, mut pvs, _) =
-                                    if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
-                                        self.qsa_prefix_ptrs(pfx_owner, qi)
-                                    } else {
-                                        (0, 0, 0, 0, 0)
-                                    };
-                                let mut plen_i32 = pfx_len as i32;
-                                if any_sparse && self.use_qsa_nvfp4_tc_decode() {
-                                    if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                    let (mut pk, mut pv, mut pks, mut pvs, _) =
+                                        if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                            self.qsa_prefix_ptrs(pfx_owner, qi)
+                                        } else {
+                                            (0, 0, 0, 0, 0)
+                                        };
+                                    let mut plen_i32 = pfx_len as i32;
+                                    if any_sparse && self.use_qsa_nvfp4_tc_decode() {
+                                        if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                            let mut ap: [*mut c_void; 17] = [
+                                                (&mut qo as *mut CUdeviceptr).cast(),
+                                                (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                                (&mut so as *mut CUdeviceptr).cast(),
+                                                (&mut sml as *mut CUdeviceptr).cast(),
+                                                (&mut sm as *mut CUdeviceptr).cast(),
+                                                (&mut r0_i as *mut i32).cast(),
+                                                (&mut mm as *mut i32).cast(),
+                                                (&mut ki8 as *mut i32).cast(),
+                                                (&mut sel_ptr as *mut CUdeviceptr).cast(),
+                                                (&mut pk as *mut CUdeviceptr).cast(),
+                                                (&mut pv as *mut CUdeviceptr).cast(),
+                                                (&mut pks as *mut CUdeviceptr).cast(),
+                                                (&mut pvs as *mut CUdeviceptr).cast(),
+                                                (&mut plen_i32 as *mut i32).cast(),
+                                            ];
+                                            self.launch_pdl_3d(
+                                                self.fns.ms_qsa_attn_decode_m_nvfp4_tc_prefix,
+                                                2,
+                                                32,
+                                                sub as u32,
+                                                128,
+                                                &mut ap,
+                                            )?;
+                                        } else {
+                                            self.launch_pdl_3d(
+                                                self.fns.ms_qsa_attn_decode_m_nvfp4_tc,
+                                                2,
+                                                32,
+                                                sub as u32,
+                                                128,
+                                                &mut a2,
+                                            )?;
+                                        }
+                                    } else if !any_sparse
+                                        && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 4)
+                                        && m_u.is_multiple_of(4)
+                                    {
+                                        let mut a4: [*mut c_void; 16] = [
+                                            (&mut qo as *mut CUdeviceptr).cast(),
+                                            (&mut kc_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut vc_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut ks_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                            (&mut so as *mut CUdeviceptr).cast(),
+                                            (&mut sml as *mut CUdeviceptr).cast(),
+                                            (&mut sm as *mut CUdeviceptr).cast(),
+                                            (&mut r0_i as *mut i32).cast(),
+                                            (&mut mm as *mut i32).cast(),
+                                            (&mut ki8 as *mut i32).cast(),
+                                            (&mut pk as *mut CUdeviceptr).cast(),
+                                            (&mut pv as *mut CUdeviceptr).cast(),
+                                            (&mut pks as *mut CUdeviceptr).cast(),
+                                            (&mut pvs as *mut CUdeviceptr).cast(),
+                                            (&mut plen_i32 as *mut i32).cast(),
+                                        ];
+                                        self.launch_pdl_3d(
+                                            self.fns.ms_qsa_attn_verify_dense_4q_prefix,
+                                            2,
+                                            32,
+                                            (sub / 4) as u32,
+                                            256,
+                                            &mut a4,
+                                        )?;
+                                    } else if !any_sparse
+                                        && !low_ir::ms_count_pos_1403_ir(pfx_len as u64)
+                                        && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 2)
+                                        && m_u.is_multiple_of(2)
+                                    {
+                                        self.launch_pdl_3d(
+                                            self.fns.ms_qsa_attn_verify_dense_2q,
+                                            2,
+                                            32,
+                                            (sub / 2) as u32,
+                                            256,
+                                            &mut a2[..11],
+                                        )?;
+                                    } else if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
                                         let mut ap: [*mut c_void; 17] = [
                                             (&mut qo as *mut CUdeviceptr).cast(),
                                             (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -2032,134 +2242,54 @@ impl Qwen4GpuEngine {
                                             (&mut plen_i32 as *mut i32).cast(),
                                         ];
                                         self.launch_pdl_3d(
-                                            self.fns.ms_qsa_attn_decode_m_nvfp4_tc_prefix,
+                                            self.fns.ms_qsa_attn_decode_m_prefix,
                                             2,
                                             32,
                                             sub as u32,
-                                            128,
+                                            256,
                                             &mut ap,
                                         )?;
                                     } else {
                                         self.launch_pdl_3d(
-                                            self.fns.ms_qsa_attn_decode_m_nvfp4_tc,
+                                            self.fns.ms_qsa_attn_decode_m,
                                             2,
                                             32,
                                             sub as u32,
-                                            128,
+                                            256,
                                             &mut a2,
                                         )?;
                                     }
-                                } else if !any_sparse
-                                    && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 4)
-                                    && m_u.is_multiple_of(4)
-                                {
-                                    let mut a4: [*mut c_void; 16] = [
-                                        (&mut qo as *mut CUdeviceptr).cast(),
-                                        (&mut kc_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut vc_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut ks_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut vs_ptrs as *mut CUdeviceptr).cast(),
+                                    let mut qg = pf_q_gate + (r0 * 4096 * 4) as u64;
+                                    let mut out = pf_attn_out + (r0 * 4096 * 4) as u64;
+                                    let mut oq = if fuse_qsa_i8 {
+                                        pf_flist_xq + (r0 * 1024 * 4) as u64
+                                    } else {
+                                        0
+                                    };
+                                    let mut osc = if fuse_qsa_i8 {
+                                        pf_flist_xsc + (r0 * 32 * 4) as u64
+                                    } else {
+                                        0
+                                    };
+                                    let mut r_flags = self.qsa_reduce_flags(32);
+                                    let mut a3: [*mut c_void; 7] = [
                                         (&mut so as *mut CUdeviceptr).cast(),
                                         (&mut sml as *mut CUdeviceptr).cast(),
-                                        (&mut sm as *mut CUdeviceptr).cast(),
-                                        (&mut r0_i as *mut i32).cast(),
-                                        (&mut mm as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
-                                        (&mut pk as *mut CUdeviceptr).cast(),
-                                        (&mut pv as *mut CUdeviceptr).cast(),
-                                        (&mut pks as *mut CUdeviceptr).cast(),
-                                        (&mut pvs as *mut CUdeviceptr).cast(),
-                                        (&mut plen_i32 as *mut i32).cast(),
+                                        (&mut qg as *mut CUdeviceptr).cast(),
+                                        (&mut out as *mut CUdeviceptr).cast(),
+                                        (&mut oq as *mut CUdeviceptr).cast(),
+                                        (&mut osc as *mut CUdeviceptr).cast(),
+                                        (&mut r_flags as *mut i32).cast(),
                                     ];
-                                    self.launch_pdl_3d(
-                                        self.fns.ms_qsa_attn_verify_dense_4q_prefix,
-                                        2,
-                                        32,
-                                        (sub / 4) as u32,
-                                        256,
-                                        &mut a4,
-                                    )?;
-                                } else if !any_sparse
-                                    && !low_ir::ms_count_pos_1403_ir(pfx_len as u64)
-                                    && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 2)
-                                    && m_u.is_multiple_of(2)
-                                {
-                                    self.launch_pdl_3d(
-                                        self.fns.ms_qsa_attn_verify_dense_2q,
-                                        2,
-                                        32,
-                                        (sub / 2) as u32,
-                                        256,
-                                        &mut a2[..11],
-                                    )?;
-                                } else if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
-                                    let mut ap: [*mut c_void; 17] = [
-                                        (&mut qo as *mut CUdeviceptr).cast(),
-                                        (&mut kc_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut vc_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut ks_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut vs_ptrs as *mut CUdeviceptr).cast(),
-                                        (&mut so as *mut CUdeviceptr).cast(),
-                                        (&mut sml as *mut CUdeviceptr).cast(),
-                                        (&mut sm as *mut CUdeviceptr).cast(),
-                                        (&mut r0_i as *mut i32).cast(),
-                                        (&mut mm as *mut i32).cast(),
-                                        (&mut ki8 as *mut i32).cast(),
-                                        (&mut sel_ptr as *mut CUdeviceptr).cast(),
-                                        (&mut pk as *mut CUdeviceptr).cast(),
-                                        (&mut pv as *mut CUdeviceptr).cast(),
-                                        (&mut pks as *mut CUdeviceptr).cast(),
-                                        (&mut pvs as *mut CUdeviceptr).cast(),
-                                        (&mut plen_i32 as *mut i32).cast(),
-                                    ];
-                                    self.launch_pdl_3d(
-                                        self.fns.ms_qsa_attn_decode_m_prefix,
-                                        2,
-                                        32,
+                                    self.launch_pdl(
+                                        self.qsa_reduce_s32_fn(fuse_qsa_i8),
+                                        16,
                                         sub as u32,
                                         256,
-                                        &mut ap,
+                                        &mut a3,
                                     )?;
-                                } else {
-                                    self.launch_pdl_3d(
-                                        self.fns.ms_qsa_attn_decode_m,
-                                        2,
-                                        32,
-                                        sub as u32,
-                                        256,
-                                        &mut a2,
-                                    )?;
+                                    r0 += rows_per_chunk;
                                 }
-                                let mut qg = pf_q_gate + (r0 * 4096 * 4) as u64;
-                                let mut out = pf_attn_out + (r0 * 4096 * 4) as u64;
-                                let mut oq = if fuse_qsa_i8 {
-                                    pf_flist_xq + (r0 * 1024 * 4) as u64
-                                } else {
-                                    0
-                                };
-                                let mut osc = if fuse_qsa_i8 {
-                                    pf_flist_xsc + (r0 * 32 * 4) as u64
-                                } else {
-                                    0
-                                };
-                                let mut r_flags = self.qsa_reduce_flags(32);
-                                let mut a3: [*mut c_void; 7] = [
-                                    (&mut so as *mut CUdeviceptr).cast(),
-                                    (&mut sml as *mut CUdeviceptr).cast(),
-                                    (&mut qg as *mut CUdeviceptr).cast(),
-                                    (&mut out as *mut CUdeviceptr).cast(),
-                                    (&mut oq as *mut CUdeviceptr).cast(),
-                                    (&mut osc as *mut CUdeviceptr).cast(),
-                                    (&mut r_flags as *mut i32).cast(),
-                                ];
-                                self.launch_pdl(
-                                    self.qsa_reduce_s32_fn(fuse_qsa_i8),
-                                    16,
-                                    sub as u32,
-                                    256,
-                                    &mut a3,
-                                )?;
-                                r0 += rows_per_chunk;
                             }
                             if let Some(pf_ref) = self.pf_scratch.as_ref() {
                                 if fuse_qsa_i8 {

@@ -337,6 +337,8 @@ pub(crate) struct Q4Kernels {
     pub(crate) ms_qsa_attn_decode_m_nvfp4_tc: VerifiedCuFunction,
     pub(crate) ms_qsa_attn_decode_m_prefix: VerifiedCuFunction,
     pub(crate) ms_qsa_attn_decode_m_nvfp4_tc_prefix: VerifiedCuFunction,
+    pub(crate) ms_qsa_attn_i8_fused_f32: VerifiedCuFunction,
+    pub(crate) ms_qsa_attn_i8_fused_i8: VerifiedCuFunction,
     pub(crate) ms_qsa_attn_verify_dense_2q: VerifiedCuFunction,
     pub(crate) ms_qsa_attn_verify_dense_4q_prefix: VerifiedCuFunction,
     pub(crate) ms_qsa_idx_prep_m: VerifiedCuFunction,
@@ -733,6 +735,8 @@ impl Q4Kernels {
             ms_qsa_attn_decode_m_nvfp4_tc: load("q4_ms_qsa_attn_decode_m_nvfp4_tc")?,
             ms_qsa_attn_decode_m_prefix: load("q4_ms_qsa_attn_decode_m_prefix")?,
             ms_qsa_attn_decode_m_nvfp4_tc_prefix: load("q4_ms_qsa_attn_decode_m_nvfp4_tc_prefix")?,
+            ms_qsa_attn_i8_fused_f32: load("q4_ms_qsa_attn_i8_fused_f32")?,
+            ms_qsa_attn_i8_fused_i8: load("q4_ms_qsa_attn_i8_fused_i8")?,
             ms_qsa_attn_verify_dense_2q: load("q4_ms_qsa_attn_verify_dense_2q")?,
             ms_qsa_attn_verify_dense_4q_prefix: load("q4_ms_qsa_attn_verify_dense_4q_prefix")?,
             ms_qsa_idx_prep_m: load("q4_ms_qsa_idx_prep_m")?,
@@ -1322,6 +1326,7 @@ pub struct Qwen4GpuEngine {
     pub(crate) logits_dirty_allow_bitset: core::cell::Cell<bool>,
     pub(crate) cert_head: Option<cert_head::Q4CertHeadGpu>,
     pub(crate) qsa_int_base2_max: bool,
+    pub(crate) qsa_fused_verify: bool,
     pub(crate) certified_rounding: bool,
     pub(crate) d_cert_round_stats: DeviceBuf,
     pub(crate) d_argmax: DeviceBuf,        // I32 [1]
@@ -3426,7 +3431,8 @@ impl Qwen4GpuEngine {
             let mut bo = down_part_ptr;
             let mut is_2t_dn_i32 = 2i32;
             let mut bsc: CUdeviceptr = 0;
-            let mut a2: [*mut c_void; 13] = [
+            let mut slot_lut_dn: CUdeviceptr = 0;
+            let mut a2: [*mut c_void; crate::generated_spec::Q4_PF_MOE_DOWN_ARGS_1598_SSOT] = [
                 (&mut dn as *mut CUdeviceptr).cast(),
                 (&mut dnsc as *mut CUdeviceptr).cast(),
                 (&mut dnsc2 as *mut CUdeviceptr).cast(),
@@ -3440,6 +3446,7 @@ impl Qwen4GpuEngine {
                 (&mut bo as *mut CUdeviceptr).cast(),
                 (&mut is_2t_dn_i32 as *mut i32).cast(),
                 (&mut bsc as *mut CUdeviceptr).cast(),
+                (&mut slot_lut_dn as *mut CUdeviceptr).cast(),
             ];
             self.launch_pdl(
                 self.fns.pf_moe_nvfp4_down_w4a4_bm64,

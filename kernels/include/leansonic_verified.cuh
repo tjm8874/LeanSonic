@@ -26,6 +26,8 @@ static constexpr uint32_t kCertHeadBf16TcVecK1602 = 32u;
 static constexpr uint32_t kCertHeadBf16TcQ4Max1602 = 15u;
 static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = 31u;
 static constexpr uint32_t kCertHeadBf16TcMaxM1602 = 16u;
+static constexpr uint32_t kQ4QsaFusedI8TileKeys1598 = 16u;
+static constexpr uint32_t kQ4QsaFusedXorMask1598 = 7u;
 
 // `attn_blocklist_tc` verified SMEM slice offsets (30,720 B total, 128B aligned, stage-disjoint)
 static constexpr uint32_t kAttnThreadsPerCta      = 128u;

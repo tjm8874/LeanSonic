@@ -10777,6 +10777,14 @@ pub const fn cert_head_mode_select_1602_ir(sm_arch: u64, use_min_p: bool, batch_
     (if ((sm_arch) < (120u64)) { (if ((use_min_p || ((8u64) <= (batch_m))) && ((q5_extra_mib) <= (free_vram_mib))) { 2u64 } else { 1u64 }) } else { (if (use_min_p && ((q5_extra_mib) <= (free_vram_mib))) { 2u64 } else { 0u64 }) })
 }
 
+/// Lean 4 SSOT (#1598): true iff n_rows*n_kv_heads >= 4*sm_count (>= 4 CTAs/SM), 0 < n_rows <= 512, kv_mode == 1 (INT8), and !has_rot.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ms_qsa_fused_eligible_1598_ir(n_rows: u64, n_kv_heads: u64, sm_count: u64, kv_mode: u64, has_rot: bool) -> bool {
+    (((((0u64) < (sm_count)) && (((0u64) < (n_rows)) && ((n_rows) <= (512u64)))) && (((4u64).saturating_mul(sm_count)) <= ((n_rows).saturating_mul(n_kv_heads)))) && (((kv_mode) == (1u64)) && (!(has_rot))))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]
