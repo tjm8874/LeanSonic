@@ -136,6 +136,7 @@ import LeanSonic.Proofs.IncrementalToolStream1583
 import LeanSonic.Proofs.GrammarNumericDirect1584
 import LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599
 import LeanSonic.Proofs.SelfSsotAudit28_1597
+import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.ClusterSyncContracts

@@ -10689,6 +10689,30 @@ pub const fn ink2_control_tokens_strict_order_1597_ir(t0: u64, t1: u64, t2: u64,
     ((((((((((t0) < (t1)) && ((t1) < (t2))) && ((t2) < (t3))) && ((t3) < (t4))) && ((t4) < (t5))) && ((t5) < (t6))) && ((t6) < (t7))) && ((t7) < (t8))) && ((t8) < (t9)))
 }
 
+/// Lean #1595 LowRustIR: true iff top ObjectFields frame is eligible for direct optional-field first-byte & single-step scan (`idx < len && !is_required && !additional_props`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_opt_fields_direct_eligible_1595_ir(idx: u64, len: u64, is_required: bool, additional_props: bool) -> bool {
+    ((((idx) < (len)) && (!(is_required))) && (!(additional_props)))
+}
+
+/// Lean #1595 LowRustIR: first byte of optional ObjectFields property opener (`','` if emitted_any else `'"'`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_opt_fields_key_first_byte_1595_ir(emitted_any: bool) -> u64 {
+    (if emitted_any { 44u64 } else { 34u64 })
+}
+
+/// Lean #1595 LowRustIR: true iff `'}'` is allowed at an optional ObjectFields position (`!any_later_required`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_opt_fields_close_allowed_1595_ir(any_later_required: bool) -> bool {
+    (!(any_later_required))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

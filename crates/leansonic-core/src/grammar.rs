@@ -24,9 +24,11 @@ use crate::generated_low_ir::{
     grammar_idx_in_bounds_1153_ir, grammar_lit_union_bsearch_eligible_1574_ir,
     grammar_lit_union_second_byte_eligible_1574_ir, grammar_nonzero_len_1153_ir,
     grammar_num_direct_eligible_1584_ir, grammar_num_step_is_delegate_1584_ir,
-    grammar_num_step_is_local_1584_ir, grammar_reached_limit_1153_ir,
-    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
-    grammar_within_limit_1153_ir, rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
+    grammar_num_step_is_local_1584_ir, grammar_opt_fields_close_allowed_1595_ir,
+    grammar_opt_fields_direct_eligible_1595_ir, grammar_opt_fields_key_first_byte_1595_ir,
+    grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
+    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
+    rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -1173,15 +1175,63 @@ impl GrammarState {
 
     /// Compute exact 256-bit allowed next-byte mask `[u64; 4]`.
     pub fn allowed_bytes(&self) -> [u64; 4] {
+        self.allowed_bytes_with_opt_fields_1595(true)
+    }
+
+    /// True when the normalized top frame is an optional `Frame::ObjectFields` with
+    /// `additional_properties == false` (`#1595` Arm B / Arm C eligibility).
+    #[inline]
+    pub fn is_opt_fields_direct_eligible_1595(&self) -> bool {
+        match self.stack.last() {
+            Some(Frame::ObjectFields {
+                properties,
+                idx,
+                additional_properties,
+                ..
+            }) => grammar_opt_fields_direct_eligible_1595_ir(
+                *idx as u64,
+                properties.len() as u64,
+                properties.get(*idx).is_none_or(|p| p.2),
+                *additional_properties,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Issue `#1595`: Compute exact 256-bit allowed next-byte mask with toggleable Arm B
+    /// direct `ObjectFields` first-byte calculation (avoids 256x stack clones per optional field).
+    pub fn allowed_bytes_with_opt_fields_1595(&self, opt_fields_direct: bool) -> [u64; 4] {
         match self.stack.last() {
             None => return [0u64; 4],
             Some(Frame::Union(branches)) if self.stack.len() == 1 => {
                 let mut mask = [0u64; 4];
                 for br in branches {
-                    let bm = br.allowed_bytes();
+                    let bm = br.allowed_bytes_with_opt_fields_1595(opt_fields_direct);
                     for i in 0..4 {
                         mask[i] |= bm[i];
                     }
+                }
+                return mask;
+            }
+            Some(Frame::ObjectFields {
+                properties,
+                idx,
+                emitted_any,
+                additional_properties,
+            }) if opt_fields_direct
+                && grammar_opt_fields_direct_eligible_1595_ir(
+                    *idx as u64,
+                    properties.len() as u64,
+                    properties.get(*idx).is_none_or(|p| p.2),
+                    *additional_properties,
+                ) =>
+            {
+                let mut mask = [0u64; 4];
+                let kb = grammar_opt_fields_key_first_byte_1595_ir(*emitted_any) as u8;
+                mask[(kb >> 6) as usize] |= 1u64 << (kb & 63);
+                let any_later_req = properties[*idx..].iter().any(|(_, _, r)| *r);
+                if grammar_opt_fields_close_allowed_1595_ir(any_later_req) {
+                    mask[(b'}' >> 6) as usize] |= 1u64 << (b'}' & 63);
                 }
                 return mask;
             }
@@ -2267,6 +2317,12 @@ pub struct CompiledGrammar {
     num_direct_mask_enabled_1584: bool,
     /// `#1584` independent Arm C toggle for `unique_allowed_token_in_state` early stop on 2nd ID.
     num_direct_unique_enabled_1584: bool,
+    /// `#1595` Arm B toggle: direct first-byte calculation for optional `ObjectFields`
+    /// (`additional_properties == false`), eliminating 256x stack clones in `allowed_bytes()`.
+    opt_fields_arm_b_enabled_1595: bool,
+    /// `#1595` Arm C toggle: single `advance_byte(b0)` per first-byte bucket shared by
+    /// `allow_bitset_for_state` and `unique_allowed_token_in_state` for optional `ObjectFields`.
+    opt_fields_arm_c_enabled_1595: bool,
     /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
     any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
     /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
@@ -2330,6 +2386,8 @@ impl CompiledGrammar {
             literal_union_unique_mode_1574: 2,
             num_direct_mask_enabled_1584: true,
             num_direct_unique_enabled_1584: true,
+            opt_fields_arm_b_enabled_1595: true,
+            opt_fields_arm_c_enabled_1595: true,
             any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: true,
@@ -2392,6 +2450,8 @@ impl CompiledGrammar {
             literal_union_unique_mode_1574: self.literal_union_unique_mode_1574,
             num_direct_mask_enabled_1584: self.num_direct_mask_enabled_1584,
             num_direct_unique_enabled_1584: self.num_direct_unique_enabled_1584,
+            opt_fields_arm_b_enabled_1595: self.opt_fields_arm_b_enabled_1595,
+            opt_fields_arm_c_enabled_1595: self.opt_fields_arm_c_enabled_1595,
             any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
@@ -2487,6 +2547,75 @@ impl CompiledGrammar {
     /// Issue `#1584`: Independently toggle direct 13-state numeric uniqueness early-stop (`true` = Arm C).
     pub fn set_num_direct_unique_enabled_1584(&mut self, enabled: bool) {
         self.num_direct_unique_enabled_1584 = enabled;
+    }
+
+    /// Issue `#1595`: Toggle Arm B direct first-byte mask for optional `ObjectFields`.
+    pub fn set_opt_fields_arm_b_enabled_1595(&mut self, enabled: bool) {
+        self.opt_fields_arm_b_enabled_1595 = enabled;
+    }
+
+    /// Issue `#1595`: Toggle Arm C single-`advance_byte` bucket scan for optional `ObjectFields`.
+    pub fn set_opt_fields_arm_c_enabled_1595(&mut self, enabled: bool) {
+        self.opt_fields_arm_c_enabled_1595 = enabled;
+    }
+
+    /// Issue `#1595` Arm C: Shared visitor for eligible optional `Frame::ObjectFields` states.
+    /// Computes `advance_byte(b0)` ONCE per allowed first byte (at most 2 buckets: `"` / `,` and
+    /// optionally `}`), holding only a single `GrammarState` at a time. Checks 1-byte tokens
+    /// immediately, rejects multi-byte tokens on empty root close, compares literal prefixes
+    /// in-place, and falls back to exact `next_state.can_accept_bytes(rest)` for cross-key /
+    /// nested-parent tokens.
+    fn visit_opt_fields_direct_allowed_1595<F>(&self, state: &GrammarState, mut on_tid: F)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if state.is_accepting() {
+            for &eos in &self.eos_token_ids {
+                if !on_tid(eos) {
+                    return;
+                }
+            }
+        }
+        let allowed_first =
+            state.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
+        for (wi, &word) in allowed_first.iter().enumerate() {
+            let mut w = word;
+            while grammar_nonzero_len_1153_ir(w) {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let b0 = (wi << 6) + bit;
+                let Some(next_state) = state.advance_byte(b0 as u8) else {
+                    continue;
+                };
+                let empty_after = next_state.stack.is_empty();
+                let top_lit: Option<&[u8]> = match next_state.stack.last() {
+                    Some(Frame::Literal { bytes, pos }) if *pos < bytes.len() => {
+                        Some(&bytes[*pos..])
+                    }
+                    _ => None,
+                };
+                for &tid in &self.first_byte_buckets[b0] {
+                    let bytes = &self.vocab_bytes[tid as usize];
+                    let rest = &bytes[1..];
+                    let ok = if rest.is_empty() {
+                        true
+                    } else if empty_after {
+                        false
+                    } else if let Some(lit_rem) = top_lit {
+                        if rest.len() <= lit_rem.len() {
+                            lit_rem.starts_with(rest)
+                        } else {
+                            rest.starts_with(lit_rem) && next_state.can_accept_bytes(rest)
+                        }
+                    } else {
+                        next_state.can_accept_bytes(rest)
+                    };
+                    if ok && !on_tid(tid) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -3085,7 +3214,8 @@ impl CompiledGrammar {
             }
         }
         if let Some(parent) = state.advance_byte(b'"') {
-            let parent_allowed = parent.allowed_bytes();
+            let parent_allowed =
+                parent.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
             for (wi, &word) in parent_allowed.iter().enumerate() {
                 let mut w = word;
                 while grammar_nonzero_len_1153_ir(w) {
@@ -3400,7 +3530,8 @@ impl CompiledGrammar {
                 let mut next_state = state.clone();
                 next_state.stack.pop();
                 next_state.normalize();
-                let next_allowed = next_state.allowed_bytes();
+                let next_allowed = next_state
+                    .allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
                 let b0 = rem[0];
                 if grammar_eq_u64_1153_ir(rem.len() as u64, 1) {
                     if let Some(sb) = &self.second_byte_index[b0 as usize] {
@@ -3525,6 +3656,18 @@ impl CompiledGrammar {
                 true
             });
             bs
+        } else if self.opt_fields_arm_c_enabled_1595
+            && !awaiting_control_opener
+            && state.is_opt_fields_direct_eligible_1595()
+        {
+            // Issue #1595 (`GrammarOptionalFields1595.lean`): single `advance_byte(b0)` per
+            // allowed first byte (`"` / `,`, plus `}` when no later required fields exist).
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            self.visit_opt_fields_direct_allowed_1595(state, |tid| {
+                bs.allow(tid as usize);
+                true
+            });
+            bs
         } else {
             let mut bs = AllowBitset::new_empty(n_vocab);
             if state.is_accepting() {
@@ -3532,7 +3675,8 @@ impl CompiledGrammar {
                     bs.allow(eos as usize);
                 }
             }
-            let allowed_first = state.allowed_bytes();
+            let allowed_first =
+                state.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
             for (wi, &word) in allowed_first.iter().enumerate() {
                 let mut w = word;
                 while grammar_nonzero_len_1153_ir(w) {
@@ -3816,7 +3960,8 @@ impl CompiledGrammar {
             let mut next_state = state.clone();
             next_state.stack.pop();
             next_state.normalize();
-            let next_allowed = next_state.allowed_bytes();
+            let next_allowed =
+                next_state.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
             let b0 = rem[0];
             let mut found: Option<u32> = None;
             let mut record = |tid: u32| -> bool {
@@ -3892,6 +4037,25 @@ impl CompiledGrammar {
             });
             return if multiple { None } else { found };
         }
+        if self.opt_fields_arm_c_enabled_1595
+            && !awaiting_control_opener
+            && state.is_opt_fields_direct_eligible_1595()
+        {
+            let mut found: Option<u32> = None;
+            let mut multiple = false;
+            self.visit_opt_fields_direct_allowed_1595(state, |tid| {
+                if let Some(prev) = found {
+                    if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
+                        multiple = true;
+                        return false;
+                    }
+                } else {
+                    found = Some(tid);
+                }
+                true
+            });
+            return if multiple { None } else { found };
+        }
         let mut found: Option<u32> = None;
         if state.is_accepting() {
             for &eos in &self.eos_token_ids {
@@ -3904,7 +4068,8 @@ impl CompiledGrammar {
                 }
             }
         }
-        let allowed_first = state.allowed_bytes();
+        let allowed_first =
+            state.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
         for (wi, &word) in allowed_first.iter().enumerate() {
             let mut w = word;
             while grammar_nonzero_len_1153_ir(w) {
