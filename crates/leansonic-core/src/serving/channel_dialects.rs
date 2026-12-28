@@ -1515,6 +1515,9 @@ pub struct JsonLiveToolStreamer {
     env_scan_pos: usize,
     env_name_checked: bool,
     env_rejected: bool,
+    env_live_emitted: usize,
+    env_deferred_tools: Vec<OpenAiToolDef>,
+    env_deferred_tools_active: bool,
     env_in_args: bool,
     env_args_is_string: bool,
     env_args_depth: usize,
@@ -1601,6 +1604,9 @@ impl JsonLiveToolStreamer {
         self.env_scan_pos = 0;
         self.env_name_checked = false;
         self.env_rejected = false;
+        self.env_live_emitted = 0;
+        self.env_deferred_tools.clear();
+        self.env_deferred_tools_active = false;
         self.env_in_args = false;
         self.env_args_is_string = false;
         self.env_args_depth = 0;
@@ -1609,8 +1615,11 @@ impl JsonLiveToolStreamer {
         self.env_args_done = false;
     }
 
-    /// Envelope mode: incrementally parses `{"name":"...","arguments":{...}}` and emits
-    /// `ToolCallStart` as soon as the declared name closes, then streams `ToolCallArgs` live.
+    /// Envelope mode: incrementally parses flat depth-1 `{"name":"...","arguments"|"parameters":{...}}`
+    /// and emits `ToolCallStart` + live `ToolCallArgs` only when the Lean `#1604` live-eligibility
+    /// invariant holds (`tool_envelope_live_eligible_1604_ir`). Arrays (`[...]`), reversed-key
+    /// objects (`{"arguments":{"name":...},"name":...}`), and `"function"` wrappers defer cleanly
+    /// BEFORE emitting any header so `stream: true` matches `stream: false` identically.
     pub fn push_envelope_bytes<F>(
         &mut self,
         bytes: &[u8],
@@ -1620,7 +1629,7 @@ impl JsonLiveToolStreamer {
     ) where
         F: FnMut(StreamDelta<'_>) + ?Sized,
     {
-        if !tools_active || self.env_rejected || self.env_args_done || bytes.is_empty() {
+        if !tools_active || self.env_args_done || bytes.is_empty() {
             return;
         }
         self.utf8_buf.extend_from_slice(bytes);
@@ -1629,55 +1638,48 @@ impl JsonLiveToolStreamer {
         if decoded.is_empty() {
             return;
         }
+        if self.env_rejected {
+            // Retain deferred envelope bytes only when a prior envelope already live-streamed
+            // so `finish_envelope` can flush it via the shared batch parser (`#1604`).
+            if self.next_call_index > 0 {
+                self.env_buf.push_str(&decoded);
+            }
+            return;
+        }
         self.env_buf.push_str(&decoded);
 
-        if !self.env_name_checked {
-            if let Some((raw_name, end_pos)) =
-                Self::extract_complete_json_string_field(&self.env_buf, "name")
-            {
-                self.env_name_checked = true;
-                let allowed = crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
-                    tools_active,
-                    crate::serving::is_declared_openai_tool_name(&raw_name, tools),
-                );
-                if allowed && !raw_name.is_empty() {
+        if !self.env_in_args {
+            match Self::scan_envelope_top_level_header(&self.env_buf, tools, tools_active) {
+                EnvelopeHeaderScan::NeedMore => return,
+                EnvelopeHeaderScan::Defer => {
+                    self.env_rejected = true;
+                    if self.next_call_index > 0 {
+                        self.env_deferred_tools = tools.to_vec();
+                        self.env_deferred_tools_active = tools_active;
+                    }
+                    return;
+                }
+                EnvelopeHeaderScan::Ready {
+                    name,
+                    val_start,
+                    is_string,
+                } => {
+                    self.env_name_checked = true;
                     let idx = self.next_call_index;
                     self.next_call_index += 1;
                     self.active_index = Some(idx);
-                    self.env_scan_pos = end_pos;
-                    on_event(StreamDelta::ToolCallStart {
-                        index: idx,
-                        name: &raw_name,
-                    });
-                } else {
-                    self.env_rejected = true;
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-
-        if !self.env_in_args {
-            if let Some(val_start) = Self::find_json_field_value_start(&self.env_buf, "arguments") {
-                let first = self.env_buf.as_bytes()[val_start];
-                if first == b'{' {
+                    self.env_live_emitted += 1;
                     self.env_in_args = true;
-                    self.env_args_is_string = false;
+                    self.env_args_is_string = is_string;
                     self.env_args_depth = 0;
                     self.env_args_in_str = false;
                     self.env_args_escape = false;
-                    self.env_scan_pos = val_start;
-                } else if first == b'"' {
-                    self.env_in_args = true;
-                    self.env_args_is_string = true;
-                    self.env_args_escape = false;
-                    self.env_scan_pos = val_start + 1;
-                } else {
-                    return;
+                    self.env_scan_pos = if is_string { val_start + 1 } else { val_start };
+                    on_event(StreamDelta::ToolCallStart {
+                        index: idx,
+                        name: &name,
+                    });
                 }
-            } else {
-                return;
             }
         }
 
@@ -1795,14 +1797,48 @@ impl JsonLiveToolStreamer {
         }
     }
 
-    pub fn finish_envelope<F>(&mut self, _on_event: &mut F)
+    pub fn finish_envelope<F>(&mut self, on_event: &mut F)
     where
         F: FnMut(StreamDelta<'_>) + ?Sized,
     {
+        if self.env_rejected
+            && self.env_deferred_tools_active
+            && crate::generated_low_ir::tool_envelope_deferred_fallback_1604_ir(
+                self.env_live_emitted as u64,
+                self.next_call_index as u64,
+            )
+        {
+            if !self.utf8_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&self.utf8_buf).into_owned();
+                self.env_buf.push_str(&tail);
+            }
+            let calls = crate::serving::parse_inkling_json_tool_calls_filtered(
+                std::slice::from_ref(&self.env_buf),
+                &self.env_deferred_tools,
+            );
+            for call in calls {
+                let idx = self.next_call_index;
+                self.next_call_index += 1;
+                on_event(StreamDelta::ToolCallStart {
+                    index: idx,
+                    name: &call.name,
+                });
+                if !call.arguments_json.is_empty() {
+                    on_event(StreamDelta::ToolCallArgs {
+                        index: idx,
+                        arguments_delta: &call.arguments_json,
+                    });
+                }
+            }
+        }
         self.active_index = None;
         self.utf8_buf.clear();
         self.env_buf.clear();
         self.env_scan_pos = 0;
+        self.env_rejected = false;
+        self.env_live_emitted = 0;
+        self.env_deferred_tools.clear();
+        self.env_deferred_tools_active = false;
     }
 
     fn drain_utf8(buf: &mut Vec<u8>, mut emit: impl FnMut(&str)) {
@@ -1834,36 +1870,153 @@ impl JsonLiveToolStreamer {
         }
     }
 
-    fn find_json_field_value_start(src: &str, key: &str) -> Option<usize> {
-        let needle = format!("\"{key}\"");
-        let idx = src.find(&needle)?;
+    /// Strict depth-1 JSON object header scanner (`#1604`).
+    /// Never matches keys inside nested objects/arrays and enforces Lean 4
+    /// `tool_envelope_live_eligible_1604_ir` before any `ToolCallStart` can fire.
+    fn scan_envelope_top_level_header(
+        src: &str,
+        tools: &[OpenAiToolDef],
+        tools_active: bool,
+    ) -> EnvelopeHeaderScan {
         let bytes = src.as_bytes();
-        let mut p = idx + needle.len();
+        let mut p = 0usize;
         while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
             p += 1;
         }
-        if p >= bytes.len() || bytes[p] != b':' {
-            return None;
+        if p >= bytes.len() {
+            return EnvelopeHeaderScan::NeedMore;
+        }
+        let is_root_obj = bytes[p] == b'{';
+        if !crate::generated_low_ir::tool_envelope_live_eligible_1604_ir(
+            is_root_obj,
+            true,
+            true,
+            true,
+            false,
+        ) {
+            return EnvelopeHeaderScan::Defer;
         }
         p += 1;
-        while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+
+        let mut found_name: Option<String> = None;
+        let mut expect_comma = false;
+        loop {
+            while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                return EnvelopeHeaderScan::NeedMore;
+            }
+            if bytes[p] == b'}' {
+                return EnvelopeHeaderScan::Defer;
+            }
+            if expect_comma {
+                if bytes[p] != b',' {
+                    return EnvelopeHeaderScan::Defer;
+                }
+                p += 1;
+                while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+                    p += 1;
+                }
+                if p >= bytes.len() {
+                    return EnvelopeHeaderScan::NeedMore;
+                }
+            }
+            if bytes[p] != b'"' {
+                return EnvelopeHeaderScan::Defer;
+            }
+            let (key, next_p) = match Self::parse_json_string_at(src, p) {
+                JsonScanStep::Complete(v) => v,
+                JsonScanStep::NeedMore => return EnvelopeHeaderScan::NeedMore,
+                JsonScanStep::Invalid => return EnvelopeHeaderScan::Defer,
+            };
+            p = next_p;
+            while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                return EnvelopeHeaderScan::NeedMore;
+            }
+            if bytes[p] != b':' {
+                return EnvelopeHeaderScan::Defer;
+            }
             p += 1;
-        }
-        if p < bytes.len() {
-            Some(p)
-        } else {
-            None
+            while p < bytes.len() && is_mg_ws_byte(bytes[p]) {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                return EnvelopeHeaderScan::NeedMore;
+            }
+
+            if key == "function" {
+                let _ = crate::generated_low_ir::tool_envelope_live_eligible_1604_ir(
+                    true,
+                    found_name.is_some(),
+                    false,
+                    false,
+                    true,
+                );
+                return EnvelopeHeaderScan::Defer;
+            }
+            if key == "arguments" || key == "parameters" {
+                let has_name = found_name.is_some();
+                if !crate::generated_low_ir::tool_envelope_live_eligible_1604_ir(
+                    true, has_name, true, has_name, false,
+                ) {
+                    return EnvelopeHeaderScan::Defer;
+                }
+                let first = bytes[p];
+                if first == b'{' || first == b'"' {
+                    return EnvelopeHeaderScan::Ready {
+                        name: found_name.unwrap(),
+                        val_start: p,
+                        is_string: first == b'"',
+                    };
+                }
+                return EnvelopeHeaderScan::Defer;
+            }
+            if key == "name" {
+                if bytes[p] != b'"' {
+                    return EnvelopeHeaderScan::Defer;
+                }
+                let (raw_name, val_end) = match Self::parse_json_string_at(src, p) {
+                    JsonScanStep::Complete(v) => v,
+                    JsonScanStep::NeedMore => return EnvelopeHeaderScan::NeedMore,
+                    JsonScanStep::Invalid => return EnvelopeHeaderScan::Defer,
+                };
+                let trimmed = raw_name.trim().to_string();
+                let allowed = crate::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
+                    tools_active,
+                    crate::serving::is_declared_openai_tool_name(&trimmed, tools),
+                );
+                if !allowed || trimmed.is_empty() {
+                    return EnvelopeHeaderScan::Defer;
+                }
+                found_name = Some(trimmed);
+                p = val_end;
+                expect_comma = true;
+                continue;
+            }
+            // Any other depth-1 key (e.g. `"type":"function"`, `"id":"..."`): skip complete value.
+            p = match Self::skip_json_value_at(src, p) {
+                JsonScanStep::Complete(end) => end,
+                JsonScanStep::NeedMore => return EnvelopeHeaderScan::NeedMore,
+                JsonScanStep::Invalid => return EnvelopeHeaderScan::Defer,
+            };
+            expect_comma = true;
         }
     }
 
-    fn extract_complete_json_string_field(src: &str, key: &str) -> Option<(String, usize)> {
-        let val_start = Self::find_json_field_value_start(src, key)?;
-        if src.as_bytes()[val_start] != b'"' {
-            return None;
+    fn parse_json_string_at(src: &str, quote_pos: usize) -> JsonScanStep<(String, usize)> {
+        let bytes = src.as_bytes();
+        if quote_pos >= bytes.len() || bytes[quote_pos] != b'"' {
+            return JsonScanStep::Invalid;
         }
         let mut out = String::new();
         let mut esc = false;
-        for (rel, ch) in src[val_start + 1..].char_indices() {
+        let slice = &src[quote_pos + 1..];
+        let mut chars = slice.char_indices().peekable();
+        while let Some((rel, ch)) = chars.next() {
             if esc {
                 match ch {
                     '"' => out.push('"'),
@@ -1872,19 +2025,111 @@ impl JsonLiveToolStreamer {
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'u' => {
+                        let rem = &slice[rel + 1..];
+                        if rem.len() < 4 {
+                            return JsonScanStep::NeedMore;
+                        }
+                        let hex = &rem[..4];
+                        let Ok(code) = u32::from_str_radix(hex, 16) else {
+                            return JsonScanStep::Invalid;
+                        };
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                        for _ in 0..4 {
+                            chars.next();
+                        }
+                    }
                     other => out.push(other),
                 }
                 esc = false;
             } else if ch == '\\' {
                 esc = true;
             } else if ch == '"' {
-                return Some((out, val_start + 1 + rel + 1));
+                return JsonScanStep::Complete((out, quote_pos + 1 + rel + 1));
             } else {
                 out.push(ch);
             }
         }
-        None
+        JsonScanStep::NeedMore
     }
+
+    fn skip_json_value_at(src: &str, start: usize) -> JsonScanStep<usize> {
+        let bytes = src.as_bytes();
+        if start >= bytes.len() {
+            return JsonScanStep::NeedMore;
+        }
+        match bytes[start] {
+            b'"' => match Self::parse_json_string_at(src, start) {
+                JsonScanStep::Complete((_, end)) => JsonScanStep::Complete(end),
+                JsonScanStep::NeedMore => JsonScanStep::NeedMore,
+                JsonScanStep::Invalid => JsonScanStep::Invalid,
+            },
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                for (rel, &b) in bytes[start..].iter().enumerate() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return JsonScanStep::Complete(start + rel + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                JsonScanStep::NeedMore
+            }
+            _ => {
+                let mut p = start;
+                while p < bytes.len()
+                    && !matches!(bytes[p], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    p += 1;
+                }
+                if p == start {
+                    JsonScanStep::Invalid
+                } else if p >= bytes.len() {
+                    JsonScanStep::NeedMore
+                } else {
+                    JsonScanStep::Complete(p)
+                }
+            }
+        }
+    }
+}
+
+enum EnvelopeHeaderScan {
+    NeedMore,
+    Defer,
+    Ready {
+        name: String,
+        val_start: usize,
+        is_string: bool,
+    },
+}
+
+enum JsonScanStep<T> {
+    Complete(T),
+    NeedMore,
+    Invalid,
 }
 
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:

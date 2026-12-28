@@ -10617,6 +10617,22 @@ pub const fn tool_stream_finish_is_tool_calls_1583_ir(completed_valid_calls: u64
     ((0u64) < (completed_valid_calls))
 }
 
+/// Lean #1604 LowRustIR: allow incremental JSON envelope streaming only for flat depth-1 objects with declared name before arguments/parameters.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_envelope_live_eligible_1604_ir(is_root_obj: bool, has_top_name: bool, has_top_args: bool, after_top_name: bool, is_func_wrapper: bool) -> bool {
+    (((is_root_obj && has_top_name) && (has_top_args && after_top_name)) && (!(is_func_wrapper)))
+}
+
+/// Lean #1604 LowRustIR: emit deferred envelope via batch parser at finish_envelope iff live_emitted == 0 and a prior call already streamed.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_envelope_deferred_fallback_1604_ir(live_emitted: u64, opened_prior: u64) -> bool {
+    (((live_emitted) == (0u64)) && ((0u64) < (opened_prior)))
+}
+
 /// SSOT #1584: enable direct 13-state numeric mask/uniqueness fast path iff enabled, not awaiting control opener, normalized parent is Empty or non-empty Literal, and st_id < 13.
 #[inline]
 #[rustfmt::skip]

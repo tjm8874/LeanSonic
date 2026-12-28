@@ -121,6 +121,92 @@ def irToolStreamEmitTrailingBatch1583Expr : BoolExpr :=
 def irToolStreamFinishIsToolCalls1583Expr : BoolExpr :=
   .lt (.lit 0) (.var "completed_valid_calls")
 
+-- ============================================================================
+-- Issue #1604 — Depth-1 JSON Envelope Live-Eligibility & Deferred Multi-Block Fallback
+-- ============================================================================
+
+/-- Live incremental envelope streaming (`JsonLiveToolStreamer`) is permitted ONLY when the
+    envelope root is a single JSON object (`isRootObj`), a declared depth-1 `"name"` appears
+    before depth-1 `"arguments"`/`"parameters"` (`hasTopName && hasTopArgs && afterTopName`),
+    and it is not a nested `"function"` wrapper (`!isFuncWrapper`). Arrays (`[...]`),
+    reversed-key objects (`{"arguments":{"name":...},"name":...}`), and `"function"` wrappers
+    all defer cleanly BEFORE any `ToolCallStart` is emitted (`#1604`). -/
+def toolEnvelopeLiveEligible1604
+    (isRootObj hasTopName hasTopArgs afterTopName isFuncWrapper : Bool) : Bool :=
+  isRootObj && hasTopName && hasTopArgs && afterTopName && !isFuncWrapper
+
+/-- When a deferred envelope finishes after a prior envelope in the same turn already emitted
+    live deltas (`0 < openedPrior`), the streamer MUST emit the deferred envelope via the shared
+    batch parser iff `liveEmitted == 0`, preventing both dropped calls and double-emission (`#1604`). -/
+def toolEnvelopeDeferredFallback1604 (liveEmitted openedPrior : Nat) : Bool :=
+  decide (liveEmitted == 0) && decide (0 < openedPrior)
+
+theorem tool_envelope_array_defers_1604
+    (hasTopName hasTopArgs afterTopName isFuncWrapper : Bool) :
+    toolEnvelopeLiveEligible1604 false hasTopName hasTopArgs afterTopName isFuncWrapper = false := by
+  rfl
+
+theorem tool_envelope_args_before_name_defers_1604
+    (isRootObj hasTopName hasTopArgs isFuncWrapper : Bool) :
+    toolEnvelopeLiveEligible1604 isRootObj hasTopName hasTopArgs false isFuncWrapper = false := by
+  unfold toolEnvelopeLiveEligible1604
+  cases isRootObj <;> cases hasTopName <;> cases hasTopArgs <;> cases isFuncWrapper <;> rfl
+
+theorem tool_envelope_func_wrapper_defers_1604
+    (isRootObj hasTopName hasTopArgs afterTopName : Bool) :
+    toolEnvelopeLiveEligible1604 isRootObj hasTopName hasTopArgs afterTopName true = false := by
+  unfold toolEnvelopeLiveEligible1604
+  cases isRootObj <;> cases hasTopName <;> cases hasTopArgs <;> cases afterTopName <;> rfl
+
+theorem tool_envelope_deferred_no_dup_1604 (liveEmitted openedPrior : Nat) (hLive : 0 < liveEmitted) :
+    toolEnvelopeDeferredFallback1604 liveEmitted openedPrior = false := by
+  unfold toolEnvelopeDeferredFallback1604
+  have hNe : liveEmitted ≠ 0 := by omega
+  simp [hNe]
+
+theorem tool_envelope_deferred_no_drop_1604 (openedPrior : Nat) (hPrior : 0 < openedPrior) :
+    toolEnvelopeDeferredFallback1604 0 openedPrior = true := by
+  unfold toolEnvelopeDeferredFallback1604
+  simp [hPrior]
+
+def irToolEnvelopeLiveEligible1604Expr : BoolExpr :=
+  .and
+    (.and
+      (.and (.var "is_root_obj") (.var "has_top_name"))
+      (.and (.var "has_top_args") (.var "after_top_name")))
+    (.not (.var "is_func_wrapper"))
+
+def irToolEnvelopeDeferredFallback1604Expr : BoolExpr :=
+  .and (.eq (.var "live_emitted") (.lit 0)) (.lt (.lit 0) (.var "opened_prior"))
+
+theorem ir_tool_envelope_live_eligible_1604_equiv
+    (isRootObj hasTopName hasTopArgs afterTopName isFuncWrapper : Bool) :
+    evalBool
+      { u64Val := fun _ => 0
+        boolVal := fun k => match k with
+          | "is_root_obj" => isRootObj
+          | "has_top_name" => hasTopName
+          | "has_top_args" => hasTopArgs
+          | "after_top_name" => afterTopName
+          | "is_func_wrapper" => isFuncWrapper
+          | _ => false }
+      irToolEnvelopeLiveEligible1604Expr =
+      toolEnvelopeLiveEligible1604 isRootObj hasTopName hasTopArgs afterTopName isFuncWrapper := by
+  unfold irToolEnvelopeLiveEligible1604Expr toolEnvelopeLiveEligible1604
+  cases isRootObj <;> cases hasTopName <;> cases hasTopArgs <;> cases afterTopName <;>
+    cases isFuncWrapper <;> rfl
+
+theorem ir_tool_envelope_deferred_fallback_1604_equiv (liveEmitted openedPrior : Nat) :
+    evalBool
+      { u64Val := fun k => match k with
+          | "live_emitted" => liveEmitted
+          | "opened_prior" => openedPrior
+          | _ => 0
+        boolVal := fun _ => false }
+      irToolEnvelopeDeferredFallback1604Expr =
+      toolEnvelopeDeferredFallback1604 liveEmitted openedPrior := by
+  rfl
+
 theorem ir_tool_stream_start_allowed_1583_equiv (idx openedCalls : Nat) :
     evalBool
       { u64Val := fun k => match k with | "idx" => idx | "opened_calls" => openedCalls | _ => 0
@@ -168,6 +254,19 @@ def incrementalToolStream1583Fns : List FnDecl :=
   , { name := "tool_stream_finish_is_tool_calls_1583_ir"
       doc := "Lean #1583 LowRustIR: fail-closed finish_reason == tool_calls iff completed_valid_calls > 0."
       params := [("completed_valid_calls", .u64)]
-      body := .retBool irToolStreamFinishIsToolCalls1583Expr } ]
+      body := .retBool irToolStreamFinishIsToolCalls1583Expr }
+  , { name := "tool_envelope_live_eligible_1604_ir"
+      doc := "Lean #1604 LowRustIR: allow incremental JSON envelope streaming only for flat depth-1 objects with declared name before arguments/parameters."
+      params :=
+        [ ("is_root_obj", .bool)
+        , ("has_top_name", .bool)
+        , ("has_top_args", .bool)
+        , ("after_top_name", .bool)
+        , ("is_func_wrapper", .bool) ]
+      body := .retBool irToolEnvelopeLiveEligible1604Expr }
+  , { name := "tool_envelope_deferred_fallback_1604_ir"
+      doc := "Lean #1604 LowRustIR: emit deferred envelope via batch parser at finish_envelope iff live_emitted == 0 and a prior call already streamed."
+      params := [("live_emitted", .u64), ("opened_prior", .u64)]
+      body := .retBool irToolEnvelopeDeferredFallback1604Expr } ]
 
 end LeanSonic.Proofs.IncrementalToolStream1583
