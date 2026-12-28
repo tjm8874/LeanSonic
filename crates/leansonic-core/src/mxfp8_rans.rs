@@ -14,10 +14,15 @@ mod scale_context;
 pub use mean_scales::pack_mean_scales;
 pub use scale_context::pack_scale_context;
 
-pub const TILE: usize = 128 * 1024;
-const PRECISION: u32 = 12;
-const TOTAL: u32 = 1 << PRECISION;
-const LOWER: u32 = 1 << 23;
+use crate::generated_spec::{
+    RANS_BLOCK_BYTES_1597_SSOT, RANS_NVFP4_CONTEXTS_1597_SSOT, RANS_PRECISION_BITS_1597_SSOT,
+    RANS_RENORM_LOWER_1597_SSOT, RANS_TILE_BYTES_1597_SSOT, RANS_TOTAL_FREQ_1597_SSOT,
+};
+
+pub const TILE: usize = RANS_TILE_BYTES_1597_SSOT;
+const PRECISION: u32 = RANS_PRECISION_BITS_1597_SSOT;
+const TOTAL: u32 = RANS_TOTAL_FREQ_1597_SSOT;
+const LOWER: u32 = RANS_RENORM_LOWER_1597_SSOT;
 
 fn frequencies(bytes: &[u8]) -> [u16; 256] {
     let mut histogram = [0i64; 256];
@@ -127,7 +132,7 @@ fn write_frames(
     Ok(written + pad)
 }
 
-const NVFP4_CONTEXTS: usize = 64;
+const NVFP4_CONTEXTS: usize = RANS_NVFP4_CONTEXTS_1597_SSOT;
 
 // Bits 0..2 hold the largest preceding magnitude in this eight-byte block.
 #[inline]
@@ -738,7 +743,7 @@ impl<'a> Matrix<'a> {
         &self,
         emit: impl FnMut(usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        const BLOCK: usize = 4 * TILE;
+        const BLOCK: usize = RANS_BLOCK_BYTES_1597_SSOT;
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
         if self.count < 16 << 20 || workers == 1 {
             return self.for_each_chunk(emit);

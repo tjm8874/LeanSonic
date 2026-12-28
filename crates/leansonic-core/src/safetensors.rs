@@ -72,8 +72,8 @@ mod os_mmap {
     use std::io;
     use std::os::fd::AsRawFd;
 
-    const PROT_READ: i32 = 1;
-    const MAP_PRIVATE: i32 = 2;
+    const PROT_READ: i32 = crate::generated_spec::POSIX_PROT_READ_1597_SSOT;
+    const MAP_PRIVATE: i32 = crate::generated_spec::POSIX_MAP_PRIVATE_1597_SSOT;
 
     unsafe extern "C" {
         fn mmap(
@@ -169,8 +169,8 @@ pub struct MappedSafeTensors {
     tensors: HashMap<String, TensorInfo>,
 }
 
-/// Default OS page size (`4096 B`) for inward page-aligned page-cache eviction (#655).
-pub const EVICT_PAGE_SIZE: usize = 4096;
+/// Default OS page size (`4096 B`) for inward page-aligned page-cache eviction (#655, Lean #1597 SSOT).
+pub const EVICT_PAGE_SIZE: usize = crate::generated_spec::EVICT_PAGE_SIZE_1597_SSOT;
 
 /// Returns `true` unless `LEANSONIC_EVICT_VRAM_PAGE_CACHE=0` disables post-load OS page-cache
 /// eviction (`POSIX_FADV_DONTNEED`, #655).
@@ -281,8 +281,8 @@ impl MappedSafeTensors {
         {
             use std::ffi::c_void;
             use std::os::fd::AsRawFd;
-            const POSIX_FADV_DONTNEED: i32 = 4;
-            const MADV_DONTNEED: i32 = 4;
+            let fadv_dontneed = crate::generated_spec::POSIX_FADV_DONTNEED_1597_SSOT;
+            let madv_dontneed = crate::generated_spec::POSIX_MADV_DONTNEED_1597_SSOT;
             unsafe extern "C" {
                 fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
                 fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
@@ -298,9 +298,9 @@ impl MappedSafeTensors {
                         let _ = madvise(
                             base.as_ptr().add(start).cast_mut().cast(),
                             len,
-                            MADV_DONTNEED,
+                            madv_dontneed,
                         );
-                        let _ = posix_fadvise(fd, start as i64, len as i64, POSIX_FADV_DONTNEED);
+                        let _ = posix_fadvise(fd, start as i64, len as i64, fadv_dontneed);
                     }
                     evicted_bytes += len;
                     syscalls += 1;
@@ -338,12 +338,12 @@ impl MappedSafeTensors {
             unsafe extern "C" {
                 fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
             }
-            const MADV_DONTNEED: i32 = 4;
+            let madv_dontneed = crate::generated_spec::POSIX_MADV_DONTNEED_1597_SSOT;
             let bytes = self.mmap.as_slice();
             // SAFETY: the live, read-only private file mapping starts on a page boundary.
             // The advice is optional. A failure only leaves more mapped pages resident.
             unsafe {
-                madvise(bytes.as_ptr().cast_mut().cast(), bytes.len(), MADV_DONTNEED);
+                madvise(bytes.as_ptr().cast_mut().cast(), bytes.len(), madv_dontneed);
             }
         }
     }
@@ -745,13 +745,14 @@ impl ShardedSafeTensors {
                     advice: std::os::raw::c_int,
                 ) -> std::os::raw::c_int;
             }
-            const MADV_DONTNEED: std::os::raw::c_int = 4;
+            let madv_dontneed: std::os::raw::c_int =
+                crate::generated_spec::POSIX_MADV_DONTNEED_1597_SSOT;
             for st in &self.shards {
                 let s = st.mmap.as_slice();
                 if !s.is_empty() {
                     unsafe {
                         let _ =
-                            madvise(s.as_ptr() as *mut std::ffi::c_void, s.len(), MADV_DONTNEED);
+                            madvise(s.as_ptr() as *mut std::ffi::c_void, s.len(), madv_dontneed);
                     }
                 }
             }

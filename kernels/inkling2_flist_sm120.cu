@@ -137,7 +137,7 @@ extern "C" __global__ void __launch_bounds__(32, 6) flist_fwht128_quant_i8(
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
 
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    constexpr float kInvSqrt128 = leansonic::verified::kFlistInvSqrt128_1597;
     v0 *= kInvSqrt128;
     v1 *= kInvSqrt128;
     v2 *= kInvSqrt128;
@@ -1030,7 +1030,7 @@ extern "C" __global__ void __launch_bounds__(32, 6) flist_situ_fwht128_quant_i8(
         v2 = hi ? (o2 - v2) : (v2 + o2);
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    constexpr float kInvSqrt128 = leansonic::verified::kFlistInvSqrt128_1597;
     v0 *= kInvSqrt128;
     v1 *= kInvSqrt128;
     v2 *= kInvSqrt128;
@@ -1670,7 +1670,7 @@ extern "C" __global__ void __launch_bounds__(32, 6) flist_q38_swiglu_fwht128_qua
         v2 = hi ? (o2 - v2) : (v2 + o2);
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    constexpr float kInvSqrt128 = leansonic::verified::kFlistInvSqrt128_1597;
     v0 *= kInvSqrt128;
     v1 *= kInvSqrt128;
     v2 *= kInvSqrt128;

@@ -46,11 +46,12 @@ __device__ __forceinline__ float q4_bkv_load_elem(
         asm("ld.global.u32 %0, [%1];" : "=r"(word) : "l"(wptr));
         const uint32_t nib = (word >> ((d & 7) * 4)) & 0xFu;
         const float s = f16_to_f32(scales[hs * 8u + (d >> 5)]);
-        static constexpr float kE2M1[16] = {
-             0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-        };
-        return kE2M1[nib] * s;
+        const uint32_t lo_word = (nib & 4u)
+            ? leansonic::verified::kE2M1LutPosHi
+            : leansonic::verified::kE2M1LutPosLo;
+        const uint32_t doubled = (lo_word >> ((nib & 3u) * 8u)) & 0xFFu;
+        const float mag = static_cast<float>(doubled) * ((nib & 8u) ? -0.5f : 0.5f);
+        return mag * s;
     } else {
         uint32_t word;
         const uint32_t* wptr = reinterpret_cast<const uint32_t*>(cache) + (hs * 64u + (d >> 2));

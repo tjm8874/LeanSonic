@@ -93,6 +93,7 @@ import LeanSonic.Proofs.SelfSsotAudit27_1581
 import LeanSonic.Proofs.IncrementalToolStream1583
 import LeanSonic.Proofs.GrammarNumericDirect1584
 import LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599
+import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.Wave2AServingAndSpec1554
 import LeanSonic.Proofs.ToolCallParamGap1566
 import LeanSonic.Proofs.CommonCudaSsot1565
@@ -2210,6 +2211,73 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeXfsMagic1565 ++ ";"
     , "pub const NVME_BTRFS_MAGIC_1565_SSOT: i64 = "
       ++ toString LeanSonic.Proofs.CommonCudaSsot1565.nvmeBtrfsMagic1565 ++ ";"
+    , "// Issue `#1597`: Self-SSOT % Audit #28 (tiktoken / channel_dialects / nvfp4_kv / safetensors / mxfp8_rans)"
+    , "pub const INK2_TOK_ENDOFTEXT_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokEndoftext1597 ++ ";"
+    , "pub const INK2_TOK_MSG_USER_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokMsgUser1597 ++ ";"
+    , "pub const INK2_TOK_MSG_MODEL_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokMsgModel1597 ++ ";"
+    , "pub const INK2_TOK_MSG_SYSTEM_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokMsgSystem1597 ++ ";"
+    , "pub const INK2_TOK_MSG_TOOL_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokMsgTool1597 ++ ";"
+    , "pub const INK2_TOK_CONTENT_TEXT_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokContentText1597 ++ ";"
+    , "pub const INK2_TOK_END_SAMPLING_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokEndSampling1597 ++ ";"
+    , "pub const INK2_TOK_CONTENT_THINKING_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokContentThinking1597 ++ ";"
+    , "pub const INK2_TOK_END_MESSAGE_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ink2TokEndMessage1597 ++ ";"
+    , "pub const MG_ATEM_HOLD_TAIL_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.mgAtemHoldTailBytes1597 ++ ";"
+    , "pub const MG_ATEM_FLUSH_STEP_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.mgAtemFlushStepBytes1597 ++ ";"
+    , "pub const MG_ATEM_PARAM_OPEN_TAG_1597_SSOT: &str = \""
+      ++ LeanSonic.Proofs.SelfSsotAudit28_1597.mgAtemParamOpenTag1597 ++ "\";"
+    , "pub const MG_ATEM_PARAM_CLOSE_TAG_1597_SSOT: &str = \""
+      ++ LeanSonic.Proofs.SelfSsotAudit28_1597.mgAtemParamCloseTag1597 ++ "\";"
+    , "pub const MG_STOP_TOKENS_1597_SSOT: [u32; 2] = [MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT];"
+    , "pub const NVFP4_QSA_HEAD_DIM_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4QsaHeadDim1597 ++ ";"
+    , "pub const NVFP4_BLOCK_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4Block1597 ++ ";"
+    , "pub const NVFP4_DATA_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4DataBytes1597 ++ ";"
+    , "pub const NVFP4_SCALE_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4ScaleBytes1597 ++ ";"
+    , "pub const NVFP4_HEAD_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4HeadBytes1597 ++ ";"
+    , "pub const NVFP4_KV_BYTES_PER_TOK_LAYER_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4KvBytesPerTokLayer1597 ++ ";"
+    , "pub const INT8_KV_BYTES_PER_TOK_LAYER_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.int8KvBytesPerTokLayer1597 ++ ";"
+    , "pub const NVFP4_INV_SQRT_256_1597_SSOT: f32 = 1.0_f32 / "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.nvfp4InvSqrt256Denom1597 ++ ".0_f32;"
+    , "pub const NVFP4_E2M1_MAG_1597_SSOT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];"
+    , "pub const POSIX_PROT_READ_1597_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.posixProtRead1597 ++ ";"
+    , "pub const POSIX_MAP_PRIVATE_1597_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.posixMapPrivate1597 ++ ";"
+    , "pub const EVICT_PAGE_SIZE_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.evictPageSize1597 ++ ";"
+    , "pub const POSIX_FADV_DONTNEED_1597_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.posixFadvDontneed1597 ++ ";"
+    , "pub const POSIX_MADV_DONTNEED_1597_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.posixMadvDontneed1597 ++ ";"
+    , "pub const RANS_TILE_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransTileBytes1597 ++ ";"
+    , "pub const RANS_PRECISION_BITS_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransPrecisionBits1597 ++ ";"
+    , "pub const RANS_TOTAL_FREQ_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransTotalFreq1597 ++ ";"
+    , "pub const RANS_RENORM_LOWER_1597_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransRenormLower1597 ++ ";"
+    , "pub const RANS_NVFP4_CONTEXTS_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransNvfp4Contexts1597 ++ ";"
+    , "pub const RANS_BLOCK_BYTES_1597_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransBlockBytes1597 ++ ";"
     , ""
     ]
 
@@ -2648,6 +2716,13 @@ def emitCudaHeader : String :=
     , "static constexpr int kQsaDecQ8MaxUncertain1567     = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MaxUncertain1567 ++ ";"
     , "static constexpr int kQsaDecQ8TopK1567             = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8TopK1567 ++ ";"
     , "static_assert(kQsaDecQ8ChunkBlocks1567 * kQsaDecQ8BlockBytes1567 == kQsaDecQ8ChunkBytes1567 && (kQsaDecQ8ChunkActiveBytes1567 % 16) == 0, \"#1567 INT8-g16 QSA chunk alignment SSOT\");"
+    , ""
+    , "// Issue `#1597`: Self-SSOT % Audit #28 Remaining CUDA Non-Guard Constants"
+    , "static constexpr float kFlistInvSqrt128_1597       = 0.08838834764831845f;"
+    , "static constexpr int kQsaDecQ8MetaStride1597       = " ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.qsaDecQ8MetaStride1597 ++ ";"
+    , "static constexpr int kQ38PrefillBitsPerVec1597     = " ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.q38PrefillBitsPerVec1597 ++ ";"
+    , "static constexpr int kQ38PrefillGroupElems1597     = " ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.q38PrefillGroupElems1597 ++ ";"
+    , "static_assert(kQsaDecQ8MetaStride1597 == 1056 && kQ38PrefillBitsPerVec1597 == 4 && kQ38PrefillGroupElems1597 == 32, \"#1597 Audit #28 CUDA SSOT\");"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -3602,6 +3677,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.IncrementalToolStream1583.incrementalToolStream1583Fns ++
         LeanSonic.Proofs.GrammarNumericDirect1584.grammarNumericDirect1584Fns ++
         LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599.slotSpreadAndReasoningOptOut1599Fns ++
+        LeanSonic.Proofs.SelfSsotAudit28_1597.selfSsotAudit28_1597Fns ++
         LeanSonic.Proofs.Wave2AServingAndSpec1554.wave2aServingAndSpec1554Fns ++
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++

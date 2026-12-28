@@ -25,7 +25,7 @@ typedef unsigned long long uint64_t;
 namespace leansonic::flist_quant {
 
 static constexpr uint32_t kWeylMult = leansonic::verified::kFlistWeylMult1565;
-static constexpr float kInvSqrt128 = 0.08838835f; // exact match to Rust `INV_SQRT_128`
+static constexpr float kInvSqrt128 = leansonic::verified::kFlistInvSqrt128_1597; // Lean #1597 SSOT
 
 __device__ __forceinline__ int32_t f32_total_key(float f) {
     int32_t bits = __float_as_int(f);

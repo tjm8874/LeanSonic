@@ -116,7 +116,7 @@ __device__ __forceinline__ void fetch(DenseTile<Bits> &dst, const float *x, cons
         int start = valid ? (row * groups + group) * 32 + (v % 8) * 4 : 0;
         copy16(&dst.input[v / 8][(v % 8) * 4], x + start, valid);
     }
-    constexpr int vectors = Bits / 4;
+    constexpr int vectors = Bits / leansonic::verified::kQ38PrefillBitsPerVec1597;
     for (int i = tid; i < 64 * vectors; i += 128) {
         int row = blockIdx.x * 64 + i / vectors;
         bool valid = row < rows && group < groups;
@@ -318,8 +318,12 @@ __device__ __forceinline__ void grouped(const uint4 *w, const unsigned *lo, cons
     const int weight_row = row0 + lane / 4;
     const int ex = blockIdx.y;
     const bool sh = ex >= kExp;
-    constexpr int groups = Down ? kMoeFf / 32 : kD / 32;
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down
+        ? (leansonic::verified::kQ38MoeFf1481 / leansonic::verified::kQ38PrefillGroupElems1597)
+        : (leansonic::verified::kQ38Hidden1481 / leansonic::verified::kQ38PrefillGroupElems1597);
+    constexpr int outputs = Down
+        ? leansonic::verified::kQ38Hidden1481
+        : leansonic::verified::kQ38MoeFf1481;
     pdl_wait();
     int start = sh ? (ex - kExp) * 16 : offsets[ex];
     int end = sh ? min(start + 16, rows) : offsets[ex + 1];
@@ -588,8 +592,12 @@ __device__ __forceinline__ void grouped_items(
     const int weight_row = row0 + lane / 4;
     const bool sh = (ex >= kExp);
     const bool two_tiles = (count > 16);
-    constexpr int groups = Down ? kMoeFf / 32 : kD / 32;
-    constexpr int outputs = Down ? kD : kMoeFf;
+    constexpr int groups = Down
+        ? (leansonic::verified::kQ38MoeFf1481 / leansonic::verified::kQ38PrefillGroupElems1597)
+        : (leansonic::verified::kQ38Hidden1481 / leansonic::verified::kQ38PrefillGroupElems1597);
+    constexpr int outputs = Down
+        ? leansonic::verified::kQ38Hidden1481
+        : leansonic::verified::kQ38MoeFf1481;
 
     auto gate =
         sh ? shared(sw, sc, bi, weight_row) : routed(w, lo, hi, ex, outputs, weight_row, bases);
