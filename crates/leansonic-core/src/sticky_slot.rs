@@ -1195,6 +1195,62 @@ impl StickySlotTable {
         self.find_and_acquire_checkpoint_slot_respelled_filtered(prompt, store, dec, |_, _, _| true)
     }
 
+    /// Issue `#1599` (`basalt#5145`/`#5153`): returns `true` when a partial shared-prefix hit
+    /// (`2 * reuse_len < prompt_len && 2 * reuse_len < matched_slot_len`) should yield to a
+    /// `Free` or older comparable `IdleCached` slot so independent serial sessions spread across
+    /// slots instead of thrashing a single slot.
+    fn should_yield_short_shared_hit_1599(
+        &self,
+        matched_slot_id: usize,
+        reuse_len: usize,
+        prompt_len: usize,
+    ) -> bool {
+        let StickySlotState::IdleCached {
+            tokens: matched_tokens,
+            last_used: matched_last_used,
+        } = &self.slots[matched_slot_id]
+        else {
+            return false;
+        };
+        let matched_slot_len = matched_tokens.len();
+        let mut has_older_comparable_idle = false;
+        let mut best_older_len = u64::MAX;
+        for (other_id, st) in self.slots.iter().enumerate() {
+            if other_id == matched_slot_id {
+                continue;
+            }
+            match st {
+                StickySlotState::Free => {
+                    has_older_comparable_idle = true;
+                    best_older_len = 0;
+                    break;
+                }
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    if *last_used < *matched_last_used {
+                        has_older_comparable_idle = true;
+                        let olen = tokens.len() as u64;
+                        if olen < best_older_len {
+                            best_older_len = olen;
+                        }
+                    }
+                }
+                StickySlotState::Active => {}
+            }
+        }
+        let older_slot_len = if has_older_comparable_idle {
+            best_older_len
+        } else {
+            0
+        };
+        crate::generated_low_ir::sticky_should_yield_short_shared_hit_1599_ir(
+            reuse_len as u64,
+            prompt_len as u64,
+            matched_slot_len as u64,
+            older_slot_len,
+            has_older_comparable_idle,
+        )
+    }
+
     /// Issue `#1032`: Like [`Self::find_and_acquire_checkpoint_slot_respelled`], additionally
     /// filtering candidate checkpoints by `allow_ckpt(eff_prompt_len, ckpt_pos, ckpt_mode)` so
     /// non-`0-ULP` checkpoints (e.g. `RestingInt8ValueAxis` or non-64-aligned splits) are skipped
@@ -1225,7 +1281,9 @@ impl StickySlotTable {
                     lcp,
                     |ckpt_pos, ckpt_mode| allow_ckpt(prompt.len(), ckpt_pos, ckpt_mode),
                 ) {
-                    if best_exact.is_none_or(|(_, best_pos)| pos > best_pos) {
+                    if !self.should_yield_short_shared_hit_1599(id, pos, prompt.len())
+                        && best_exact.is_none_or(|(_, best_pos)| pos > best_pos)
+                    {
                         best_exact = Some((id, pos));
                     }
                 }
@@ -1287,8 +1345,11 @@ impl StickySlotTable {
                             prompt.len() as u64,
                         )
                     {
-                        best_respell =
-                            Some((rid, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
+                        let eff_len = pos + (prompt.len() - m_pos.prompt_end);
+                        if !self.should_yield_short_shared_hit_1599(rid, pos, eff_len) {
+                            best_respell =
+                                Some((rid, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
+                        }
                     }
                 }
             }
