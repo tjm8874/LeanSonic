@@ -77,13 +77,14 @@ theorem ink2_special_tokens_nodup_1597 :
 
 def mgAtemHoldTailBytes1597 : Nat := 22
 def mgAtemFlushStepBytes1597 : Nat := 16
+def mgAtemCloseTagRef1597 : String := "</atem:function_calls>"
 def mgAtemParamOpenTag1597 : String := "<atem:parameter"
 def mgAtemParamCloseTag1597 : String := "</atem:parameter>"
 
 theorem mg_atem_flush_lt_hold_1597 :
     0 < mgAtemFlushStepBytes1597 ∧
     mgAtemFlushStepBytes1597 < mgAtemHoldTailBytes1597 ∧
-    mgAtemHoldTailBytes1597 = "</atem:function_calls>".length := by
+    mgAtemHoldTailBytes1597 = mgAtemCloseTagRef1597.length := by
   decide
 
 theorem mg_atem_param_tags_distinct_1597 :
@@ -166,9 +167,10 @@ def qsaDecQ8MetaStride1597 : Nat := int8KvBytesPerTokLayer1597
 theorem cuda_prefill_and_qsa_stride_exact_1597 :
     q38PrefillBitsPerVec1597 = 4 ∧
     q38PrefillGroupElems1597 = 32 ∧
+    0 < q38PrefillGroupElems1597 ∧
     qsaDecQ8MetaStride1597 = 1056 ∧
-    2560 % q38PrefillGroupElems1597 = 0 ∧
-    1024 % q38PrefillGroupElems1597 = 0 := by
+    80 * q38PrefillGroupElems1597 = 2560 ∧
+    32 * q38PrefillGroupElems1597 = 1024 := by
   decide
 
 -- ============================================================================
