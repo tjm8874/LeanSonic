@@ -1202,6 +1202,7 @@ impl StickySlotTable {
     fn should_yield_short_shared_hit_1599(
         &self,
         matched_slot_id: usize,
+        prompt: &[u32],
         reuse_len: usize,
         prompt_len: usize,
     ) -> bool {
@@ -1221,12 +1222,20 @@ impl StickySlotTable {
             }
             match st {
                 StickySlotState::Free => {
-                    has_older_comparable_idle = true;
-                    best_older_len = 0;
-                    break;
+                    if reuse_len < EDIT_DEFAULT_CHUNK_ALIGN {
+                        has_older_comparable_idle = true;
+                        best_older_len = 0;
+                        break;
+                    }
                 }
                 StickySlotState::IdleCached { tokens, last_used } => {
-                    if *last_used < *matched_last_used {
+                    // Only treat an older `IdleCached` slot as a comparable spreading victim if
+                    // it belongs to a different session (`lcp(other, prompt) < reuse_len`), so
+                    // recurring `#787` interior edits of the same conversation keep recovering
+                    // their interior checkpoint cleanly.
+                    if *last_used < *matched_last_used
+                        && Self::common_prefix_len(tokens, prompt) < reuse_len
+                    {
                         has_older_comparable_idle = true;
                         let olen = tokens.len() as u64;
                         if olen < best_older_len {
@@ -1281,7 +1290,7 @@ impl StickySlotTable {
                     lcp,
                     |ckpt_pos, ckpt_mode| allow_ckpt(prompt.len(), ckpt_pos, ckpt_mode),
                 ) {
-                    if !self.should_yield_short_shared_hit_1599(id, pos, prompt.len())
+                    if !self.should_yield_short_shared_hit_1599(id, prompt, pos, prompt.len())
                         && best_exact.is_none_or(|(_, best_pos)| pos > best_pos)
                     {
                         best_exact = Some((id, pos));
@@ -1346,7 +1355,7 @@ impl StickySlotTable {
                         )
                     {
                         let eff_len = pos + (prompt.len() - m_pos.prompt_end);
-                        if !self.should_yield_short_shared_hit_1599(rid, pos, eff_len) {
+                        if !self.should_yield_short_shared_hit_1599(rid, prompt, pos, eff_len) {
                             best_respell =
                                 Some((rid, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
                         }
