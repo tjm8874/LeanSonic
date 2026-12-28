@@ -47,12 +47,14 @@ mod imp {
     type GetExportTableFn = unsafe extern "C" fn(u32) -> *const c_void;
     type InitInjectionFn = unsafe extern "C" fn(GetExportTableFn) -> c_int;
 
-    const NVTX_ETID_CALLBACKS: u32 = 1;
-    const NVTX_ETID_VERSIONINFO: u32 = 3;
-    const NVTX_CB_MODULE_CORE: c_int = 1;
-    const NVTX_CBID_CORE_RANGE_PUSH_A: usize = 9;
-    const NVTX_CBID_CORE_RANGE_POP: usize = 11;
-    const TABLE_SLOTS: usize = 20;
+    const NVTX_ETID_CALLBACKS: u32 = crate::generated_spec::NVTX_ETID_CALLBACKS_1615_SSOT;
+    const NVTX_ETID_VERSIONINFO: u32 = crate::generated_spec::NVTX_ETID_VERSIONINFO_1615_SSOT;
+    const NVTX_CB_MODULE_CORE: c_int = crate::generated_spec::NVTX_CB_MODULE_CORE_1615_SSOT;
+    const NVTX_CBID_CORE_RANGE_PUSH_A: usize =
+        crate::generated_spec::NVTX_CBID_CORE_RANGE_PUSH_A_1615_SSOT;
+    const NVTX_CBID_CORE_RANGE_POP: usize =
+        crate::generated_spec::NVTX_CBID_CORE_RANGE_POP_1615_SSOT;
+    const TABLE_SLOTS: usize = crate::generated_spec::NVTX_TABLE_SLOTS_1615_SSOT;
 
     #[cfg(unix)]
     extern "C" {
@@ -61,9 +63,9 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    const RTLD_LAZY_LOCAL: c_int = 0x00001;
+    const RTLD_LAZY_LOCAL: c_int = crate::generated_spec::NVTX_RTLD_LAZY_LOCAL_1615_SSOT;
     #[cfg(target_os = "macos")]
-    const RTLD_LAZY_LOCAL: c_int = 0x1;
+    const RTLD_LAZY_LOCAL: c_int = crate::generated_spec::NVTX_RTLD_LAZY_LOCAL_1615_SSOT;
 
     // Static function-pointer slots populated by `InitializeInjectionNvtx2` (`nsys`) or `libnvToolsExt`.
     static mut CORE_FNS: [*mut c_void; TABLE_SLOTS] = [core::ptr::null_mut(); TABLE_SLOTS];

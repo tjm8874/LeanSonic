@@ -99,10 +99,12 @@ pub fn verify_greedy_round(draft_tokens: &[u32], target_argmax: &[u32]) -> SpecV
     );
     let mut committed = Vec::with_capacity(draft_tokens.len() + 1);
     let mut accepted = 0usize;
-    for (i, &d) in draft_tokens.iter().enumerate() {
+    let mut i = 0usize;
+    while crate::generated_low_ir::audit29_u64_lt_1615_ir(i as u64, draft_tokens.len() as u64) {
+        let d = draft_tokens[i];
         let t = target_argmax[i];
         committed.push(t);
-        if d == t {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(d as u64, t as u64) {
             accepted += 1;
         } else {
             return SpecVerifyOutcome {
@@ -111,6 +113,7 @@ pub fn verify_greedy_round(draft_tokens: &[u32], target_argmax: &[u32]) -> SpecV
                 rollback_slots: draft_tokens.len() - accepted,
             };
         }
+        i += 1;
     }
     // All draft tokens accepted -> append bonus token at `draft_tokens.len()`.
     committed.push(target_argmax[draft_tokens.len()]);
@@ -125,8 +128,11 @@ pub fn verify_greedy_round(draft_tokens: &[u32], target_argmax: &[u32]) -> SpecV
 /// (`spec_rollback_restores_committed_pos` in `SpecVerify.lean`).
 #[inline]
 pub const fn rollback_cursor(committed_pos: usize, draft_len: usize, accepted: usize) -> usize {
-    let transient_pos = committed_pos + draft_len;
-    transient_pos - (draft_len - accepted)
+    crate::generated_low_ir::cascade_rollback_cursor_1615_ir(
+        committed_pos as u64,
+        draft_len as u64,
+        accepted as u64,
+    ) as usize
 }
 
 /// Track B: 2D Cascaded Speculative Decoding (`r1` shallow truncation → `r2` full target verify).
@@ -157,14 +163,20 @@ pub fn cascade_r1_truncate(
     r1_confs: &[f32],
     cfg: &Cascade2DConfig,
 ) -> Vec<u32> {
-    let limit = draft_tokens.len().min(r1_confs.len()).min(cfg.max_r2_draft);
+    let limit = crate::generated_low_ir::cascade_r1_limit_1615_ir(
+        draft_tokens.len() as u64,
+        r1_confs.len() as u64,
+        cfg.max_r2_draft as u64,
+    ) as usize;
     let mut out = Vec::with_capacity(limit);
-    for i in 0..limit {
+    let mut i = 0usize;
+    while crate::generated_low_ir::audit29_u64_lt_1615_ir(i as u64, limit as u64) {
         if r1_confs[i] >= cfg.r1_min_conf {
             out.push(draft_tokens[i]);
         } else {
             break;
         }
+        i += 1;
     }
     out
 }

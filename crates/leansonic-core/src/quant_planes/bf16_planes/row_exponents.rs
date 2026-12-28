@@ -4,7 +4,7 @@
 use crate::mxfp8_rans::{self, Matrix};
 use std::io;
 
-const WIDTH: usize = 256;
+const WIDTH: usize = crate::generated_spec::QP_BF16_ROW_WIDTH_1615_SSOT;
 
 pub fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
     let (rows, tail) = raw.as_chunks::<{ 2 * WIDTH }>();

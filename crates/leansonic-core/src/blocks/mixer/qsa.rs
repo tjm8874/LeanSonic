@@ -110,11 +110,10 @@ impl QsaBlockSpec {
     #[inline]
     pub const fn selected_blocks_for_pos(&self, pos: usize) -> usize {
         let n = self.num_blocks_for_pos(pos);
-        if n < self.top_k_blocks {
-            n
-        } else {
-            self.top_k_blocks
-        }
+        crate::generated_low_ir::qsa_selected_blocks_for_pos_1615_ir(
+            n as u64,
+            self.top_k_blocks as u64,
+        ) as usize
     }
 
     /// Per-token KV cache + raw/pooled indexer key bytes per slot.
@@ -159,10 +158,12 @@ pub struct QsaBlock {
 
 impl QsaBlock {
     pub fn new(spec: QsaBlockSpec, max_slots: usize) -> Result<Self, String> {
-        if max_slots == 0 {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(max_slots as u64, 0) {
             return Err("QsaBlock::new: max_slots must be > 0".to_string());
         }
-        if spec.num_kv_heads == 0 || !spec.num_q_heads.is_multiple_of(spec.num_kv_heads) {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(spec.num_kv_heads as u64, 0)
+            || !spec.num_q_heads.is_multiple_of(spec.num_kv_heads)
+        {
             return Err(
                 "QsaBlock::new: num_q_heads must be a positive multiple of num_kv_heads"
                     .to_string(),
@@ -181,14 +182,14 @@ impl QsaBlock {
     }
 
     pub fn commit_tokens(&mut self, slot: usize, n_tokens: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "QsaBlock::commit_tokens: slot {slot} >= max_slots {}",
                 self.max_slots
             ));
         }
         let next = self.slot_pos[slot].saturating_add(n_tokens);
-        if next > self.spec.max_ctx {
+        if !crate::generated_low_ir::audit29_u64_le_1615_ir(next as u64, self.spec.max_ctx as u64) {
             return Err(format!(
                 "QsaBlock::commit_tokens: next pos {next} exceeds max_ctx {}",
                 self.spec.max_ctx
@@ -216,7 +217,7 @@ impl BlockStateOps for QsaBlock {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "QsaBlock::reset_slot: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -227,14 +228,14 @@ impl BlockStateOps for QsaBlock {
     }
 
     fn rollback_slot(&mut self, slot: usize, n_drop: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "QsaBlock::rollback_slot: slot {slot} >= max_slots {}",
                 self.max_slots
             ));
         }
         let cur = self.slot_pos[slot];
-        if n_drop > cur {
+        if !crate::generated_low_ir::audit29_u64_le_1615_ir(n_drop as u64, cur as u64) {
             return Err(format!(
                 "QsaBlock::rollback_slot: n_drop {n_drop} > slot_pos {cur}"
             ));

@@ -3,7 +3,7 @@
 //! one literal word per index 255. Only zero padding to the next 8 bytes follows.
 use std::collections::HashMap;
 
-const ESC: u8 = 255;
+const ESC: u8 = crate::generated_spec::QP_Q8_SCALES_ESC_1615_SSOT;
 
 pub fn pack(raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.is_empty() || !raw.len().is_multiple_of(4) {

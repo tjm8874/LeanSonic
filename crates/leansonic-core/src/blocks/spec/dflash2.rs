@@ -135,18 +135,19 @@ impl DFlash2BlockSpec {
     /// Total drafter KV ring bytes per slot across all `num_layers` layers (K + V).
     #[inline]
     pub const fn per_slot_kv_bytes(&self) -> usize {
-        self.num_layers
-            * 2
-            * self.swa_ring_cap
-            * self.num_kv_heads
-            * self.head_dim
-            * self.kv_elem_bytes
+        crate::generated_low_ir::df2_per_slot_kv_bytes_1615_ir(
+            self.num_layers as u64,
+            self.swa_ring_cap as u64,
+            self.num_kv_heads as u64,
+            self.head_dim as u64,
+            self.kv_elem_bytes as u64,
+        ) as usize
     }
 
     /// Number of drafted tokens per block (`block_size - 1`, excluding anchor row 0).
     #[inline]
     pub const fn draft_tokens_per_block(&self) -> usize {
-        self.block_size.saturating_sub(1)
+        crate::generated_low_ir::df2_draft_tokens_per_block_1615_ir(self.block_size as u64) as usize
     }
 
     #[inline]
@@ -172,10 +173,10 @@ pub struct DFlash2Block {
 
 impl DFlash2Block {
     pub fn new(spec: DFlash2BlockSpec, max_slots: usize) -> Result<Self, String> {
-        if max_slots == 0 {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(max_slots as u64, 0) {
             return Err("DFlash2Block::new: max_slots must be > 0".to_string());
         }
-        if spec.block_size < 2 {
+        if crate::generated_low_ir::audit29_u64_lt_1615_ir(spec.block_size as u64, 2) {
             return Err("DFlash2Block::new: block_size must be >= 2".to_string());
         }
         Ok(Self {
@@ -192,7 +193,7 @@ impl DFlash2Block {
 
     #[inline]
     pub fn ring_index(&self, pos: usize) -> usize {
-        if self.spec.swa_ring_cap == 0 {
+        if crate::generated_low_ir::audit29_u64_eq_1615_ir(self.spec.swa_ring_cap as u64, 0) {
             0
         } else {
             pos % self.spec.swa_ring_cap
@@ -200,7 +201,7 @@ impl DFlash2Block {
     }
 
     pub fn commit_slot(&mut self, slot: usize, n_tokens: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "DFlash2Block::commit_slot: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -211,7 +212,7 @@ impl DFlash2Block {
     }
 
     pub fn set_slot_ctx_len(&mut self, slot: usize, ctx_len: usize) -> Result<(), String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "DFlash2Block::set_slot_ctx_len: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -239,7 +240,7 @@ impl BlockStateOps for DFlash2Block {
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "DFlash2Block::reset_slot: slot {slot} >= max_slots {}",
                 self.max_slots
@@ -250,14 +251,14 @@ impl BlockStateOps for DFlash2Block {
     }
 
     fn rollback_slot(&mut self, slot: usize, n_drop: usize) -> Result<usize, String> {
-        if slot >= self.max_slots {
+        if !crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "DFlash2Block::rollback_slot: slot {slot} >= max_slots {}",
                 self.max_slots
             ));
         }
         let cur = self.slot_ctx_len[slot];
-        if n_drop > cur {
+        if !crate::generated_low_ir::audit29_u64_le_1615_ir(n_drop as u64, cur as u64) {
             return Err(format!(
                 "DFlash2Block::rollback_slot: n_drop {n_drop} > slot_ctx_len {cur}"
             ));
@@ -268,14 +269,15 @@ impl BlockStateOps for DFlash2Block {
 
     #[inline]
     fn snapshot_bytes(&self, slot: usize) -> usize {
-        if slot < self.max_slots {
+        if crate::generated_low_ir::audit29_u64_lt_1615_ir(slot as u64, self.max_slots as u64) {
             let live = self.slot_ctx_len[slot].min(self.spec.swa_ring_cap);
-            self.spec.num_layers
-                * 2
-                * live
-                * self.spec.num_kv_heads
-                * self.spec.head_dim
-                * self.spec.kv_elem_bytes
+            crate::generated_low_ir::df2_per_slot_kv_bytes_1615_ir(
+                self.spec.num_layers as u64,
+                live as u64,
+                self.spec.num_kv_heads as u64,
+                self.spec.head_dim as u64,
+                self.spec.kv_elem_bytes as u64,
+            ) as usize
         } else {
             0
         }

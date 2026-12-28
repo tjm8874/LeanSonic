@@ -2,8 +2,8 @@
 //! The fixed-width indices allow random access without inflating preceding rows.
 
 const MAGIC: &[u8; 8] = b"Q38DICT1";
-const HEADER: usize = 20;
-const PAD: usize = 2;
+const HEADER: usize = crate::generated_spec::QP_PACK_U4_HEADER_1615_SSOT;
+const PAD: usize = crate::generated_spec::QP_PACK_U4_PAD_1615_SSOT;
 
 fn width(entries: usize) -> usize {
     (usize::BITS - (entries - 1).leading_zeros()) as usize

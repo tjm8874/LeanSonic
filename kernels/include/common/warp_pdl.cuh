@@ -307,11 +307,7 @@ __device__ __forceinline__ uint8_t f32_to_ue4m3_clamped(float x) {
 __device__ __forceinline__ float nvfp4_e2m1_prmt_f32(uint32_t code) {
     const uint32_t sign = (code & 8u) << 28;
     const uint32_t mag = code & 7u;
-    static constexpr uint32_t kMagBits[8] = {
-        0x00000000u, 0x3F000000u, 0x3F800000u, 0x3FC00000u,
-        0x40000000u, 0x40400000u, 0x40800000u, 0x40C00000u
-    };
-    return __uint_as_float(sign | kMagBits[mag]);
+    return __uint_as_float(sign | leansonic::verified::kNvfp4E2m1MagBits1615[mag]);
 }
 
 __device__ __forceinline__ uint32_t f32_to_e2m1_sw(float x) {

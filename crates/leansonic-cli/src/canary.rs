@@ -648,10 +648,10 @@ fn run_qwen_canaries(
     Ok(())
 }
 
-const QWEN_CANARY_K: usize = 1;
-const INKLING_CANARY_K: usize = 7;
-const SHORT_MAX_NEW: usize = 64;
-const NEEDLE_MAX_NEW: usize = 1024;
+const QWEN_CANARY_K: usize = leansonic_core::generated_spec::QWEN_CANARY_K_1615_SSOT;
+const INKLING_CANARY_K: usize = leansonic_core::generated_spec::INKLING_CANARY_K_1615_SSOT;
+const SHORT_MAX_NEW: usize = leansonic_core::generated_spec::CANARY_SHORT_MAX_NEW_1615_SSOT;
+const NEEDLE_MAX_NEW: usize = leansonic_core::generated_spec::CANARY_NEEDLE_MAX_NEW_1615_SSOT;
 
 #[derive(Debug, Clone)]
 struct SpecCheck {
