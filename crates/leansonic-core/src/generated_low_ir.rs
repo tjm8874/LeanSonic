@@ -10641,6 +10641,22 @@ pub const fn grammar_num_step_is_delegate_1584_ir(nxt: u64) -> bool {
     ((nxt) == (13u64))
 }
 
+/// SSOT #1599 (basalt#5145/#5153): yield a short shared-prefix checkpoint hit when a Free or older comparable IdleCached slot is available so serial sessions spread instead of thrashing one slot.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_should_yield_short_shared_hit_1599_ir(reuse_len: u64, prompt_len: u64, matched_slot_len: u64, older_slot_len: u64, has_older_comparable_idle: bool) -> bool {
+    (has_older_comparable_idle && ((((reuse_len).saturating_add(reuse_len)) < (prompt_len)) && ((((reuse_len).saturating_add(reuse_len)) < (matched_slot_len)) && ((older_slot_len) <= ((matched_slot_len).saturating_add(reuse_len))))))
+}
+
+/// SSOT #1599 (basalt#5130/#5155): strip client-replayed historical assistant reasoning_content when explicit opt-out is set and a later user/tool turn exists.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_should_strip_historical_reasoning_1599_ir(opt_out_discard: bool, is_assistant: bool, has_later_user_or_tool: bool) -> bool {
+    (opt_out_discard && (is_assistant && has_later_user_or_tool))
+}
+
 /// SSOT #1554: deterministic ServingTurnPipeline step decision (0=Continue, 1=ForceCloseThinking, 2=StopEos, 3=StopLength, 4=Cancelled).
 #[inline]
 #[rustfmt::skip]

@@ -1692,14 +1692,90 @@ impl ReasoningOptOutFlags {
     }
 }
 
-/// Parse top-level OpenAI request opt-out flags (`preserve_thinking`, `clear_thinking`,
-/// `drop_thinking`) for `ReasoningHistoryCache` (`#1130`).
+/// Parse top-level and `chat_template_kwargs` OpenAI request opt-out flags
+/// (`preserve_thinking`, `clear_thinking`, `drop_thinking`) structurally via `config::parse_json`
+/// (`#1130`, hardened in `#1599` against false matches inside `messages[*].content`).
 pub fn parse_reasoning_opt_out_flags(body: &str) -> ReasoningOptOutFlags {
+    let Ok(crate::config::JsonVal::Object(root)) = crate::config::parse_json(body) else {
+        return ReasoningOptOutFlags::default();
+    };
+    let lookup_bool = |obj: &[(String, crate::config::JsonVal)], key: &str| -> Option<bool> {
+        obj.iter().find_map(|(k, v)| {
+            if k == key {
+                match v {
+                    crate::config::JsonVal::Bool(b) => Some(*b),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let kwargs_obj = root.iter().find_map(|(k, v)| {
+        if k == "chat_template_kwargs" {
+            match v {
+                crate::config::JsonVal::Object(inner) => Some(inner.as_slice()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    let resolve = |key: &str| -> Option<bool> {
+        lookup_bool(&root, key).or_else(|| kwargs_obj.and_then(|kw| lookup_bool(kw, key)))
+    };
     ReasoningOptOutFlags {
-        preserve_thinking: extract_json_bool(body, "preserve_thinking"),
-        clear_thinking: extract_json_bool(body, "clear_thinking"),
-        drop_thinking: extract_json_bool(body, "drop_thinking"),
+        preserve_thinking: resolve("preserve_thinking"),
+        clear_thinking: resolve("clear_thinking"),
+        drop_thinking: resolve("drop_thinking"),
     }
+}
+
+/// Issue `#1599` (`basalt#5130`/`#5155`): strip client-replayed `reasoning_content` from all
+/// completed historical assistant turns (any assistant turn followed by a later `user` or `tool`
+/// turn) when explicit opt-out is set, governed by Lean 4 `LowRustIR`
+/// `serving_should_strip_historical_reasoning_1599_ir`.
+pub fn strip_historical_reasoning_on_opt_out(
+    req: &mut GenerationRequest,
+    opt_out: &ReasoningOptOutFlags,
+) -> usize {
+    let opt_out_discard = opt_out.is_discard_requested();
+    if !opt_out_discard || req.messages.is_empty() || req.message_reasoning.is_empty() {
+        return 0;
+    }
+    let last_user_or_tool_idx = req.messages.iter().rposition(|(role, _)| {
+        let r = role.trim();
+        r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("tool")
+    });
+    let mut stripped = 0usize;
+    let limit = req.messages.len().min(req.message_reasoning.len());
+    for idx in 0..limit {
+        let is_assistant = req.messages[idx].0.trim().eq_ignore_ascii_case("assistant");
+        let has_later_user_or_tool = last_user_or_tool_idx.is_some_and(|last| idx < last);
+        if crate::generated_low_ir::serving_should_strip_historical_reasoning_1599_ir(
+            opt_out_discard,
+            is_assistant,
+            has_later_user_or_tool,
+        ) && !req.message_reasoning[idx].is_empty()
+        {
+            req.message_reasoning[idx].clear();
+            stripped += 1;
+        }
+    }
+    stripped
+}
+
+/// Shared entry point for all 6 models (`#1599`): applies explicit reasoning opt-out stripping
+/// (independent of whether `ReasoningHistoryCache` has entries) and otherwise restores omitted
+/// historical assistant reasoning from `reasoning_cache`.
+pub fn apply_reasoning_history_and_opt_out(
+    req: &mut GenerationRequest,
+    opt_out: &ReasoningOptOutFlags,
+    reasoning_cache: &mut ReasoningHistoryCache,
+) -> (usize, usize) {
+    let stripped = strip_historical_reasoning_on_opt_out(req, opt_out);
+    let restored = reasoning_cache.apply_to_request(req, opt_out);
+    (stripped, restored)
 }
 
 /// Strip inline Qwen4 `<tool_call>...</tool_call>` XML blocks from assistant text so Turn 1 raw

@@ -926,7 +926,9 @@ fn handle_http_connection_with_limits(
             if is_chat && !req.messages.is_empty() {
                 let opt_out = parse_reasoning_opt_out_flags(&body);
                 if let Ok(mut rc) = reasoning_cache.lock() {
-                    rc.apply_to_request(&mut req, &opt_out);
+                    let _ = apply_reasoning_history_and_opt_out(&mut req, &opt_out, &mut rc);
+                } else {
+                    let _ = strip_historical_reasoning_on_opt_out(&mut req, &opt_out);
                 }
             }
             let turn_prev_msg_sig = if is_chat {
