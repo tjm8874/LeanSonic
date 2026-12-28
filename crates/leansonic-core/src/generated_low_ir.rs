@@ -10785,6 +10785,38 @@ pub const fn cache_salt_normalize_nonzero_1616_ir(raw_hash: u64) -> u64 {
     (if ((raw_hash) == (0u64)) { 1u64 } else { raw_hash })
 }
 
+/// Issue #1617: Lean 4 SSOT eligibility gate for zero-D2H incremental disk re-park.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_incremental_repark_eligible_1617_ir(base_parked: u64, dirty_prefix: u64, current_tokens: u64, kv_block: u64, delta_depth: u64, max_delta_depth: u64, has_valid_base: bool, salt_matches: bool, slot_clean: bool, kv_mode_matches: bool) -> bool {
+    ((((has_valid_base && salt_matches) && (slot_clean && kv_mode_matches)) && (((0u64) < (kv_block)) && ((delta_depth) < (max_delta_depth)))) && (((base_parked) <= (current_tokens)) && ((kv_block) <= (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } })))))
+}
+
+/// Issue #1617: Conservative block-aligned immutable KV prefix floor (0 = full park).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_incremental_repark_imm_kv_1617_ir(base_parked: u64, dirty_prefix: u64, current_tokens: u64, kv_block: u64, delta_depth: u64, max_delta_depth: u64, has_valid_base: bool, salt_matches: bool, slot_clean: bool, kv_mode_matches: bool) -> u64 {
+    (if ((((has_valid_base && salt_matches) && (slot_clean && kv_mode_matches)) && (((0u64) < (kv_block)) && ((delta_depth) < (max_delta_depth)))) && (((base_parked) <= (current_tokens)) && ((kv_block) <= (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } }))))) { ((match (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } })).checked_div(kv_block) { Some(v) => v, None => 0u64 })).saturating_mul(kv_block) } else { 0u64 })
+}
+
+/// Issue #1617: Conservative QSA pooled-index block-aligned immutable prefix floor (0 = full).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_incremental_repark_imm_qsa_1617_ir(base_parked: u64, dirty_prefix: u64, current_tokens: u64, kv_block: u64, qsa_block: u64, delta_depth: u64, max_delta_depth: u64, has_valid_base: bool, salt_matches: bool, slot_clean: bool, kv_mode_matches: bool) -> u64 {
+    (if (((((has_valid_base && salt_matches) && (slot_clean && kv_mode_matches)) && (((0u64) < (kv_block)) && ((delta_depth) < (max_delta_depth)))) && (((base_parked) <= (current_tokens)) && ((kv_block) <= (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } }))))) && (((0u64) < (qsa_block)) && ((qsa_block) <= (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } }))))) { ((match (({ let _a = base_parked; let _b = dirty_prefix; if _a <= _b { _a } else { _b } })).checked_div(qsa_block) { Some(v) => v, None => 0u64 })).saturating_mul(qsa_block) } else { 0u64 })
+}
+
+/// Issue #1617: Unconditional mutable recurrent tail re-transfer guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_incremental_repark_rec_retransfer_1617_ir(has_recurrent_state: bool) -> bool {
+    has_recurrent_state
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

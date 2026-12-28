@@ -4174,6 +4174,37 @@ impl StreamingDiskEvictor {
     }
 }
 
+/// Issue `#1617`: Metadata describing an incremental delta KV snapshot stored on disk that
+/// references an immutable prefix `[0..imm_kv_tokens)` in `base_session_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalDeltaMeta1617 {
+    pub base_session_id: u64,
+    pub base_tokens: usize,
+    pub base_payload_sha256: String,
+    pub imm_kv_tokens: usize,
+    pub imm_qsa_tokens: usize,
+    pub kv_mode: u32,
+    pub qsa_layers: usize,
+    pub has_scales: bool,
+    pub delta_depth: u64,
+    pub full_kv_bytes_len: usize,
+    pub skipped_d2h_bytes: usize,
+}
+
+/// Issue `#1617`: Lean 4-planned incremental re-park decision returned by
+/// [`StreamingDiskParkStore::plan_incremental_repark_1617`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalReparkPlan1617 {
+    pub eligible: bool,
+    pub base_session_id: u64,
+    pub base_tokens: usize,
+    pub base_payload_sha256: String,
+    pub imm_kv_tokens: usize,
+    pub imm_qsa_tokens: usize,
+    pub next_delta_depth: u64,
+    pub retransfer_recurrent: bool,
+}
+
 /// Prefix-indexed metadata record for a session stored on NVMe by `StreamingDiskParkStore` (`#846`).
 #[derive(Debug, Clone)]
 pub struct StreamedDiskParkEntry {
@@ -4190,6 +4221,9 @@ pub struct StreamedDiskParkEntry {
     /// Issue `#1097`: Whether this snapshot was verified at save time to contain pure prefill
     /// state with zero decode tokens mixed in (`!gpu.slot_has_decode_tokens(slot)`).
     pub pure_prefill_verified: bool,
+    /// Issue `#1617`: Present iff this entry is an incremental delta snapshot referencing a full
+    /// on-disk base session (`None` for self-contained full snapshots).
+    pub delta_meta_1617: Option<IncrementalDeltaMeta1617>,
 }
 
 /// Issue `#1097`: Outcome of attempting a tight-budget NVMe Pop-Before-Park pre-read of `X`
@@ -4303,6 +4337,12 @@ pub struct StreamingDiskParkStore {
     pub inject_next_verify_skip_swap_1163: bool,
     /// Test-only fault injector simulating unavailable kernel inode mutation watcher (`#1174`).
     pub inject_next_verify_skip_no_watcher_1174: bool,
+    /// Issue `#1617`: Number of incremental delta re-parks committed without copying `[0..imm_kv)`.
+    pub incremental_parks_1617: u64,
+    /// Issue `#1617`: Cumulative GPU->Host D2H DMA bytes avoided by incremental re-parks.
+    pub incremental_d2h_bytes_saved_1617: u64,
+    /// Issue `#1617`: Cumulative CPU SHA-256 input bytes avoided by incremental re-parks.
+    pub incremental_sha_bytes_saved_1617: u64,
 }
 
 impl StreamingDiskParkStore {
@@ -4359,7 +4399,118 @@ impl StreamingDiskParkStore {
             same_key_verify_avoided_write_bytes_1163: 0,
             inject_next_verify_skip_swap_1163: false,
             inject_next_verify_skip_no_watcher_1174: false,
+            incremental_parks_1617: 0,
+            incremental_d2h_bytes_saved_1617: 0,
+            incremental_sha_bytes_saved_1617: 0,
         })
+    }
+
+    /// Returns `true` if any active incremental delta entry references `sid` as its base (`#1617`).
+    #[inline]
+    pub fn is_session_pinned_as_delta_base_1617(&self, sid: u64) -> bool {
+        self.entries.iter().any(|e| {
+            e.delta_meta_1617
+                .as_ref()
+                .is_some_and(|dm| dm.base_session_id == sid)
+        })
+    }
+
+    /// Issue `#1617`: Consults Lean 4 `plan_incremental_repark_*_1617_ir` to decide whether a
+    /// re-park of `current_tokens` can safely skip D2H DMA & SHA-256 over immutable prefix blocks
+    /// already verified on disk in `prov.base_session_id`.
+    pub fn plan_incremental_repark_1617(
+        &self,
+        prov: Option<&crate::sticky_slot::ParkedSnapshotProvenance>,
+        incoming_key: &crate::sticky_slot::PromptParkKey,
+        current_tokens: usize,
+        kv_block_tokens: usize,
+        cur_kv_mode: u32,
+        slot_clean: bool,
+    ) -> IncrementalReparkPlan1617 {
+        let fallback = IncrementalReparkPlan1617 {
+            eligible: false,
+            base_session_id: 0,
+            base_tokens: 0,
+            base_payload_sha256: String::new(),
+            imm_kv_tokens: 0,
+            imm_qsa_tokens: 0,
+            next_delta_depth: 0,
+            retransfer_recurrent:
+                crate::generated_low_ir::plan_incremental_repark_rec_retransfer_1617_ir(true),
+        };
+        let Some(p) = prov else {
+            return fallback;
+        };
+        let base_entry = self.entries.iter().find(|e| {
+            e.session_id == p.base_session_id
+                && e.delta_meta_1617.is_none()
+                && e.payload_sha256 == p.base_payload_sha256
+                && e.key.model_sha == incoming_key.model_sha
+                && e.key.quant_mode == incoming_key.quant_mode
+                && e.key.loop_adapter_sha == incoming_key.loop_adapter_sha
+                && e.key.loop_passes == incoming_key.loop_passes
+        });
+        let has_valid_base = base_entry.is_some_and(|e| {
+            self.evictor.final_path(e.session_id).exists() && e.tokens.len() == p.verified_tokens
+        });
+        let salt_matches = crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+            p.base_key.cache_salt_tag,
+            incoming_key.cache_salt_tag,
+        );
+        let kv_mode_matches = p.kv_mode == cur_kv_mode;
+        let max_depth = crate::generated_spec::INC_REPARK_MAX_DELTA_DEPTH_1617_SSOT;
+        let qsa_block = crate::generated_spec::INC_REPARK_QSA_BLOCK_TOKENS_1617_SSOT;
+        let eligible = crate::generated_low_ir::plan_incremental_repark_eligible_1617_ir(
+            p.verified_tokens as u64,
+            p.dirty_prefix_tokens as u64,
+            current_tokens as u64,
+            kv_block_tokens as u64,
+            p.delta_depth,
+            max_depth,
+            has_valid_base,
+            salt_matches,
+            slot_clean && p.is_clean(),
+            kv_mode_matches,
+        );
+        let imm_kv = crate::generated_low_ir::plan_incremental_repark_imm_kv_1617_ir(
+            p.verified_tokens as u64,
+            p.dirty_prefix_tokens as u64,
+            current_tokens as u64,
+            kv_block_tokens as u64,
+            p.delta_depth,
+            max_depth,
+            has_valid_base,
+            salt_matches,
+            slot_clean && p.is_clean(),
+            kv_mode_matches,
+        ) as usize;
+        let imm_qsa = crate::generated_low_ir::plan_incremental_repark_imm_qsa_1617_ir(
+            p.verified_tokens as u64,
+            p.dirty_prefix_tokens as u64,
+            current_tokens as u64,
+            kv_block_tokens as u64,
+            qsa_block as u64,
+            p.delta_depth,
+            max_depth,
+            has_valid_base,
+            salt_matches,
+            slot_clean && p.is_clean(),
+            kv_mode_matches,
+        ) as usize;
+        if !eligible || imm_kv == 0 {
+            return fallback;
+        }
+        IncrementalReparkPlan1617 {
+            eligible: true,
+            base_session_id: p.base_session_id,
+            base_tokens: p.verified_tokens,
+            base_payload_sha256: p.base_payload_sha256.clone(),
+            imm_kv_tokens: imm_kv,
+            imm_qsa_tokens: imm_qsa,
+            next_delta_depth: p.delta_depth.saturating_add(1),
+            retransfer_recurrent:
+                crate::generated_low_ir::plan_incremental_repark_rec_retransfer_1617_ir(true),
+        }
     }
 
     #[inline]
@@ -4605,21 +4756,32 @@ impl StreamingDiskParkStore {
                     .entries
                     .iter()
                     .enumerate()
+                    .filter(|(_, e)| !self.is_session_pinned_as_delta_base_1617(e.session_id))
                     .min_by_key(|(_, e)| e.last_used_tick)
                     .map(|(i, _)| i),
                 DiskEvictionMode::Value => {
-                    let cands: Vec<DiskEvictCandidate1131> = self
+                    let unpinned: Vec<(usize, DiskEvictCandidate1131)> = self
                         .entries
                         .iter()
-                        .map(|e| DiskEvictCandidate1131 {
-                            reuse_count: e.reuse_count,
-                            token_len: e.tokens.len() as u64,
-                            total_mib: bytes_to_mib_floor1(e.total_bytes),
-                            last_used_tick: e.last_used_tick,
-                            session_id: e.session_id,
+                        .enumerate()
+                        .filter(|(_, e)| !self.is_session_pinned_as_delta_base_1617(e.session_id))
+                        .map(|(orig_idx, e)| {
+                            (
+                                orig_idx,
+                                DiskEvictCandidate1131 {
+                                    reuse_count: e.reuse_count,
+                                    token_len: e.tokens.len() as u64,
+                                    total_mib: bytes_to_mib_floor1(e.total_bytes),
+                                    last_used_tick: e.last_used_tick,
+                                    session_id: e.session_id,
+                                },
+                            )
                         })
                         .collect();
+                    let cands: Vec<DiskEvictCandidate1131> =
+                        unpinned.iter().map(|(_, c)| *c).collect();
                     select_disk_evict_victim_idx_1131(self.tick, self.max_idle_age, &cands)
+                        .map(|rel| unpinned[rel].0)
                 }
             };
             let Some(victim_idx) = victim_idx else {
@@ -4666,7 +4828,9 @@ impl StreamingDiskParkStore {
                 shared_ckpt,
                 shared_ckpt > 0,
             );
-            if superseded {
+            if superseded
+                && !self.is_session_pinned_as_delta_base_1617(self.entries[idx].session_id)
+            {
                 let removed = self.entries.remove(idx);
                 self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
                 self.superseded_drops = self.superseded_drops.saturating_add(1);
@@ -4992,6 +5156,7 @@ impl StreamingDiskParkStore {
                     last_used_tick: self.tick,
                     reuse_count: inherited_reuse,
                     pure_prefill_verified,
+                    delta_meta_1617: None,
                 });
                 Ok(receipt)
             }
@@ -5000,6 +5165,320 @@ impl StreamingDiskParkStore {
                 Err(e)
             }
         }
+    }
+
+    /// Issue `#1617`: Streams an incremental delta KV payload (`Q4KVDT01` covering only
+    /// `[imm_kv..pos)` KV/scales + `[imm_qsa>>2..pos>>2)` pooled idx blocks) plus the FULL
+    /// mutable recurrent tail (`Q4RECP01`) to NVMe without D2H-copying or SHA-256-hashing
+    /// `[0..imm_kv)` bytes already verified in `delta_meta.base_session_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_park_incremental_delta_1617(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        delta_kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        delta_meta: IncrementalDeltaMeta1617,
+        pure_prefill_verified: bool,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        self.evictor.last_evict_timings = StreamingEvictTimings::default();
+        let total_bytes = delta_kv_bytes_len
+            .checked_add(rec_bytes_len)
+            .ok_or_else(|| "incremental disk park total_bytes overflow".to_string())?;
+        if total_bytes == 0 {
+            return Err("incremental disk park refuses empty snapshot".to_string());
+        }
+        // Fail closed if the base entry vanished or changed before commit.
+        let base_ok = self.entries.iter().any(|e| {
+            e.session_id == delta_meta.base_session_id
+                && e.delta_meta_1617.is_none()
+                && e.payload_sha256 == delta_meta.base_payload_sha256
+                && self.evictor.final_path(e.session_id).exists()
+        });
+        if !base_ok {
+            return Err("incremental disk park base session missing or changed".to_string());
+        }
+        if !self.can_fit_in_total_budget_1150(Some(total_bytes)) {
+            return Err(format!(
+                "incremental disk park oversized (#1617): need {total_bytes} B > budget {} B",
+                self.budget.disk_budget_bytes
+            ));
+        }
+        // Evict only non-base entries if space is needed (never evict `delta_meta.base_session_id`).
+        while !self.budget.can_admit_new_write(total_bytes) {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.session_id != delta_meta.base_session_id
+                        && !self.is_session_pinned_as_delta_base_1617(e.session_id)
+                })
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .map(|(i, _)| i);
+            let Some(vi) = victim else {
+                return Err(format!(
+                    "incremental disk park budget exhausted while preserving base: need {total_bytes} B, accounted {} / {} B",
+                    self.budget.accounted_bytes(),
+                    self.budget.disk_budget_bytes
+                ));
+            };
+            let removed = self.entries.remove(vi);
+            self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+
+        let sid = self.next_session_id;
+        self.next_session_id = self.next_session_id.saturating_add(1);
+        self.budget.queued_write_bytes = self.budget.queued_write_bytes.saturating_add(total_bytes);
+        let res = self
+            .evictor
+            .evict_stream_bytes(sid, total_bytes, read_chunk, on_yield);
+        self.budget.queued_write_bytes = self.budget.queued_write_bytes.saturating_sub(total_bytes);
+
+        match res {
+            Ok(receipt) => {
+                self.tick = self.tick.saturating_add(1);
+                self.budget.total_disk_bytes =
+                    self.budget.total_disk_bytes.saturating_add(total_bytes);
+                self.parks = self.parks.saturating_add(1);
+                self.incremental_parks_1617 = self.incremental_parks_1617.saturating_add(1);
+                let saved = delta_meta.skipped_d2h_bytes as u64;
+                self.incremental_d2h_bytes_saved_1617 =
+                    self.incremental_d2h_bytes_saved_1617.saturating_add(saved);
+                self.incremental_sha_bytes_saved_1617 =
+                    self.incremental_sha_bytes_saved_1617.saturating_add(saved);
+                self.total_yields = self.total_yields.saturating_add(receipt.yield_count as u64);
+                self.entries.push(StreamedDiskParkEntry {
+                    session_id: sid,
+                    key,
+                    tokens,
+                    kv_bytes_len: delta_kv_bytes_len,
+                    rec_bytes_len,
+                    total_bytes,
+                    payload_sha256: receipt.payload_sha256.clone(),
+                    last_used_tick: self.tick,
+                    reuse_count: 0,
+                    pure_prefill_verified,
+                    delta_meta_1617: Some(delta_meta),
+                });
+                Ok(receipt)
+            }
+            Err(e) => {
+                self.aborts = self.aborts.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Issue `#1617`: Reconstructs a `0-ULP` byte-exact `Q4KVPK01` buffer by stitching
+    /// immutable prefix slices `[0..imm_kv)` / `[0..imm_qsa>>2)` from the verified full base
+    /// `Q4KVPK01` payload with the delta slices `[imm_kv..cur_pos)` / `[imm_qsa>>2..cur_pos>>2)`
+    /// from the verified `Q4KVDT01` delta payload. Returns `None` on any header/bounds mismatch.
+    pub fn stitch_q4kvpk_from_base_and_delta_1617(
+        base_kv: &[u8],
+        delta_kv: &[u8],
+        dm: &IncrementalDeltaMeta1617,
+    ) -> Option<Vec<u8>> {
+        let hdr_full = crate::generated_spec::MS_Q4_KVPK_HEADER_BYTES_1403_SSOT;
+        let hdr_delta = crate::generated_spec::INC_REPARK_DELTA_HEADER_BYTES_1617_SSOT;
+        if base_kv.len() < hdr_full || delta_kv.len() < hdr_delta {
+            return None;
+        }
+        if &base_kv[0..8] != b"Q4KVPK01" || &delta_kv[0..8] != b"Q4KVDT01" {
+            return None;
+        }
+        let base_pos = u64::from_le_bytes(base_kv[8..16].try_into().ok()?) as usize;
+        let base_kv_mode = u32::from_le_bytes(base_kv[16..20].try_into().ok()?);
+        let base_qsa_layers = u32::from_le_bytes(base_kv[20..24].try_into().ok()?) as usize;
+
+        let d_base_pos = u64::from_le_bytes(delta_kv[8..16].try_into().ok()?) as usize;
+        let cur_pos = u64::from_le_bytes(delta_kv[16..24].try_into().ok()?) as usize;
+        let imm_kv = u64::from_le_bytes(delta_kv[24..32].try_into().ok()?) as usize;
+        let imm_qsa = u64::from_le_bytes(delta_kv[32..40].try_into().ok()?) as usize;
+        let d_kv_mode = u32::from_le_bytes(delta_kv[40..44].try_into().ok()?);
+        let d_qsa_layers = u32::from_le_bytes(delta_kv[44..48].try_into().ok()?) as usize;
+
+        if base_pos != dm.base_tokens
+            || d_base_pos != base_pos
+            || base_kv_mode != dm.kv_mode
+            || d_kv_mode != dm.kv_mode
+            || base_qsa_layers != dm.qsa_layers
+            || d_qsa_layers != dm.qsa_layers
+            || imm_kv != dm.imm_kv_tokens
+            || imm_qsa != dm.imm_qsa_tokens
+            || imm_kv > base_pos
+            || imm_kv > cur_pos
+            || imm_qsa > base_pos
+            || imm_qsa > cur_pos
+        {
+            return None;
+        }
+
+        let row_bytes =
+            crate::generated_low_ir::ms_kv_row_bytes_1115_ir(dm.kv_mode as u64) as usize;
+        let sc_row_bytes = if dm.has_scales {
+            crate::generated_low_ir::ms_kv_scale_row_bytes_1115_ir(dm.kv_mode as u64) as usize
+        } else {
+            0
+        };
+        let idx_blk_bytes = crate::generated_spec::MS_Q4_IDX_BLOCK_BYTES_1403_SSOT;
+
+        let base_kv_slice = base_pos.checked_mul(row_bytes)?;
+        let base_sc_slice = base_pos.checked_mul(sc_row_bytes)?;
+        let base_blk_slice = (base_pos >> 2).checked_mul(idx_blk_bytes)?;
+
+        let imm_kv_slice = imm_kv.checked_mul(row_bytes)?;
+        let imm_sc_slice = imm_kv.checked_mul(sc_row_bytes)?;
+        let imm_blk_slice = (imm_qsa >> 2).checked_mul(idx_blk_bytes)?;
+
+        let tail_kv_slice = cur_pos.checked_sub(imm_kv)?.checked_mul(row_bytes)?;
+        let tail_sc_slice = cur_pos.checked_sub(imm_kv)?.checked_mul(sc_row_bytes)?;
+        let tail_blk_slice = (cur_pos >> 2)
+            .checked_sub(imm_qsa >> 2)?
+            .checked_mul(idx_blk_bytes)?;
+
+        let mut out = Vec::with_capacity(dm.full_kv_bytes_len);
+        out.extend_from_slice(b"Q4KVPK01");
+        out.extend_from_slice(&(cur_pos as u64).to_le_bytes());
+        out.extend_from_slice(&(dm.kv_mode).to_le_bytes());
+        out.extend_from_slice(&(dm.qsa_layers as u32).to_le_bytes());
+
+        let mut b_off = hdr_full;
+        let mut d_off = hdr_delta;
+        for _ in 0..dm.qsa_layers {
+            // k_cache
+            if imm_kv_slice > 0 || tail_kv_slice > 0 {
+                let b_end = b_off.checked_add(base_kv_slice)?;
+                let d_end = d_off.checked_add(tail_kv_slice)?;
+                out.extend_from_slice(base_kv.get(b_off..b_off + imm_kv_slice)?);
+                out.extend_from_slice(delta_kv.get(d_off..d_end)?);
+                b_off = b_end;
+                d_off = d_end;
+                // v_cache
+                let b_end = b_off.checked_add(base_kv_slice)?;
+                let d_end = d_off.checked_add(tail_kv_slice)?;
+                out.extend_from_slice(base_kv.get(b_off..b_off + imm_kv_slice)?);
+                out.extend_from_slice(delta_kv.get(d_off..d_end)?);
+                b_off = b_end;
+                d_off = d_end;
+            }
+            // k_scales, v_scales
+            if sc_row_bytes > 0 && (imm_sc_slice > 0 || tail_sc_slice > 0) {
+                for _ in 0..2 {
+                    let b_end = b_off.checked_add(base_sc_slice)?;
+                    let d_end = d_off.checked_add(tail_sc_slice)?;
+                    out.extend_from_slice(base_kv.get(b_off..b_off + imm_sc_slice)?);
+                    out.extend_from_slice(delta_kv.get(d_off..d_end)?);
+                    b_off = b_end;
+                    d_off = d_end;
+                }
+            }
+            // idx_block_k
+            if imm_blk_slice > 0 || tail_blk_slice > 0 {
+                let b_end = b_off.checked_add(base_blk_slice)?;
+                let d_end = d_off.checked_add(tail_blk_slice)?;
+                out.extend_from_slice(base_kv.get(b_off..b_off + imm_blk_slice)?);
+                out.extend_from_slice(delta_kv.get(d_off..d_end)?);
+                b_off = b_end;
+                d_off = d_end;
+            }
+        }
+        if b_off != base_kv.len() || d_off != delta_kv.len() || out.len() != dm.full_kv_bytes_len {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Issue `#1617`: Like [`Self::restore_longest_prefix_with_salt`], additionally returning
+    /// verified [`crate::sticky_slot::ParkedSnapshotProvenance`] so the caller can bind it to
+    /// the slot for zero-D2H / zero-SHA-256 incremental re-parking on later eviction.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn restore_longest_prefix_with_provenance_1617(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        cache_salt_tag: u64,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+    ) -> Result<
+        Option<(
+            usize,
+            crate::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+            crate::sticky_slot::ParkedSnapshotProvenance,
+        )>,
+        String,
+    > {
+        let Some((reuse_len, snap, eff)) = self.restore_longest_prefix_with_salt(
+            model_sha,
+            quant_mode,
+            cache_salt_tag,
+            prompt,
+            loop_adapter_sha,
+            loop_passes,
+            dec,
+        )?
+        else {
+            return Ok(None);
+        };
+        // Find the restored entry (most recently updated tick matching reuse_len & salt)
+        let entry = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.tokens.len() == reuse_len
+                    && e.key.model_sha == model_sha
+                    && e.key.quant_mode == quant_mode
+                    && crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                        e.key.cache_salt_tag,
+                        cache_salt_tag,
+                    )
+            })
+            .max_by_key(|e| e.last_used_tick);
+        let Some(e) = entry else {
+            return Ok(None);
+        };
+        let hdr_full = crate::generated_spec::MS_Q4_KVPK_HEADER_BYTES_1403_SSOT;
+        let (kv_mode, qsa_layers, has_scales) =
+            if snap.kv_bytes.len() >= hdr_full && &snap.kv_bytes[0..8] == b"Q4KVPK01" {
+                let km = u32::from_le_bytes(snap.kv_bytes[16..20].try_into().unwrap_or([0; 4]));
+                let ql =
+                    u32::from_le_bytes(snap.kv_bytes[20..24].try_into().unwrap_or([0; 4])) as usize;
+                let hs = crate::generated_low_ir::ms_kv_scale_row_bytes_1115_ir(km as u64) > 0;
+                (km, ql, hs)
+            } else {
+                (0, 0, false)
+            };
+        let prov = match &e.delta_meta_1617 {
+            Some(dm) => crate::sticky_slot::ParkedSnapshotProvenance {
+                base_session_id: dm.base_session_id,
+                base_key: e.key.clone(),
+                verified_tokens: dm.base_tokens,
+                dirty_prefix_tokens: dm.base_tokens,
+                kv_mode: dm.kv_mode,
+                qsa_layers: dm.qsa_layers,
+                has_scales: dm.has_scales,
+                delta_depth: dm.delta_depth,
+                base_payload_sha256: dm.base_payload_sha256.clone(),
+            },
+            None => crate::sticky_slot::ParkedSnapshotProvenance {
+                base_session_id: e.session_id,
+                base_key: e.key.clone(),
+                verified_tokens: e.tokens.len(),
+                dirty_prefix_tokens: e.tokens.len(),
+                kv_mode,
+                qsa_layers,
+                has_scales,
+                delta_depth: 0,
+                base_payload_sha256: e.payload_sha256.clone(),
+            },
+        };
+        Ok(Some((reuse_len, snap, eff, prov)))
     }
 
     /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
@@ -5289,6 +5768,7 @@ impl StreamingDiskParkStore {
         let kv_len = self.entries[idx].kv_bytes_len;
         let rec_len = self.entries[idx].rec_bytes_len;
         let tot = self.entries[idx].total_bytes;
+        let delta_meta_opt = self.entries[idx].delta_meta_1617.clone();
 
         self.budget.open_read_retained_bytes =
             self.budget.open_read_retained_bytes.saturating_add(tot);
@@ -5315,11 +5795,56 @@ impl StreamingDiskParkStore {
         self.budget.open_read_retained_bytes =
             self.budget.open_read_retained_bytes.saturating_sub(tot);
 
-        let Some((kv_bytes, recurrent_bytes)) = pair_opt? else {
+        let Some((raw_kv_bytes, recurrent_bytes)) = pair_opt? else {
             // Fail-closed: purge corrupted/missing entry so future requests fall back cleanly.
             let bad = self.entries.remove(idx);
             self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
             return Ok(None);
+        };
+
+        // Issue `#1617`: If this is an incremental delta entry, verify the referenced base file's
+        // integrity and stitch a bit-exact (`0-ULP`) `Q4KVPK01` buffer; fail closed on any error.
+        let kv_bytes = if let Some(dm) = delta_meta_opt {
+            let base_info = self
+                .entries
+                .iter()
+                .find(|e| {
+                    e.session_id == dm.base_session_id
+                        && e.delta_meta_1617.is_none()
+                        && e.payload_sha256 == dm.base_payload_sha256
+                })
+                .map(|e| (e.session_id, e.kv_bytes_len, e.rec_bytes_len, e.total_bytes));
+            let Some((base_sid, base_kv_len, base_rec_len, base_tot)) = base_info else {
+                let bad = self.entries.remove(idx);
+                self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
+                return Ok(None);
+            };
+            self.budget.open_read_retained_bytes = self
+                .budget
+                .open_read_retained_bytes
+                .saturating_add(base_tot);
+            let base_pair =
+                self.evictor
+                    .restore_stream_bytes_into_pair(base_sid, base_kv_len, base_rec_len);
+            self.budget.open_read_retained_bytes = self
+                .budget
+                .open_read_retained_bytes
+                .saturating_sub(base_tot);
+            let Some((base_kv, _)) = base_pair? else {
+                let bad = self.entries.remove(idx);
+                self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
+                return Ok(None);
+            };
+            let Some(stitched) =
+                Self::stitch_q4kvpk_from_base_and_delta_1617(&base_kv, &raw_kv_bytes, &dm)
+            else {
+                let bad = self.entries.remove(idx);
+                self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
+                return Ok(None);
+            };
+            stitched
+        } else {
+            raw_kv_bytes
         };
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used_tick = self.tick;

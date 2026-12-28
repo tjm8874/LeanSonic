@@ -702,12 +702,53 @@ pub struct ActiveImmutablePrefix {
 /// slot's recurrent tip is valid specifically at `cached.len()`, so an exact prefix match
 /// (`prompt.starts_with(cached) && cached.len() < prompt.len()`) reuses all `cached.len()`
 /// tokens with `0-ULP` equivalence to cold full prefill and zero KV copies!
+///
+/// Issue `#1617`: Verified disk-park restore provenance bound to a live sticky slot.
+///
+/// Tracks the verified on-disk base snapshot so a subsequent append-only re-park (`P -> P + Δ`)
+/// can skip GPU->Host D2H DMA and CPU SHA-256 over complete immutable prefix blocks `[0..imm_kv)`
+/// while ALWAYS re-transferring mutable recurrent state (`GDN`/`Conv`/`MTP`/ring).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedSnapshotProvenance {
+    pub base_session_id: u64,
+    pub base_key: PromptParkKey,
+    pub verified_tokens: usize,
+    pub dirty_prefix_tokens: usize,
+    pub kv_mode: u32,
+    pub qsa_layers: usize,
+    pub has_scales: bool,
+    pub delta_depth: u64,
+    pub base_payload_sha256: String,
+}
+
+impl ParkedSnapshotProvenance {
+    /// Invalidates all immutable-prefix claims (forces clean full park on next eviction).
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.dirty_prefix_tokens = 0;
+    }
+
+    /// Clamps the immutable prefix floor after an in-place prefix truncation/edit.
+    #[inline]
+    pub fn truncate_to(&mut self, new_len: usize) {
+        self.dirty_prefix_tokens = self.dirty_prefix_tokens.min(new_len);
+    }
+
+    /// Returns `true` iff no out-of-band prefix overwrite occurred below `verified_tokens`.
+    #[inline]
+    pub const fn is_clean(&self) -> bool {
+        self.verified_tokens > 0 && self.dirty_prefix_tokens >= self.verified_tokens
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StickySlotTable {
     slots: Vec<StickySlotState>,
     active_prefixes: Vec<Option<ActiveImmutablePrefix>>,
     /// Per-slot canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
     slot_salt_tags: Vec<u64>,
+    /// Per-slot verified disk-park restore provenance (`None` if cold/invalidated; Issue `#1617`).
+    slot_provenance: Vec<Option<ParkedSnapshotProvenance>>,
     tick: u64,
     policy: EvictionPolicy,
     pub total_acquisitions: u64,
@@ -726,12 +767,35 @@ impl StickySlotTable {
             slots: vec![StickySlotState::Free; n_slots],
             active_prefixes: vec![None; n_slots],
             slot_salt_tags: vec![0u64; n_slots],
+            slot_provenance: vec![None; n_slots],
             tick: 0,
             policy,
             total_acquisitions: 0,
             cache_hits: 0,
             reused_tokens: 0,
             auto_parked_evictions: 0,
+        }
+    }
+
+    /// Returns the verified disk-park provenance for `slot_id`, if any (`#1617`).
+    #[inline]
+    pub fn slot_provenance(&self, slot_id: usize) -> Option<&ParkedSnapshotProvenance> {
+        self.slot_provenance.get(slot_id).and_then(|p| p.as_ref())
+    }
+
+    /// Records verified disk-park restore provenance on `slot_id` (`#1617`).
+    #[inline]
+    pub fn set_slot_provenance(&mut self, slot_id: usize, prov: Option<ParkedSnapshotProvenance>) {
+        if let Some(slot) = self.slot_provenance.get_mut(slot_id) {
+            *slot = prov;
+        }
+    }
+
+    /// Invalidates any recorded disk-park provenance on `slot_id` (fail-closed full park; `#1617`).
+    #[inline]
+    pub fn invalidate_slot_provenance(&mut self, slot_id: usize) {
+        if let Some(slot) = self.slot_provenance.get_mut(slot_id) {
+            *slot = None;
         }
     }
 
@@ -1046,6 +1110,7 @@ impl StickySlotTable {
             self.slots[slot_id] = StickySlotState::Active;
             self.active_prefixes[slot_id] = None;
             self.slot_salt_tags[slot_id] = 0;
+            self.slot_provenance[slot_id] = None;
             self.total_acquisitions += 1;
             return Some((
                 SlotAcquisition {
@@ -1072,6 +1137,7 @@ impl StickySlotTable {
             let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
             self.active_prefixes[slot_id] = None;
             self.slot_salt_tags[slot_id] = 0;
+            self.slot_provenance[slot_id] = None;
             self.total_acquisitions += 1;
             let evicted = match prev {
                 StickySlotState::IdleCached { tokens, last_used } => {
@@ -1955,6 +2021,7 @@ impl StickySlotTable {
         debug_assert!(slot_id < self.slots.len());
         self.active_prefixes[slot_id] = None;
         self.slot_salt_tags[slot_id] = 0;
+        self.slot_provenance[slot_id] = None;
         self.slots[slot_id] = StickySlotState::Free;
     }
 

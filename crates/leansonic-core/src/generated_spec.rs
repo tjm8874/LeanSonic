@@ -1848,6 +1848,10 @@ pub const EVICT_PAGE_SIZE_1597_SSOT: usize = 4096;
 pub const POSIX_FADV_DONTNEED_1597_SSOT: i32 = 4;
 pub const POSIX_MADV_DONTNEED_1597_SSOT: i32 = 4;
 pub const RANS_TILE_BYTES_1597_SSOT: usize = 131072;
+// Issue `#1617`: Incremental Immutable-Prefix Disk Re-Park SSOT constants
+pub const INC_REPARK_QSA_BLOCK_TOKENS_1617_SSOT: usize = 4;
+pub const INC_REPARK_MAX_DELTA_DEPTH_1617_SSOT: u64 = 2;
+pub const INC_REPARK_DELTA_HEADER_BYTES_1617_SSOT: usize = 48;
 pub const RANS_PRECISION_BITS_1597_SSOT: u32 = 12;
 pub const RANS_TOTAL_FREQ_1597_SSOT: u32 = 4096;
 pub const RANS_RENORM_LOWER_1597_SSOT: u32 = 8388608;
