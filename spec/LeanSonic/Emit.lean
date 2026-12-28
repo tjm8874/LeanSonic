@@ -96,6 +96,7 @@ import LeanSonic.Proofs.SlotSpreadAndReasoningOptOut1599
 import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.GrammarEosAndDeadEndFreedom
+import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
@@ -3707,6 +3708,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SelfSsotAudit28_1597.selfSsotAudit28_1597Fns ++
         LeanSonic.Proofs.GrammarOptionalFields1595.grammarOptionalFields1595Fns ++
         LeanSonic.Proofs.GrammarEosAndDeadEndFreedom.grammarEosAndDeadEndFreedom1609Fns ++
+        LeanSonic.Proofs.CacheSaltIsolation1616.cacheSaltIsolation1616Fns ++
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++

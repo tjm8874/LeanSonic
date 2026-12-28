@@ -706,6 +706,8 @@ pub struct ActiveImmutablePrefix {
 pub struct StickySlotTable {
     slots: Vec<StickySlotState>,
     active_prefixes: Vec<Option<ActiveImmutablePrefix>>,
+    /// Per-slot canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
+    slot_salt_tags: Vec<u64>,
     tick: u64,
     policy: EvictionPolicy,
     pub total_acquisitions: u64,
@@ -723,6 +725,7 @@ impl StickySlotTable {
         Self {
             slots: vec![StickySlotState::Free; n_slots],
             active_prefixes: vec![None; n_slots],
+            slot_salt_tags: vec![0u64; n_slots],
             tick: 0,
             policy,
             total_acquisitions: 0,
@@ -730,6 +733,30 @@ impl StickySlotTable {
             reused_tokens: 0,
             auto_parked_evictions: 0,
         }
+    }
+
+    /// Returns the canonical 64-bit tenant isolation tag currently bound to `slot_id` (`#1616`).
+    #[inline]
+    pub fn slot_salt_tag(&self, slot_id: usize) -> u64 {
+        self.slot_salt_tags.get(slot_id).copied().unwrap_or(0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated strict-prefix check requiring `cache_salt_tag` equality
+    /// via Lean 4 `cache_salt_prefix_match_1616_ir`.
+    pub fn has_strict_prefix_hit_with_salt(&self, prompt: &[u32], cache_salt_tag: u64) -> bool {
+        if prompt.len() < 2 {
+            return false;
+        }
+        self.slots.iter().enumerate().any(|(slot_id, st)| match st {
+            StickySlotState::IdleCached { tokens, .. } => {
+                crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                    !tokens.is_empty() && tokens.len() < prompt.len() && prompt.starts_with(tokens),
+                    self.slot_salt_tags[slot_id],
+                    cache_salt_tag,
+                )
+            }
+            _ => false,
+        })
     }
 
     #[inline]
@@ -886,6 +913,19 @@ impl StickySlotTable {
         dec: Option<&dyn TokenByteDecoder>,
         allow_live: impl Fn(usize, usize, usize) -> bool,
     ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
+        self.acquire_with_eviction_info_respelled_filtered_with_salt(prompt, dec, 0, allow_live)
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of
+    /// [`Self::acquire_with_eviction_info_respelled_filtered`] gating every live `IdleCached`
+    /// prefix hit on `cache_salt_prefix_match_1616_ir(slot_salt_tags[id], cache_salt_tag)`.
+    pub fn acquire_with_eviction_info_respelled_filtered_with_salt(
+        &mut self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        cache_salt_tag: u64,
+        allow_live: impl Fn(usize, usize, usize) -> bool,
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
         // Phase 1: Exact-ID eligible strict-prefix scan (deterministic first-slot tie-break).
         if serve_q4_u64_ge_1170_ir(prompt.len() as u64, 2) {
             let mut best_exact: Option<(usize, usize)> = None;
@@ -893,6 +933,13 @@ impl StickySlotTable {
             while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
                 if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
                     let n = tokens.len();
+                    if !crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                        self.slot_salt_tags[id],
+                        cache_salt_tag,
+                    ) {
+                        id += 1;
+                        continue;
+                    }
                     if sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
                         && prompt[..n] == tokens[..]
                     {
@@ -926,6 +973,13 @@ impl StickySlotTable {
             let mut id = 0usize;
             while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
                 if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
+                    if !crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
+                        self.slot_salt_tags[id],
+                        cache_salt_tag,
+                    ) {
+                        id += 1;
+                        continue;
+                    }
                     if !serve_q4_len_non_zero_1170_ir(tokens.len() as u64) {
                         id += 1;
                         continue;
@@ -991,6 +1045,7 @@ impl StickySlotTable {
         {
             self.slots[slot_id] = StickySlotState::Active;
             self.active_prefixes[slot_id] = None;
+            self.slot_salt_tags[slot_id] = 0;
             self.total_acquisitions += 1;
             return Some((
                 SlotAcquisition {
@@ -1016,6 +1071,7 @@ impl StickySlotTable {
         if let Some((slot_id, _)) = victim {
             let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
             self.active_prefixes[slot_id] = None;
+            self.slot_salt_tags[slot_id] = 0;
             self.total_acquisitions += 1;
             let evicted = match prev {
                 StickySlotState::IdleCached { tokens, last_used } => {
@@ -1050,20 +1106,44 @@ impl StickySlotTable {
         self.acquire_with_eviction_info(prompt).map(|(acq, _)| acq)
     }
 
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::acquire`].
+    pub fn acquire_with_salt(
+        &mut self,
+        prompt: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<SlotAcquisition> {
+        self.acquire_with_eviction_info_with_salt(prompt, cache_salt_tag)
+            .map(|(acq, _)| acq)
+    }
+
     /// Same as [`Self::acquire`], but also returns [`EvictedSlot`] when an `IdleCached` slot had
     /// to be evicted so the caller can park long-context VRAM state to Host RAM before reset.
     pub fn acquire_with_eviction_info(
         &mut self,
         prompt: &[u32],
     ) -> Option<(SlotAcquisition, Option<EvictedSlot>)> {
+        self.acquire_with_eviction_info_with_salt(prompt, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::acquire_with_eviction_info`].
+    /// An `IdleCached` slot is eligible for prefix reuse ONLY when
+    /// `cache_salt_tag_matches_1616_ir(slot_salt_tags[id], cache_salt_tag)` holds.
+    pub fn acquire_with_eviction_info_with_salt(
+        &mut self,
+        prompt: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>)> {
         let mut best_hit: Option<(usize, usize)> = None;
         let mut id = 0usize;
         while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
             if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
                 let n = tokens.len();
-                if sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
-                    && prompt[..n] == tokens[..]
-                    && best_hit.is_none_or(|(_, best_n)| n > best_n)
+                if crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                    sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
+                        && prompt[..n] == tokens[..],
+                    self.slot_salt_tags[id],
+                    cache_salt_tag,
+                ) && best_hit.is_none_or(|(_, best_n)| n > best_n)
                 {
                     best_hit = Some((id, n));
                 }
@@ -1844,16 +1924,29 @@ impl StickySlotTable {
 
     /// Releases `slot_id` into `IdleCached` retaining its exact committed token history.
     pub fn release_cached(&mut self, slot_id: usize, committed_tokens: Vec<u32>) {
+        self.release_cached_with_salt(slot_id, committed_tokens, 0);
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::release_cached`] binding `cache_salt_tag`
+    /// to `slot_id` so only requests carrying the identical salt tag can reuse this slot.
+    pub fn release_cached_with_salt(
+        &mut self,
+        slot_id: usize,
+        committed_tokens: Vec<u32>,
+        cache_salt_tag: u64,
+    ) {
         debug_assert!(slot_id < self.slots.len());
         self.active_prefixes[slot_id] = None;
         self.tick = self.tick.saturating_add(1);
         if committed_tokens.is_empty() {
             self.slots[slot_id] = StickySlotState::Free;
+            self.slot_salt_tags[slot_id] = 0;
         } else {
             self.slots[slot_id] = StickySlotState::IdleCached {
                 tokens: committed_tokens,
                 last_used: self.tick,
             };
+            self.slot_salt_tags[slot_id] = cache_salt_tag;
         }
     }
 
@@ -1861,6 +1954,7 @@ impl StickySlotTable {
     pub fn release_free(&mut self, slot_id: usize) {
         debug_assert!(slot_id < self.slots.len());
         self.active_prefixes[slot_id] = None;
+        self.slot_salt_tags[slot_id] = 0;
         self.slots[slot_id] = StickySlotState::Free;
     }
 
@@ -3042,6 +3136,8 @@ pub struct PromptParkKey {
     pub loop_adapter_sha: String,
     /// Active loop pass count (`1` = standard 48L, `2` = effective 64L; Issue #399).
     pub loop_passes: u32,
+    /// Canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
+    pub cache_salt_tag: u64,
 }
 
 impl PromptParkKey {
@@ -3063,7 +3159,15 @@ impl PromptParkKey {
             token_len: tokens.len(),
             loop_adapter_sha: loop_adapter_sha.to_string(),
             loop_passes,
+            cache_salt_tag: 0,
         }
+    }
+
+    /// Attaches a canonical 64-bit tenant isolation tag (`#1616`).
+    #[inline]
+    pub const fn with_cache_salt_tag(mut self, cache_salt_tag: u64) -> Self {
+        self.cache_salt_tag = cache_salt_tag;
+        self
     }
 }
 
@@ -3727,6 +3831,24 @@ impl PromptParkPool {
             .map(|(entry, _)| entry)
     }
 
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::restore_longest_prefix`].
+    pub fn restore_longest_prefix_with_salt(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<ParkedPromptEntry> {
+        self.restore_longest_prefix_respelled_ref_with_salt(
+            model_sha,
+            quant_mode,
+            prompt,
+            None,
+            cache_salt_tag,
+        )
+        .map(|(entry, _)| entry.clone())
+    }
+
     /// Zero-copy borrowed variant of [`Self::restore_longest_prefix`] (`#701`).
     ///
     /// Returns a direct reference into the parked entry without cloning `kv_bytes`
@@ -3754,15 +3876,30 @@ impl PromptParkPool {
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
     ) -> Option<(&ParkedPromptEntry, Option<Vec<u32>>)> {
+        self.restore_longest_prefix_respelled_ref_with_salt(model_sha, quant_mode, prompt, dec, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::restore_longest_prefix_respelled_ref`].
+    pub fn restore_longest_prefix_respelled_ref_with_salt(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        cache_salt_tag: u64,
+    ) -> Option<(&ParkedPromptEntry, Option<Vec<u32>>)> {
         let mut best_exact: Option<(usize, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
-            if e.key.model_sha == model_sha
-                && e.key.quant_mode == quant_mode
-                && n > 0
-                && n < prompt.len()
-                && prompt[..n] == e.tokens[..]
-                && best_exact.is_none_or(|(_, best_n)| n > best_n)
+            if crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                e.key.model_sha == model_sha
+                    && e.key.quant_mode == quant_mode
+                    && n > 0
+                    && n < prompt.len()
+                    && prompt[..n] == e.tokens[..],
+                e.key.cache_salt_tag,
+                cache_salt_tag,
+            ) && best_exact.is_none_or(|(_, best_n)| n > best_n)
             {
                 best_exact = Some((idx, n));
             }
@@ -3778,7 +3915,11 @@ impl PromptParkPool {
         let mut best_respell: Option<(usize, usize, usize)> = None; // (idx, held_len, prompt_end)
         for (idx, e) in self.entries.iter().enumerate() {
             let n = e.tokens.len();
-            if e.key.model_sha == model_sha && e.key.quant_mode == quant_mode && n > 0 {
+            if crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                e.key.model_sha == model_sha && e.key.quant_mode == quant_mode && n > 0,
+                e.key.cache_salt_tag,
+                cache_salt_tag,
+            ) {
                 let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
                 if m.held_end == n
                     && m.prompt_end < prompt.len()
@@ -4207,6 +4348,8 @@ pub struct GdnPromptEndCheckpoint {
     /// `is_anchor` (`TurnAnchor`) so subsequent turn-end/turn-anchor saves never clear or
     /// prematurely evict the front interior checkpoint.
     pub is_front_anchor: bool,
+    /// Canonical 64-bit tenant isolation tag (`0` = unsalted; Issue `#1616`).
+    pub cache_salt_tag: u64,
     last_used: u64,
 }
 
@@ -4585,6 +4728,40 @@ impl GdnPromptEndStore {
         extra_non_kv: Vec<u8>,
         role: GdnCheckpointRole,
     ) {
+        self.save_for_slot_with_role_and_salt(
+            slot_id,
+            turn_bucket,
+            prefix_hash,
+            prompt_end_pos,
+            mode,
+            ssm_blob,
+            conv_f32,
+            n_rows,
+            cols,
+            extra_non_kv,
+            role,
+            0,
+        );
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::save_for_slot_with_role`] binding
+    /// `cache_salt_tag` to the stored checkpoint so cross-tenant reads never match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_for_slot_with_role_and_salt(
+        &mut self,
+        slot_id: usize,
+        turn_bucket: usize,
+        prefix_hash: u64,
+        prompt_end_pos: usize,
+        mode: GdnRestQuantMode,
+        ssm_blob: Vec<u8>,
+        conv_f32: Vec<f32>,
+        n_rows: usize,
+        cols: usize,
+        extra_non_kv: Vec<u8>,
+        role: GdnCheckpointRole,
+        cache_salt_tag: u64,
+    ) {
         self.tick = self.tick.saturating_add(1);
         let incoming_role_u64 = role.as_u64();
         for e in &mut self.entries {
@@ -4598,18 +4775,20 @@ impl GdnPromptEndStore {
             }
         }
         // Issue `#1094`: 2-pass target selection — search exact `(slot_id, prefix_hash,
-        // prompt_end_pos)` match FIRST across all entries so an earlier same-bucket `TurnEnd`
-        // entry can never clobber a different checkpoint or create duplicate keys. Only if no
-        // exact-key entry exists, search for a same-bucket overwrite target permitted by Lean 4
-        // `gdn_ckpt_can_overwrite_role_1082_ir` (`#1023` + `#1082`).
+        // prompt_end_pos, cache_salt_tag)` match FIRST across all entries so an earlier same-bucket
+        // `TurnEnd` entry can never clobber a different checkpoint or create duplicate keys.
         let exact_idx = self.entries.iter().position(|e| {
-            crate::generated_low_ir::gdn_ckpt_is_exact_key_1094_ir(
-                e.slot_id as u64,
-                slot_id as u64,
-                e.prefix_hash,
-                prefix_hash,
-                e.prompt_end_pos as u64,
-                prompt_end_pos as u64,
+            crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                crate::generated_low_ir::gdn_ckpt_is_exact_key_1094_ir(
+                    e.slot_id as u64,
+                    slot_id as u64,
+                    e.prefix_hash,
+                    prefix_hash,
+                    e.prompt_end_pos as u64,
+                    prompt_end_pos as u64,
+                ),
+                e.cache_salt_tag,
+                cache_salt_tag,
             )
         });
         let target_idx = exact_idx.or_else(|| {
@@ -4650,6 +4829,7 @@ impl GdnPromptEndStore {
             e.mode = mode;
             e.is_anchor = matches!(next_role, GdnCheckpointRole::TurnAnchor);
             e.is_front_anchor = matches!(next_role, GdnCheckpointRole::FrontInteriorAnchor);
+            e.cache_salt_tag = cache_salt_tag;
             let old_ssm = std::mem::replace(&mut e.ssm_blob, ssm_blob);
             let old_conv = std::mem::replace(&mut e.conv_f32, conv_f32);
             let old_extra = std::mem::replace(&mut e.extra_non_kv, extra_non_kv);
@@ -4702,6 +4882,7 @@ impl GdnPromptEndStore {
             extra_non_kv,
             is_anchor: matches!(role, GdnCheckpointRole::TurnAnchor),
             is_front_anchor: matches!(role, GdnCheckpointRole::FrontInteriorAnchor),
+            cache_salt_tag,
             last_used: self.tick,
         });
         self.maybe_trim_heap(destroyed_bytes);
@@ -4815,8 +4996,25 @@ impl GdnPromptEndStore {
         prefix_hash: u64,
         target_pos: usize,
     ) -> Option<&GdnPromptEndCheckpoint> {
+        self.get_for_slot_by_hash_with_salt(slot_id, prefix_hash, target_pos, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::get_for_slot_by_hash`].
+    pub fn get_for_slot_by_hash_with_salt(
+        &mut self,
+        slot_id: usize,
+        prefix_hash: u64,
+        target_pos: usize,
+        cache_salt_tag: u64,
+    ) -> Option<&GdnPromptEndCheckpoint> {
         let idx = self.entries.iter().position(|e| {
-            e.slot_id == slot_id && e.prompt_end_pos == target_pos && e.prefix_hash == prefix_hash
+            crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                e.slot_id == slot_id
+                    && e.prompt_end_pos == target_pos
+                    && e.prefix_hash == prefix_hash,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            )
         });
         let Some(idx) = idx else {
             self.misses += 1;
@@ -4836,13 +5034,30 @@ impl GdnPromptEndStore {
         prompt: &[u32],
         target_pos: usize,
     ) -> Option<&GdnPromptEndCheckpoint> {
+        self.get_for_slot_with_salt(slot_id, prompt, target_pos, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::get_for_slot`].
+    pub fn get_for_slot_with_salt(
+        &mut self,
+        slot_id: usize,
+        prompt: &[u32],
+        target_pos: usize,
+        cache_salt_tag: u64,
+    ) -> Option<&GdnPromptEndCheckpoint> {
         if target_pos == 0 || target_pos >= prompt.len() {
             self.misses += 1;
             return None;
         }
         let want_hash = prefix_token_hash(&prompt[..target_pos]);
         let Some(idx) = self.entries.iter().position(|e| {
-            e.slot_id == slot_id && e.prompt_end_pos == target_pos && e.prefix_hash == want_hash
+            crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                e.slot_id == slot_id
+                    && e.prompt_end_pos == target_pos
+                    && e.prefix_hash == want_hash,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            )
         }) else {
             self.misses += 1;
             return None;
@@ -4918,6 +5133,7 @@ impl GdnPromptEndStore {
             extra_non_kv: Vec::new(),
             is_anchor: false,
             is_front_anchor: false,
+            cache_salt_tag: 0,
             last_used: self.tick,
         });
         Ok(())

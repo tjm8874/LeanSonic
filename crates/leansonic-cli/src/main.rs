@@ -1226,6 +1226,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         seed,
         script_filter: None,
         num_loops: None,
+        cache_salt: None,
     };
 
     if emit_json {
@@ -3414,6 +3415,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         seed: 42,
         script_filter: None,
         num_loops: None,
+        cache_salt: None,
     };
     let solo = run_single_prompt(&req, |_, _| {});
     let slot_served = execute_generation_on_slot(&req, 53, |_, _| {});

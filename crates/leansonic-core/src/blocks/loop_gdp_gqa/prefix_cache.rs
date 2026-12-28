@@ -674,6 +674,7 @@ impl LoopGdpGqaEngine {
             tokens: tokens.to_vec(),
             num_loops: self.num_loops,
             kv_mode: self.kv_mode,
+            cache_salt_tag: 0,
             has_draft,
             first_tok,
             first_logits,
@@ -817,6 +818,7 @@ impl LoopGdpGqaEngine {
         self.logits_valid = false;
         Ok(Dory2Input14Checkpoint {
             tokens: tokens.to_vec(),
+            cache_salt_tag: 0,
             gdp_slots,
             conv_slots,
             k_slots,
@@ -925,6 +927,26 @@ impl LoopGdpGqaEngine {
         need_first_logits: bool,
         cache: &mut Dory2PrefixCache,
     ) -> Result<(u32, usize, Option<Vec<f32>>), String> {
+        self.prefill_with_prefix_cache_for_grammar_with_salt(
+            tokens,
+            sync_draft_bank,
+            need_first_logits,
+            0,
+            cache,
+        )
+    }
+
+    /// Issue `#1616`: Tenant-isolated variant of [`Self::prefill_with_prefix_cache_for_grammar`].
+    /// Restricts `FullState` and `Input14Boundary` lookup to entries matching `cache_salt_tag`
+    /// and stamps all newly saved snapshots/checkpoints with `cache_salt_tag`.
+    pub fn prefill_with_prefix_cache_for_grammar_with_salt(
+        &mut self,
+        tokens: &[u32],
+        sync_draft_bank: bool,
+        need_first_logits: bool,
+        cache_salt_tag: u64,
+        cache: &mut Dory2PrefixCache,
+    ) -> Result<(u32, usize, Option<Vec<f32>>), String> {
         if tokens.is_empty() {
             return Err("Dory2 prefill_with_prefix_cache: empty prompt".into());
         }
@@ -998,10 +1020,11 @@ impl LoopGdpGqaEngine {
         //      `5 -> 1` chunks on different question over same long document!), ONLY if strictly
         //      longer than any eligible host `FullState` candidate.
         let host_best_len = cache
-            .find_best_idx_for_grammar(
+            .find_best_idx_for_grammar_with_salt(
                 tokens,
                 self.num_loops,
                 self.kv_mode,
+                cache_salt_tag,
                 sync_draft_bank,
                 need_first_logits,
             )
@@ -1084,10 +1107,11 @@ impl LoopGdpGqaEngine {
 
         // 1. Tier 2 (`FullState`) zero-clone exact or partial prefix hit under `(K, kv_mode)` salt
         //    Issue `#1477`: check `first_logits` eligibility on exact hits BEFORE choosing candidate!
-        if let Some(idx) = cache.find_best_idx_for_grammar(
+        if let Some(idx) = cache.find_best_idx_for_grammar_with_salt(
             tokens,
             self.num_loops,
             self.kv_mode,
+            cache_salt_tag,
             sync_draft_bank,
             need_first_logits,
         ) {
@@ -1153,13 +1177,16 @@ impl LoopGdpGqaEngine {
                 if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
                     && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
                 {
-                    if let Ok(new_snap) = self.capture_prefix_snapshot_with_logits_and_delta_parent(
-                        tokens,
-                        sync_draft_bank,
-                        next_first,
-                        fresh_logits.clone(),
-                        delta_parent_opt.as_ref(),
-                    ) {
+                    if let Ok(mut new_snap) = self
+                        .capture_prefix_snapshot_with_logits_and_delta_parent(
+                            tokens,
+                            sync_draft_bank,
+                            next_first,
+                            fresh_logits.clone(),
+                            delta_parent_opt.as_ref(),
+                        )
+                    {
+                        new_snap.cache_salt_tag = cache_salt_tag;
                         cache.insert(new_snap);
                     }
                 }
@@ -1170,7 +1197,7 @@ impl LoopGdpGqaEngine {
         }
 
         // 2. Tier 1 (`Input14Boundary`) cross-loop / memory-bounded exact hit (`0-ULP`!)
-        if let Some(i14_idx) = cache.find_exact_input14_idx(tokens) {
+        if let Some(i14_idx) = cache.find_exact_input14_idx_with_salt(tokens, cache_salt_tag) {
             let first_tok = {
                 let ckpt = &cache.input14_entries[i14_idx];
                 self.prefill_from_input14_checkpoint(ckpt, sync_draft_bank)?
@@ -1195,12 +1222,13 @@ impl LoopGdpGqaEngine {
             if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
                 && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
             {
-                if let Ok(snap) = self.capture_prefix_snapshot_with_logits(
+                if let Ok(mut snap) = self.capture_prefix_snapshot_with_logits(
                     tokens,
                     sync_draft_bank,
                     first_tok,
                     fresh_logits.clone(),
                 ) {
+                    snap.cache_salt_tag = cache_salt_tag;
                     cache.insert(snap);
                 }
             }
@@ -1223,7 +1251,8 @@ impl LoopGdpGqaEngine {
         if tier == DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT
             && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
         {
-            let ckpt = self.capture_input14_checkpoint(tokens)?;
+            let mut ckpt = self.capture_input14_checkpoint(tokens)?;
+            ckpt.cache_salt_tag = cache_salt_tag;
             let first_tok = self.prefill_from_input14_checkpoint(&ckpt, sync_draft_bank)?;
             let fresh_logits = if need_first_logits {
                 Some(self.read_last_logits()?)
@@ -1261,12 +1290,13 @@ impl LoopGdpGqaEngine {
         if tier == DORY2_PREFIX_TIER_FULL_1447V2_SSOT
             && dory2_host_prefix_save_eligible_1491_ir(tokens.len() as u64)
         {
-            if let Ok(snap) = self.capture_prefix_snapshot_with_logits(
+            if let Ok(mut snap) = self.capture_prefix_snapshot_with_logits(
                 tokens,
                 sync_draft_bank,
                 first_tok,
                 fresh_logits.clone(),
             ) {
+                snap.cache_salt_tag = cache_salt_tag;
                 cache.insert(snap);
             }
         } else if dory2_row7_resend_save_eligible_1479_ir(

@@ -2153,9 +2153,54 @@ pub struct GenerationRequest {
     pub script_filter: Option<ScriptFilterMode>,
     /// Optional per-request Dory2.0 loop count (`1..=4`, accepts `"num_loops"` or `"vllm_xargs.num_loops"`, `#1423`).
     pub num_loops: Option<usize>,
+    /// Optional per-request tenant isolation salt (`1..=256` non-control bytes, `#1616`).
+    /// Scopes all shared prefix-KV, GDN prompt-end, token-prefix, and NVMe/RAM park caches.
+    /// Never logged in plain text; runtime cache keys use only [`Self::cache_salt_tag`].
+    pub cache_salt: Option<String>,
+}
+
+/// Maximum byte length allowed for per-request `"cache_salt"` (`256` bytes, `#1616`).
+pub const MAX_CACHE_SALT_BYTES: usize = 256;
+
+/// Validates a per-request `cache_salt` string against Lean 4 `CacheSaltIsolation1616`:
+/// byte length must be in `1..=256` and every byte must exclude NUL (`0x00`), C0 controls
+/// (`0x01..=0x1F`), and DEL (`0x7F`).
+pub fn validate_cache_salt(raw: &str) -> Result<(), &'static str> {
+    if !crate::generated_low_ir::cache_salt_len_valid_1616_ir(raw.len() as u64) {
+        return Err("invalid `cache_salt`: length must be 1..=256 bytes");
+    }
+    for &b in raw.as_bytes() {
+        if !crate::generated_low_ir::cache_salt_byte_valid_1616_ir(b as u64) {
+            return Err("invalid `cache_salt`: control characters and NUL bytes are forbidden");
+        }
+    }
+    Ok(())
+}
+
+/// Computes the canonical 64-bit domain-separated `cache_salt_tag` for `salt` (`#1616`):
+/// - `None` -> `0` (default unsalted namespace)
+/// - `Some(s)` -> non-zero (`>= 1`) first 64 bits of `SHA-256("ls.cache_salt.v1\0" || len_le64 || s)`
+///   normalized via Lean 4 `cache_salt_normalize_nonzero_1616_ir` so a salted request can NEVER
+///   collide with unsalted tag `0`.
+pub fn compute_cache_salt_tag(salt: Option<&str>) -> u64 {
+    let Some(s) = salt else {
+        return 0;
+    };
+    let mut payload = Vec::with_capacity(17 + 8 + s.len());
+    payload.extend_from_slice(b"ls.cache_salt.v1\0");
+    payload.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    payload.extend_from_slice(s.as_bytes());
+    let hex = crate::sha256::sha256_hex(&payload);
+    let raw = u64::from_str_radix(&hex[..16], 16).unwrap_or(1);
+    crate::generated_low_ir::cache_salt_normalize_nonzero_1616_ir(raw)
 }
 
 impl GenerationRequest {
+    /// Returns the canonical 64-bit tenant isolation tag (`0` when unsalted, `>= 1` when salted; `#1616`).
+    #[inline]
+    pub fn cache_salt_tag(&self) -> u64 {
+        compute_cache_salt_tag(self.cache_salt.as_deref())
+    }
     /// Pre-stream context-length admission check backed by Lean 4
     /// `request_exceeds_context_budget_1129_ir` (`#654` / `#1129`).
     /// Returns `Err(PreStreamError::context_length_exceeded(..))` BEFORE HTTP 200 SSE headers
@@ -3527,6 +3572,23 @@ pub fn parse_openai_generation_request(
         find_json_key_value_start(body, "vllm_xargs")
             .and_then(|pos| extract_json_usize(&body[pos..], "num_loops"))
     });
+    // Issue `#1616`: Optional per-request `"cache_salt"` tenant isolation key (`1..=256` bytes,
+    // no NUL/control characters; explicit `null` treated as unsalted `None`; non-string rejected).
+    let cache_salt = if let Some(cs_pos) = find_json_key_value_start(body, "cache_salt") {
+        let rest = body[cs_pos..].trim_start();
+        if rest.starts_with("null") {
+            None
+        } else if rest.starts_with('"') {
+            let s = extract_json_string(body, "cache_salt")
+                .ok_or("malformed string in `cache_salt`")?;
+            validate_cache_salt(&s)?;
+            Some(s)
+        } else {
+            return Err("invalid `cache_salt`: expected string or null");
+        }
+    } else {
+        None
+    };
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -3550,6 +3612,7 @@ pub fn parse_openai_generation_request(
             seed,
             script_filter,
             num_loops,
+            cache_salt,
         });
     }
 
@@ -3673,6 +3736,7 @@ pub fn parse_openai_generation_request(
         seed,
         script_filter,
         num_loops,
+        cache_salt,
     })
 }
 
