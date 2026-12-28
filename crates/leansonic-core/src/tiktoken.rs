@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::generated_low_ir::tiktoken_short_merge_eligible_1600_ir;
 use crate::generated_spec::{
     INK2_TOK_CONTENT_TEXT_1597_SSOT, INK2_TOK_CONTENT_THINKING_1597_SSOT,
     INK2_TOK_ENDOFTEXT_1597_SSOT, INK2_TOK_END_MESSAGE_1597_SSOT, INK2_TOK_END_SAMPLING_1597_SSOT,
@@ -47,6 +48,20 @@ pub struct TiktokenBpe {
     encoder: HashMap<Box<[u8]>, u32>,
     decoder: Vec<std::ops::Range<usize>>,
     token_bytes: Vec<u8>,
+}
+
+/// Issue `#1600`: Short-piece (`< 128 B`) BPE merge mode for ABBA ablation & parity oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TiktokenShortMergeMode1600 {
+    /// Arm A (legacy): re-hash all adjacent pairs after every merge on a heap `Vec`.
+    LegacyScan,
+    /// Arm B (default): stack-allocated `[u8; 128]` bounds + `[u32; 128]` cached adjacent ranks
+    /// (`640 B`, zero heap allocs, re-hashes only left & right neighbors of each merge).
+    CachedAdjRanks,
+    /// Arm B variant: only use cached adjacent ranks for pieces `>= 8 B` (`2..=7 B` legacy).
+    CachedAdjRanksMin8,
+    /// Arm C control: lower `merge_long_piece` BinaryHeap threshold to `thresh` bytes.
+    HeapLongAt(usize),
 }
 
 impl TiktokenBpe {
@@ -117,25 +132,60 @@ impl TiktokenBpe {
 
     /// Standard byte-pair merge over pre-segmented chunks (whitespace/word/punct pieces).
     pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        self.encode_ordinary_with_mode_1600(text, TiktokenShortMergeMode1600::CachedAdjRanks)
+    }
+
+    /// Issue `#1600`: `encode_ordinary` with explicit short-piece merge mode for parity & ABBA.
+    pub fn encode_ordinary_with_mode_1600(
+        &self,
+        text: &str,
+        mode: TiktokenShortMergeMode1600,
+    ) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         for piece in pieces::split(text) {
-            self.bpe_merge_piece(piece.as_bytes(), &mut out);
+            self.bpe_merge_piece_with_mode_1600(piece.as_bytes(), &mut out, mode);
         }
         out
     }
 
+    #[cfg(test)]
+    #[inline]
     fn bpe_merge_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
+        self.bpe_merge_piece_with_mode_1600(piece, out, TiktokenShortMergeMode1600::CachedAdjRanks);
+    }
+
+    fn bpe_merge_piece_with_mode_1600(
+        &self,
+        piece: &[u8],
+        out: &mut Vec<u32>,
+        mode: TiktokenShortMergeMode1600,
+    ) {
         if let Some(&id) = self.encoder.get(piece) {
             out.push(id);
             return;
         }
-        // Re-scanning every remaining pair after each merge is cheap for short
-        // words, but quadratic for long punctuation, whitespace and letter runs.
-        if piece.len() >= 128 {
+        let long_thresh = match mode {
+            TiktokenShortMergeMode1600::HeapLongAt(t) => t,
+            _ => 128,
+        };
+        if piece.len() >= long_thresh {
             self.merge_long_piece(piece, out);
+            return;
+        }
+        let use_cached = match mode {
+            TiktokenShortMergeMode1600::CachedAdjRanks => {
+                tiktoken_short_merge_eligible_1600_ir(piece.len() as u64)
+            }
+            TiktokenShortMergeMode1600::CachedAdjRanksMin8 => {
+                piece.len() >= 8 && tiktoken_short_merge_eligible_1600_ir(piece.len() as u64)
+            }
+            _ => false,
+        };
+        if use_cached {
+            self.merge_short_cached_ranks_1600(piece, out);
             return;
         }
         let mut parts: Vec<(usize, usize)> = (0..piece.len()).map(|i| (i, i + 1)).collect();
@@ -158,6 +208,59 @@ impl TiktokenBpe {
             parts.remove(best_idx + 1);
         }
         for (s, e) in parts {
+            if let Some(&id) = self.encoder.get(&piece[s..e]) {
+                out.push(id);
+            }
+        }
+    }
+
+    /// Issue `#1600` Arm B: Zero-allocation stack-array (`640 B`) adjacent-rank cached BPE merge
+    /// for short pieces (`2 <= piece.len() < 128`), re-hashing only the left and right neighbors
+    /// touched by each leftmost-minimum merge (`<= (n - 1) + 2*m` lookups, `0-ULP` exact).
+    fn merge_short_cached_ranks_1600(&self, piece: &[u8], out: &mut Vec<u32>) {
+        let n = piece.len();
+        let mut bounds = [0u8; 128];
+        for (i, slot) in bounds.iter_mut().take(n + 1).enumerate() {
+            *slot = i as u8;
+        }
+        let mut ranks = [u32::MAX; 128];
+        let mut parts_len = n;
+        for i in 0..(parts_len - 1) {
+            if let Some(&r) = self.encoder.get(&piece[i..(i + 2)]) {
+                ranks[i] = r;
+            }
+        }
+        while parts_len > 1 {
+            let n_pairs = parts_len - 1;
+            let mut best_rank = u32::MAX;
+            let mut best_idx = usize::MAX;
+            for (i, &r) in ranks[..n_pairs].iter().enumerate() {
+                if r < best_rank {
+                    best_rank = r;
+                    best_idx = i;
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            bounds.copy_within((best_idx + 2)..=parts_len, best_idx + 1);
+            ranks.copy_within((best_idx + 1)..n_pairs, best_idx);
+            parts_len -= 1;
+            let new_pairs = parts_len - 1;
+            if best_idx > 0 {
+                let s = bounds[best_idx - 1] as usize;
+                let e = bounds[best_idx + 1] as usize;
+                ranks[best_idx - 1] = self.encoder.get(&piece[s..e]).copied().unwrap_or(u32::MAX);
+            }
+            if best_idx < new_pairs {
+                let s = bounds[best_idx] as usize;
+                let e = bounds[best_idx + 2] as usize;
+                ranks[best_idx] = self.encoder.get(&piece[s..e]).copied().unwrap_or(u32::MAX);
+            }
+        }
+        for i in 0..parts_len {
+            let s = bounds[i] as usize;
+            let e = bounds[i + 1] as usize;
             if let Some(&id) = self.encoder.get(&piece[s..e]) {
                 out.push(id);
             }
@@ -221,6 +324,20 @@ impl TiktokenBpe {
         turns: &[(&str, &str)],
         effort: &str,
     ) -> (Vec<u32>, Vec<crate::basin_kv::RoleSpan>) {
+        self.encode_inkling2_chat_turns_with_role_spans_mode_1600(
+            turns,
+            effort,
+            TiktokenShortMergeMode1600::CachedAdjRanks,
+        )
+    }
+
+    /// Issue `#1600`: Chat turn encoder with explicit short-piece merge mode for parity & ABBA.
+    pub fn encode_inkling2_chat_turns_with_role_spans_mode_1600(
+        &self,
+        turns: &[(&str, &str)],
+        effort: &str,
+        mode: TiktokenShortMergeMode1600,
+    ) -> (Vec<u32>, Vec<crate::basin_kv::RoleSpan>) {
         use crate::basin_kv::{AuthorityTier, RoleSpan};
         let effort_val = match effort.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "false" | "0" | "0.0" => "0",
@@ -243,7 +360,7 @@ impl TiktokenBpe {
         ];
         out.extend(encode_prompt_segments(
             &init_segs,
-            |s, buf| buf.extend(self.encode_ordinary(s)),
+            |s, buf| buf.extend(self.encode_ordinary_with_mode_1600(s, mode)),
             is_inkling2_control_token,
         ));
         spans.push(RoleSpan {
@@ -268,7 +385,7 @@ impl TiktokenBpe {
             ];
             out.extend(encode_prompt_segments(
                 &turn_segs,
-                |s, buf| buf.extend(self.encode_ordinary(s)),
+                |s, buf| buf.extend(self.encode_ordinary_with_mode_1600(s, mode)),
                 is_inkling2_control_token,
             ));
             spans.push(RoleSpan {
