@@ -17,6 +17,22 @@ impl Qwen4GpuEngine {
         }
     }
 
+    /// Returns `true` when `#1598` zero-scratch single-CTA fused multi-span QSA verify is opt-in enabled.
+    pub fn qsa_fused_verify(&self) -> bool {
+        self.qsa_fused_verify
+    }
+
+    /// Toggles `#1598` zero-scratch single-CTA fused multi-span QSA verify at runtime
+    /// (invalidating captured multi-slot verify CUDA Graphs so bucket dispatch stays consistent).
+    pub fn set_qsa_fused_verify(&mut self, enabled: bool) {
+        if self.qsa_fused_verify != enabled {
+            self.qsa_fused_verify = enabled;
+            if let Some(vs) = self.ms_verify_snap.as_mut() {
+                vs.verify_graphs.clear();
+            }
+        }
+    }
+
     /// Returns `true` when Certunda Track 2 (`--certified-rounding`) is active on `lm_head`.
     pub fn certified_rounding(&self) -> bool {
         self.certified_rounding

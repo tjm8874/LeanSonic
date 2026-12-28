@@ -112,6 +112,8 @@ pub const QWEN4_KERNEL_LAUNCH_DECLS: &[KernelLaunchDecl] = &[
     KernelLaunchDecl::new("q4_ms_qsa_attn_decode_m_prefix", 0, 0),
     KernelLaunchDecl::new("q4_ms_qsa_attn_decode_nvfp4_tc", 0, 0),
     KernelLaunchDecl::new("q4_ms_qsa_attn_decode_prefix", 0, 0),
+    KernelLaunchDecl::new("q4_ms_qsa_attn_i8_fused_f32", 9056, 0),
+    KernelLaunchDecl::new("q4_ms_qsa_attn_i8_fused_i8", 9056, 0),
     KernelLaunchDecl::new("q4_ms_qsa_attn_verify_dense_2q", 0, 0),
     KernelLaunchDecl::new("q4_ms_qsa_attn_verify_dense_4q_prefix", 0, 0),
     KernelLaunchDecl::new("q4_ms_qsa_idx_prep_decode", 0, 0),

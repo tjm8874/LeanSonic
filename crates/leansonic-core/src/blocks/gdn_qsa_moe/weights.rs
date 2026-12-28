@@ -2557,6 +2557,9 @@ impl Qwen4GpuEngine {
             qsa_int_base2_max: std::env::var("LEANSONIC_QSA_INT_MAX")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            qsa_fused_verify: std::env::var("LEANSONIC_Q4_QSA_FUSED_VERIFY")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             certified_rounding: std::env::var("LEANSONIC_CERTIFIED_ROUNDING")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),

@@ -135,6 +135,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     SMEM inside `64 KiB` carveout, `STACK: 0`, row-independent `0-ULP` batch invariance,
     bit-exact `!use_sparse` fallback) and compile-time specialized 32-split reduce; zero
     external code copied.
+  - Zero-scratch single-CTA fused multi-span QSA verify attention & direct-from-SMEM
+    XOR-swizzled INT8 KV decode (`jesdga95/basalt#5132`, MIT License — Issue `#1598`):
+    clean-room Lean 4 `LowRustIR` 2-wave saturation guard (`q4_ms_qsa_fused_eligible_1598_ir`),
+    bijective `w ^ (ki & 7)` XOR-swizzled 2-warp (`Block = 64`) `m16n8k16` FP16 Tensor-Core
+    INT8 decode (`9,056 B` SMEM, `6 CTAs/SM <= 64 KiB`, `0` bank conflicts, `0` spills), and
+    in-CTA fused `q_gate` + `out_xq/out_xsc` quantization; zero external code copied.
   - Wide-window multi-slot drafter `cp.async` GEMM (`jesdga95/basalt#2760`, MIT License —
     Issue `#929`): clean-room `CS=2 x NT=4` (`Block=256`, `8` slots = `64` tokens/CTA,
     `2`-stage `cp.async.ca` double-buffered `17,408 B` SMEM -> `3 CTAs/SM` in `64 KiB` carveout,

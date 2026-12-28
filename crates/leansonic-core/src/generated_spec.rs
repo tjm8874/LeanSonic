@@ -51,6 +51,11 @@ pub const CERT_HEAD_BF16TC_Q4_MAX_1602_SSOT: usize = 15;
 pub const CERT_HEAD_BF16TC_Q5_MAX_1602_SSOT: usize = 31;
 pub const CERT_HEAD_BF16TC_MAX_M_1602_SSOT: usize = 16;
 pub const CERT_HEAD_BF16TC_MAX_REGS_1602_SSOT: usize = 64;
+pub const Q4_QSA_FUSED_MIN_WAVES_1598_SSOT: usize = 4;
+pub const Q4_QSA_FUSED_MAX_ROWS_1598_SSOT: usize = 512;
+pub const Q4_QSA_FUSED_I8_SMEM_BYTES_1598_SSOT: usize = 9056;
+pub const Q4_QSA_FUSED_CTAS_PER_SM_1598_SSOT: usize = 6;
+pub const Q4_PF_MOE_DOWN_ARGS_1598_SSOT: usize = 14;
 
 pub const BYTES_PER_MIB: usize = 1048576;
 pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
