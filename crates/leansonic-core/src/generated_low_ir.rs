@@ -10505,6 +10505,14 @@ pub const fn q38_sampled_skip_next_q_1569_ir(out_len: u64, max_new_tokens: u64) 
     ((max_new_tokens) <= ((out_len).saturating_add(1u64)))
 }
 
+/// SSOT #1612 (Arm B2): authorize O(n + k log k) select_nth + prefix sort for 1 <= top_k <= 128 and top_k < n across all 0 < top_p <= 1.0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_sort_path_b_topp_eligible_1612_ir(top_k: u64, n: u64) -> bool {
+    (((1u64) <= (top_k)) && (((top_k) <= (128u64)) && ((top_k) < (n))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
