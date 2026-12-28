@@ -355,7 +355,7 @@ fn gpu_1596_qwen38_mtp_parallel_row01_pro5000() -> Result<(), String> {
     // =========================================================================
     // PART 2: Natural-Width Production spec_decode_tokens_sampled N=6 ABBA
     // =========================================================================
-    if std::env::var("LEANSONIC_1596_SKIP_NAT").ok().as_deref() != Some("1") {
+    if std::env::var("Q38_1596_SKIP_NAT").ok().as_deref() != Some("1") {
         eprintln!(
         "\n=== [#1596 PART 2] Natural-Width Production Runner N={pairs} ABBA (T=1, k=0, p=1) ==="
     );
