@@ -118,6 +118,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   - Host/cgroup RAM safe clamping for `PromptParkPool` default budget & `NvmePrefixCache` fail-closed
     `tmpfs`/`ramfs` rejection (`ashhart/TensorFold#7447` Apache-2.0, `jesdga95/basalt#2166` MIT,
     `Niko1221/Strata#9171` MIT — Issue `#683`): clean-room self-audit adding `host_ram.rs` shared
+  - Unified 4-bit/5-bit `GS=64` BF16 Tensor Core (`m16n8k16`) single-term Cauchy-Schwarz Certified
+    LM Head (`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks#361` Apache-2.0 &
+    `ashhart/TensorFold#11924#issuecomment-8129208095` — Issue `#1602`): clean-room conceptual
+    inspiration for coalesced `[ceil(V/8), K/64, 32]` exact-integer-code (`0..15` / `0..31`)
+    BF16-TC scanning with zero activation quantization and 5-bit `GS=64` residual slack halving
+    across `sm_80..sm_121`; zero external code copied.
     probe, `clamp_prompt_park_budget_to_avail`, and Linux `statfs` `TMPFS_MAGIC`/`RAMFS_MAGIC`
     fail-closed guard; zero external code copied.
   - Multi-turn BPE Respelling prefix cache recovery (`Niko1221/Strata#9193` MIT,

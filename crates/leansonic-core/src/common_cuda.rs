@@ -18,6 +18,8 @@ const COMMON_ARGMAX_RANK_KEY_CUH: &str =
 const COMMON_RMSNORM_CUH: &str = include_str!("../../../kernels/include/common/rmsnorm_common.cuh");
 const COMMON_CERT_HEAD_CUH: &str =
     include_str!("../../../kernels/include/common/cert_head_common.cuh");
+const COMMON_CERT_HEAD_BF16TC_CUH: &str =
+    include_str!("../../../kernels/include/common/cert_head_bf16tc_sm80.cuh");
 const COMMON_DFLASH2_CUH: &str = include_str!("../../../kernels/include/common/dflash2_common.cuh");
 const COMMON_BOUNDED_KV_CUH: &str =
     include_str!("../../../kernels/include/common/bounded_kv_merge.cuh");
@@ -97,6 +99,12 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
         | "include/common/cert_head_common.cuh" => {
             Some(("common/cert_head_common.cuh", COMMON_CERT_HEAD_CUH))
         }
+        "cert_head_bf16tc_sm80.cuh"
+        | "common/cert_head_bf16tc_sm80.cuh"
+        | "include/common/cert_head_bf16tc_sm80.cuh" => Some((
+            "common/cert_head_bf16tc_sm80.cuh",
+            COMMON_CERT_HEAD_BF16TC_CUH,
+        )),
         "dflash2_common.cuh"
         | "common/dflash2_common.cuh"
         | "include/common/dflash2_common.cuh" => {

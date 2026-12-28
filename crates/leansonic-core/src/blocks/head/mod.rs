@@ -6,7 +6,10 @@ pub mod sparse_masked;
 
 use crate::blocks::BlockStateLayout;
 
-pub use certified_head::{CertifiedHeadBlock, CertifiedHeadSpec};
+pub use certified_head::{
+    Bf16TcCertHeadGpu, Bf16TcShortlistResult, CertHeadProxyMode, CertifiedHeadBlock,
+    CertifiedHeadSpec,
+};
 pub use sparse_masked::{SparseMaskedHeadBlock, SparseMaskedHeadSpec};
 
 /// Zero-cost static-dispatch enum over all verified LM head blocks.

@@ -20,6 +20,12 @@ static constexpr uint32_t kCertHeadTileM          = 16u;
 static constexpr uint32_t kCertHeadTileK          = 64u;
 static constexpr uint32_t kCertHeadSeedRows       = 8u;
 static constexpr uint32_t kCertHeadMaxSuspectRows = 16384u;
+static constexpr uint32_t kCertHeadBf16TcGs1602 = 64u;
+static constexpr uint32_t kCertHeadBf16TcTileV1602 = 8u;
+static constexpr uint32_t kCertHeadBf16TcVecK1602 = 32u;
+static constexpr uint32_t kCertHeadBf16TcQ4Max1602 = 15u;
+static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = 31u;
+static constexpr uint32_t kCertHeadBf16TcMaxM1602 = 16u;
 
 // `attn_blocklist_tc` verified SMEM slice offsets (30,720 B total, 128B aligned, stage-disjoint)
 static constexpr uint32_t kAttnThreadsPerCta      = 128u;
