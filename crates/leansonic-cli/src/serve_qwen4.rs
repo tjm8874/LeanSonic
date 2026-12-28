@@ -2177,11 +2177,25 @@ struct Q4Active {
     max_new: usize,
     in_thinking: bool,
     forbid_thinking: bool,
+    has_static_allow_bitset: bool,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     turn_pipe: ServingTurnPipeline<QwenDialect>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
     hist: Vec<u32>,
+}
+
+/// Opt-in flag for `#1601` continuous-batch (`C=2..=4`) pre-JSON thinking DFlash-2 with
+/// verified `</think>` commit cut (strictly default OFF unless `LEANSONIC_Q4_BATCH_THINK_SPEC=1`).
+#[inline]
+fn q4_batch_think_spec_1601_enabled() -> bool {
+    matches!(
+        std::env::var("LEANSONIC_Q4_BATCH_THINK_SPEC")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    )
 }
 
 fn emit_q4(a: &mut Q4Active) -> bool {
@@ -3275,6 +3289,7 @@ fn qwen4_scheduler_with_cache(
                         max_new: p.max_new,
                         in_thinking: p.starts_in_thinking,
                         forbid_thinking: p.forbid_thinking,
+                        has_static_allow_bitset: p.static_allow_bitset.is_some(),
                         grammar: p.grammar,
                         turn_pipe,
                         cancel: p.cancel,
@@ -3342,6 +3357,7 @@ fn qwen4_scheduler_with_cache(
                                 max_new: p.max_new,
                                 in_thinking: p.starts_in_thinking,
                                 forbid_thinking: p.forbid_thinking,
+                                has_static_allow_bitset: p.static_allow_bitset.is_some(),
                                 grammar: p.grammar,
                                 turn_pipe,
                                 cancel: p.cancel,
@@ -3619,6 +3635,7 @@ fn qwen4_scheduler_with_cache(
                             max_new: p.max_new,
                             in_thinking: p.starts_in_thinking,
                             forbid_thinking: p.forbid_thinking,
+                            has_static_allow_bitset: p.static_allow_bitset.is_some(),
                             grammar: p.grammar,
                             turn_pipe,
                             cancel: p.cancel,
@@ -3824,12 +3841,34 @@ fn qwen4_scheduler_with_cache(
             let hists: Vec<&[u32]> = active.iter().map(|a| a.hist.as_slice()).collect();
             let any_guided = active.iter().any(|a| a.grammar.is_some());
             let batch_k = active.iter().map(q4_spec_draft_cap_1210).min().unwrap_or(0);
-            if !any_guided && batch_k > 0 && gpu.can_verify_batch_slots(&slot_ids, 1 + batch_k) {
-                match gpu.spec_decode_batch_slots_with_histories(
+            let think_spec_1601 =
+                leansonic_core::generated_low_ir::q4_batch_think_spec_eligible_1601_ir(
+                    q4_batch_think_spec_1601_enabled(),
+                    any_guided,
+                    active.iter().all(|a| a.in_thinking),
+                    gpu.is_greedy(),
+                    gpu.has_dflash2(),
+                    active
+                        .iter()
+                        .all(|a| a.turn_pipe.tool_enforcer_ref().is_none()),
+                    active.iter().all(|a| !a.has_static_allow_bitset),
+                    active.iter().all(|a| {
+                        !gpu.slot_forbid_thinking(a.slot) && !gpu.slot_allow_bitset_active(a.slot)
+                    }),
+                    gpu.has_verify_batch_vram_headroom_1601(),
+                    active.len() as u64,
+                    batch_k as u64,
+                );
+            if (!any_guided || think_spec_1601)
+                && batch_k > 0
+                && gpu.can_verify_batch_slots(&slot_ids, 1 + batch_k)
+            {
+                match gpu.spec_decode_batch_slots_with_histories_and_think_cut(
                     &slot_ids,
                     &toks,
                     Some(&hists),
                     batch_k,
+                    think_spec_1601,
                 ) {
                     Ok(batch_res) => {
                         let mut still = Vec::with_capacity(active.len());
@@ -5894,6 +5933,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            has_static_allow_bitset: false,
             grammar: None,
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
@@ -5935,6 +5975,7 @@ mod qwen4_668_tests {
             max_new: 1000,
             in_thinking: true,
             forbid_thinking: false,
+            has_static_allow_bitset: false,
             grammar: None,
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
@@ -5962,6 +6003,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            has_static_allow_bitset: false,
             grammar: None,
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
@@ -21068,6 +21110,7 @@ mod qwen4_668_tests {
                 max_new,
                 in_thinking,
                 forbid_thinking: false,
+                has_static_allow_bitset: false,
                 grammar: None,
                 turn_pipe: ServingTurnPipeline::with_optional_controls(
                     QwenDialect::new(in_thinking, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),

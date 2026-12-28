@@ -777,6 +777,25 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
+    /// Returns true if the engine is currently configured for greedy decoding (`sampling_temp <= 0`).
+    #[inline]
+    pub fn is_greedy(&self) -> bool {
+        self.sampling_temp <= 0.0
+    }
+
+    /// Returns true when multi-slot verify scratch is already resident or free VRAM clears the
+    /// Lean-verified `512 MiB` admission headroom before lazy workspace allocation (`#1601`).
+    #[inline]
+    pub fn has_verify_batch_vram_headroom_1601(&self) -> bool {
+        if self.ms_verify_snap.is_some() {
+            return true;
+        }
+        const HEADROOM_1601: usize = 512 * 1024 * 1024;
+        self.ctx
+            .mem_info()
+            .is_ok_and(|(free, _)| free >= HEADROOM_1601)
+    }
+
     /// Returns true if all `slots` can safely run `verify_batch_slots` (both dense `< 2048` and
     /// Sparse QSA `>= 2048` supported at `0-ULP`, `slots.len() * m <= 256`; Issue `#669` Track 2).
     pub fn can_verify_batch_slots(&self, slots: &[usize], m_per_slot: usize) -> bool {
@@ -883,6 +902,20 @@ impl Qwen4GpuEngine {
         &mut self,
         slots: &[usize],
         slot_tokens: &[&[u32]],
+    ) -> Result<Vec<(Vec<u32>, usize)>, String> {
+        self.verify_batch_slots_with_think_cut(slots, slot_tokens, false)
+    }
+
+    /// Multi-Slot (`C in 2..=32`) Wide-Batch (`B = C * M <= 256`, `M in 2..=8`) `0-ULP` Speculative
+    /// Verify & 1-Launch Batched GDN/PLE Commit with optional per-slot thinking-boundary commit cut
+    /// (`#1601`): when `cut_on_think_boundary == true`, stops each slot's committed prefix right
+    /// after its first verified `</think>` (`248069`) or thinking-phase stop `<|im_end|>` (`248046`)
+    /// BEFORE GDN, PLE, position, HC, and DFlash-2 tap commits.
+    pub fn verify_batch_slots_with_think_cut(
+        &mut self,
+        slots: &[usize],
+        slot_tokens: &[&[u32]],
+        cut_on_think_boundary: bool,
     ) -> Result<Vec<(Vec<u32>, usize)>, String> {
         let c = slots.len();
         let m_per = slot_tokens.first().map_or(0, |t| t.len());
@@ -2618,20 +2651,11 @@ impl Qwen4GpuEngine {
         while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
             let toks = slot_tokens[si];
             let base = si * m_per;
-            let mut emitted = Vec::with_capacity(m_per);
-            let mut k_keep = 0usize;
-            let mut j = 0usize;
-            while low_ir::ms_lt_u64_1403_ir(j as u64, m_per as u64) {
-                let p = preds[base + j] as u32;
-                emitted.push(p);
-                k_keep = j + 1;
-                if low_ir::ms_lt_u64_1403_ir((j + 1) as u64, m_per as u64)
-                    && !low_ir::ms_eq_u64_1403_ir(p as u64, toks[j + 1] as u64)
-                {
-                    break;
-                }
-                j += 1;
-            }
+            let (emitted, k_keep) = scan_batch_verify_prefix_1601(
+                &preds[base..base + m_per],
+                toks,
+                cut_on_think_boundary,
+            );
             keeps[si] = k_keep as i32;
             results.push((emitted, k_keep));
             si += 1;
@@ -2959,6 +2983,21 @@ impl Qwen4GpuEngine {
         histories: Option<&[&[u32]]>,
         k_draft: usize,
     ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
+        self.spec_decode_batch_slots_with_histories_and_think_cut(
+            slots, cur_toks, histories, k_draft, false,
+        )
+    }
+
+    /// Multi-Slot (`C in 2..=32`) Speculative Decode Step with optional per-slot `SuffixDrafter`
+    /// bypass (`#788`) and optional thinking-boundary commit cut (`#1601`) before GDN/PLE/tap commit.
+    pub fn spec_decode_batch_slots_with_histories_and_think_cut(
+        &mut self,
+        slots: &[usize],
+        cur_toks: &[u32],
+        histories: Option<&[&[u32]]>,
+        k_draft: usize,
+        cut_on_think_boundary: bool,
+    ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
         let c = slots.len();
         let k = low_ir::ms_spec_clamp_k_draft_1115_ir(k_draft as u64) as usize;
         let m_per = 1 + k;
@@ -3081,7 +3120,8 @@ impl Qwen4GpuEngine {
         let eff_k = max_drafted.clamp(1, k);
         let eff_m = 1 + eff_k;
         let slices: Vec<&[u32]> = all_toks.iter().map(|a| &a[..eff_m]).collect();
-        let verified = self.verify_batch_slots(slots, &slices)?;
+        let verified =
+            self.verify_batch_slots_with_think_cut(slots, &slices, cut_on_think_boundary)?;
         Ok(verified
             .into_iter()
             .map(|(emitted, k_keep)| {
@@ -3095,6 +3135,36 @@ impl Qwen4GpuEngine {
     pub fn vram_mem_info(&self) -> Result<(usize, usize), String> {
         self.ctx.mem_info()
     }
+}
+
+/// Pure per-slot greedy verify acceptance scan with optional `#1601` thinking-boundary commit cut.
+/// Stops immediately after pushing a verified `</think>` (`248069`) or thinking-phase stop
+/// `<|im_end|>` (`248046`) so `k_keep = min(k_orig, first_boundary + 1)` and zero post-boundary
+/// unconstrained answer tokens can ever be committed to GDN/PLE/KV/HC/DFlash-2.
+pub fn scan_batch_verify_prefix_1601(
+    preds: &[i32],
+    toks: &[u32],
+    cut_on_think_boundary: bool,
+) -> (Vec<u32>, usize) {
+    let m_per = preds.len().min(toks.len());
+    let mut emitted = Vec::with_capacity(m_per);
+    let mut k_keep = 0usize;
+    let mut j = 0usize;
+    while low_ir::ms_lt_u64_1403_ir(j as u64, m_per as u64) {
+        let p = preds[j] as u32;
+        emitted.push(p);
+        k_keep = j + 1;
+        if cut_on_think_boundary && low_ir::q4_batch_think_cut_is_boundary_1601_ir(p as u64) {
+            break;
+        }
+        if low_ir::ms_lt_u64_1403_ir((j + 1) as u64, m_per as u64)
+            && !low_ir::ms_eq_u64_1403_ir(p as u64, toks[j + 1] as u64)
+        {
+            break;
+        }
+        j += 1;
+    }
+    (emitted, k_keep)
 }
 
 #[cfg(test)]
