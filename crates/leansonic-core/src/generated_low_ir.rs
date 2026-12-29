@@ -10737,6 +10737,30 @@ pub const fn unified_park_is_superseded_1582_ir(old_len: u64, new_len: u64, lcp_
     ((((0u64) < (old_len)) && ((old_len) < (new_len))) && ((lcp_len) == (old_len)))
 }
 
+/// SSOT #1651: true iff live conversation diverges beyond an opening-only shared prefix and should be parked before slot-0 mutation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn park_on_opening_divergence_1651_ir(live_len: u64, reused: u64, min_park_tokens: u64, divergence_cap: u64) -> bool {
+    (((min_park_tokens) <= (live_len)) && (((reused) < (live_len)) && ((({ let _a = reused; let _b = divergence_cap; if _a <= _b { _a } else { _b } })) < ((live_len).saturating_sub(reused)))))
+}
+
+/// SSOT #1651: overflow-free check that incoming_snap_bytes > 0 and pinned_restore_bytes + incoming_snap_bytes <= budget_bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn park_with_pinned_budget_fits_1651_ir(budget_bytes: u64, pinned_restore_bytes: u64, incoming_snap_bytes: u64) -> bool {
+    (((0u64) < (incoming_snap_bytes)) && (((pinned_restore_bytes) <= (budget_bytes)) && ((incoming_snap_bytes) <= ((budget_bytes).saturating_sub(pinned_restore_bytes)))))
+}
+
+/// SSOT #1651: maximum retained pool_used_bytes so pool_used_bytes + pinned_restore_bytes + incoming_snap_bytes <= budget_bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn park_pinned_headroom_1651_ir(budget_bytes: u64, pinned_restore_bytes: u64, incoming_snap_bytes: u64) -> u64 {
+    ((budget_bytes).saturating_sub(pinned_restore_bytes)).saturating_sub(incoming_snap_bytes)
+}
+
 /// Lean #1581 LowRustIR: Muse-Glimmer SWA 64-row block partition invariant (`n_blks * blk_rows == win_rows`).
 #[inline]
 #[rustfmt::skip]

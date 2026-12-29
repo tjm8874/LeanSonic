@@ -23,12 +23,14 @@ use leansonic_core::generated_low_ir::{
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
     mg_non_empty_1236_ir, mg_prefix_reuse_plan_1278_ir, mg_prompt_exceeds_ctx_1236_ir,
     mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
-    serving_tools_allow_call_1443_ir, serving_tools_inject_prompt_1443_ir,
+    park_on_opening_divergence_1651_ir, serving_tools_allow_call_1443_ir,
+    serving_tools_inject_prompt_1443_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, MG_ATEM_CLOSE_TAG_1442_SSOT, MG_ATEM_OPEN_TAG_1442_SSOT,
     MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
     MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
+    PARK_OPENING_DIVERGENCE_CAP_1651_SSOT,
 };
 use leansonic_core::muse_glimmer_gpu::{MuseGlimmerGpuEngine, MuseGlimmerParkedState};
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
@@ -774,7 +776,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     .map_err(|_| "MuseGlimmerGpuEngine mutex poisoned".to_string())?;
                 let (engine, prefix_state) = &mut *guard;
                 let chunk_cap = engine.chunk_cap().max(1);
-                let reuse_len = if mg_prefix_reuse_enabled() {
+                let mut reuse_len = if mg_prefix_reuse_enabled() {
                     prefix_state.plan_reuse(
                         &prompt_ids,
                         chunk_cap,
@@ -786,13 +788,17 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     0
                 };
-                // Issue `#1522` / `#1535` / `#1536`: Opt-in 2-slot Host-RAM SWA-only ring
-                // checkpoints when live slot-0 SWA ring has wrapped (`reuse_len == 0`) while GPU
-                // Global KV `[0..lcp)` is intact.
+                // Issue `#1522` / `#1535` / `#1536` / `#1651`: Plan SWA-only ring checkpoint reuse
+                // read-only first so live slot-0 parking (`#1651` Park-Before-Mutate) snapshots
+                // unmutated GPU state before `restore_slot0_swa_only` touches slot 0.
                 let mut swa_ckpt_reuse_len = 0usize;
                 let mut swa_restore_sel: Option<
                     leansonic_core::muse_glimmer_gpu::SwaMatchSelection,
                 > = None;
+                let mut swa_restore_plan: Option<
+                    leansonic_core::muse_glimmer_gpu::SwaMatchSelection,
+                > = None;
+                let mut global_valid_prefix = 0usize;
                 let mut swa_exact_first_tok: Option<u32> = None;
                 let swa_ckpt_enabled = prefix_state.swa_ckpts.max_slots() > 0;
                 let is_plain_greedy_exact_1536 = req.tools.is_empty()
@@ -801,7 +807,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     && req.response_format.is_none()
                     && max_new > 1;
                 if reuse_len == 0 && swa_ckpt_enabled && !engine.basin_enabled() {
-                    let global_valid_prefix =
+                    global_valid_prefix =
                         leansonic_core::muse_glimmer_gpu::longest_common_prefix_len(
                             &prefix_state.gpu_global_tokens,
                             &prompt_ids,
@@ -849,18 +855,101 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             }
                         }
                     }
-                    // `#1522` + `#1535`: Strict-prefix restore with deferred promotion (`R` retained
-                    // across short append `Y` when `RXY` can rewind back to `RX`).
+                    // `#1522` + `#1535` + `#1651`: Plan strict-prefix SWA restore read-only first;
+                    // actual `restore_slot0_swa_only` runs AFTER any live-session parking below.
                     if swa_exact_first_tok.is_none() {
                         prefix_state.invalidate_live_exact_1548();
-                        if let Some(sel) = prefix_state.swa_ckpts.plan_restore(
+                        swa_restore_plan = prefix_state.swa_ckpts.plan_restore(
                             &prompt_ids,
                             global_valid_prefix,
                             engine.gpu_full_cap(),
                             engine.swa_ring_cap(),
                             self.use_dflash2,
                             engine.basin_enabled(),
-                        ) {
+                        );
+                    }
+                } else {
+                    prefix_state.invalidate_live_exact_1548();
+                }
+                // Issue `#1425` + `#1651` (`Strata#12277`, `#12260`):
+                // 1. Check `park_pool` read-only even when `reuse_len > 0` or `swa_restore_plan`
+                //    matches a short shared opening (e.g., system prompt).
+                // 2. Park live conversation BEFORE mutating GPU slot 0 when either a longer parked
+                //    match is being restored OR `park_on_opening_divergence_1651_ir` holds.
+                // 3. Enforce combined `pool_used + pinned_restore + outgoing_snap <= budget_bytes`
+                //    BEFORE allocating the outgoing GPU snapshot.
+                let mut parked_reuse_len = 0usize;
+                if swa_exact_first_tok.is_none()
+                    && mg_prefix_reuse_enabled()
+                    && !engine.basin_enabled()
+                {
+                    let swa_plan_lcp = swa_restore_plan.as_ref().map_or(0, |s| s.lcp);
+                    let direct_reuse_len = reuse_len.max(swa_plan_lcp);
+                    let peeked = prefix_state
+                        .park_pool
+                        .peek_longest_strict_prefix(&prompt_ids);
+                    let will_pop_parked = peeked.is_some_and(|(plen, _)| plen > direct_reuse_len);
+                    let live_len = if prefix_state.valid {
+                        prefix_state.prompt_ids.len()
+                    } else {
+                        0
+                    };
+                    let leaves_conversation = park_on_opening_divergence_1651_ir(
+                        live_len as u64,
+                        direct_reuse_len as u64,
+                        EXPPACK_PARK_MIN_TOKENS_1425_SSOT as u64,
+                        PARK_OPENING_DIVERGENCE_CAP_1651_SSOT as u64,
+                    );
+                    let should_park_live = prefix_state.valid
+                        && prefix_state.park_pool.budget_bytes() > 0
+                        && live_len >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                        && (will_pop_parked || leaves_conversation);
+                    if will_pop_parked || should_park_live {
+                        let popped = if will_pop_parked {
+                            prefix_state
+                                .park_pool
+                                .pop_longest_strict_prefix(&prompt_ids)
+                        } else {
+                            None
+                        };
+                        let pinned_restore_bytes =
+                            popped.as_ref().map_or(0, |(_, s)| s.stored_bytes);
+                        if should_park_live {
+                            let est_snap_bytes = engine.estimate_slot0_snapshot_bytes(live_len);
+                            if prefix_state.park_pool.evict_for_pinned_and_incoming(
+                                &prefix_state.prompt_ids,
+                                0,
+                                pinned_restore_bytes,
+                                est_snap_bytes,
+                            ) {
+                                if let Ok(snap) = engine.snapshot_slot0_state_pure_prefill(
+                                    live_len,
+                                    mg_exppack_enabled(),
+                                ) {
+                                    let prev_toks = std::mem::take(&mut prefix_state.prompt_ids);
+                                    let _ = prefix_state.park_pool.park_with_pinned_budget(
+                                        prev_toks,
+                                        snap,
+                                        pinned_restore_bytes,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some((pop_toks, pop_snap)) = popped {
+                            let restore_ok = engine
+                                .restore_slot0_state_checked(&pop_snap, pop_toks.len())
+                                .is_ok();
+                            drop(pop_snap);
+                            reuse_len = 0;
+                            swa_restore_plan = None;
+                            if restore_ok {
+                                parked_reuse_len = pop_toks.len();
+                                prefix_state.gpu_global_tokens = pop_toks;
+                            }
+                        }
+                    }
+                    if parked_reuse_len == 0 {
+                        if let Some(sel) = swa_restore_plan {
                             if engine
                                 .restore_slot0_swa_only(&sel.ckpt, sel.lcp, global_valid_prefix)
                                 .is_ok()
@@ -870,47 +959,9 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             }
                         }
                     }
-                } else {
-                    prefix_state.invalidate_live_exact_1548();
                 }
-                // Issue `#1425`: Pop-Before-Park (`#728`) multi-session Host-RAM parking when live
-                // slot-0 and SWA-only checkpoints cannot satisfy the incoming prompt directly.
-                let mut parked_reuse_len = 0usize;
-                if reuse_len == 0
-                    && swa_exact_first_tok.is_none()
-                    && swa_ckpt_reuse_len == 0
-                    && mg_prefix_reuse_enabled()
-                    && !engine.basin_enabled()
-                {
-                    let popped = prefix_state
-                        .park_pool
-                        .pop_longest_strict_prefix(&prompt_ids);
-                    if prefix_state.valid
-                        && prefix_state.prompt_ids.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
-                        && prefix_state.park_pool.budget_bytes() > 0
-                    {
-                        if let Ok(snap) = engine.snapshot_slot0_state_pure_prefill(
-                            prefix_state.prompt_ids.len(),
-                            mg_exppack_enabled(),
-                        ) {
-                            let prev_toks = std::mem::take(&mut prefix_state.prompt_ids);
-                            let _ = prefix_state.park_pool.park(prev_toks, snap);
-                        }
-                    }
-                    prefix_state.invalidate();
-                    if let Some((pop_toks, pop_snap)) = popped {
-                        if engine
-                            .restore_slot0_state_checked(&pop_snap, pop_toks.len())
-                            .is_ok()
-                        {
-                            parked_reuse_len = pop_toks.len();
-                            prefix_state.gpu_global_tokens = pop_toks;
-                        }
-                    }
-                } else {
-                    // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
-                    prefix_state.invalidate();
-                }
+                // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
+                prefix_state.invalidate();
                 let was_cold_prefill_1536 = reuse_len == 0
                     && swa_exact_first_tok.is_none()
                     && swa_ckpt_reuse_len == 0

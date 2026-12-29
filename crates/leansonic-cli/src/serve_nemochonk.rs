@@ -18,13 +18,14 @@ use leansonic_core::generated_low_ir::{
     nc_serve_save_prefix_eligible_1387_ir, nc_serve_take_one_1387_ir,
     nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
-    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+    park_on_opening_divergence_1651_ir, serving_tool_choice_none_mask_active_1443_ir,
+    serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
     NC_CH_TOOL_ARGS_1367_SSOT, NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
     NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_TEKKEN_TOK_THINK_END_SSOT,
-    NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
+    NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT, PARK_OPENING_DIVERGENCE_CAP_1651_SSOT,
 };
 use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
@@ -1059,73 +1060,118 @@ impl ServingBackend for NemoChonkServingBackend {
                 prompt_len as u64,
                 allow_reuse,
             );
-            match mode {
-                1 => {
-                    // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
-                    let delta = &prompt_ids[lcp_live..];
-                    let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                    (lcp_live, tok, false, false)
-                }
-                2 => {
-                    // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
-                    // On restore error, invalidate partial state and safely fall back to cold prefill.
-                    match cache.restore_into(gpu, copy_mode) {
-                        Ok(rlen) => {
-                            let delta = &prompt_ids[rlen..];
-                            let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                            (rlen, tok, false, false)
-                        }
-                        Err(_) => {
-                            cache.invalidate_live();
-                            cache.pinned_slot.invalidate();
-                            cache.prompt_snap = None;
-                            cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                            let tok = if use_mtp_for_req {
-                                gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                            } else {
-                                gpu.prefill_tokens(&prompt_ids)?
-                            };
-                            (0, tok, false, true)
-                        }
-                    }
-                }
-                _ => {
-                    // Mode 0: Check multi-session PromptParkPool (`#1425`, Pop-Before-Park `#728`)
-                    // before falling back to cold prefill from position 0!
-                    let popped = if allow_reuse {
+            // Issue `#1651` (`Strata#12277`, `#12260`): Check `park_pool` read-only across ALL
+            // non-exact modes so:
+            // 1. A longer parked session wins over a short shared opening (`mode == 1/2`),
+            // 2. An opening-only side request parks the live long conversation BEFORE GPU mutation,
+            // 3. Combined `pool_used + pinned_restore + outgoing_snap <= budget_bytes` is enforced
+            //    BEFORE allocating `snapshot_full_session_state`.
+            let direct_reuse_len = match mode {
+                1 => lcp_live,
+                2 => snap_pos,
+                _ => 0,
+            };
+            let popped_for_restore = if allow_reuse {
+                let peeked = cache.park_pool.peek_longest_strict_prefix(&prompt_ids);
+                let will_pop_parked = peeked.is_some_and(|(plen, _)| plen > direct_reuse_len);
+                let live_len = cache.live_tokens.len();
+                let leaves_conversation = park_on_opening_divergence_1651_ir(
+                    live_len as u64,
+                    direct_reuse_len as u64,
+                    EXPPACK_PARK_MIN_TOKENS_1425_SSOT as u64,
+                    PARK_OPENING_DIVERGENCE_CAP_1651_SSOT as u64,
+                );
+                let should_park_live = live_len >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                    && cache.park_pool.budget_bytes() > 0
+                    && gpu.current_pos() == live_len
+                    && (will_pop_parked || leaves_conversation);
+                if will_pop_parked || should_park_live {
+                    let popped = if will_pop_parked {
                         cache.park_pool.pop_longest_strict_prefix(&prompt_ids)
                     } else {
                         None
                     };
-                    if allow_reuse
-                        && cache.live_tokens.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
-                        && cache.park_pool.budget_bytes() > 0
-                        && gpu.current_pos() == cache.live_tokens.len()
-                    {
-                        if let Ok(full_snap) = gpu
-                            .snapshot_full_session_state(&cache.live_tokens, nc_exppack_enabled())
-                        {
-                            let prev_toks = std::mem::take(&mut cache.live_tokens);
-                            let _ = cache.park_pool.park(prev_toks, full_snap);
+                    let pinned_restore_bytes = popped.as_ref().map_or(0, |(_, s)| s.stored_bytes);
+                    if should_park_live {
+                        let est_snap_bytes = gpu.estimate_full_session_snapshot_bytes();
+                        if cache.park_pool.evict_for_pinned_and_incoming(
+                            &cache.live_tokens,
+                            0,
+                            pinned_restore_bytes,
+                            est_snap_bytes,
+                        ) {
+                            if let Ok(full_snap) = gpu.snapshot_full_session_state(
+                                &cache.live_tokens,
+                                nc_exppack_enabled(),
+                            ) {
+                                let prev_toks = std::mem::take(&mut cache.live_tokens);
+                                let _ = cache.park_pool.park_with_pinned_budget(
+                                    prev_toks,
+                                    full_snap,
+                                    pinned_restore_bytes,
+                                );
+                            }
                         }
                     }
-                    cache.invalidate_live();
-                    cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                    if let Some((pop_toks, pop_snap)) = popped {
-                        if gpu.restore_full_session_state(&pop_snap).is_ok() {
-                            let rlen = pop_toks.len();
-                            let delta = &prompt_ids[rlen..];
-                            let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                            (rlen, tok, false, false)
-                        } else {
-                            let tok = if use_mtp_for_req {
-                                gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                            } else {
-                                gpu.prefill_tokens(&prompt_ids)?
-                            };
-                            (0, tok, false, true)
-                        }
+                    popped
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((pop_toks, pop_snap)) = popped_for_restore {
+                cache.invalidate_live();
+                cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                let restore_ok = gpu.restore_full_session_state(&pop_snap).is_ok();
+                drop(pop_snap);
+                if restore_ok {
+                    let rlen = pop_toks.len();
+                    let delta = &prompt_ids[rlen..];
+                    let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                    (rlen, tok, false, false)
+                } else {
+                    let tok = if use_mtp_for_req {
+                        gpu.prefill_tokens_with_mtp(&prompt_ids)?
                     } else {
+                        gpu.prefill_tokens(&prompt_ids)?
+                    };
+                    (0, tok, false, true)
+                }
+            } else {
+                match mode {
+                    1 => {
+                        // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
+                        let delta = &prompt_ids[lcp_live..];
+                        let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                        (lcp_live, tok, false, false)
+                    }
+                    2 => {
+                        // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
+                        // On restore error, invalidate partial state and safely fall back to cold prefill.
+                        match cache.restore_into(gpu, copy_mode) {
+                            Ok(rlen) => {
+                                let delta = &prompt_ids[rlen..];
+                                let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                                (rlen, tok, false, false)
+                            }
+                            Err(_) => {
+                                cache.invalidate_live();
+                                cache.pinned_slot.invalidate();
+                                cache.prompt_snap = None;
+                                cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                                let tok = if use_mtp_for_req {
+                                    gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                                } else {
+                                    gpu.prefill_tokens(&prompt_ids)?
+                                };
+                                (0, tok, false, true)
+                            }
+                        }
+                    }
+                    _ => {
+                        cache.invalidate_live();
+                        cache.engine_gen = cache.engine_gen.wrapping_add(1);
                         let tok = if use_mtp_for_req {
                             gpu.prefill_tokens_with_mtp(&prompt_ids)?
                         } else {

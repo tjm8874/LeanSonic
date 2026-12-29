@@ -3820,6 +3820,64 @@ impl NemoChonkGpuEngine {
 
     /// Issue `#1425`: Capture complete multi-session Host-RAM state (32L GDP + 8L DSA KV +
     /// optional MTP KV) with `ExpPack` `0-ULP` BF16 compression when `!self.kv_int8 && use_exppack`.
+    /// Issue `#1651`: Zero-allocation, zero-sync conservative upper-bound estimate (in Host RAM
+    /// bytes) of `snapshot_full_session_state`, used by `park_with_pinned_budget_fits_1651_ir`
+    /// to reject oversized parks BEFORE allocating host snapshot buffers.
+    pub fn estimate_full_session_snapshot_bytes(&self) -> usize {
+        let gdp_bytes: usize = self
+            .gdp_states
+            .iter()
+            .take(NC_GDP_LAYERS_SSOT)
+            .map(|b| b.byte_len)
+            .sum::<usize>()
+            .saturating_add(
+                self.gdp_conv_states
+                    .iter()
+                    .take(NC_GDP_LAYERS_SSOT)
+                    .map(|b| b.byte_len)
+                    .sum::<usize>(),
+            )
+            .saturating_add(self.last_h_raw_f32.byte_len)
+            .saturating_add(self.last_h_norm_bf16.byte_len);
+        let pos = self.pos.min(self.max_ctx);
+        let elem_bytes = if self.kv_int8 { 1usize } else { 2usize };
+        let dsa_layer_bytes = pos
+            .saturating_mul(NC_DSA_HEAD_DIM * 2 + NC_DSA_IDX_DIM)
+            .saturating_mul(elem_bytes);
+        let mtp_pos = if self.mtp.is_some() {
+            self.mtp_kv_pos.min(self.max_ctx)
+        } else {
+            0
+        };
+        let mtp_layer_bytes = if self.mtp.is_some() {
+            mtp_pos
+                .saturating_mul(NC_DSA_HEAD_DIM * 2 + NC_DSA_IDX_DIM)
+                .saturating_mul(elem_bytes)
+        } else {
+            0
+        };
+        let raw_kv_bytes = NC_DSA_LAYERS_SSOT
+            .saturating_mul(dsa_layer_bytes)
+            .saturating_add(mtp_layer_bytes);
+        let scale_bytes = if self.kv_int8 {
+            let sc_bytes = pos.saturating_mul(4);
+            let mtp_sc_bytes = mtp_pos.saturating_mul(4);
+            NC_DSA_LAYERS_SSOT
+                .saturating_mul(3)
+                .saturating_mul(sc_bytes)
+                .saturating_add(if self.mtp.is_some() {
+                    3usize.saturating_mul(mtp_sc_bytes)
+                } else {
+                    0
+                })
+        } else {
+            0
+        };
+        gdp_bytes
+            .saturating_add(raw_kv_bytes)
+            .saturating_add(scale_bytes)
+    }
+
     pub fn snapshot_full_session_state(
         &self,
         prefix_tokens: &[u32],

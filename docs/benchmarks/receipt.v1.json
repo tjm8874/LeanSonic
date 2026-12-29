@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 12727,
-  "module_count": 224,
+  "theorem_count": 12749,
+  "module_count": 225,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1470,7 +1470,8 @@
     "RANS_TOTAL_FREQ_1597_SSOT",
     "RANS_RENORM_LOWER_1597_SSOT",
     "RANS_NVFP4_CONTEXTS_1597_SSOT",
-    "RANS_BLOCK_BYTES_1597_SSOT"
+    "RANS_BLOCK_BYTES_1597_SSOT",
+    "PARK_OPENING_DIVERGENCE_CAP_1651_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
