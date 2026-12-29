@@ -191,6 +191,11 @@ pub enum HostKvFormat {
     WhtInt4,
 }
 
+pub use crate::basin_kv_nvme::{
+    BasinKvColdBacking, BasinKvColdStats, BasinKvPrefetchCoordinator, BasinKvTier, ColdBlockLayout,
+    ColdBlockRecord, DEFAULT_COLD_IO_THREADS, DEFAULT_COLD_LOOKAHEAD, DEFAULT_COLD_RAM_CACHE_MIB,
+};
+
 /// Configuration for opt-in `O(1)` Bounded-VRAM Sparse KV Offload (`--sparse-kv`).
 #[derive(Clone, Copy, Debug)]
 pub struct BasinKvConfig {
@@ -202,6 +207,12 @@ pub struct BasinKvConfig {
     pub alpha: f32,
     pub host_format: HostKvFormat,
     pub host_budget_bytes: usize,
+    /// Opt-in storage tier (`HostRam` default = 0-ULP unchanged, `NvmeCold` = `#1628`).
+    pub tier: BasinKvTier,
+    /// Layer-ahead prefetch depth `L ∈ {0, 1, 2}` when `tier == NvmeCold` (`#1628`).
+    pub cold_lookahead: usize,
+    /// Bounded O(1) Host RAM hot-block cache budget per layer in MiB when `tier == NvmeCold`.
+    pub cold_ram_cache_mib: usize,
 }
 
 impl BasinKvConfig {
@@ -216,6 +227,9 @@ impl BasinKvConfig {
             alpha: DEFAULT_ALPHA,
             host_format: HostKvFormat::Int8,
             host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+            tier: BasinKvTier::HostRam,
+            cold_lookahead: DEFAULT_COLD_LOOKAHEAD,
+            cold_ram_cache_mib: DEFAULT_COLD_RAM_CACHE_MIB,
         }
     }
 
@@ -232,6 +246,9 @@ impl BasinKvConfig {
             alpha: DEFAULT_ALPHA,
             host_format: HostKvFormat::Int8,
             host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+            tier: BasinKvTier::HostRam,
+            cold_lookahead: DEFAULT_COLD_LOOKAHEAD,
+            cold_ram_cache_mib: DEFAULT_COLD_RAM_CACHE_MIB,
         }
     }
 
@@ -264,6 +281,22 @@ impl BasinKvConfig {
         if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_BUDGET_MIB") {
             if let Ok(mib) = v.parse::<usize>() {
                 cfg.host_budget_bytes = mib.saturating_mul(1024 * 1024);
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_BASIN_KV_TIER") {
+            if let Ok(tier) = BasinKvTier::parse(&v) {
+                cfg.tier = tier;
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_BASIN_KV_LOOKAHEAD") {
+            if let Ok(l) = v.parse::<usize>() {
+                cfg.cold_lookahead =
+                    crate::generated_low_ir::basin_cold_clamp_lookahead_1628_ir(l as u64) as usize;
+            }
+        }
+        if let Ok(v) = std::env::var("LEANSONIC_BASIN_KV_RAM_CACHE_MIB") {
+            if let Ok(mib) = v.parse::<usize>() {
+                cfg.cold_ram_cache_mib = mib;
             }
         }
         cfg
@@ -633,13 +666,43 @@ pub struct BasinKvHostSlot {
     pending_count: usize,
     /// Optional `AuthorityKV` role-span mask (`#697`). `None` preserves the exact 0-ULP default path.
     authority_mask: Option<AuthorityKvMask>,
+    /// Optional opt-in NVMe Cold Tier backing (`#1628`). `None` when `cfg.tier == HostRam`.
+    cold: Option<BasinKvColdBacking>,
+    /// Number of complete blocks already flushed to `cold` (always `0` when `cold.is_none()`).
+    cold_flushed_blocks: usize,
 }
 
 impl BasinKvHostSlot {
-    pub fn new(mut cfg: BasinKvConfig, n_kv: usize, head_dim: usize, rope_dim: usize) -> Self {
+    pub fn new(cfg: BasinKvConfig, n_kv: usize, head_dim: usize, rope_dim: usize) -> Self {
+        Self::with_cold_dir(cfg, n_kv, head_dim, rope_dim, None)
+    }
+
+    /// Construct a `BasinKvHostSlot` with an explicit optional NVMe directory override (`#1628`).
+    pub fn with_cold_dir(
+        mut cfg: BasinKvConfig,
+        n_kv: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        cold_dir: Option<&std::path::Path>,
+    ) -> Self {
         // Normalize `block_size` to `>= 1` at construction so allocation, append, selection,
         // and working-set materialization all agree with Lean's `Nat.max blockSize 1` (`#1060`).
         cfg.block_size = cfg.block_size.max(1);
+        cfg.cold_lookahead =
+            crate::generated_low_ir::basin_cold_clamp_lookahead_1628_ir(cfg.cold_lookahead as u64)
+                as usize;
+        let cold = if cfg.tier.is_nvme() && n_kv > 0 && head_dim > 0 {
+            let h_bytes = match cfg.host_format {
+                HostKvFormat::Int8 => head_dim,
+                HostKvFormat::WhtInt4 => head_dim / 2,
+            };
+            let layout = ColdBlockLayout::new(cfg.block_size, n_kv, h_bytes);
+            let sink_blocks = cfg.sinks / cfg.block_size;
+            let budget_bytes = cfg.cold_ram_cache_mib.saturating_mul(1024 * 1024);
+            BasinKvColdBacking::new(layout, sink_blocks, budget_bytes, cold_dir).ok()
+        } else {
+            None
+        };
         Self {
             cfg,
             n_kv,
@@ -654,7 +717,21 @@ impl BasinKvHostSlot {
             pending_k_f32: vec![0.0f32; cfg.block_size * n_kv * head_dim],
             pending_count: 0,
             authority_mask: None,
+            cold,
+            cold_flushed_blocks: 0,
         }
+    }
+
+    /// Borrow the active NVMe Cold Tier backing store (`None` when `HostRam` default tier is active).
+    #[inline]
+    pub fn cold_backing(&self) -> Option<&BasinKvColdBacking> {
+        self.cold.as_ref()
+    }
+
+    /// Snapshot NVMe Cold Tier telemetry (`None` when `HostRam` default tier is active).
+    #[inline]
+    pub fn cold_stats(&self) -> Option<BasinKvColdStats> {
+        self.cold.as_ref().map(BasinKvColdBacking::stats)
     }
 
     /// Clear stored tokens when resetting a sequence.
@@ -667,6 +744,10 @@ impl BasinKvHostSlot {
         self.sphere_blocks.clear();
         self.pending_count = 0;
         self.authority_mask = None;
+        self.cold_flushed_blocks = 0;
+        if let Some(ref mut cold) = self.cold {
+            cold.reset();
+        }
     }
 
     /// Attach chat-role [`RoleSpan`]s for `AuthorityKV` (`#697`) eviction protection.
@@ -683,14 +764,18 @@ impl BasinKvHostSlot {
         }
     }
 
-    /// Current Host RAM footprint in bytes (codes + scales + `SphereIndex`).
+    /// Current Host RAM footprint in bytes (codes + scales + `SphereIndex` + bounded NVMe RAM cache).
     pub fn host_bytes_used(&self) -> usize {
         let code_bytes = self.k_codes.len() + self.v_codes.len();
         let scale_bytes = (self.k_scales.len() + self.v_scales.len())
             * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT;
         let idx_bytes = self.sphere_blocks.len()
             * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT);
-        code_bytes + scale_bytes + idx_bytes
+        let cold_ram_bytes = self
+            .cold
+            .as_ref()
+            .map_or(0, BasinKvColdBacking::ram_cache_bytes);
+        code_bytes + scale_bytes + idx_bytes + cold_ram_bytes
     }
 
     /// Bytes per `(token, kv_head)` code payload.
@@ -714,9 +799,17 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_f16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = n_toks
-            * (2 * per_tok_code_bytes
-                + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT);
+        let add_bytes = if self.cold.is_some() {
+            // In NVMe Cold Tier mode, only SphereIndex grows with context; payloads spill to NVMe.
+            let new_blocks = (self.pending_count + n_toks) / self.cfg.block_size;
+            new_blocks
+                * self.n_kv
+                * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT)
+        } else {
+            n_toks
+                * (2 * per_tok_code_bytes
+                    + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT)
+        };
         if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
             self.host_bytes_used() as u64,
             add_bytes as u64,
@@ -730,10 +823,15 @@ impl BasinKvHostSlot {
             ));
         }
 
-        self.k_codes.reserve(n_toks * per_tok_code_bytes);
-        self.v_codes.reserve(n_toks * per_tok_code_bytes);
-        self.k_scales.reserve(n_toks * self.n_kv);
-        self.v_scales.reserve(n_toks * self.n_kv);
+        let reserve_toks = if self.cold.is_some() {
+            self.cfg.block_size
+        } else {
+            n_toks
+        };
+        self.k_codes.reserve(reserve_toks * per_tok_code_bytes);
+        self.v_codes.reserve(reserve_toks * per_tok_code_bytes);
+        self.k_scales.reserve(reserve_toks * self.n_kv);
+        self.v_scales.reserve(reserve_toks * self.n_kv);
 
         let mut tmp_k = vec![0.0f32; self.head_dim];
         let mut tmp_v = vec![0.0f32; self.head_dim];
@@ -793,6 +891,21 @@ impl BasinKvHostSlot {
                         self.rope_dim,
                     ));
                     h += 1;
+                }
+                if let Some(ref mut cold) = self.cold {
+                    let rec = ColdBlockRecord::pack(
+                        cold.layout(),
+                        &self.k_codes,
+                        &self.v_codes,
+                        &self.k_scales,
+                        &self.v_scales,
+                    );
+                    cold.write_block(self.cold_flushed_blocks, rec)?;
+                    self.cold_flushed_blocks += 1;
+                    self.k_codes.clear();
+                    self.v_codes.clear();
+                    self.k_scales.clear();
+                    self.v_scales.clear();
                 }
                 self.pending_count = 0;
             }
@@ -1081,9 +1194,17 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_bf16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = n_toks
-            * (2 * per_tok_code_bytes
-                + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT);
+        let add_bytes = if self.cold.is_some() {
+            // In NVMe Cold Tier mode, only SphereIndex grows with context; payloads spill to NVMe.
+            let new_blocks = (self.pending_count + n_toks) / self.cfg.block_size;
+            new_blocks
+                * self.n_kv
+                * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT)
+        } else {
+            n_toks
+                * (2 * per_tok_code_bytes
+                    + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT)
+        };
         if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
             self.host_bytes_used() as u64,
             add_bytes as u64,
@@ -1097,10 +1218,15 @@ impl BasinKvHostSlot {
             ));
         }
 
-        self.k_codes.reserve(n_toks * per_tok_code_bytes);
-        self.v_codes.reserve(n_toks * per_tok_code_bytes);
-        self.k_scales.reserve(n_toks * self.n_kv);
-        self.v_scales.reserve(n_toks * self.n_kv);
+        let reserve_toks = if self.cold.is_some() {
+            self.cfg.block_size
+        } else {
+            n_toks
+        };
+        self.k_codes.reserve(reserve_toks * per_tok_code_bytes);
+        self.v_codes.reserve(reserve_toks * per_tok_code_bytes);
+        self.k_scales.reserve(reserve_toks * self.n_kv);
+        self.v_scales.reserve(reserve_toks * self.n_kv);
 
         let mut tmp_k = vec![0.0f32; self.head_dim];
         let mut tmp_v = vec![0.0f32; self.head_dim];
@@ -1161,6 +1287,21 @@ impl BasinKvHostSlot {
                     ));
                     h += 1;
                 }
+                if let Some(ref mut cold) = self.cold {
+                    let rec = ColdBlockRecord::pack(
+                        cold.layout(),
+                        &self.k_codes,
+                        &self.v_codes,
+                        &self.k_scales,
+                        &self.v_scales,
+                    );
+                    cold.write_block(self.cold_flushed_blocks, rec)?;
+                    self.cold_flushed_blocks += 1;
+                    self.k_codes.clear();
+                    self.v_codes.clear();
+                    self.k_scales.clear();
+                    self.v_scales.clear();
+                }
                 self.pending_count = 0;
             }
             t += 1;
@@ -1213,16 +1354,84 @@ impl BasinKvHostSlot {
         out_k_bf16: &mut [u16],
         out_v_bf16: &mut [u16],
     ) -> usize {
+        self.materialize_working_set_bf16_with_prefetch(
+            selected_blocks,
+            total_tokens,
+            None,
+            out_k_bf16,
+            out_v_bf16,
+        )
+    }
+
+    /// Materialize the fixed GPU working set into contiguous BF16 buffers, consuming any
+    /// layer-ahead prefetched NVMe blocks from `prefetched` with `0-ULP` synchronous fallback (`#1628`).
+    pub fn materialize_working_set_bf16_with_prefetch(
+        &self,
+        selected_blocks: &[usize],
+        total_tokens: usize,
+        prefetched: Option<&std::collections::HashMap<usize, std::sync::Arc<ColdBlockRecord>>>,
+        out_k_bf16: &mut [u16],
+        out_v_bf16: &mut [u16],
+    ) -> usize {
         let row_elems = self.n_kv * self.head_dim;
         let h_bytes = self.head_code_bytes();
+        let bs = self.cfg.block_size;
+        let flushed_tokens = self.cold_flushed_blocks * bs;
         let mut tmp = vec![0.0f32; self.head_dim];
         let mut dst_tok = 0usize;
+        let mut cached_blk: Option<(usize, std::sync::Arc<ColdBlockRecord>)> = None;
 
         let mut copy_token = |src_tok: usize, dst_idx: usize| {
             let dst_base = dst_idx * row_elems;
+            if let Some(ref cold) = self.cold {
+                if src_tok < flushed_tokens {
+                    let blk = src_tok / bs;
+                    let tok_in_blk = src_tok % bs;
+                    let need_load = cached_blk.as_ref().is_none_or(|(b, _)| *b != blk);
+                    if need_load {
+                        let rec = if let Some(rec) = prefetched.and_then(|m| m.get(&blk)) {
+                            cold.record_prefetch_hit();
+                            std::sync::Arc::clone(rec)
+                        } else if let Some(rec) = cold.get_ram_cached(blk) {
+                            rec
+                        } else {
+                            cold.read_block_sync(blk)
+                                .expect("BasinKV NVMe cold sync fallback read")
+                        };
+                        cached_blk = Some((blk, rec));
+                    }
+                    let rec = &cached_blk.as_ref().expect("block loaded").1;
+                    let mut h = 0usize;
+                    while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        h as u64,
+                        self.n_kv as u64,
+                    ) {
+                        let d_off = dst_base + h * self.head_dim;
+                        self.decode_vec_to_bf16(
+                            rec.k_code(tok_in_blk, h),
+                            rec.k_scale(tok_in_blk, h),
+                            &mut tmp,
+                            &mut out_k_bf16[d_off..d_off + self.head_dim],
+                        );
+                        self.decode_vec_to_bf16(
+                            rec.v_code(tok_in_blk, h),
+                            rec.v_scale(tok_in_blk, h),
+                            &mut tmp,
+                            &mut out_v_bf16[d_off..d_off + self.head_dim],
+                        );
+                        h += 1;
+                    }
+                    return;
+                }
+            }
+            let tail_tok = if self.cold.is_some() {
+                src_tok - flushed_tokens
+            } else {
+                src_tok
+            };
             let mut h = 0usize;
             while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
-                let th = src_tok * self.n_kv + h;
+                let th = tail_tok * self.n_kv + h;
                 let c_off = th * h_bytes;
                 let d_off = dst_base + h * self.head_dim;
                 self.decode_vec_to_bf16(
@@ -1253,7 +1462,6 @@ impl BasinKvHostSlot {
             }
             t += 1;
         }
-        let bs = self.cfg.block_size;
         let local_start = total_tokens.saturating_sub(self.cfg.local_window);
         let mut bi = 0usize;
         while crate::generated_low_ir::basin_bound_lt_1403_ir(
@@ -1298,16 +1506,84 @@ impl BasinKvHostSlot {
         out_k_f16: &mut [u16],
         out_v_f16: &mut [u16],
     ) -> usize {
+        self.materialize_working_set_f16_with_prefetch(
+            selected_blocks,
+            total_tokens,
+            None,
+            out_k_f16,
+            out_v_f16,
+        )
+    }
+
+    /// Materialize the fixed GPU working set into contiguous FP16 buffers, consuming any
+    /// layer-ahead prefetched NVMe blocks from `prefetched` with `0-ULP` synchronous fallback (`#1628`).
+    pub fn materialize_working_set_f16_with_prefetch(
+        &self,
+        selected_blocks: &[usize],
+        total_tokens: usize,
+        prefetched: Option<&std::collections::HashMap<usize, std::sync::Arc<ColdBlockRecord>>>,
+        out_k_f16: &mut [u16],
+        out_v_f16: &mut [u16],
+    ) -> usize {
         let row_elems = self.n_kv * self.head_dim;
         let h_bytes = self.head_code_bytes();
+        let bs = self.cfg.block_size;
+        let flushed_tokens = self.cold_flushed_blocks * bs;
         let mut tmp = vec![0.0f32; self.head_dim];
         let mut dst_tok = 0usize;
+        let mut cached_blk: Option<(usize, std::sync::Arc<ColdBlockRecord>)> = None;
 
         let mut copy_token = |src_tok: usize, dst_idx: usize| {
             let dst_base = dst_idx * row_elems;
+            if let Some(ref cold) = self.cold {
+                if src_tok < flushed_tokens {
+                    let blk = src_tok / bs;
+                    let tok_in_blk = src_tok % bs;
+                    let need_load = cached_blk.as_ref().is_none_or(|(b, _)| *b != blk);
+                    if need_load {
+                        let rec = if let Some(rec) = prefetched.and_then(|m| m.get(&blk)) {
+                            cold.record_prefetch_hit();
+                            std::sync::Arc::clone(rec)
+                        } else if let Some(rec) = cold.get_ram_cached(blk) {
+                            rec
+                        } else {
+                            cold.read_block_sync(blk)
+                                .expect("BasinKV NVMe cold sync fallback read")
+                        };
+                        cached_blk = Some((blk, rec));
+                    }
+                    let rec = &cached_blk.as_ref().expect("block loaded").1;
+                    let mut h = 0usize;
+                    while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        h as u64,
+                        self.n_kv as u64,
+                    ) {
+                        let d_off = dst_base + h * self.head_dim;
+                        self.decode_vec_to_f16(
+                            rec.k_code(tok_in_blk, h),
+                            rec.k_scale(tok_in_blk, h),
+                            &mut tmp,
+                            &mut out_k_f16[d_off..d_off + self.head_dim],
+                        );
+                        self.decode_vec_to_f16(
+                            rec.v_code(tok_in_blk, h),
+                            rec.v_scale(tok_in_blk, h),
+                            &mut tmp,
+                            &mut out_v_f16[d_off..d_off + self.head_dim],
+                        );
+                        h += 1;
+                    }
+                    return;
+                }
+            }
+            let tail_tok = if self.cold.is_some() {
+                src_tok - flushed_tokens
+            } else {
+                src_tok
+            };
             let mut h = 0usize;
             while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
-                let th = src_tok * self.n_kv + h;
+                let th = tail_tok * self.n_kv + h;
                 let c_off = th * h_bytes;
                 let d_off = dst_base + h * self.head_dim;
                 self.decode_vec_to_f16(
@@ -1340,7 +1616,6 @@ impl BasinKvHostSlot {
             t += 1;
         }
         // 2. Selected Top-K Sparse blocks (chronological order)
-        let bs = self.cfg.block_size;
         let local_start = total_tokens.saturating_sub(self.cfg.local_window);
         let mut bi = 0usize;
         while crate::generated_low_ir::basin_bound_lt_1403_ir(
@@ -1586,6 +1861,9 @@ mod tests {
             alpha: 0.25,
             host_format: HostKvFormat::Int8,
             host_budget_bytes: 64 * 1024 * 1024,
+            tier: BasinKvTier::HostRam,
+            cold_lookahead: DEFAULT_COLD_LOOKAHEAD,
+            cold_ram_cache_mib: DEFAULT_COLD_RAM_CACHE_MIB,
         };
         assert_eq!(cfg.sparse_blocks(), 10);
 
@@ -1853,6 +2131,9 @@ mod round2_ssot_tests {
             alpha: DEFAULT_ALPHA,
             host_format: HostKvFormat::WhtInt4,
             host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+            tier: BasinKvTier::HostRam,
+            cold_lookahead: DEFAULT_COLD_LOOKAHEAD,
+            cold_ram_cache_mib: DEFAULT_COLD_RAM_CACHE_MIB,
         };
         assert_eq!(degenerate.sparse_blocks(), 0);
         assert_eq!(degenerate.host_vec_bytes(256), 132);

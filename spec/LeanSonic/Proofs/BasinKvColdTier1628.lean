@@ -1,0 +1,347 @@
+/-
+  Issue `#1628`: BasinKV Opt-In NVMe Cold Tier + Layer-Ahead `L=1..2` Prefetcher
+  ==============================================================================
+  Clean-room Lean 4 formalization (`0 sorry`, `0` custom axioms):
+
+  Models an opt-in NVMe cold storage tier (`--basin-kv-tier nvme`, default OFF = `HostRam`)
+  for `BasinKV` with `L`-layer-ahead sparse block prefetching (`L ∈ {0, 1, 2}`) and
+  synchronous fallback:
+  1. `basin_cold_default_tier_inert_1628`: Default `tier = 0` (`HostRam`) disables NVMe
+     offload, keeps `0-ULP` Host RAM path untouched.
+  2. `basin_cold_ring_disjoint_1628`: For `L ≤ 2` and any two distinct layers `l1 < l2 ≤ l1 + L`
+     in the active lookahead window, staging ring slots `l1 % (L + 1) ≠ l2 % (L + 1)`
+     (zero active-slot aliasing).
+  3. `basin_cold_prefetch_or_fallback_sound_1628`: Materializing any required block list with
+     a sound prefetch map plus synchronous NVMe fallback returns the exact same payloads as
+     pure synchronous reads (`prefetched ⊇ required ∨ sync_fallback → exact_sync_parity`),
+     and incurs `0` synchronous fallbacks whenever `prefetched ⊇ required`.
+  4. `basin_cold_block_alignment_and_disjoint_1628`: 4 KiB-aligned (`O_DIRECT`) block stride
+     covers `payloadBytes`, is divisible by `4096`, and assigns strictly non-overlapping byte
+     intervals `[b * stride, (b + 1) * stride)` to distinct blocks (block capacity conservation).
+  5. `basin_cold_host_ram_bounded_1628`: Resident Host RAM block budget under `NvmeCold`
+     is strictly bounded by `ramCacheCap + (L + 1) * sparseBlocks`, O(1) independent of
+     total context length `totalBlocks`.
+-/
+
+import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.LowRustIR
+
+namespace LeanSonic.Proofs.BasinKvColdTier1628
+
+open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Core.LowRustIR
+
+/-- Canonical 4 KiB NVMe `O_DIRECT` alignment constant (`#1628`). -/
+def basinColdAlign4k1628 : Nat := 4096
+
+/-- Maximum supported layer-ahead prefetch depth `L ∈ {0, 1, 2}` (`#1628`). -/
+def basinColdMaxLookahead1628 : Nat := 2
+
+/-- Closed tier discriminator (`0 = HostRam` default, `1 = NvmeCold` opt-in). -/
+def basinColdTierIsNvme1628 (tier : Nat) : Bool :=
+  decide (tier = 1)
+
+/-- Clamp requested layer-ahead depth `L` to `[0, 2]`. -/
+def basinColdClampLookahead1628 (lookahead : Nat) : Nat :=
+  Nat.min lookahead basinColdMaxLookahead1628
+
+/-- Staging ring slot count `L + 1` for clamped lookahead `L ∈ {0, 1, 2}`. -/
+def basinColdRingSlots1628 (lookahead : Nat) : Nat :=
+  satAdd64 (basinColdClampLookahead1628 lookahead) 1
+
+/-- Disjoint staging ring slot index `layerIdx % max(ringSlots, 1)`. -/
+def basinColdRingSlot1628 (layerIdx ringSlots : Nat) : Nat :=
+  layerIdx % Nat.max ringSlots 1
+
+/-- 4 KiB-aligned NVMe block record stride (`((bytes + 4095) / 4096) * 4096`). -/
+def basinColdAlignUp4k1628 (bytes : Nat) : Nat :=
+  satMul64 ((satAdd64 bytes 4095) / 4096) 4096
+
+/-- Exact NVMe file byte offset for block `blockIdx` (`blockIdx * recordStride`). -/
+def basinColdBlockOffset1628 (blockIdx recordStride : Nat) : Nat :=
+  satMul64 blockIdx recordStride
+
+/-- Layer-ahead target layer index (`cur + L` if `< totalLayers`, else sentinel `totalLayers`). -/
+def basinColdPrefetchTarget1628 (curLayer lookahead totalLayers : Nat) : Nat :=
+  let clamped := basinColdClampLookahead1628 lookahead
+  let target := satAdd64 curLayer clamped
+  if target < totalLayers then target else totalLayers
+
+/-- Bounded Host RAM block cache capacity `budgetBytes / max(blockBytes, 1)`. -/
+def basinColdRamCacheCap1628 (budgetBytes blockBytes : Nat) : Nat :=
+  budgetBytes / Nat.max blockBytes 1
+
+/-- Fetch a single block from a prefetch cache, falling back synchronously to `store b` on miss. -/
+def fetchBlockWithFallback1628 (store : Nat → Nat) (prefetched : Nat → Option Nat) (b : Nat) : Nat :=
+  match prefetched b with
+  | some v => v
+  | none => store b
+
+/-- Count synchronous NVMe fallback reads required for `req`. -/
+def syncFallbackCount1628 (prefetched : Nat → Option Nat) : List Nat → Nat
+  | [] => 0
+  | b :: bs =>
+    (match prefetched b with | some _ => 0 | none => 1) + syncFallbackCount1628 prefetched bs
+
+/-- Soundness predicate for prefetched block payloads: every cached entry matches `store`. -/
+def prefetchMapSound1628 (store : Nat → Nat) (prefetched : Nat → Option Nat) : Prop :=
+  ∀ b v, prefetched b = some v → v = store b
+
+/-- **Theorem 1 (`basin_cold_default_tier_inert_1628`)**:
+    Default tier `0` (`HostRam`) never enables the NVMe cold tier, and `lookahead = 0`
+    selects `1` synchronous slot with target equal to `curLayer` (when in bounds). -/
+theorem basin_cold_default_tier_inert_1628 (curLayer totalLayers : Nat) (hLt : curLayer < totalLayers)
+    (hU64 : curLayer ≤ u64MaxNat) :
+    basinColdTierIsNvme1628 0 = false ∧
+    basinColdTierIsNvme1628 1 = true ∧
+    basinColdRingSlots1628 0 = 1 ∧
+    basinColdPrefetchTarget1628 curLayer 0 totalLayers = curLayer := by
+  unfold basinColdTierIsNvme1628 basinColdRingSlots1628 basinColdPrefetchTarget1628
+    basinColdClampLookahead1628 basinColdMaxLookahead1628 satAdd64 u64MaxNat at *
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  dsimp only
+  have hMin0 : Nat.min 0 2 = 0 := by decide
+  have hMinCur : Nat.min 18446744073709551615 curLayer = curLayer := Nat.min_eq_right hU64
+  rw [hMin0, Nat.add_zero, hMinCur]
+  simp [hLt]
+
+/-- **Theorem 2 (`basin_cold_ring_disjoint_1628`)**:
+    For any lookahead `L` and any two distinct layers `l1 < l2 ≤ l1 + clamped(L)` in the
+    in-flight prefetch window, their staging ring slots are strictly distinct (`0` aliasing). -/
+theorem basin_cold_ring_disjoint_1628 (lookahead l1 l2 : Nat)
+    (hLt : l1 < l2) (hWin : l2 ≤ l1 + basinColdClampLookahead1628 lookahead) :
+    basinColdRingSlot1628 l1 (basinColdRingSlots1628 lookahead) ≠
+    basinColdRingSlot1628 l2 (basinColdRingSlots1628 lookahead) := by
+  unfold basinColdRingSlot1628 basinColdRingSlots1628 basinColdClampLookahead1628
+    basinColdMaxLookahead1628 satAdd64 u64MaxNat at *
+  have hL : Nat.min lookahead 2 ≤ 2 := Nat.min_le_right _ _
+  have hMin : Nat.min 18446744073709551615 (Nat.min lookahead 2 + 1) = Nat.min lookahead 2 + 1 :=
+    Nat.min_eq_right (by omega)
+  have hMax : Nat.max (Nat.min lookahead 2 + 1) 1 = Nat.min lookahead 2 + 1 :=
+    Nat.max_eq_left (by omega)
+  rw [hMin, hMax]
+  generalize hLeq : Nat.min lookahead 2 = L at hWin hL ⊢
+  intro hEq
+  have hDiffLt : l2 - l1 < L + 1 := by omega
+  have hMod : l2 = l1 + (l2 - l1) := by omega
+  rw [hMod, Nat.add_mod] at hEq
+  have hDMod : (l2 - l1) % (L + 1) = l2 - l1 := Nat.mod_eq_of_lt hDiffLt
+  rw [hDMod] at hEq
+  have h1Lt : l1 % (L + 1) < L + 1 := Nat.mod_lt _ (by omega)
+  by_cases hSum : l1 % (L + 1) + (l2 - l1) < L + 1
+  · rw [Nat.mod_eq_of_lt hSum] at hEq
+    omega
+  · have hSub : l1 % (L + 1) + (l2 - l1) - (L + 1) < L + 1 := by omega
+    have hModWrap : (l1 % (L + 1) + (l2 - l1)) % (L + 1) =
+        l1 % (L + 1) + (l2 - l1) - (L + 1) := by
+      rw [Nat.mod_eq_sub_mod (by omega)]
+      exact Nat.mod_eq_of_lt hSub
+    rw [hModWrap] at hEq
+    omega
+
+/-- **Theorem 3 (`basin_cold_prefetch_or_fallback_sound_1628`)**:
+    For ANY required block list `req` and ANY sound prefetch map `prefetched`,
+    materializing via prefetch-with-sync-fallback equals pure synchronous reads (`0-ULP` parity),
+    and whenever `prefetched` covers every block in `req` (`prefetched ⊇ req`), the number of
+    synchronous NVMe fallbacks is `0`. -/
+theorem basin_cold_prefetch_or_fallback_sound_1628
+    (store : Nat → Nat) (prefetched : Nat → Option Nat) (req : List Nat)
+    (hSound : prefetchMapSound1628 store prefetched) :
+    req.map (fetchBlockWithFallback1628 store prefetched) = req.map store ∧
+    ((∀ b ∈ req, prefetched b = some (store b)) → syncFallbackCount1628 prefetched req = 0) := by
+  induction req with
+  | nil =>
+    exact ⟨rfl, fun _ => rfl⟩
+  | cons b bs ih =>
+    rcases ih with ⟨hMap, hZero⟩
+    have hHead : fetchBlockWithFallback1628 store prefetched b = store b := by
+      unfold fetchBlockWithFallback1628
+      cases hP : prefetched b with
+      | none => rfl
+      | some v => exact hSound b v hP
+    refine ⟨by simp [hHead, hMap], ?_⟩
+    intro hCover
+    have hB : prefetched b = some (store b) := hCover b (by simp)
+    have hBs : ∀ x ∈ bs, prefetched x = some (store x) := fun x hx => hCover x (by simp [hx])
+    simp [syncFallbackCount1628, hB, hZero hBs]
+
+/-- **Theorem 4 (`basin_cold_block_alignment_and_disjoint_1628`)**:
+    For any block payload size `payloadBytes` within realistic bounds (`payloadBytes + 4095 ≤ u64MaxNat`)
+    and `0 < payloadBytes`, the 4 KiB-aligned record stride covers `payloadBytes`, is divisible by
+    `4096`, and assigns strictly non-overlapping NVMe file intervals to distinct blocks `b1 < b2`. -/
+theorem basin_cold_block_alignment_and_disjoint_1628
+    (payloadBytes b1 b2 : Nat)
+    (hPos : 0 < payloadBytes)
+    (hBound : (b2 + 1) * (((payloadBytes + 4095) / 4096) * 4096) ≤ u64MaxNat)
+    (hLt : b1 < b2) :
+    let stride := basinColdAlignUp4k1628 payloadBytes
+    payloadBytes ≤ stride ∧
+    stride % 4096 = 0 ∧
+    basinColdBlockOffset1628 b1 stride + stride ≤ basinColdBlockOffset1628 b2 stride := by
+  unfold basinColdAlignUp4k1628 basinColdBlockOffset1628 satAdd64 satMul64 u64MaxNat at *
+  dsimp only
+  have hAddFits : payloadBytes + 4095 ≤ 18446744073709551615 := by
+    have h1 : payloadBytes ≤ ((payloadBytes + 4095) / 4096) * 4096 := by omega
+    have h2 : 1 * (((payloadBytes + 4095) / 4096) * 4096) ≤
+        (b2 + 1) * (((payloadBytes + 4095) / 4096) * 4096) := Nat.mul_le_mul_right _ (by omega)
+    omega
+  have hMinAdd : Nat.min 18446744073709551615 (payloadBytes + 4095) = payloadBytes + 4095 :=
+    Nat.min_eq_right hAddFits
+  rw [hMinAdd]
+  have hStrideFits : ((payloadBytes + 4095) / 4096) * 4096 ≤ 18446744073709551615 := by
+    have h2 : 1 * (((payloadBytes + 4095) / 4096) * 4096) ≤
+        (b2 + 1) * (((payloadBytes + 4095) / 4096) * 4096) := Nat.mul_le_mul_right _ (by omega)
+    omega
+  have hMinStride : Nat.min 18446744073709551615 (((payloadBytes + 4095) / 4096) * 4096) =
+      ((payloadBytes + 4095) / 4096) * 4096 := Nat.min_eq_right hStrideFits
+  rw [hMinStride]
+  have hB1Fits : Nat.min 18446744073709551615 (b1 * (((payloadBytes + 4095) / 4096) * 4096)) =
+      b1 * (((payloadBytes + 4095) / 4096) * 4096) :=
+    Nat.min_eq_right (Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) hBound)
+  have hB2Fits : Nat.min 18446744073709551615 (b2 * (((payloadBytes + 4095) / 4096) * 4096)) =
+      b2 * (((payloadBytes + 4095) / 4096) * 4096) :=
+    Nat.min_eq_right (Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) hBound)
+  rw [hB1Fits, hB2Fits]
+  refine ⟨by omega, Nat.mul_mod_left _ 4096, ?_⟩
+  have hStep : b1 * (((payloadBytes + 4095) / 4096) * 4096) +
+      ((payloadBytes + 4095) / 4096) * 4096 =
+      (b1 + 1) * (((payloadBytes + 4095) / 4096) * 4096) := by
+    rw [Nat.succ_mul]
+  rw [hStep]
+  exact Nat.mul_le_mul_right _ (by omega)
+
+/-- **Theorem 5 (`basin_cold_host_ram_bounded_1628`)**:
+    Resident Host RAM block bytes in `NvmeCold` mode (hot RAM cache + `(L + 1)` staging ring slots)
+    are strictly `O(1)` bounded by `ramBudgetBytes + (L + 1) * sparseBlocks * blockBytes`,
+    completely independent of logical context length `totalBlocks`. -/
+theorem basin_cold_host_ram_bounded_1628
+    (ramBudgetBytes blockBytes lookahead sparseBlocks _totalBlocks : Nat)
+    (hBlkPos : 0 < blockBytes) :
+    basinColdRamCacheCap1628 ramBudgetBytes blockBytes * blockBytes +
+      basinColdRingSlots1628 lookahead * sparseBlocks * blockBytes ≤
+    ramBudgetBytes + (basinColdMaxLookahead1628 + 1) * sparseBlocks * blockBytes := by
+  unfold basinColdRamCacheCap1628 basinColdRingSlots1628 basinColdClampLookahead1628
+    basinColdMaxLookahead1628 satAdd64 u64MaxNat
+  have hMaxBlk : Nat.max blockBytes 1 = blockBytes := Nat.max_eq_left hBlkPos
+  rw [hMaxBlk]
+  have hCacheLe : ramBudgetBytes / blockBytes * blockBytes ≤ ramBudgetBytes :=
+    Nat.div_mul_le_self _ _
+  have hL : Nat.min lookahead 2 ≤ 2 := Nat.min_le_right _ _
+  have hSlots : Nat.min 18446744073709551615 (Nat.min lookahead 2 + 1) ≤ 2 + 1 :=
+    Nat.le_trans (Nat.min_le_right _ _) (Nat.add_le_add_right hL 1)
+  have hRingLe :
+      Nat.min 18446744073709551615 (Nat.min lookahead 2 + 1) * sparseBlocks * blockBytes ≤
+      (2 + 1) * sparseBlocks * blockBytes :=
+    Nat.mul_le_mul_right blockBytes (Nat.mul_le_mul_right sparseBlocks hSlots)
+  exact Nat.add_le_add hCacheLe hRingLe
+
+/-- Concrete Qwen3.8 QSA (`D=256, n_kv=4, bs=32`) sanity theorem for `128K` / `256K` NVMe Cold Tier. -/
+theorem basin_cold_q38_concrete_1628 :
+    basinColdAlignUp4k1628 66560 = 69632 ∧
+    basinColdAlignUp4k1628 33792 = 36864 ∧
+    basinColdRingSlots1628 2 = 3 ∧
+    basinColdRingSlot1628 0 3 = 0 ∧
+    basinColdRingSlot1628 1 3 = 1 ∧
+    basinColdRingSlot1628 2 3 = 2 ∧
+    basinColdPrefetchTarget1628 0 2 12 = 2 ∧
+    basinColdPrefetchTarget1628 10 2 12 = 12 ∧
+    basinColdRamCacheCap1628 (8 * 1024 * 1024) 66560 = 126 := by
+  decide
+
+-- ============================================================================
+-- LowRustIR Verified Codegen Export
+-- ============================================================================
+
+def irBasinColdTierIsNvme1628Expr : BoolExpr :=
+  .eq (.var "tier") (.lit 1)
+
+def irBasinColdClampLookahead1628Expr : U64Expr :=
+  .min (.var "lookahead") (.lit 2)
+
+def irBasinColdRingSlots1628Expr : U64Expr :=
+  .satAdd (.min (.var "lookahead") (.lit 2)) (.lit 1)
+
+def irBasinColdRingSlot1628Expr : U64Expr :=
+  .mod (.var "layer_idx") (.max (.var "ring_slots") (.lit 1))
+
+def irBasinColdAlignUp4k1628Expr : U64Expr :=
+  .satMul (.div (.satAdd (.var "bytes") (.lit 4095)) (.lit 4096)) (.lit 4096)
+
+def irBasinColdBlockOffset1628Expr : U64Expr :=
+  .satMul (.var "block_idx") (.var "record_stride")
+
+def irBasinColdPrefetchTarget1628Expr : U64Expr :=
+  .letU64 "target" (.satAdd (.var "cur_layer") (.min (.var "lookahead") (.lit 2)))
+    (.ite (.lt (.var "target") (.var "total_layers")) (.var "target") (.var "total_layers"))
+
+def irBasinColdRamCacheCap1628Expr : U64Expr :=
+  .div (.var "budget_bytes") (.max (.var "block_bytes") (.lit 1))
+
+theorem ir_basin_cold_tier_1628_equiv
+    (tier lookahead layerIdx ringSlots bytes blockIdx recordStride curLayer totalLayers
+     budgetBytes blockBytes : Nat) :
+    let env : Env :=
+      { u64Val := fun k =>
+          match k with
+          | "tier" => tier | "lookahead" => lookahead | "layer_idx" => layerIdx
+          | "ring_slots" => ringSlots | "bytes" => bytes | "block_idx" => blockIdx
+          | "record_stride" => recordStride | "cur_layer" => curLayer
+          | "total_layers" => totalLayers | "budget_bytes" => budgetBytes
+          | "block_bytes" => blockBytes | _ => 0
+        boolVal := fun _ => false }
+    evalBool env irBasinColdTierIsNvme1628Expr = basinColdTierIsNvme1628 tier ∧
+    evalU64 env irBasinColdClampLookahead1628Expr = basinColdClampLookahead1628 lookahead ∧
+    evalU64 env irBasinColdRingSlots1628Expr = basinColdRingSlots1628 lookahead ∧
+    evalU64 env irBasinColdRingSlot1628Expr = basinColdRingSlot1628 layerIdx ringSlots ∧
+    evalU64 env irBasinColdAlignUp4k1628Expr = basinColdAlignUp4k1628 bytes ∧
+    evalU64 env irBasinColdBlockOffset1628Expr = basinColdBlockOffset1628 blockIdx recordStride ∧
+    evalU64 env irBasinColdPrefetchTarget1628Expr =
+      basinColdPrefetchTarget1628 curLayer lookahead totalLayers ∧
+    evalU64 env irBasinColdRamCacheCap1628Expr = basinColdRamCacheCap1628 budgetBytes blockBytes := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    (simp [irBasinColdTierIsNvme1628Expr, basinColdTierIsNvme1628,
+      irBasinColdClampLookahead1628Expr, basinColdClampLookahead1628, basinColdMaxLookahead1628,
+      irBasinColdRingSlots1628Expr, basinColdRingSlots1628,
+      irBasinColdRingSlot1628Expr, basinColdRingSlot1628,
+      irBasinColdAlignUp4k1628Expr, basinColdAlignUp4k1628,
+      irBasinColdBlockOffset1628Expr, basinColdBlockOffset1628,
+      irBasinColdPrefetchTarget1628Expr, basinColdPrefetchTarget1628,
+      irBasinColdRamCacheCap1628Expr, basinColdRamCacheCap1628,
+      u64MaxNat, Env.bindU64, evalU64, evalBool]; try rfl)
+
+def basinKvColdTier1628Fns : List FnDecl :=
+  [ { name := "basin_cold_tier_is_nvme_1628_ir"
+      doc := "SSOT #1628: opt-in BasinKV NVMe cold tier discriminator (0=HostRam default, 1=NvmeCold)."
+      params := [("tier", .u64)]
+      body := .retBool irBasinColdTierIsNvme1628Expr }
+  , { name := "basin_cold_clamp_lookahead_1628_ir"
+      doc := "SSOT #1628: clamp BasinKV layer-ahead prefetch depth L into [0, 2]."
+      params := [("lookahead", .u64)]
+      body := .retU64 irBasinColdClampLookahead1628Expr }
+  , { name := "basin_cold_ring_slots_1628_ir"
+      doc := "SSOT #1628: disjoint staging ring slot count L + 1 for layer-ahead prefetch."
+      params := [("lookahead", .u64)]
+      body := .retU64 irBasinColdRingSlots1628Expr }
+  , { name := "basin_cold_ring_slot_1628_ir"
+      doc := "SSOT #1628: staging ring slot index layer_idx % max(ring_slots, 1)."
+      params := [("layer_idx", .u64), ("ring_slots", .u64)]
+      body := .retU64 irBasinColdRingSlot1628Expr }
+  , { name := "basin_cold_align_up_4k_1628_ir"
+      doc := "SSOT #1628: 4 KiB-aligned O_DIRECT NVMe block record stride."
+      params := [("bytes", .u64)]
+      body := .retU64 irBasinColdAlignUp4k1628Expr }
+  , { name := "basin_cold_block_offset_1628_ir"
+      doc := "SSOT #1628: exact NVMe file byte offset block_idx * record_stride."
+      params := [("block_idx", .u64), ("record_stride", .u64)]
+      body := .retU64 irBasinColdBlockOffset1628Expr }
+  , { name := "basin_cold_prefetch_target_1628_ir"
+      doc := "SSOT #1628: layer-ahead prefetch target cur_layer + clamped(L), or total_layers sentinel."
+      params := [("cur_layer", .u64), ("lookahead", .u64), ("total_layers", .u64)]
+      body := .retU64 irBasinColdPrefetchTarget1628Expr }
+  , { name := "basin_cold_ram_cache_cap_1628_ir"
+      doc := "SSOT #1628: bounded O(1) Host RAM hot-block cache capacity in blocks."
+      params := [("budget_bytes", .u64), ("block_bytes", .u64)]
+      body := .retU64 irBasinColdRamCacheCap1628Expr }
+  ]
+
+end LeanSonic.Proofs.BasinKvColdTier1628

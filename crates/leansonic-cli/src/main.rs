@@ -3989,6 +3989,52 @@ fn main() -> ExitCode {
             env::set_var("LEANSONIC_PLE_QUANT", v);
         } else if a == "--basin-kv" {
             env::set_var("LEANSONIC_BASIN_KV", "1");
+        } else if a == "--basin-kv-tier" {
+            if let Some(v) = raw_args.get(i + 1) {
+                if let Err(e) = leansonic_core::basin_kv::BasinKvTier::parse(v) {
+                    eprintln!("[ERROR] {e}");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_BASIN_KV_TIER", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing tier after `--basin-kv-tier` (expected ram|nvme)");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--basin-kv-tier=") {
+            if let Err(e) = leansonic_core::basin_kv::BasinKvTier::parse(v) {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+            env::set_var("LEANSONIC_BASIN_KV_TIER", v);
+        } else if a == "--basin-kv-lookahead" {
+            if let Some(v) = raw_args.get(i + 1) {
+                if v.parse::<usize>().is_err() {
+                    eprintln!("[ERROR] invalid `--basin-kv-lookahead` `{v}` (expected 0|1|2)");
+                    return ExitCode::FAILURE;
+                }
+                env::set_var("LEANSONIC_BASIN_KV_LOOKAHEAD", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing value after `--basin-kv-lookahead` (expected 0|1|2)");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--basin-kv-lookahead=") {
+            if v.parse::<usize>().is_err() {
+                eprintln!("[ERROR] invalid `--basin-kv-lookahead` `{v}` (expected 0|1|2)");
+                return ExitCode::FAILURE;
+            }
+            env::set_var("LEANSONIC_BASIN_KV_LOOKAHEAD", v);
+        } else if a == "--basin-kv-nvme-dir" {
+            if let Some(v) = raw_args.get(i + 1) {
+                env::set_var("LEANSONIC_BASIN_KV_NVME_DIR", v);
+                i += 1;
+            } else {
+                eprintln!("[ERROR] missing directory path after `--basin-kv-nvme-dir`");
+                return ExitCode::FAILURE;
+            }
+        } else if let Some(v) = a.strip_prefix("--basin-kv-nvme-dir=") {
+            env::set_var("LEANSONIC_BASIN_KV_NVME_DIR", v);
         } else if a == "--gdn-rest-quant" {
             if let Some(v) = raw_args.get(i + 1) {
                 env::set_var("LEANSONIC_GDN_REST_QUANT", v);
