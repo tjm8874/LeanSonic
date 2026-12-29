@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use leansonic_core::basin_kv::{
     f32_to_bf16_bits, f32_to_f16_bits, BasinKvConfig, BasinKvHostSlot, BasinKvPrefetchCoordinator,
-    BasinKvTier, HostKvFormat,
+    BasinKvTier, ColdBlockLayout, HostKvFormat,
 };
 use leansonic_core::generated_low_ir::{
     basin_cold_align_up_4k_1628_ir, basin_cold_block_offset_1628_ir,
-    basin_cold_clamp_lookahead_1628_ir, basin_cold_prefetch_target_1628_ir,
-    basin_cold_ram_cache_cap_1628_ir, basin_cold_ring_slot_1628_ir, basin_cold_ring_slots_1628_ir,
-    basin_cold_tier_is_nvme_1628_ir,
+    basin_cold_clamp_lookahead_1628_ir, basin_cold_post_append_fits_1638_ir,
+    basin_cold_prefetch_target_1628_ir, basin_cold_ram_cache_cap_1628_ir,
+    basin_cold_ring_slot_1628_ir, basin_cold_ring_slots_1628_ir, basin_cold_tier_is_nvme_1628_ir,
 };
+use leansonic_core::generated_spec::{Q38_QSA_HD_SSOT, Q38_QSA_N_KV_SSOT, Q38_QSA_ROPE_DIM_SSOT};
 use leansonic_core::sha256::sha256_hex;
 
 #[test]
@@ -55,25 +56,199 @@ fn ssot_ir_and_ring_disjointness_and_tier_parse_1628() {
         }
     }
 
-    // 4 KiB O_DIRECT alignment and block offsets (Theorem 4 & Q38 concrete check).
+    // 4 KiB O_DIRECT alignment and block offsets derived from Qwen3.8 SSOT (`#1639`).
     assert_eq!(basin_cold_align_up_4k_1628_ir(1), 4096);
     assert_eq!(basin_cold_align_up_4k_1628_ir(4096), 4096);
     assert_eq!(basin_cold_align_up_4k_1628_ir(4097), 8192);
-    assert_eq!(basin_cold_align_up_4k_1628_ir(66560), 69632);
-    assert_eq!(basin_cold_align_up_4k_1628_ir(33792), 36864);
-    assert_eq!(basin_cold_block_offset_1628_ir(10, 69632), 696320);
+    let q38_int8 = ColdBlockLayout::new(32, Q38_QSA_N_KV_SSOT, Q38_QSA_HD_SSOT);
+    let q38_int8_cap =
+        basin_cold_ram_cache_cap_1628_ir(8 * 1024 * 1024, q38_int8.payload_bytes as u64);
+    assert_eq!(
+        (q38_int8.payload_bytes, q38_int8.record_stride, q38_int8_cap),
+        (33280, 36864, 252)
+    );
+    let q38_wht4 = ColdBlockLayout::new(32, Q38_QSA_N_KV_SSOT, Q38_QSA_HD_SSOT / 2);
+    let q38_wht4_cap =
+        basin_cold_ram_cache_cap_1628_ir(8 * 1024 * 1024, q38_wht4.payload_bytes as u64);
+    assert_eq!(
+        (q38_wht4.payload_bytes, q38_wht4.record_stride, q38_wht4_cap),
+        (16896, 20480, 496)
+    );
+    assert_eq!(
+        basin_cold_block_offset_1628_ir(10, q38_int8.record_stride as u64),
+        368640
+    );
 
-    // Layer-ahead target & RAM cache cap.
+    // Layer-ahead target, RAM cache cap, and #1638 post-append budget IR.
     assert_eq!(basin_cold_prefetch_target_1628_ir(0, 2, 12), 2);
     assert_eq!(basin_cold_prefetch_target_1628_ir(10, 2, 12), 12);
-    assert_eq!(
-        basin_cold_ram_cache_cap_1628_ir(8 * 1024 * 1024, 66560),
-        126
-    );
     assert_eq!(
         basin_cold_ram_cache_cap_1628_ir(8 * 1024 * 1024, 0),
         8 * 1024 * 1024
     );
+    assert!(basin_cold_post_append_fits_1638_ir(
+        8680,
+        1_031_680,
+        0,
+        1 << 20
+    ));
+    assert!(!basin_cold_post_append_fits_1638_ir(
+        8960,
+        1_064_960,
+        0,
+        1 << 20
+    ));
+    assert!(!basin_cold_post_append_fits_1638_ir(0, 0, 1040, 64));
+}
+
+#[test]
+fn nvme_cold_tier_enforces_host_budget_fail_closed_1638() {
+    let mut tmp_dir = std::env::temp_dir();
+    tmp_dir.push(format!("leansonic_test_1638_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let row_elems = Q38_QSA_N_KV_SSOT * Q38_QSA_HD_SSOT;
+    for use_bf16 in [false, true] {
+        // Case 1: 992 tokens with 1 MiB budget and 8 MiB cache fits (1,040,360 <= 1,048,576).
+        let mut c = BasinKvConfig::q38_default(true);
+        c.tier = BasinKvTier::NvmeCold;
+        c.host_budget_bytes = 1 << 20;
+        c.cold_ram_cache_mib = 8;
+        let mut s = BasinKvHostSlot::with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&tmp_dir),
+        );
+        assert!(s.cold_backing().is_some());
+        let x992 = vec![f32_to_f16_bits(0.5); 992 * row_elems];
+        let res992 = if use_bf16 {
+            s.append_bf16_rows(&x992, &x992, 992)
+        } else {
+            s.append_f16_rows(&x992, &x992, 992)
+        };
+        assert!(res992.is_ok());
+        assert_eq!(s.host_bytes_used(), 1_040_360);
+        assert!(s.host_bytes_used() <= c.host_budget_bytes);
+
+        // Appending 32 more tokens would push to 1,073,920 > 1 MiB -> MUST fail closed with 0 state mutation!
+        let x32 = vec![f32_to_f16_bits(1.25); 32 * row_elems];
+        let before_tokens = s.total_tokens;
+        let before_bytes = s.host_bytes_used();
+        let mut ref_k = vec![0u16; c.working_set * row_elems];
+        let mut ref_v = vec![0u16; c.working_set * row_elems];
+        let ref_eff = if use_bf16 {
+            s.materialize_working_set_bf16(&[], before_tokens, &mut ref_k, &mut ref_v)
+        } else {
+            s.materialize_working_set_f16(&[], before_tokens, &mut ref_k, &mut ref_v)
+        };
+        let res_over = if use_bf16 {
+            s.append_bf16_rows(&x32, &x32, 32)
+        } else {
+            s.append_f16_rows(&x32, &x32, 32)
+        };
+        assert!(
+            res_over.is_err(),
+            "expected budget rejection on 992+32 (bf16={use_bf16})"
+        );
+        assert_eq!(s.total_tokens, before_tokens);
+        assert_eq!(s.host_bytes_used(), before_bytes);
+        let mut after_k = vec![0u16; c.working_set * row_elems];
+        let mut after_v = vec![0u16; c.working_set * row_elems];
+        let after_eff = if use_bf16 {
+            s.materialize_working_set_bf16(&[], s.total_tokens, &mut after_k, &mut after_v)
+        } else {
+            s.materialize_working_set_f16(&[], s.total_tokens, &mut after_k, &mut after_v)
+        };
+        assert_eq!(after_eff, ref_eff);
+        assert_eq!(after_k[..ref_eff * row_elems], ref_k[..ref_eff * row_elems]);
+        assert_eq!(after_v[..ref_eff * row_elems], ref_v[..ref_eff * row_elems]);
+
+        // Case 2: Single 1,024-token append and 4x256 incremental append both reject at 1 MiB budget.
+        let mut s_one = BasinKvHostSlot::with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&tmp_dir),
+        );
+        let x1024 = vec![0u16; 1024 * row_elems];
+        let res1024 = if use_bf16 {
+            s_one.append_bf16_rows(&x1024, &x1024, 1024)
+        } else {
+            s_one.append_f16_rows(&x1024, &x1024, 1024)
+        };
+        assert!(res1024.is_err());
+        assert_eq!(s_one.total_tokens, 0);
+        assert_eq!(s_one.host_bytes_used(), 0);
+
+        let mut s_inc = BasinKvHostSlot::with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&tmp_dir),
+        );
+        let x256 = vec![0u16; 256 * row_elems];
+        for i in 0..4 {
+            let r = if use_bf16 {
+                s_inc.append_bf16_rows(&x256, &x256, 256)
+            } else {
+                s_inc.append_f16_rows(&x256, &x256, 256)
+            };
+            if i < 3 {
+                assert!(r.is_ok());
+                assert!(s_inc.host_bytes_used() <= c.host_budget_bytes);
+            } else {
+                assert!(
+                    r.is_err(),
+                    "4th 256-tok chunk must fail closed at 1 MiB budget"
+                );
+                assert_eq!(s_inc.total_tokens, 768);
+                assert!(s_inc.host_bytes_used() <= c.host_budget_bytes);
+            }
+        }
+
+        // Case 3: 1,024 tokens with 0 MiB cache succeeds (8,960 <= 1 MiB).
+        let mut c0 = c;
+        c0.cold_ram_cache_mib = 0;
+        let mut s0 = BasinKvHostSlot::with_cold_dir(
+            c0,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&tmp_dir),
+        );
+        let r0 = if use_bf16 {
+            s0.append_bf16_rows(&x1024, &x1024, 1024)
+        } else {
+            s0.append_f16_rows(&x1024, &x1024, 1024)
+        };
+        assert!(r0.is_ok());
+        assert_eq!(s0.host_bytes_used(), 8960);
+
+        // Case 4: 1 token with 0 MiB cache and 64 B host budget fails closed (tail 1,040 B > 64 B).
+        let mut c_tiny = c0;
+        c_tiny.host_budget_bytes = 64;
+        let mut s_tiny = BasinKvHostSlot::with_cold_dir(
+            c_tiny,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&tmp_dir),
+        );
+        let x1 = vec![0u16; row_elems];
+        let r_tiny = if use_bf16 {
+            s_tiny.append_bf16_rows(&x1, &x1, 1)
+        } else {
+            s_tiny.append_f16_rows(&x1, &x1, 1)
+        };
+        assert!(r_tiny.is_err());
+        assert_eq!(s_tiny.total_tokens, 0);
+        assert_eq!(s_tiny.host_bytes_used(), 0);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
@@ -366,10 +541,10 @@ fn bench_1628_basinkv_nvme_cold_tier_128k_256k_abba() {
     use leansonic_core::cuda_ffi::{check_cu, CudaContextHandle, DeviceBuf};
 
     let n_layers = 12usize; // Qwen3.8 12 QSA layers (48L total, 1 QSA every 4 layers)
-    let n_kv = 4usize;
-    let head_dim = 256usize;
-    let rope_dim = 64usize;
-    let row_elems = n_kv * head_dim; // 1024 u16 = 2048 B/tok
+    let n_kv = Q38_QSA_N_KV_SSOT;
+    let head_dim = Q38_QSA_HD_SSOT;
+    let rope_dim = Q38_QSA_ROPE_DIM_SSOT;
+    let row_elems = n_kv * head_dim; // 512 u16 = 1024 B/tok (n_kv=2, head_dim=256)
     let row_bytes = row_elems * std::mem::size_of::<u16>();
     let n_trials: usize = std::env::var("BENCH_1628_TRIALS")
         .ok()

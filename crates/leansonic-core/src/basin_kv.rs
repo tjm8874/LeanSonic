@@ -787,6 +787,58 @@ impl BasinKvHostSlot {
         }
     }
 
+    /// Fail-closed pre-append Host RAM budget check (`#1403` HostRam / `#1638` NvmeCold).
+    /// Must run before any mutation so a rejected append leaves `total_tokens` and contents intact.
+    fn check_append_host_budget(&self, n_toks: usize) -> Result<(), String> {
+        let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
+        let per_tok_bytes = 2 * per_tok_code_bytes
+            + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT;
+        if let Some(ref cold) = self.cold {
+            let total_pending = self.pending_count.saturating_add(n_toks);
+            let new_blocks = total_pending / self.cfg.block_size;
+            let rem_tail_toks = total_pending % self.cfg.block_size;
+            let sphere_entry_bytes =
+                self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT;
+            let post_idx_bytes = self
+                .sphere_blocks
+                .len()
+                .saturating_add(new_blocks.saturating_mul(self.n_kv))
+                .saturating_mul(sphere_entry_bytes);
+            let post_cache_blocks = cold
+                .ram_cache_blocks_resident()
+                .saturating_add(new_blocks)
+                .min(cold.ram_cache_cap());
+            let post_cache_bytes = post_cache_blocks.saturating_mul(cold.layout().payload_bytes);
+            let post_tail_bytes = rem_tail_toks.saturating_mul(per_tok_bytes);
+            if !crate::generated_low_ir::basin_cold_post_append_fits_1638_ir(
+                post_idx_bytes as u64,
+                post_cache_bytes as u64,
+                post_tail_bytes as u64,
+                self.cfg.host_budget_bytes as u64,
+            ) {
+                return Err(format!(
+                    "BasinKV NVMe host RAM budget exceeded (idx={post_idx_bytes} + cache={post_cache_bytes} + tail={post_tail_bytes} > {} bytes)",
+                    self.cfg.host_budget_bytes
+                ));
+            }
+        } else {
+            let add_bytes = n_toks.saturating_mul(per_tok_bytes);
+            if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
+                self.host_bytes_used() as u64,
+                add_bytes as u64,
+                self.cfg.host_budget_bytes as u64,
+            ) {
+                return Err(format!(
+                    "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
+                    self.host_bytes_used(),
+                    add_bytes,
+                    self.cfg.host_budget_bytes
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Append `n_toks` FP16 rows (`[n_toks, n_kv * head_dim]`) into Host RAM and update `SphereIndex`.
     pub fn append_f16_rows(
         &mut self,
@@ -799,29 +851,7 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_f16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = if self.cold.is_some() {
-            // In NVMe Cold Tier mode, only SphereIndex grows with context; payloads spill to NVMe.
-            let new_blocks = (self.pending_count + n_toks) / self.cfg.block_size;
-            new_blocks
-                * self.n_kv
-                * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT)
-        } else {
-            n_toks
-                * (2 * per_tok_code_bytes
-                    + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT)
-        };
-        if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
-            self.host_bytes_used() as u64,
-            add_bytes as u64,
-            self.cfg.host_budget_bytes as u64,
-        ) {
-            return Err(format!(
-                "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
-                self.host_bytes_used(),
-                add_bytes,
-                self.cfg.host_budget_bytes
-            ));
-        }
+        self.check_append_host_budget(n_toks)?;
 
         let reserve_toks = if self.cold.is_some() {
             self.cfg.block_size
@@ -1194,29 +1224,7 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_bf16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = if self.cold.is_some() {
-            // In NVMe Cold Tier mode, only SphereIndex grows with context; payloads spill to NVMe.
-            let new_blocks = (self.pending_count + n_toks) / self.cfg.block_size;
-            new_blocks
-                * self.n_kv
-                * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT)
-        } else {
-            n_toks
-                * (2 * per_tok_code_bytes
-                    + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT)
-        };
-        if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
-            self.host_bytes_used() as u64,
-            add_bytes as u64,
-            self.cfg.host_budget_bytes as u64,
-        ) {
-            return Err(format!(
-                "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
-                self.host_bytes_used(),
-                add_bytes,
-                self.cfg.host_budget_bytes
-            ));
-        }
+        self.check_append_host_budget(n_toks)?;
 
         let reserve_toks = if self.cold.is_some() {
             self.cfg.block_size
