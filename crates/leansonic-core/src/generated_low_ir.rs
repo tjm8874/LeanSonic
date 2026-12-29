@@ -10809,6 +10809,14 @@ pub const fn grammar_token_allowed_eos_priority_1609_ir(is_accepting: bool, awai
     ((awaiting_opener && (is_control_opener && (!(is_eos)))) || ((!(awaiting_opener)) && ((is_eos && is_accepting) || ((!(is_eos)) && normal_byte_match))))
 }
 
+/// SSOT #1630: in-bounds index check on shared Arc<Vec<(String, JsonSchema, bool)>> ObjectFields table.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_shared_obj_idx_valid_1630_ir(idx: u64, len: u64) -> bool {
+    ((idx) < (len))
+}
+
 /// SSOT #1616: validate cache_salt byte length in 1..=256.
 #[inline]
 #[rustfmt::skip]
