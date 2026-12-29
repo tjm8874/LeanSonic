@@ -16,6 +16,7 @@
 -/
 
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.BasinKvColdTier1628
 
 namespace LeanSonic.Proofs.Qwen38Ssot1117
 
@@ -848,5 +849,20 @@ theorem ir_q38_decode_pos_fits_sound_1309 (env : Env)
   have hLe := of_decide_eq_true hOk
   simp only [evalU64, satAdd64, Nat.min_def] at hLe
   split at hLe <;> omega
+
+/-- Issue `#1639`: Derive exact Qwen3.8 QSA BasinKV NVMe Cold Tier block geometry directly from
+    `q38QsaNKv1117` (`2`) and `q38QsaHd1117` (`256`) so the proof example cannot drift from runtime. -/
+theorem q38_basin_cold_geometry_1639 :
+    let int8Payload := LeanSonic.Proofs.BasinKvColdTier1628.basinColdBlockPayloadBytes1639
+      32 q38QsaNKv1117 q38QsaHd1117
+    let wht4Payload := LeanSonic.Proofs.BasinKvColdTier1628.basinColdBlockPayloadBytes1639
+      32 q38QsaNKv1117 (q38QsaHd1117 / 2)
+    int8Payload = 33280 ∧
+    LeanSonic.Proofs.BasinKvColdTier1628.basinColdAlignUp4k1628 int8Payload = 36864 ∧
+    LeanSonic.Proofs.BasinKvColdTier1628.basinColdRamCacheCap1628 (8 * 1024 * 1024) int8Payload = 252 ∧
+    wht4Payload = 16896 ∧
+    LeanSonic.Proofs.BasinKvColdTier1628.basinColdAlignUp4k1628 wht4Payload = 20480 ∧
+    LeanSonic.Proofs.BasinKvColdTier1628.basinColdRamCacheCap1628 (8 * 1024 * 1024) wht4Payload = 496 := by
+  decide
 
 end LeanSonic.Proofs.Qwen38Ssot1117

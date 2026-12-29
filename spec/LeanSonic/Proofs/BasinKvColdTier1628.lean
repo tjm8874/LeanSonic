@@ -171,7 +171,7 @@ theorem basin_cold_prefetch_or_fallback_sound_1628
     `4096`, and assigns strictly non-overlapping NVMe file intervals to distinct blocks `b1 < b2`. -/
 theorem basin_cold_block_alignment_and_disjoint_1628
     (payloadBytes b1 b2 : Nat)
-    (hPos : 0 < payloadBytes)
+    (_hPos : 0 < payloadBytes)
     (hBound : (b2 + 1) * (((payloadBytes + 4095) / 4096) * 4096) ≤ u64MaxNat)
     (hLt : b1 < b2) :
     let stride := basinColdAlignUp4k1628 payloadBytes
@@ -235,17 +235,52 @@ theorem basin_cold_host_ram_bounded_1628
     Nat.mul_le_mul_right blockBytes (Nat.mul_le_mul_right sparseBlocks hSlots)
   exact Nat.add_le_add hCacheLe hRingLe
 
-/-- Concrete Qwen3.8 QSA (`D=256, n_kv=4, bs=32`) sanity theorem for `128K` / `256K` NVMe Cold Tier. -/
+/-- Parametric block payload size (`bs * nKv * (2 * headCodeBytes + 8)`) for `#1628`/`#1639`. -/
+def basinColdBlockPayloadBytes1639 (blockSize nKv headCodeBytes : Nat) : Nat :=
+  blockSize * nKv * (2 * headCodeBytes + 8)
+
+/-- Exact post-append Host RAM usage in `NvmeCold` mode (`SphereIndex + hotCache + partialTail`, `#1638`). -/
+def basinColdPostAppendHostBytes1638
+    (postIdxBytes postCacheBytes postTailBytes : Nat) : Nat :=
+  satAdd64 (satAdd64 postIdxBytes postCacheBytes) postTailBytes
+
+/-- Fail-closed post-append Host RAM budget check for `NvmeCold` mode (`#1638`). -/
+def basinColdPostAppendFits1638
+    (postIdxBytes postCacheBytes postTailBytes hostBudgetBytes : Nat) : Bool :=
+  decide (basinColdPostAppendHostBytes1638 postIdxBytes postCacheBytes postTailBytes ≤ hostBudgetBytes)
+
+/-- **Theorem 6 (`basin_cold_post_append_budget_sound_1638`)**:
+    In `NvmeCold` mode, whenever `basinColdPostAppendFits1638` returns `true` and the sum fits in
+    `u64`, the total post-append Host RAM (`SphereIndex + hotCache + partialTail`) is strictly
+    `≤ hostBudgetBytes`. -/
+theorem basin_cold_post_append_budget_sound_1638
+    (postIdxBytes postCacheBytes postTailBytes hostBudgetBytes : Nat)
+    (hNoOv : postIdxBytes + postCacheBytes + postTailBytes ≤ u64MaxNat)
+    (hFits : basinColdPostAppendFits1638 postIdxBytes postCacheBytes postTailBytes hostBudgetBytes = true) :
+    postIdxBytes + postCacheBytes + postTailBytes ≤ hostBudgetBytes := by
+  unfold basinColdPostAppendFits1638 basinColdPostAppendHostBytes1638 satAdd64 u64MaxNat at *
+  have h1 : Nat.min 18446744073709551615 (postIdxBytes + postCacheBytes) =
+      postIdxBytes + postCacheBytes := Nat.min_eq_right (by omega)
+  have h2 : Nat.min 18446744073709551615 (postIdxBytes + postCacheBytes + postTailBytes) =
+      postIdxBytes + postCacheBytes + postTailBytes := Nat.min_eq_right hNoOv
+  rw [h1, h2] at hFits
+  exact of_decide_eq_true hFits
+
+/-- Concrete Qwen3.8 QSA (`D=256, n_kv=2, bs=32`, matching `q38QsaNKv1117` in `Qwen38Ssot1117.lean`)
+    sanity theorem for `128K` / `256K` NVMe Cold Tier (`#1628`/`#1639`). -/
 theorem basin_cold_q38_concrete_1628 :
-    basinColdAlignUp4k1628 66560 = 69632 ∧
-    basinColdAlignUp4k1628 33792 = 36864 ∧
+    basinColdBlockPayloadBytes1639 32 2 256 = 33280 ∧
+    basinColdAlignUp4k1628 33280 = 36864 ∧
+    basinColdRamCacheCap1628 (8 * 1024 * 1024) 33280 = 252 ∧
+    basinColdBlockPayloadBytes1639 32 2 128 = 16896 ∧
+    basinColdAlignUp4k1628 16896 = 20480 ∧
+    basinColdRamCacheCap1628 (8 * 1024 * 1024) 16896 = 496 ∧
     basinColdRingSlots1628 2 = 3 ∧
     basinColdRingSlot1628 0 3 = 0 ∧
     basinColdRingSlot1628 1 3 = 1 ∧
     basinColdRingSlot1628 2 3 = 2 ∧
     basinColdPrefetchTarget1628 0 2 12 = 2 ∧
-    basinColdPrefetchTarget1628 10 2 12 = 12 ∧
-    basinColdRamCacheCap1628 (8 * 1024 * 1024) 66560 = 126 := by
+    basinColdPrefetchTarget1628 10 2 12 = 12 := by
   decide
 
 -- ============================================================================
@@ -276,6 +311,27 @@ def irBasinColdPrefetchTarget1628Expr : U64Expr :=
 
 def irBasinColdRamCacheCap1628Expr : U64Expr :=
   .div (.var "budget_bytes") (.max (.var "block_bytes") (.lit 1))
+
+def irBasinColdPostAppendFits1638Expr : BoolExpr :=
+  .le (.satAdd (.satAdd (.var "post_idx_bytes") (.var "post_cache_bytes")) (.var "post_tail_bytes"))
+    (.var "host_budget_bytes")
+
+theorem ir_basin_cold_post_append_fits_1638_equiv
+    (postIdxBytes postCacheBytes postTailBytes hostBudgetBytes : Nat) :
+    evalBool
+      { u64Val := fun k =>
+          match k with
+          | "post_idx_bytes" => postIdxBytes
+          | "post_cache_bytes" => postCacheBytes
+          | "post_tail_bytes" => postTailBytes
+          | "host_budget_bytes" => hostBudgetBytes
+          | _ => 0
+        boolVal := fun _ => false }
+      irBasinColdPostAppendFits1638Expr =
+    basinColdPostAppendFits1638 postIdxBytes postCacheBytes postTailBytes hostBudgetBytes := by
+  simp [irBasinColdPostAppendFits1638Expr, basinColdPostAppendFits1638,
+    basinColdPostAppendHostBytes1638, evalBool, evalU64]
+  rfl
 
 theorem ir_basin_cold_tier_1628_equiv
     (tier lookahead layerIdx ringSlots bytes blockIdx recordStride curLayer totalLayers
@@ -342,6 +398,10 @@ def basinKvColdTier1628Fns : List FnDecl :=
       doc := "SSOT #1628: bounded O(1) Host RAM hot-block cache capacity in blocks."
       params := [("budget_bytes", .u64), ("block_bytes", .u64)]
       body := .retU64 irBasinColdRamCacheCap1628Expr }
+  , { name := "basin_cold_post_append_fits_1638_ir"
+      doc := "SSOT #1638: fail-closed post-append Host RAM budget check (SphereIndex + hotCache + partialTail <= budget)."
+      params := [("post_idx_bytes", .u64), ("post_cache_bytes", .u64), ("post_tail_bytes", .u64), ("host_budget_bytes", .u64)]
+      body := .retBool irBasinColdPostAppendFits1638Expr }
   ]
 
 end LeanSonic.Proofs.BasinKvColdTier1628

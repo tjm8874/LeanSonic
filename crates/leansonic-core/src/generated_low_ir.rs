@@ -10881,6 +10881,14 @@ pub const fn basin_cold_ram_cache_cap_1628_ir(budget_bytes: u64, block_bytes: u6
     (match (budget_bytes).checked_div(({ let _a = block_bytes; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1638: fail-closed post-append Host RAM budget check (SphereIndex + hotCache + partialTail <= budget).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_post_append_fits_1638_ir(post_idx_bytes: u64, post_cache_bytes: u64, post_tail_bytes: u64, host_budget_bytes: u64) -> bool {
+    ((((post_idx_bytes).saturating_add(post_cache_bytes)).saturating_add(post_tail_bytes)) <= (host_budget_bytes))
+}
+
 /// SSOT #1616: validate cache_salt byte length in 1..=256.
 #[inline]
 #[rustfmt::skip]

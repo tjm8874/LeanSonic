@@ -432,6 +432,11 @@ impl BasinKvColdBacking {
         self.ram_cache_cap
     }
 
+    #[inline]
+    pub fn ram_cache_blocks_resident(&self) -> usize {
+        self.ram_cache.len()
+    }
+
     /// Current resident Host RAM bytes used by this layer's bounded hot-block cache (`O(1)`).
     #[inline]
     pub fn ram_cache_bytes(&self) -> usize {
