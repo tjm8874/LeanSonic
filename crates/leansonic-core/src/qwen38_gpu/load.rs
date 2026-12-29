@@ -1216,6 +1216,7 @@ impl Qwen38GpuEngine {
                 &dict_pool,
                 vram_shards,
                 pinned_shards,
+                crate::qwen38_engram::CUDA_ENGRAM_SRC,
             )?;
             let thp_shards = ple.shards.iter().filter(|sh| sh.is_thp_advised()).count();
             let thp_tag = if thp_shards > 0 {

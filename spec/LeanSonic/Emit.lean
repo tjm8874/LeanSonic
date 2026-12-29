@@ -110,6 +110,7 @@ import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.IncrementalDiskRepark1617
 import LeanSonic.Proofs.SelfSsotAudit29_1615
 import LeanSonic.Proofs.SelfSsotAudit30_1633
+import LeanSonic.Proofs.SelfSsotAudit31_1650
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
@@ -2430,6 +2431,25 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactScaleShift1653 ++ ";"
     , "pub const TOPP_EXACT_DENOM_1653_SSOT: u128 = "
       ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactDenom1653 ++ ";"
+    , "pub const Q38_MIXED_EXPERT_BYTES_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.q38MixedExpertBytes1650 ++ ";"
+    , "pub const Q38_MIXED_TABLE_BYTES_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.q38MixedTableBytes1650 ++ ";"
+    , "pub const Q38_BASIN_SLOTS_CAP_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.q38BasinSlotsCap1650 ++ ";"
+    , "pub const Q38_EXPERT_WEIGHT_HDR_END_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.q38ExpertWeightHdrEnd1650 ++ ";"
+    , "pub const NC_HIDDEN_DIM_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.ncHiddenDim1650 ++ ";"
+    , "pub const POSIX_RTLD_NOW_1650_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.posixRtldNow1650 ++ ";"
+    , "pub const SHA256_MAX_TAIL_BYTES_1650_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.sha256MaxTailBytes1650 ++ ";"
+    , "pub const REASONING_HISTORY_ROOT_SIG_1650_SSOT: &str = \"rc1147:root\";"
+    , "pub const HIVE_LEDGER_FILE_1650_SSOT: &str = \"ledger.json\";"
+    , "pub const HIVE_LEDGER_SHA_FILE_1650_SSOT: &str = \"ledger.json.sha256\";"
+    , "pub const HIVE_STOP_SENTINEL_FILE_1650_SSOT: &str = \"STOP\";"
+    , "pub const HIVE_CONTRACT_REV_1498_1650_SSOT: &str = \"leansonic-hive-v1-1498\";"
     , ""
     ]
 
@@ -3856,6 +3876,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.IncrementalDiskRepark1617.incrementalDiskRepark1617Fns ++
         LeanSonic.Proofs.SelfSsotAudit29_1615.selfSsotAudit29_1615Fns ++
         LeanSonic.Proofs.SelfSsotAudit30_1633.selfSsotAudit30_1633Fns ++
+        LeanSonic.Proofs.SelfSsotAudit31_1650.selfSsotAudit31_1650Fns ++
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++

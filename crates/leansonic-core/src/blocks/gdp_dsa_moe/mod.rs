@@ -3839,23 +3839,23 @@ impl NemoChonkGpuEngine {
             )
             .saturating_add(self.last_h_raw_f32.byte_len)
             .saturating_add(self.last_h_norm_bf16.byte_len);
-        let pos = self.pos.min(self.max_ctx);
-        let elem_bytes = if self.kv_int8 { 1usize } else { 2usize };
+        let pos = crate::generated_low_ir::gdp_dsa_kv_pos_clamped_1650_ir(
+            self.pos as u64,
+            self.max_ctx as u64,
+        ) as usize;
+        let elem_bytes =
+            crate::generated_low_ir::gdp_dsa_kv_elem_bytes_1650_ir(self.kv_int8) as usize;
         let dsa_layer_bytes = pos
             .saturating_mul(NC_DSA_HEAD_DIM * 2 + NC_DSA_IDX_DIM)
             .saturating_mul(elem_bytes);
-        let mtp_pos = if self.mtp.is_some() {
-            self.mtp_kv_pos.min(self.max_ctx)
-        } else {
-            0
-        };
-        let mtp_layer_bytes = if self.mtp.is_some() {
-            mtp_pos
-                .saturating_mul(NC_DSA_HEAD_DIM * 2 + NC_DSA_IDX_DIM)
-                .saturating_mul(elem_bytes)
-        } else {
-            0
-        };
+        let mtp_pos = crate::generated_low_ir::gdp_dsa_mtp_active_pos_1650_ir(
+            self.mtp.is_some(),
+            self.mtp_kv_pos as u64,
+            self.max_ctx as u64,
+        ) as usize;
+        let mtp_layer_bytes = mtp_pos
+            .saturating_mul(NC_DSA_HEAD_DIM * 2 + NC_DSA_IDX_DIM)
+            .saturating_mul(elem_bytes);
         let raw_kv_bytes = NC_DSA_LAYERS_SSOT
             .saturating_mul(dsa_layer_bytes)
             .saturating_add(mtp_layer_bytes);
@@ -3884,32 +3884,32 @@ impl NemoChonkGpuEngine {
         use_exppack: bool,
     ) -> Result<NemoChonkFullSessionSnapshot, String> {
         let gdp = self.snapshot_prefix_state(prefix_tokens)?;
-        let pos = self.pos.min(self.max_ctx);
-        let elem_bytes = if self.kv_int8 { 1usize } else { 2usize };
+        let pos = crate::generated_low_ir::gdp_dsa_kv_pos_clamped_1650_ir(
+            self.pos as u64,
+            self.max_ctx as u64,
+        ) as usize;
+        let elem_bytes =
+            crate::generated_low_ir::gdp_dsa_kv_elem_bytes_1650_ir(self.kv_int8) as usize;
         let k_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
         let v_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
         let idx_bytes = pos * NC_DSA_IDX_DIM * elem_bytes;
         let dsa_layer_bytes = k_bytes + v_bytes + idx_bytes;
 
-        let mtp_pos = if self.mtp.is_some() {
-            self.mtp_kv_pos.min(self.max_ctx)
-        } else {
-            0
-        };
+        let mtp_pos = crate::generated_low_ir::gdp_dsa_mtp_active_pos_1650_ir(
+            self.mtp.is_some(),
+            self.mtp_kv_pos as u64,
+            self.max_ctx as u64,
+        ) as usize;
         let mtp_k_bytes = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
         let mtp_v_bytes = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
         let mtp_idx_bytes = mtp_pos * NC_DSA_IDX_DIM * elem_bytes;
-        let mtp_layer_bytes = if self.mtp.is_some() {
-            mtp_k_bytes + mtp_v_bytes + mtp_idx_bytes
-        } else {
-            0
-        };
+        let mtp_layer_bytes = mtp_k_bytes + mtp_v_bytes + mtp_idx_bytes;
 
         let raw_kv_bytes = NC_DSA_LAYERS_SSOT * dsa_layer_bytes + mtp_layer_bytes;
         let mut raw_kv = vec![0u8; raw_kv_bytes];
         let mut off = 0usize;
         for kv in self.dsa_kv.iter().take(NC_DSA_LAYERS_SSOT) {
-            if k_bytes > 0 {
+            if crate::generated_low_ir::gdn_qsa_weight_plane_has_bytes_1650_ir(k_bytes as u64) {
                 kv.k_cache
                     .copy_to_host_bytes(&mut raw_kv[off..off + k_bytes])?;
                 off += k_bytes;
@@ -3971,7 +3971,8 @@ impl NemoChonkGpuEngine {
             }
         }
 
-        let kv_compressed = !self.kv_int8 && use_exppack;
+        let kv_compressed =
+            crate::generated_low_ir::gdp_dsa_kv_compress_enabled_1650_ir(self.kv_int8, use_exppack);
         let kv_payload = if kv_compressed {
             crate::exppack::exppack_compress_bf16_bytes(&raw_kv)?
         } else {

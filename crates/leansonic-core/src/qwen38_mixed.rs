@@ -3,8 +3,8 @@
 use super::*;
 
 const EMBEDDED_CALIBRATED_19L: &str = include_str!("../profiles/q38_calibrated_19layers.txt");
-const EXPERT_BYTES: usize = SW_Z24_PROJ_BYTES / Q38_EXP; // 972,800 B per projection (`2.78 MiB` across 3 projs)
-const TABLE_BYTES: usize = Q38_EXP * core::mem::size_of::<u64>(); // 4,096 B per projection
+const EXPERT_BYTES: usize = crate::generated_spec::Q38_MIXED_EXPERT_BYTES_1650_SSOT; // 972,800 B per projection (`2.78 MiB` across 3 projs)
+const TABLE_BYTES: usize = crate::generated_spec::Q38_MIXED_TABLE_BYTES_1650_SSOT; // 4,096 B per projection
 
 pub(super) enum LayerExpertPlan {
     FullVram,

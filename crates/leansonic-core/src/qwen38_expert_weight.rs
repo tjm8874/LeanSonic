@@ -99,7 +99,7 @@ pub(super) struct Records<'a> {
 #[cfg(feature = "q38-zstd-weights")]
 impl<'a> Records<'a> {
     fn open(data: &'a [u8]) -> Result<Self, String> {
-        const END: usize = 16 + 4 * (Q38_EXP + 1);
+        const END: usize = crate::generated_spec::Q38_EXPERT_WEIGHT_HDR_END_1650_SSOT;
         if data.len() < END
             || &data[..8] != b"Q38WZ001"
             || u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize != Q38_EXP

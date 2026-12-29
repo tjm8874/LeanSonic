@@ -1843,7 +1843,8 @@ fn canonical_chat_tool_calls_sig(tool_calls: &[ChatToolCall], raw_content: &str)
 }
 
 /// Root sentinel seeding the cumulative normalized conversation history chain (`#1147`).
-pub const REASONING_HISTORY_ROOT_SIG: &str = "rc1147:root";
+pub const REASONING_HISTORY_ROOT_SIG: &str =
+    crate::generated_spec::REASONING_HISTORY_ROOT_SIG_1650_SSOT;
 
 /// Advance a cumulative normalized conversation-history SHA-256 signature by one turn (`#1147`).
 /// Uses the exact same normalized `(role, stripped_content, canonical_sorted_tool_calls)` rule

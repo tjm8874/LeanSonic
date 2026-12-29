@@ -33,10 +33,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) const LEDGER_FILE: &str = "ledger.json";
-const LEDGER_SHA_FILE: &str = "ledger.json.sha256";
-pub(crate) const STOP_SENTINEL_FILE: &str = "STOP";
-const CONTRACT_REV_1498: &str = "leansonic-hive-v1-1498";
+pub(crate) const LEDGER_FILE: &str = leansonic_core::generated_spec::HIVE_LEDGER_FILE_1650_SSOT;
+const LEDGER_SHA_FILE: &str = leansonic_core::generated_spec::HIVE_LEDGER_SHA_FILE_1650_SSOT;
+pub(crate) const STOP_SENTINEL_FILE: &str =
+    leansonic_core::generated_spec::HIVE_STOP_SENTINEL_FILE_1650_SSOT;
+const CONTRACT_REV_1498: &str = leansonic_core::generated_spec::HIVE_CONTRACT_REV_1498_1650_SSOT;
 
 pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()

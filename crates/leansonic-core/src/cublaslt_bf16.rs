@@ -116,7 +116,7 @@ extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
-const RTLD_NOW: c_int = 2;
+const RTLD_NOW: c_int = crate::generated_spec::POSIX_RTLD_NOW_1650_SSOT;
 
 unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, String> {
     let cname = CString::new(name).unwrap();
