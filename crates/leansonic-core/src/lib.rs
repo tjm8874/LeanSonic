@@ -5,6 +5,7 @@
 //! and Hybrid GDN + QSA + Engram MoE (`Qwen3.8-Flash-Next` / `Qwen4`) on NVIDIA Blackwell.
 
 pub mod basin_kv;
+pub mod basin_kv_nvme;
 pub mod batch_spec_stats;
 pub mod bevy_cache;
 pub mod bitexact;

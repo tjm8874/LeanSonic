@@ -10817,6 +10817,70 @@ pub const fn grammar_shared_obj_idx_valid_1630_ir(idx: u64, len: u64) -> bool {
     ((idx) < (len))
 }
 
+/// SSOT #1628: opt-in BasinKV NVMe cold tier discriminator (0=HostRam default, 1=NvmeCold).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_tier_is_nvme_1628_ir(tier: u64) -> bool {
+    ((tier) == (1u64))
+}
+
+/// SSOT #1628: clamp BasinKV layer-ahead prefetch depth L into [0, 2].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_clamp_lookahead_1628_ir(lookahead: u64) -> u64 {
+    ({ let _a = lookahead; let _b = 2u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1628: disjoint staging ring slot count L + 1 for layer-ahead prefetch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ring_slots_1628_ir(lookahead: u64) -> u64 {
+    (({ let _a = lookahead; let _b = 2u64; if _a <= _b { _a } else { _b } })).saturating_add(1u64)
+}
+
+/// SSOT #1628: staging ring slot index layer_idx % max(ring_slots, 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ring_slot_1628_ir(layer_idx: u64, ring_slots: u64) -> u64 {
+    (match (layer_idx).checked_rem(({ let _a = ring_slots; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1628: 4 KiB-aligned O_DIRECT NVMe block record stride.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_align_up_4k_1628_ir(bytes: u64) -> u64 {
+    ((match ((bytes).saturating_add(4095u64)).checked_div(4096u64) { Some(v) => v, None => 0u64 })).saturating_mul(4096u64)
+}
+
+/// SSOT #1628: exact NVMe file byte offset block_idx * record_stride.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_block_offset_1628_ir(block_idx: u64, record_stride: u64) -> u64 {
+    (block_idx).saturating_mul(record_stride)
+}
+
+/// SSOT #1628: layer-ahead prefetch target cur_layer + clamped(L), or total_layers sentinel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_prefetch_target_1628_ir(cur_layer: u64, lookahead: u64, total_layers: u64) -> u64 {
+    ({ let target: u64 = (cur_layer).saturating_add(({ let _a = lookahead; let _b = 2u64; if _a <= _b { _a } else { _b } })); (if ((target) < (total_layers)) { target } else { total_layers }) })
+}
+
+/// SSOT #1628: bounded O(1) Host RAM hot-block cache capacity in blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ram_cache_cap_1628_ir(budget_bytes: u64, block_bytes: u64) -> u64 {
+    (match (budget_bytes).checked_div(({ let _a = block_bytes; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 })
+}
+
 /// SSOT #1616: validate cache_salt byte length in 1..=256.
 #[inline]
 #[rustfmt::skip]

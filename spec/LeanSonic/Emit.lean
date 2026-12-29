@@ -98,6 +98,7 @@ import LeanSonic.Proofs.SelfSsotAudit28_1597
 import LeanSonic.Proofs.GrammarOptionalFields1595
 import LeanSonic.Proofs.GrammarEosAndDeadEndFreedom
 import LeanSonic.Proofs.GrammarSharedObjectFields1630
+import LeanSonic.Proofs.BasinKvColdTier1628
 import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.IncrementalDiskRepark1617
 import LeanSonic.Proofs.SelfSsotAudit29_1615
@@ -3785,6 +3786,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.GrammarOptionalFields1595.grammarOptionalFields1595Fns ++
         LeanSonic.Proofs.GrammarEosAndDeadEndFreedom.grammarEosAndDeadEndFreedom1609Fns ++
         LeanSonic.Proofs.GrammarSharedObjectFields1630.grammarSharedObjectFields1630Fns ++
+        LeanSonic.Proofs.BasinKvColdTier1628.basinKvColdTier1628Fns ++
         LeanSonic.Proofs.CacheSaltIsolation1616.cacheSaltIsolation1616Fns ++
         LeanSonic.Proofs.IncrementalDiskRepark1617.incrementalDiskRepark1617Fns ++
         LeanSonic.Proofs.SelfSsotAudit29_1615.selfSsotAudit29_1615Fns ++

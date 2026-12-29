@@ -1977,6 +1977,8 @@ pub(super) struct Q38BasinKvRuntime {
     q_stage: Vec<f32>,
     last_q_per_kv_head: Vec<Vec<Vec<f32>>>,
     sel_blocks: Vec<usize>,
+    prefetch_sel_blocks: Vec<usize>,
+    prefetcher: Option<crate::basin_kv::BasinKvPrefetchCoordinator>,
 }
 
 impl Q38BasinKvRuntime {
@@ -2011,6 +2013,14 @@ impl Q38BasinKvRuntime {
         }
         let n_qsa = stores.len();
         let max_stage_rows = cfg.working_set.max(2048);
+        let prefetcher = if cfg.tier.is_nvme() {
+            Some(crate::basin_kv::BasinKvPrefetchCoordinator::new(
+                cfg.cold_lookahead,
+                crate::basin_kv_nvme::resolve_cold_io_threads(),
+            ))
+        } else {
+            None
+        };
         Self {
             cfg,
             qsa_slot_of_layer,
@@ -2021,6 +2031,8 @@ impl Q38BasinKvRuntime {
             q_stage: vec![0.0f32; Q38_QSA_N_Q_HEAD * Q38_QSA_HD],
             last_q_per_kv_head: vec![vec![vec![0.0f32; Q38_QSA_HD]; Q38_QSA_N_KV]; n_qsa],
             sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
+            prefetch_sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
+            prefetcher,
         }
     }
 
@@ -2032,6 +2044,9 @@ impl Q38BasinKvRuntime {
 
     fn reset(&mut self) {
         self.global_eff_pos = 0;
+        if let Some(ref pf) = self.prefetcher {
+            pf.reset();
+        }
         for st in &mut self.stores {
             st.reset();
         }

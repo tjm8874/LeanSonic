@@ -1367,9 +1367,37 @@ impl Qwen38GpuEngine {
             hist_before,
             &mut b_ref.sel_blocks,
         );
-        let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16(
+        // `#1628`: Opt-in NVMe Cold Tier L-layer-ahead prefetch overlap across QSA layers.
+        let prefetched = if let Some(ref pf) = b_ref.prefetcher {
+            if let Some(target_qsa) = pf.prefetch_target_layer(qsa_idx, b_ref.stores.len()) {
+                if let Some(target_cold) = b_ref.stores[target_qsa].cold_backing() {
+                    let target_hist = b_ref.stores[target_qsa].total_tokens;
+                    if target_hist > b_ref.cfg.working_set {
+                        b_ref.stores[target_qsa].select_top_k_blocks(
+                            &b_ref.last_q_per_kv_head[target_qsa],
+                            target_hist,
+                            &mut b_ref.prefetch_sel_blocks,
+                        );
+                        pf.enqueue_layer_prefetch(
+                            target_qsa,
+                            target_cold,
+                            &b_ref.prefetch_sel_blocks,
+                        );
+                    }
+                }
+            }
+            let (map, wait_ns) = pf.take_layer_prefetch(qsa_idx, true);
+            if let Some(cold) = b_ref.stores[qsa_idx].cold_backing() {
+                cold.record_prefetch_wait_ns(wait_ns);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16_with_prefetch(
             &b_ref.sel_blocks,
             hist_before,
+            prefetched.as_ref(),
             &mut b_ref.stage_k,
             &mut b_ref.stage_v,
         );
@@ -1418,6 +1446,23 @@ impl Qwen38GpuEngine {
         let row_bytes = Q38_QSA_N_KV * Q38_QSA_HD * size_of::<u16>();
         let b_ref = &mut *b;
         let mut final_eff = w;
+        // `#1628`: Prime initial `L` QSA layers into the NVMe Cold Tier prefetch staging ring.
+        if let Some(ref pf) = b_ref.prefetcher {
+            let prime_end = pf.lookahead().min(b_ref.stores.len());
+            for init_qsa in 0..prime_end {
+                let total_toks = b_ref.stores[init_qsa].total_tokens;
+                if total_toks > w {
+                    b_ref.stores[init_qsa].select_top_k_blocks(
+                        &b_ref.last_q_per_kv_head[init_qsa],
+                        total_toks,
+                        &mut b_ref.prefetch_sel_blocks,
+                    );
+                    if let Some(cold) = b_ref.stores[init_qsa].cold_backing() {
+                        pf.enqueue_layer_prefetch(init_qsa, cold, &b_ref.prefetch_sel_blocks);
+                    }
+                }
+            }
+        }
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let Some(qsa_idx) = b_ref.qsa_slot_of_layer[l_idx] else {
                 continue;
@@ -1436,9 +1481,32 @@ impl Qwen38GpuEngine {
                 total_toks,
                 &mut b_ref.sel_blocks,
             );
-            let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16(
+            let prefetched = if let Some(ref pf) = b_ref.prefetcher {
+                if let Some(target_qsa) = pf.prefetch_target_layer(qsa_idx, b_ref.stores.len()) {
+                    let target_toks = b_ref.stores[target_qsa].total_tokens;
+                    if target_toks > w {
+                        b_ref.stores[target_qsa].select_top_k_blocks(
+                            &b_ref.last_q_per_kv_head[target_qsa],
+                            target_toks,
+                            &mut b_ref.prefetch_sel_blocks,
+                        );
+                        if let Some(cold) = b_ref.stores[target_qsa].cold_backing() {
+                            pf.enqueue_layer_prefetch(target_qsa, cold, &b_ref.prefetch_sel_blocks);
+                        }
+                    }
+                }
+                let (map, wait_ns) = pf.take_layer_prefetch(qsa_idx, true);
+                if let Some(cold) = b_ref.stores[qsa_idx].cold_backing() {
+                    cold.record_prefetch_wait_ns(wait_ns);
+                }
+                Some(map)
+            } else {
+                None
+            };
+            let eff_len = b_ref.stores[qsa_idx].materialize_working_set_f16_with_prefetch(
                 &b_ref.sel_blocks,
                 total_toks,
+                prefetched.as_ref(),
                 &mut b_ref.stage_k,
                 &mut b_ref.stage_v,
             );
