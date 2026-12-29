@@ -10673,6 +10673,38 @@ pub const fn sampling_head_max_eligible_1646_ir(top_k: u64, top_p_bits: u64, one
     ((((top_k) == (0u64)) && ((top_p_bits) == (one_bits))) && (((vocab_len) == (248320u64)) && ((cand_len) == (248320u64))))
 }
 
+/// SSOT #1653 (Arm B): eligible for AVX2+POPCNT prefilter on Qwen3.8 top_k=0, 0.5<=top_p<1, V=248320, force_all=0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_topp_only_eligible_1653_ir(top_k: u64, top_p_bits: u64, n: u64, force_all: u64) -> bool {
+    (((force_all) == (0u64)) && (((top_k) == (0u64)) && (((n) == (248320u64)) && (((4602678819172646912u64) <= (top_p_bits)) && ((top_p_bits) < (4607182418800017408u64))))))
+}
+
+/// SSOT #1653: unified Pass-1 & Pass-2 AVX2+POPCNT prefilter eligibility (#1627 top_k in 1..=128 OR #1653 top_k=0 & 0.5<=top_p<1 & V=248320).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_any_prefilter_eligible_1653_ir(top_k: u64, top_p_bits: u64, n: u64, force_all: u64) -> bool {
+    ((((force_all) == (0u64)) && (((1u64) <= (top_k)) && (((top_k) <= (128u64)) && ((1024u64) <= (n))))) || (((force_all) == (0u64)) && (((top_k) == (0u64)) && (((n) == (248320u64)) && (((4602678819172646912u64) <= (top_p_bits)) && ((top_p_bits) < (4607182418800017408u64)))))))
+}
+
+/// SSOT #1653 (Arm C): eligible to attempt exact u128 excluded-mass bound check before force_all=1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exact_bound_eligible_1653_ir(top_k: u64, top_p_bits: u64, n: u64, force_all: u64, dropped_tail: u64, keep: u64, cands_len: u64) -> bool {
+    ((((force_all) == (0u64)) && (((top_k) == (0u64)) && (((n) == (248320u64)) && (((4602678819172646912u64) <= (top_p_bits)) && ((top_p_bits) < (4607182418800017408u64)))))) && (((0u64) < (dropped_tail)) && (((0u64) < (keep)) && ((keep) <= (cands_len)))))
+}
+
+/// SSOT #1653 (Arm C): verify exact f32 top_p numerator P = top_p * 2^24 lies in [2^23, 2^24).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exact_p_num_valid_1653_ir(p_num: u64) -> bool {
+    (((8388608u64) <= (p_num)) && ((p_num) < (16777216u64)))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
