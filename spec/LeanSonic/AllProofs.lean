@@ -124,6 +124,7 @@ import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
+import LeanSonic.Proofs.Inkling2CancelCheckpoint1652
 import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569

@@ -10425,6 +10425,14 @@ pub const fn ink2_df2_incomplete_reuse_ok_1541_ir(ring_complete: bool, gpu_pos: 
     (((0u64) < (reuse_len)) && (((reuse_len) < (new_prompt_len)) && (((gpu_pos) == (reuse_len)) && (((df2_ctx_end) == (reuse_len)) && (((df2_lo) <= (df2_ctx_end)) && (ring_complete || ((df2_lo) <= ((new_prompt_len).saturating_sub(2048u64)))))))))
 }
 
+/// SSOT #1652: exact cancelled chunked-prefill commit length (returns cursor iff cursor > 0 && gpu_pos == cursor && initial_cursor <= cursor; else 0 fail-closed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_cancelled_prefill_commit_len_1652_ir(cursor: u64, gpu_pos: u64, initial_cursor: u64) -> u64 {
+    (if (((0u64) < (cursor)) && (((gpu_pos) == (cursor)) && ((initial_cursor) <= (cursor)))) { cursor } else { 0u64 })
+}
+
 /// SSOT #1548: authorize 0-H2D live dual-ring exact-match rewind iff epoch valid and both target/DF2 monotonic high-water marks stay non-overlapping.
 #[inline]
 #[rustfmt::skip]

@@ -18,12 +18,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use leansonic_core::generated_low_ir::{
-    ink2_df2_incomplete_reuse_ok_1541_ir, ink2_df2_ring_complete_1524_ir,
-    ink2_forced_prefix_batch_eligible_1540_ir, ink2_forced_prefix_batch_width_1540_ir,
-    ink2_forced_prefix_continue_next_row_1540_ir, ink2_forced_prefix_keep_rows_1540_ir,
-    ink2_tool_force_allow_thinking_spec_1523_ir, ink2_tool_force_need_think_trunc_1523_ir,
-    ink2_tool_force_stop_on_natural_close_1523_ir, spec_effective_draft_cap_1210_ir,
-    spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
+    ink2_cancelled_prefill_commit_len_1652_ir, ink2_df2_incomplete_reuse_ok_1541_ir,
+    ink2_df2_ring_complete_1524_ir, ink2_forced_prefix_batch_eligible_1540_ir,
+    ink2_forced_prefix_batch_width_1540_ir, ink2_forced_prefix_continue_next_row_1540_ir,
+    ink2_forced_prefix_keep_rows_1540_ir, ink2_tool_force_allow_thinking_spec_1523_ir,
+    ink2_tool_force_need_think_trunc_1523_ir, ink2_tool_force_stop_on_natural_close_1523_ir,
+    spec_effective_draft_cap_1210_ir, spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
 };
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS, MAX_SPEC_TOKENS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
@@ -376,26 +376,42 @@ fn emit(a: &mut Active) -> bool {
     true
 }
 
+/// Issue `#1652`: Release a cancelled pending prefill slot using the Lean 4-verified exact
+/// `gpu_pos` checkpoint commit length (`ink2_cancelled_prefill_commit_len_1652_ir`).
+///
+/// Preserves non-aligned sticky-slot prefixes intact when cancelled before chunk 0, commits exact
+/// `p.cursor == gpu_pos` after `>= 1` chunk (zero KV / `short_conv4` double-feeding), and fails
+/// closed to `release_free` on any `gpu_pos != p.cursor` desync.
+fn release_cancelled_pending_slot(
+    slots: &mut StickySlotTable,
+    gpu_pos: usize,
+    p: &PendingPrefill,
+) -> usize {
+    let committed = ink2_cancelled_prefill_commit_len_1652_ir(
+        p.cursor as u64,
+        gpu_pos as u64,
+        p.initial_cursor as u64,
+    ) as usize;
+    if committed > 0 && committed <= p.prompt.len() {
+        slots.release_cached(p.seq, p.prompt[..committed].to_vec());
+        committed
+    } else {
+        slots.release_free(p.seq);
+        0
+    }
+}
+
 /// Immediately release any cancelled pending prefill without executing another GPU chunk (`#809`).
 fn drain_cancelled_pending(
     pending: &mut Vec<PendingPrefill>,
     slots: &mut StickySlotTable,
-    chunk_len: usize,
+    gpu_pos_of: impl Fn(usize) -> usize,
 ) -> usize {
     let mut released = 0usize;
     let mut kept = Vec::with_capacity(pending.len());
     for p in pending.drain(..) {
         if p.cancel.load(Ordering::Relaxed) {
-            if p.completed_chunks > 0 {
-                slots.release_cancelled_prefix_checkpoint(
-                    p.seq,
-                    &p.prompt,
-                    p.completed_chunks,
-                    chunk_len,
-                );
-            } else {
-                slots.release_free(p.seq);
-            }
+            release_cancelled_pending_slot(slots, gpu_pos_of(p.seq), &p);
             released += 1;
         } else {
             kept.push(p);
@@ -491,7 +507,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                         prompt: job.prompt,
                         initial_cursor: effective_reuse,
                         cursor: effective_reuse,
-                        completed_chunks: effective_reuse / chunk_len,
+                        completed_chunks: 0,
                         max_new: job.max_new,
                         events: job.events,
                         cancel: job.cancel,
@@ -507,8 +523,8 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             }
         }
 
-        // Issue #809: Reclaim any disconnected pending/active slots BEFORE launching GPU work.
-        let _ = drain_cancelled_pending(&mut pending, &mut slots, chunk_len);
+        // Issue #809 / #1652: Reclaim any disconnected pending/active slots BEFORE launching GPU work.
+        let _ = drain_cancelled_pending(&mut pending, &mut slots, |seq| gpu.seq_host_pos_1524(seq));
         let _ = drain_cancelled_active(&mut active, &mut slots);
 
         // Issue #326 + #1352 (`#1338` `eff_rem` selection): select next prefill chunk by Lean-verified
@@ -530,16 +546,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                 .unwrap_or(0);
             let mut p = pending.remove(pick);
             if p.cancel.load(Ordering::Relaxed) {
-                if p.completed_chunks > 0 {
-                    slots.release_cancelled_prefix_checkpoint(
-                        p.seq,
-                        &p.prompt,
-                        p.completed_chunks,
-                        chunk_len,
-                    );
-                } else {
-                    slots.release_free(p.seq);
-                }
+                release_cancelled_pending_slot(&mut slots, gpu.seq_host_pos_1524(p.seq), &p);
             } else {
                 let end = (p.cursor + chunk_len).min(p.prompt.len());
                 let slice = &p.prompt[p.cursor..end];
@@ -561,11 +568,10 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                         p.cursor = end;
                         p.completed_chunks += 1;
                         if p.cancel.load(Ordering::Relaxed) {
-                            slots.release_cancelled_prefix_checkpoint(
-                                p.seq,
-                                &p.prompt,
-                                p.completed_chunks,
-                                chunk_len,
+                            release_cancelled_pending_slot(
+                                &mut slots,
+                                gpu.seq_host_pos_1524(p.seq),
+                                &p,
                             );
                         } else if p.cursor >= p.prompt.len() {
                             let t = t_opt.expect("final outer chunk always produces next token");
@@ -1493,13 +1499,129 @@ mod tests {
             },
         ];
 
-        let released = drain_cancelled_pending(&mut pending, &mut slots, 256);
+        let slot_b = acq_b.slot_id;
+        let released = drain_cancelled_pending(&mut pending, &mut slots, |seq| {
+            if seq == slot_b {
+                256
+            } else {
+                0
+            }
+        });
         assert_eq!(released, 2);
         assert!(pending.is_empty(), "zero remaining chunks may execute");
         assert!(
             slots.has_available(),
             "cancelled slots must be released immediately"
         );
+    }
+
+    #[test]
+    fn non_aligned_cancel_before_first_chunk_preserves_sticky_prefix_1652() {
+        let mut slots = StickySlotTable::new(1);
+        let initial_prefix: Vec<u32> = (1..=1500).collect();
+        let acq0 = slots.acquire(&initial_prefix).expect("initial acquire");
+        slots.release_cached(acq0.slot_id, initial_prefix.clone());
+
+        // Turn 2 extends the 1,500-token prefix (not a multiple of 2048) to 6,000 tokens
+        // and disconnects before the first new chunk runs.
+        let mut turn2_prompt = initial_prefix.clone();
+        turn2_prompt.extend(1501..=6000);
+        let acq1 = slots.acquire(&turn2_prompt).expect("sticky reuse");
+        assert_eq!(acq1.reuse_len, 1500);
+
+        let (tx, _rx) = mpsc::channel();
+        let mut pending = vec![PendingPrefill {
+            seq: acq1.slot_id,
+            prompt: turn2_prompt.clone(),
+            initial_cursor: 1500,
+            cursor: 1500,
+            completed_chunks: 0,
+            max_new: 32,
+            events: tx,
+            cancel: Arc::new(AtomicBool::new(true)),
+            reasoning_budget_tokens: None,
+            forbid_thinking: false,
+            tool_enforcer: None,
+        }];
+
+        let released = drain_cancelled_pending(&mut pending, &mut slots, |_| 1500);
+        assert_eq!(released, 1);
+
+        // Retry MUST preserve the full 1,500-token sticky prefix instead of wiping it to 0.
+        let retry = slots.acquire(&turn2_prompt).expect("retry acquire");
+        assert_eq!(
+            retry.reuse_len, 1500,
+            "#1652: cancelling before chunk 0 must preserve intact non-aligned sticky prefix"
+        );
+    }
+
+    #[test]
+    fn non_aligned_cancel_after_chunk_commits_exact_gpu_pos_no_double_feed_1652() {
+        let mut slots = StickySlotTable::new(1);
+        let initial_prefix: Vec<u32> = (1..=1500).collect();
+        let acq0 = slots.acquire(&initial_prefix).expect("initial acquire");
+        slots.release_cached(acq0.slot_id, initial_prefix.clone());
+
+        // Turn 2 reuses 1,500 tokens, runs 1 prefill chunk (2048 tokens -> cursor = gpu_pos = 3548),
+        // then cancels before chunk 2.
+        let mut turn2_prompt = initial_prefix.clone();
+        turn2_prompt.extend(1501..=6000);
+        let acq1 = slots.acquire(&turn2_prompt).expect("sticky reuse");
+        assert_eq!(acq1.reuse_len, 1500);
+
+        let (tx, _rx) = mpsc::channel();
+        let p = PendingPrefill {
+            seq: acq1.slot_id,
+            prompt: turn2_prompt.clone(),
+            initial_cursor: 1500,
+            cursor: 3548,
+            completed_chunks: 1,
+            max_new: 32,
+            events: tx,
+            cancel: Arc::new(AtomicBool::new(true)),
+            reasoning_budget_tokens: None,
+            forbid_thinking: false,
+            tool_enforcer: None,
+        };
+
+        let committed = release_cancelled_pending_slot(&mut slots, 3548, &p);
+        assert_eq!(
+            committed, 3548,
+            "#1652: must commit exact gpu_pos (3548), never completed_chunks * chunk_len (2048)"
+        );
+
+        // Next request matching the prompt resumes at 3548 (exact gpu_pos), preventing
+        // double-feeding tokens 2048..3548 into KV & short_conv4 recurrent state.
+        let retry = slots.acquire(&turn2_prompt).expect("retry acquire");
+        assert_eq!(retry.reuse_len, 3548);
+    }
+
+    #[test]
+    fn cancel_desync_gpu_pos_fails_closed_1652() {
+        let mut slots = StickySlotTable::new(1);
+        let prompt: Vec<u32> = (1..=4096).collect();
+        let acq = slots.acquire(&prompt).expect("acquire");
+
+        let (tx, _rx) = mpsc::channel();
+        let p = PendingPrefill {
+            seq: acq.slot_id,
+            prompt: prompt.clone(),
+            initial_cursor: 1500,
+            cursor: 3548,
+            completed_chunks: 1,
+            max_new: 32,
+            events: tx,
+            cancel: Arc::new(AtomicBool::new(true)),
+            reasoning_budget_tokens: None,
+            forbid_thinking: false,
+            tool_enforcer: None,
+        };
+
+        // Host cursor says 3548, GPU says 2048 -> MUST fail closed to release_free (0).
+        let committed = release_cancelled_pending_slot(&mut slots, 2048, &p);
+        assert_eq!(committed, 0, "#1652: gpu_pos != cursor must fail closed");
+        let retry = slots.acquire(&prompt).expect("retry after fail-closed");
+        assert_eq!(retry.reuse_len, 0);
     }
 
     #[test]

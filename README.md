@@ -8,7 +8,7 @@ LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine f
 
 ## Latest Blackwell Benchmarks (`v3.14.1`, `sm_120a`)
 
-Verified on `v3.14.1` (**`12,713` Lean 4 theorems / `223` modules**) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
+Verified on `v3.14.1` (**`12,727` Lean 4 theorems / `224` modules**) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
 *Glossary:* **NVFP4** = Blackwell 4-bit FP4 weights/KV · **DFlash2** = 5-layer block-diffusion drafter · **MTP/DMTP** = native/block-diffusion multi-token drafter · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe N-gram offload · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`RTX PRO 5000 72 GB` & `RTX PRO 4500 32 GB`)
@@ -78,7 +78,7 @@ All 5 consumer-ready models run on a single physical **`RTX 5070 Ti 16 GB`** wit
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,713` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,727` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -172,7 +172,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 12,713 theorems across 223 modules (`0 sorry`, `0` custom axioms)         │
+│  • 12,727 theorems across 224 modules (`0 sorry`, `0` custom axioms)         │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘
@@ -206,7 +206,7 @@ Full engineering archive (`v0.1.0` – `v3.14.1`): **[GitHub Releases](https://g
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v3.14.1`** | `2026-12-29` | **6-Model × 3-GPU Live Re-Benchmark & SVG Refresh**, `Qwen3.8` Sampled MTP (`#1627`/`#1637`/`#1646`: AVX2 `7.15×`, radix sort `-34.6%`, `sum_all` `-2.3%`), `Qwen4` Shared JSON `ObjectFields` (`#1630`: `+368.8%`), `BasinKV` NVMe Cold Tier (`#1628`: `-96.1%` RAM), `#1387` `8192`-tile fix, SSOT #30 (`95.6%`) — **`12,713` theorems** | [EN](./docs/releases/v3.14.1_report.md) / [JA](./docs/releases/v3.14.1_report.ja.md) |
+| **`v3.14.1`** | `2026-12-29` | **6-Model × 3-GPU Live Re-Benchmark & SVG Refresh**, `Qwen3.8` Sampled MTP (`#1627`/`#1637`/`#1646`: AVX2 `7.15×`, radix sort `-34.6%`, `sum_all` `-2.3%`), `Qwen4` Shared JSON `ObjectFields` (`#1630`: `+368.8%`), `BasinKV` NVMe Cold Tier (`#1628`: `-96.1%` RAM), `#1387` `8192`-tile fix, SSOT #30 (`95.6%`) — **`12,713` proved** | [EN](./docs/releases/v3.14.1_report.md) / [JA](./docs/releases/v3.14.1_report.ja.md) |
 | **`v3.14.0`** | `2026-12-28` | **7-Tier `cache_salt` Isolation (`#1616`)**, Zero-D2H Disk Re-Park (`#1617`: `17.52×`), Formal Grammar EOS & Fast Masks (`#1584`/`#1595`/`#1609`: `+431%`), Unified BF16 TC CertHead (`#1602`), Qwen4 Fused INT8 QSA (`#1598`) & Batch Think Cut (`#1601`), Live Tool SSE (`#1583`), SSOT #27–#29 — **`12,423` theorems** | [EN](./docs/releases/v3.14.0_report.md) / [JA](./docs/releases/v3.14.0_report.ja.md) |
 | **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 6-Model Shared Layer (`#1554`/`#1555`: `6/6` Blueprints, Shared CUDA `39.4%` / Rust `78.4%`)**, `Qwen4` `INT8-g16` QSA (`-37.5%` VRAM) & `LiteralUnion` (`+81.4%`), `NemoChonk` Live GDP (`-99.98%` TTFT), `Qwen3.8` MTP (`4,736×`), `Muse-Glimmer` SWA (`4,096×`) — **`11,913` theorems** | [EN](./docs/releases/v3.13.0_report.md) / [JA](./docs/releases/v3.13.0_report.ja.md) |
 | **`v3.12.0`** | `2026-12-26` | **Composable Model-Block Architecture & Lean 4 `ModelBlueprint` (`#1529`)**, Cross-Model Shared Layer (`#1527`), `Muse-Glimmer` SWA Checkpoints (`14×–61×`) & DF2 Graph (`687 tok/s`), `Dory2` Masked Head/Row-7/WY-Suffix (`11,673×`), `kraken` `BitVec 64` (`#1533`), Hive Phase 3 — **`11,525` theorems** | [EN](./docs/releases/v3.12.0_report.md) / [JA](./docs/releases/v3.12.0_report.ja.md) |
