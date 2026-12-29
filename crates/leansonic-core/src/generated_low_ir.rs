@@ -10513,6 +10513,70 @@ pub const fn sampling_sort_path_b_topp_eligible_1612_ir(top_k: u64, n: u64) -> b
     (((1u64) <= (top_k)) && (((top_k) <= (128u64)) && ((top_k) < (n))))
 }
 
+/// SSOT #1627: authorize AVX2+POPCNT full-vocab max & prefilter fast path iff force_all == 0, 1 <= top_k <= 128, and n >= 1024.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_prefilter_eligible_1627_ir(top_k: u64, n: u64, force_all: u64) -> bool {
+    (((force_all) == (0u64)) && (((1u64) <= (top_k)) && (((top_k) <= (128u64)) && ((1024u64) <= (n)))))
+}
+
+/// SSOT #1627: Pass-1 finite all-row and non-zero max guard (max_abs_bits < 0x7F800000 && max_l_abs_bits > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_f32_max_nonzero_finite_1627_ir(max_abs_bits: u64, max_l_abs_bits: u64) -> bool {
+    (((max_abs_bits) < (2139095040u64)) && ((0u64) < (max_l_abs_bits)))
+}
+
+/// SSOT #1627: standard IEEE-754 MXCSR guard (FTZ=0, DAZ=0, round-to-nearest-even => (mxcsr & 0xE040) == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_mxcsr_std_ieee754_1627_ir(mxcsr: u64) -> bool {
+    ((((mxcsr) & (57408u64))) == (0u64))
+}
+
+/// SSOT #1627: exact finite dropped-candidate count per SIMD chunk (chunk_width - kept_popcount).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_dropped_in_chunk_1627_ir(chunk_width: u64, kept_popcount: u64) -> u64 {
+    (chunk_width).saturating_sub(kept_popcount)
+}
+
+/// SSOT #1627: exact SIMD chunk loop bound guard (idx + stride <= n, saturating).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_chunk_fits_1627_ir(idx: u64, stride: u64, n: u64) -> bool {
+    (((idx).saturating_add(stride)) <= (n))
+}
+
+/// SSOT #1627: IEEE-754 f32 sign-clear mask (0x7FFF_FFFF).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_f32_abs_mask_1627_ir() -> u64 {
+    2147483647u64
+}
+
+/// SSOT #1627: 32-element (4x8) AVX2 stride for Pass-1 max & Arm D f32 mask.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_max_stride_1627_ir() -> u64 {
+    32u64
+}
+
+/// SSOT #1627: 8-element (2x4) AVX2 stride for Arm C exact f64 mask.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_avx2_f64_mask_stride_1627_ir() -> u64 {
+    8u64
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
