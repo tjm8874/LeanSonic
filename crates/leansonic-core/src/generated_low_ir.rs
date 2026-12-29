@@ -11737,12 +11737,12 @@ pub const fn nc_macro_wy_gdp_eligible_1387_ir(use_wy: bool, sb: u64) -> bool {
     (use_wy && ((16u64) <= (sb)))
 }
 
-/// SSOT #1387: fail-closed guard checking layer MoE tile cursor against NC_LAYER_MAX_TILES (1024).
+/// SSOT #1387: fail-closed guard checking layer MoE tile cursor against NC_LAYER_MAX_TILES (8192).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn nc_macro_layer_tiles_overflow_1387_ir(tile_cursor: u64) -> bool {
-    ((1024u64) < (tile_cursor))
+    ((8192u64) < (tile_cursor))
 }
 
 /// SSOT #1387: fail-closed CUDA grid.y hardware ceiling guard (1 <= grid_y <= 65535).

@@ -2,60 +2,83 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run 6 next-generation hybrid MoE, dense SWA/NoPE, and looped LLMs — **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`)**, **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B`**, **`Inkling-2-Mini`**, **`Qwen3.8-Flash-Next`**, and **`Dory2.0-4B`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.14.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.14.0)** | **[`v3.14` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.14.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.14.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.14.1)** | **[`v3.14` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.14.1`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v3.14.0` / `main`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v3.14.1`, `sm_120a`)
 
-Verified on `v3.14.0` (`12,708` Lean 4 theorems / `223` modules) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == loop_draft == C=1..32 pc=6 == DMTP == ExpPack == --engram-ssd == JSON Grammar`), **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` `17/17` 3-way clean sweep** vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0` (`RTX PRO 5000 72 GB` **`9/9`** & `RTX PRO 4500 32 GB` **`8/8`**, [`v3.7.0` Report](./docs/releases/v3.7.0_report.md), `2026-12-19`), and same-day `Qwen4-35B-A3B` head-to-head receipts vs **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`**, `INT8` **`7/8`**, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`**) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` ([`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
-*Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **DMTP** = `Qwen3.8` block-diffusion drafter (`0 B` extra head VRAM) · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
+Verified on `v3.14.1` (**`12,713` Lean 4 theorems / `223` modules**) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
+*Glossary:* **NVFP4** = Blackwell 4-bit FP4 weights/KV · **DFlash2** = 5-layer block-diffusion drafter · **MTP/DMTP** = native/block-diffusion multi-token drafter · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe N-gram offload · **0-ULP** = bit-exact output match vs solo decode.
 
-### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
+### 1. Workstation Tier (`RTX PRO 5000 72 GB` & `RTX PRO 4500 32 GB`)
 
-![RTX PRO 5000 72GB v3.4.0 Benchmark Infographic](./docs/benchmarks/rtx_pro5000_72gb_v340.svg)
+![Workstation Tier v3.14.1 6-Model Benchmark Infographic](./docs/benchmarks/workstation_tier_v3141.svg)
 
-| Model & Profile | Resident VRAM | `16K` Prefill | Solo (`B=1`) | Speculative (`C=1`) | Peak Parallel (`C=16–32`) | Max Context |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Mistral-5-Nano` (`95B-A7B`) ★** | **`28.5 GiB`** (`32 GB` offload) / **`48.5 GiB`** (`72 GB`) | **`12,842 tok/s`** (`PRO 5000`) / **`9,097`** (`PRO 4500` `+20.1%`; `64K` **`8,517`**) | — *(Native MTP)* | **`378.2 tok/s`** (`PRO 5000`) / **`299.6`** (`PRO 4500` JSON `+9.5%`, `Conv 191.5`, `Prose 196.3`) | — | **`64K`** (`INT8` KV `< 330 MiB`) |
-| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`29,802.2 tok/s`** (`NVFP4` `auto`, `27,720` `0-ULP`; `64K` `28,130`) | **`310.1 tok/s`** (`NVFP4` `prose`, `+12.4%`) | **`1,139.4 tok/s`** (`PRO 5000` `NVFP4`, `k=7`: `1,148.7` / **`882.3`** `PRO 4500`) | **`6,495 tok/s`** (`C=32` `INT8` `pc=6` E2E **`6,342`** / **`6,281`** `NVFP4`, `0-ULP`) | **`1M`** (`28.6 GiB`) / `#871` `O(1)` |
-| **`Muse-Glimmer-1.5-30B NVFP4` ★** | **`16.1 GiB`** (`21.2 GiB` @ `128K`) | **`9,743 tok/s`** (`PRO 5000` / **`7,197`** `PRO 4500`; `128K` `5,665` / `4,137`) | — *(DFlash-2 default)* | **`329.1 tok/s`** (`PRO 5000` `42.5 ms` TTFT / **`239.6`** `PRO 4500` `58.0 ms`; `128K` `229.5`) | **`1,488.9 tok/s`** (`C=16` E2E **`1,310.0`** `PRO 5000` / **`1,132.7`** dec `997.5` E2E `PRO 4500`) | **`128K`** (`2.1M` opt-in `BasinKV` on `32 GB`) |
-| **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K` (`BasinKV` / `#871` `64K +27.7%`) |
-| **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,210 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+` (`NVFP4` KV) |
-| **`Dory2.0-4B-Q8` (`K=1..4`) ★** | **`4.00 GiB`** (`6.8 GiB` @ `24K`) | **`6,828`** `BF16` / **`8,735`** `FP8` (`PRO 4500` **`4,807`** / **`6,493`**) | **`114.4`** (`K=4`; `16K` **`102.9`**, JSON **`114.0`**) / **`260.7`** (`K=1`; `PRO 4500` **`188.3`** `98.2%` SOL) | **`169.6–206.4 tok/s`** (`PRO 5000` / **`122.8–155.7`** `PRO 4500`, `0-ULP` `Suffix+loop_draft`, `tool=none` **`+25–31%`**) | — | **`32K`** (`4.8K` hit **`4.1–4.6 ms`**, ΔKV **`-99.3%`**) |
+*Headline numbers below show **`RTX PRO 5000 72 GB`** (`v3.14.1` live sweep, `tok/s`). Expand the section underneath for `RTX PRO 4500 32 GB`, `C=16–32` concurrency, and head-to-head rival receipts.*
 
-- **Fair head-to-head notes (`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3-Way & `v3.6.0` `Qwen4-35B-A3B NVFP4` vs `Basalt`)**:
-  - **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` (`2026-12-19`, vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0`)**: **`17/17` clean sweep** across `RTX PRO 5000 72 GB` (`9/9`: `C=1` **`329.1 tok/s`** / **`42.5 ms`** TTFT, `16K/64K/128K` **`9,743 / 7,571 / 5,665`**, `C=1 128K` **`229.5`**, `C=4` **`536.4`** dec / `511.1` E2E, `C=16` **`1,488.9`** dec / `1,310.0` E2E, `C=16 16K` Avg TTFT **`14.57 s`**) & `RTX PRO 4500 32 GB` (`8/8`: `C=1` **`239.6`** / **`58.0 ms`**, `16K/64K/128K` **`7,197 / 5,499 / 4,137`**, `C=4` **`405.9`**, `C=16` **`1,132.7`** dec / `997.5` E2E, `C=16 16K` Avg TTFT **`19.66 s`** in `26.2 GiB`). *(Official delays long-prompt SSE first-token emission past an initial reasoning burst, inflating post-TTFT decode while trailing LeanSonic on end-to-end wall clock in every case.)*
-  - **`v3.6.0` `Qwen4-35B-A3B NVFP4` (`2026-12-18`, vs `Basalt v0.8.0 bb70ebecd4`) — LeanSonic leads (`PRO 5000` `NVFP4` `8/8` & `INT8` `7/8`; `PRO 4500` `5/6`)**: **Adaptive Q6 (`#1188`) + `HC` `sm9k`/`sm7k` `.cs` (`#1194`)** sweep `PRO 5000 NVFP4` **`8/8`** (`struct` **`1,139.4`** [`+8.3%`], `prose` **`453.6`**, `conv` **`482.3`**, `Solo` **`310.1`** [`+12.4%`], `16K/64K` `auto` **`29,802 / 28,130`**) and lift `INT8` to `7/8` (`prose` **`492.1`** [`+14.2%`], `C=32` **`6,495` dec / `6,342` E2E**), plus `PRO 4500` `struct` **`882.3`**, `prose` **`400.3`**, Solo **`244.7`**.
-  - **Where `Basalt v0.8.0` leads (`Qwen4-35B-A3B`)**: `PRO 5000 INT8` `conv` (`511.9` vs `488.3`, `-4.6%`; window time `5.02` vs `5.23 ms/w`, gap is window count `105w` vs `94–101w`), `PRO 4500 INT8` `conv` (`396.8` vs `389.8`), default `0-ULP` `16K/64K NVFP4` (`27,766` vs `27,720` / `26,560` vs `26,096`), and `16 GB` `Official NVFP4` (`#1191` opt-in unified cache).
-- **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.8.0` `Mistral-5-Nano` Report**](./docs/releases/v3.8.0_report.md) ([Receipt](./docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md)) · [**`v3.7.0` Muse-Glimmer 3-Way**](./docs/releases/v3.7.0_report.md) ([`PRO 5000`](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500`](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)) · [**`v3.6.0` `Qwen4`**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md) · [**`v3.5.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md).
+| Model | VRAM | 16K Prefill | Solo (B=1) | Spec (C=1) | Max Ctx |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| **Qwen4-35B-A3B NVFP4** ★ | 20.1 GiB | **30,462** | **311.8** | **1,140.7** *(DF2)* | 1M |
+| **Mistral-5-Nano (95B)** ★ | 48.5 GiB | **12,924** | — *(MTP)* | **266.0** *(peak 378.2)* | 64K |
+| **Muse-Glimmer-1.5 30B** ★ | 16.4 GiB | **10,319** | — *(DF2)* | **329.1** *(JSON 439)* | 128K / 2.1M |
+| **Inkling-2-Mini NVFP4** | 17.8 GiB | **15,448** | **220.8** | **314.8** *(peak 713)* | 512K |
+| **Qwen3.8-Flash-Next 3.5b** | 40.0 GiB | **7,728** | **170.8** | **268.9** *(DMTP 336)* | 256K+ |
+| **Dory2.0-4B-Q8 (K=1..4)** ★ | 4.0 GiB | **6,669** | **260.5** *(K=1)* | **182.0** *(K=4 Loop)* | 32K |
 
-### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0–v3.8.2`)
+<details>
+<summary><b>Expand Workstation Details: RTX PRO 4500 (32 GB), C=16/32 Concurrency &amp; Fair Rival Notes</b></summary>
 
-Four verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop VRAM, `100% 0-ULP`, `0 OOM`, `memcheck 0 errors`): **Zero-Spill Speed (`Qwen4 FLIST 3.0 bpw`, `40/40 VRAM` — `DFlash2` `499.4 tok/s` `struct`, `C=4` `510.5`, `16K` Prefill `11,499`, Solo `177.5`)**, **Max-Accuracy & Ultra-Long Context (`Qwen4 Official NVFP4`, `26/40 VRAM` — Solo `190.9`, `C=4` `497.9`, `16K` `10,195`, VMM CoW `C=4 32K` `9.56×`, `BF16` Engram SSD + BasinKV `2M–20M`)**, **`Muse-Glimmer-1.5-30B-NVFP4` ([16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md): `41/52` async offload + `DFlash2` + `BasinKV`, peak `14.56 GiB`, `16K` `3,165` / `64K` `2,273 tok/s`, `#1298` `64K` decode `91.8–121.8 tok/s`)**, and **`Mistral-5-Nano` (`95B-A7B`, Elastic VMM + Dual-Bus + `#1319` Resident-First: `12.86 GiB`, `119/512` slots, `16K` `6,256` / `64K` `6,094 tok/s`, `7.88×` cold speedup)**:
+#### `RTX PRO 4500 32 GB` & High-Concurrency (`v3.14.1` Live + Verified Concurrency Receipts)
 
-![RTX 5070 Ti 16GB v3.3.0 Benchmark Infographic](./docs/benchmarks/rtx5070ti_16gb_v330.svg)
+| Model | 32 GB VRAM | 16K Prefill (32 GB) | Solo / Spec (32 GB) | Peak Parallel (`PRO 5000` / `PRO 4500`) |
+| :--- | :---: | ---: | ---: | :--- |
+| **Qwen4-35B-A3B NVFP4** | 20.1 GiB | **21,215** | **246.4** / **888.6** *(DF2)* | `C=32` INT8 **6,485.8** dec (**6,316.8** E2E) · NVFP4 **6,224.1** |
+| **Mistral-5-Nano (95B)** | 27.8 GiB *(291/512)* | **9,157** *(64K 8,500)* | — / **210.1** *(peak 299.6)* | `+20.9%` vs Basalt `#run-490` (`6/6` clean sweep) |
+| **Muse-Glimmer-1.5 30B** | 16.4 GiB | **7,665** *(128K 4,137)* | — / **439.0** *(3-way 239.6)* | `C=16` **1,488.9** (**1,310** E2E) / **1,132.7** (**997.5** E2E) |
+| **Inkling-2-Mini NVFP4** | 17.8 GiB | **11,185** | **173.0** / **249.2** *(DF2)* | `0-ULP` cross-GPU `tokens_sha256` exact |
+| **Dory2.0-4B-Q8 (K=1..4)** | 4.0 GiB | **4,744** *(FP8 6,493)* | **188.2** *(K=1)* / **131.5** *(Loop)* | `K=4` Solo **114.3** / **83.2** · `4.8K` Hit **4.06 ms** (`349×`) |
 
-| Host RAM | Engram in Host RAM | Engram on NVMe SSD (`--engram-ssd`) | Recommended Multi-Slot Parallel (`512K` / `1M`) |
+- **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3-Way Showdown (`2026-12-19`, vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0`)**: **`17/17` clean sweep** across `RTX PRO 5000 72 GB` (`9/9`: `C=1` `329.1 tok/s` / `42.5 ms` TTFT, `16K/64K/128K` `9,743 / 7,571 / 5,665`, `C=1 128K` `229.5`, `C=4` `536.4`, `C=16` `1,488.9` dec / `1,310.0` E2E, `C=16 16K` Avg TTFT `14.57 s`) and `RTX PRO 4500 32 GB` (`8/8`: `C=1` `239.6` / `58.0 ms`, `C=16` `1,132.7` dec / `997.5` E2E in `26.2 GiB`). *(Official delays long-prompt SSE first-token emission past an initial reasoning burst while trailing LeanSonic on end-to-end wall clock in every case.)*
+- **`v3.6.0` `Qwen4-35B-A3B NVFP4` Head-to-Head (`2026-12-18`, vs `Basalt v0.8.0 bb70ebecd4`)**: LeanSonic sweeps `PRO 5000 NVFP4` **`8/8`** (`struct` `1,139.4` [`+8.3%`], `prose` `453.6`, `conv` `482.3`, Solo `310.1` [`+12.4%`], `16K/64K` `auto` `29,802 / 28,130`), `INT8` **`7/8`** (`prose` `492.1` [`+14.2%`], `C=32` `6,495` dec / `6,342` E2E), and `PRO 4500` **`5/6`** (`struct` `882.3`, `prose` `400.3`, Solo `244.7`). Where `Basalt v0.8.0` led: `INT8` `conv` (`511.9` vs `488.3` on PRO 5000; `396.8` vs `389.8` on PRO 4500), default `0-ULP` `16K/64K NVFP4` (`27,766` vs `27,720`), and `16 GB` `Official NVFP4`.
+- **Full Receipts**: [`v3.14.1` 6-Model × 3-GPU](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [`v3.8.0` `Mistral-5-Nano`](./docs/releases/v3.8.0_report.md) ([Receipt](./docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md)) · [`v3.7.0` Muse-Glimmer](./docs/releases/v3.7.0_report.md) ([`PRO 5000`](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500`](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)) · [`v3.6.0` `Qwen4`](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md) · [`v3.5.0`](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [`v3.4.0`](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md).
+
+</details>
+
+### 2. Real 16 GB Consumer Tier (`RTX 5070 Ti 16 GB`)
+
+![RTX 5070 Ti 16GB v3.14.1 5-Model Benchmark Infographic](./docs/benchmarks/consumer_16gb_v3141.svg)
+
+All 5 consumer-ready models run on a single physical **`RTX 5070 Ti 16 GB`** with zero OOM, `memcheck 0 errors`, and **`100% 0-ULP`** cross-SKU parity:
+
+| Model (`RTX 5070 Ti 16 GB`) | VRAM / Residency | 16K Prefill | Decode (`tok/s`) | Mode / Highlights |
+| :--- | :---: | ---: | :--- | :--- |
+| **Qwen4 Official NVFP4** ★ | 13.6 GiB *(27/40)* | **10,481** | **317.5** DF2 · **197.3** Solo | Bevy + `--engram-ssd` (2M–20M Ctx) |
+| **Qwen4 FLIST 3.0 bpw**\* | 14.7 GiB *(40/40)* | **11,499** | **499.4** DF2 · **510.5** C=4 | Zero-Spill (`v3.3` receipt) |
+| **Mistral-5-Nano (95B)** ★ | 13.2 GiB *(124/512)* | **6,446** | **129.8** Conv · **124.1** JSON | Elastic VMM + Dual-Bus + AVX2 |
+| **Dory2.0-4B-Q8 (K=1..4)** ★ | 4.0 GiB *(52/52)* | **3,907** | **193.2** K=1 · **135.2** Loop | Full-Resident · `348×` Prefix Hit |
+| **Muse-Glimmer-1.5 30B** | 13.8 GiB *(43/52)* | **3,674** | **51.5** JSON · **31.1** Code | [16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md) + BasinKV |
+| **Inkling-2-Mini Official** | 15.5 GiB *(22/24)* | **7,419** | **139.1** Solo | `0-ULP` == `PRO 5000` 72 GB |
+
+<details>
+<summary><b>Expand 16 GB Context Matrix by Host RAM (32–128 GB, up to 20M tokens) &amp; Receipts</b></summary>
+
+| Host RAM | Engram in RAM | Engram on NVMe SSD (`--engram-ssd`) | Recommended Multi-Slot Parallel |
 | :---: | :---: | :---: | :--- |
-| **32 GB** | OOM / Swap (`33.2 > 32 GB`) | **`18.5 GiB` KV → `~3.2M` tok** | **`512K × 4 = 2M`** (`11.25 GiB` KV, zero swap) |
-| **64 GB** | `30.2 GiB` KV → `~5.4M` tok | **`50.5 GiB` KV → `~9.0M` tok** | **`1M × 8 = 8M`** / **`512K × 16 = 8M`** |
-| **96 GB** | `62.2 GiB` KV → `~11.1M` tok | **`82.5 GiB` KV → `~14.6M` tok** | **`1M × 10 = 10M`** (RAM) / **`1M × 14`** (SSD) |
-| **128 GB** | `94.2 GiB` KV → `~16.8M` tok | **`114.5 GiB` KV → `~20.3M` tok** | **`1M × 16 = 16M`** (RAM) / **`1M × 20`** (SSD) |
+| **32 GB** | OOM / Swap | **18.5 GiB** KV → **~3.2M tok** | **512K × 4 = 2M** (zero swap) |
+| **64 GB** | ~5.4M tok | **50.5 GiB** KV → **~9.0M tok** | **1M × 8** / **512K × 16 = 8M** |
+| **96 GB** | ~11.1M tok | **82.5 GiB** KV → **~14.6M tok** | **1M × 10** (RAM) / **1M × 14** (SSD) |
+| **128 GB** | ~16.8M tok | **114.5 GiB** KV → **~20.3M tok** | **1M × 16** (RAM) / **1M × 20** (SSD) |
 
-| Real `RTX 5070 Ti` Speed (`FLIST 3.0 bpw`, `40/40 VRAM`) | **`11,499 tok/s`** (`16K` Cold Prefill) | **`499.4 tok/s`** `DFlash2` `struct` (`+11.0%`) | **`510.5 tok/s`** `C=4` (`127.6/slot`) |
-| :--- | :---: | :---: | :---: |
-| Real `RTX 5070 Ti` Speed (`Official NVFP4`, `v3.3.0`) | **`10,195 tok/s`** (`16K` `auto` / `10,167` `0-ULP`) | **`190.9 tok/s`** Solo (`583 MiB` desktop) | **`497.9 tok/s`** shared `C=4` (`0 OOM`) |
-| **`Muse-Glimmer-1.5-30B`** + `DFlash2` + `BasinKV` ([**16 GB Recipe**](./docs/MUSE_GLIMMER_16GB_RECIPE.md)) | **`3,165 tok/s`** (`16K`) / **`2,273`** (`64K`) | **`35.9–43.2 tok/s`** Code · **`64.0–77.8`** JSON | **`14.56 GiB`** peak (`41/52`, `0-ULP`) |
-| **`Mistral-5-Nano` (`95B-A7B`)** + Elastic VMM ([`#1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md) / [`#1319`](./docs/benchmarks/nc_1319_dual_bus_resident_first_20261221.md)) | **`6,256 tok/s`** (`16K`) / **`6,094`** (`64K`) | **`124.9`** Conv · **`146.8`** JSON · **`128.9`** Prose *(warm `N=3` ABBA; cold `120.5/134.7/119.4`)* | **`12.86 GiB`** (`119/512`, Dual-Bus + Resident-First) |
+*Notes:* Context ceilings reflect `Official NVFP4` Bevy Spill + `BasinKV` + `--engram-ssd` (opt-in `#1628` BasinKV NVMe Cold Tier cuts Host RAM another `-96.1%`). Full 16 GB receipts: [`v3.14.1` 3-GPU Sweep](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [`rival_basalt_080_qwen4_20261216.md`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md) · [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) · [`nc_1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md) / [`nc_1319`](./docs/benchmarks/nc_1319_dual_bus_resident_first_20261221.md) (`146.8 tok/s` warm `N=3` JSON ABBA) · [Muse-Glimmer 16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md).
 
-*(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV + `--engram-ssd`; see full receipts in [`rival_basalt_080_qwen4_20261216.md`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md) and [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md). `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free. For `Mistral-5-Nano` 16 GB, prefill uses [`#1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md) (`16K`/`64K` steady) and decode uses the final `v3.8.2` idle `N=3` ABBA receipt [`#1319`](./docs/benchmarks/nc_1319_dual_bus_resident_first_20261221.md) (`27/27` wins over `#1313` baseline; single-run `#1313` tuning sweep peaked at `127.0`/`151.5`/`118.4`).)*
+</details>
 
 ---
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,708` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,713` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -113,20 +136,16 @@ curl -N http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/
 
 Full VRAM-tiered setup, lossless text-only repacking (`python3 tools/pack_inkling_text.py`), and troubleshooting: **[docs/MODEL_PREPARATION.md](./docs/MODEL_PREPARATION.md)** ([日本語ガイド](./docs/MODEL_PREPARATION.ja.md)). Standalone `3.0` / `3.5` / `5.0 bpw` quantization (`leansonic quantize-flist`): **[docs/FLIST_QUANTIZATION.md](./docs/FLIST_QUANTIZATION.md)** ([日本語ガイド](./docs/FLIST_QUANTIZATION.ja.md)). Reference KLD checksums: **[docs/inkling-reference.md](./docs/inkling-reference.md)**.
 
-| Model / Drafter | Official Hugging Face Source | Native Format / Notes | Target VRAM |
+| Model / Drafter | Hugging Face Repo | Key Format / Features | VRAM |
 | :--- | :--- | :--- | :---: |
-| **Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`)** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | Algebraic `MXFP4→NVFP4` (`32` GDP + `8` DSA, `512` MoE + built-in 3-tok `MTP` + Elastic VMM, `INT8` 64K KV; `12.9 GiB` 16 GB / `28.5 GiB` 32 GB / `48.5 GiB` 72 GB) | **16 – 72 GB+** |
-| **Qwen4-35B-A3B-NVFP4** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ModelOpt NVFP4 MoE + `Preset B`/`A` (`20.09 GiB` VRAM; `16 GB` Bevy Spill + `--engram-ssd`, `1M` ctx on `32 GB` via `--kv nvfp4`) | **16 – 32 GB+** |
-| **Qwen4-35B-A3B-Dflash2** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5-layer Block-Diffusion drafter (`--drafter <dir>` + `TAPS`/`CurveK` `--spec auto`, Batched `C=1..32`, `0-ULP`) | +0.8 GB |
-| **Qwen4-35B-A3B-FP8 (Official)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Official OCP FP8 E4M3fn MoE + FP8 PLE Engram (`40/40` VRAM, up to `1M` FP16/NVFP4 KV on 72 GB) | 48 – 96 GB |
-| **Qwen4-35B-A3B (BF16 Source)** | https://huggingface.co/Qwen/Qwen4-35B-A3B | Unquantized BF16 input for `leansonic quantize-flist` (`5.0 bpw` / `3.0 bpw`) | 16 GB+ (FLIST) |
-| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | Native ModelOpt NVFP4 52L (`3:1` SWA + Global NoPE, `14.67 GiB` unified weights, `C=1..16`, `BasinKV` `2.1M` ctx; [16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md)) | **16 – 32 GB+** |
-| **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5-layer NVFP4 `DFlash-2` drafter (`block=16`, auto-discovered from sibling `*-assistant` dir or `LEANSONIC_DFLASH2_DIR`, Batched `C=1..16`) | +~2 GiB |
-| **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (`24 → 48` Looped visits, `tiktoken/`, `mtp.safetensors`) | 24 – 32 GB+ |
-| **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion drafter (`LEANSONIC_DFLASH2_DIR` / `--drafter`) | +1.0 GB |
-| **Inkling-2-Mini (BF16 Source)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Unquantized BF16 input for `leansonic quantize-flist` → `13 GB` 16 GB Zero-Spill pack | 16 GB+ (FLIST) |
-| **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | `3:1` GDN + QSA + `512`-Expert MoE + `51B` Engram (`quantize-flist --bpw 3.5` → `40 GiB` VRAM) | 48 – 72 GB+ |
-| **Dory2.0-4B (`Q8_K_XL`)** | https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B | Elastic recurrent loops (`K=1..4`) + `0 B` extra-weight `0-ULP` `loop_draft` (`4.00 GiB` weights, `BF16` `KLD < 0.002`) | **8 – 16 GB+** |
+| **Mistral-5-Nano (95B-A7B)** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4→NVFP4`, 512 MoE, built-in MTP, Elastic VMM | 16–72 GB |
+| **Qwen4-35B-A3B-NVFP4** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | ModelOpt NVFP4 MoE, Bevy Spill, 1M ctx (`--kv nvfp4`) | 16–32 GB+ |
+| **Qwen4-35B-A3B-Dflash2** | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 5-layer Block-Diffusion drafter (`C=1..32`, `0-ULP`) | +0.8 GB |
+| **Qwen4-35B-A3B-FP8 / BF16** | [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Official FP8 MoE (48 GB+) or BF16 source for FLIST 3–5 bpw | 16–96 GB |
+| **Muse-Glimmer-1.5-30B** | [Model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · [DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | 52L SWA+NoPE NVFP4, `C=1..16`, [16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md) | 16–32 GB+ |
+| **Inkling-2-Mini** | [Official](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash-2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) · [BF16](https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated) | 24→48 Looped NVFP4/MXFP8 (`13 GB` FLIST Zero-Spill) | 16–32 GB+ |
+| **Qwen3.8-Flash-Next** | [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | 3:1 GDN+QSA, 512 MoE, 51B Engram (`3.5 bpw` → `40 GiB`) | 48–72 GB+ |
+| **Dory2.0-4B (`Q8_K_XL`)** | [nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B) | Elastic loops `K=1..4` + `0 B` `loop_draft` (`4.0 GiB`) | 8–16 GB+ |
 
 ---
 
@@ -153,7 +172,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 12,708 theorems across 223 modules (`0 sorry`, `0` custom axioms)         │
+│  • 12,713 theorems across 223 modules (`0 sorry`, `0` custom axioms)         │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘
@@ -172,32 +191,32 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 | Gate | Scope | Script / Command | Enforced Machine Invariant |
 | :--- | :--- | :--- | :--- |
-| **Gate 0** | Immutable Core | `ci/check_immutable_core.py` | Blocks autonomous PRs from modifying `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`, or `benches/goldens/`. |
-| **Gate 1** | Formal Proofs | `lake build` + `ci/check_lean_axioms.py` | Zero `sorry`, zero `native_decide`, zero custom `axiom`; exact sync across all `8` Lean-generated SSOT files. |
-| **Gate 2** | SASS & Hygiene | `ci/audit_sass.py` + `tools/check_hygiene.py` | `STACK: 0` (`sm_120a`/`sm_121a`), `odd_UR_LDGSTS: 0`, `clippy -D warnings`, `> 500 KiB` bloat & link/privacy guards. |
-| **Gate 3** | Numerical Parity | `leansonic verify-parity` + `memcheck` | `0-ULP` parity (`Solo == MTP == DFlash2`, `C=1 == C=64`, `-p == serve`) + `compute-sanitizer --padding 65536` (`0 errors`). |
-| **Gate 4** | Hardware Perf | `ci/abba_stat_gate.py` | Interleaved `ABBA × N` paired bootstrap 95% CI non-regression on isolated Blackwell runners. |
-| **Gate 5** | Release Loop | `.github/workflows/autonomous_loop.yml` | Serialized merge queue validation + automated Linux `x86_64` binary packaging & GitHub Release publication. |
+| **Gate 0** | Immutable Core | `ci/check_immutable_core.py` | Blocks autonomous PRs from touching `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`, or goldens. |
+| **Gate 1** | Formal Proofs | `lake build` + `ci/check_lean_axioms.py` | Zero `sorry`, zero custom `axiom`, exact sync across all Lean-generated SSOT files. |
+| **Gate 2** | SASS & Hygiene | `ci/audit_sass.py` + `tools/check_hygiene.py` | `STACK: 0` (`sm_120a`/`sm_121a`), `clippy -D warnings`, bloat & link/privacy guards. |
+| **Gate 3** | Parity & Safety | `leansonic verify-parity` + `memcheck` | `0-ULP` parity (`Solo == MTP == DFlash2`, `C=1 == C=64`) + `compute-sanitizer` `0 errors`. |
+| **Gate 4** | Hardware Perf | `ci/abba_stat_gate.py` | Interleaved `ABBA × N` paired bootstrap 95% CI non-regression on isolated Blackwell GPUs. |
+| **Gate 5** | Release Loop | `.github/workflows/autonomous_loop.yml` | Serialized merge queue validation + automated Linux `x86_64` GitHub Release packaging. |
 
 ---
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v3.14.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v3.14.1`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
-| **`v3.14.0`** | `2026-12-28` | **Tenant Isolation (`#1616` `cache_salt` across all 7 cache tiers), Incremental Zero-D2H Disk Re-Park (`#1617`: `64K→66K` `5.92×`, `256K→260K` `17.52×`, KV D2H `-98.5%`), Formal Grammar EOS & Fast Masks (`#1584`/`#1595`/`#1609`: `472×–1,363×` mask, `+431%` DF2), Unified 4b/5b BF16 TC CertHead (`#1602`: `26.6×` / `440.7×` fewer `min_p` survivors), Qwen4 Fused INT8 QSA (`#1598`: `+9.79%`) & Batch Think Cut (`#1601`: `+24.2%`), Qwen3.8 Sampled MTP (`#1596`/`#1612`: `-12.9%`/`-16.3%`), Live Tool SSE (`#1583`/`#1604`), Inkling Short BPE (`#1600`: `4.74×`), & SSOT #27–#29 (`#1581`/`#1597`/`#1615`: Overall C `95.2%`, CUDA C `98.5%`, Rust D `25.6%`)**: `20` PRs, **`12,423` proved (`215` modules, `0 sorry`)** | [EN](./docs/releases/v3.14.0_report.md) / [JA](./docs/releases/v3.14.0_report.ja.md) |
-| **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 6-Model Shared Layer (`#1554`/`#1555`), `Qwen4` `INT8-g16` QSA (`#1567`) & JSON `LiteralUnion` (`#1574`), `NemoChonk` Live GDP (`#1568`), `Qwen3.8` MTP (`#1560`/`#1564`/`#1569`), `Muse-Glimmer` SWA (`#1548`/`#1549`), `Inkling-2` Prefix (`#1540`/`#1541`), & SSOT #25–#26 (`#1544`/`#1565`)**: Shared CUDA `39.41%` / Rust `68.09%` (`78.41%` PROD), `6/6` Blueprints, CUDA Const SSOT `96.8%`; QSA `-37.5%` VRAM (`512K` `-8.2%`/`-23.8%`), JSON `+81.35%`, NC `-99.98%` TTFT, Q3.8 `4,736×`/`-24.1%`/`605×`, MG `4,096×`/`-97%` D2H; **`11,913` proved (`199` modules, `0 sorry`)** | [EN](./docs/releases/v3.13.0_report.md) / [JA](./docs/releases/v3.13.0_report.ja.md) |
-| **`v3.12.0`** | `2026-12-26` | **Composable Model-Block Architecture & Lean 4 `ModelBlueprint` (`#1529`), Cross-Model Shared Layer (`#1527`), `Muse-Glimmer` SWA Checkpoints/Reuse (`#1522`/`#1535`/`#1536`), `Dory2` Masked Head/JSON Row-7/WY-Suffix (`#1508`/`#1509`/`#1518`/`#1519`), Tool Fast Paths (`#1502`/`#1513`/`#1514`/`#1523`/`#1524`), `kraken` `BitVec 64` (`#1533`), SSOT #23–#24 (`#1501`/`#1520`) & Hive Phase 3 (`#1498`)**: Plan A `Muse-Glimmer` (`~67 LOC`) + DFlash-2 CUDA Graph (`686.96`/`507.38 tok/s`, `+0 B`) & Plan B `Dory2` (`~54 LOC`, TTFT `-81.6%/-82.0%`) on `blocks/` + `BlueprintEngine`; Shared Rust `46.37%`/`49.57%` & CUDA `15.63%`; CUDA Const SSOT `84.5%`; **`11,525` proved (`186` modules, `0 sorry`)** | [EN](./docs/releases/v3.12.0_report.md) / [JA](./docs/releases/v3.12.0_report.ja.md) |
-| **`v3.11.0`** | `2026-12-25` | **LeanSonic Private Hive (`#1498` Phase 1+2), Independent Aeneas/Charon Refinement Pilot (`#1499`), `Dory2.0-4B` Strict JSON `2.72×` / `19.6K` Resend `13,507×` / Row-6 Fork `5.57×` / Spec Clamp `+23.6%` (`#1477`–`#1497`), & SSOT Audit #22 + `trust-lean`/`KernelArmor`/`SafeFFI` (`#1481`/`#1488`)**: Private Hive (`serve-coord`/`worker`/`sync`/`watch`/`publish`, `0` Gate 0 touches, `0` external crates, `6/6` E2E, concurrent Dual-Blackwell `12` trials `0%` dup, `PRO 5000` `+3.64%`/`+1.81%` Gate 4 PASS); Aeneas/Charon `7` prod fns → `11/11` theorems + `7/7` real mutation kills; `Dory2.0-4B` strict JSON `308.2`/`224.8` (`2.70×`/`2.72×`), `19.6K` resend `0.394/0.413 ms`, Row-6 fork `5.43×/5.57×`; **`11,056` proved (`174` modules, `0 sorry`)** | [EN](./docs/releases/v3.11.0_report.md) / [JA](./docs/releases/v3.11.0_report.ja.md) |
-| **`v3.10.4`** | `2026-12-24` | **`Dory2.0-4B` Multi-Turn Prefix Cache (`227×–344×` Live KV `#1453` + `-99.3%` Host KV Δ-Share `#1472`), `tool_choice="none"` Spec Decode (`+25–31%`, `#1473`), GPU Masked JSON (`99.7%` Solo, `#1454`), `BF16` Prefill Default + Opt-In FP8 MLP Cache (`#1457`–`#1459`), Lachesis PTX/IEEE 754 (`#1450`), & SSOT Audits #20–21 (`#1442`/`#1465`)**: `4,849` exact hit `4.64/4.10 ms`, `4,849+32` save `-92.7%`/`-92.4%` (`nsys -377.4 MB`, `+0 B` VRAM); `tool=none` `512→512` `PRO 5000` `+25.4%` / `PRO 4500` `+30.9%` (`0-ULP`, `auto` `-0.00%`); `BF16` `4K/16K` `7,392/6,828` & opt-in FP8 `9,668/8,735`; **`10,559` proved (`165` modules, `0 sorry`)** | [EN](./docs/releases/v3.10.4_report.md) / [JA](./docs/releases/v3.10.4_report.ja.md) |
+| **`v3.14.1`** | `2026-12-29` | **6-Model × 3-GPU Live Re-Benchmark & SVG Refresh**, `Qwen3.8` Sampled MTP (`#1627`/`#1637`/`#1646`: AVX2 `7.15×`, radix sort `-34.6%`, `sum_all` `-2.3%`), `Qwen4` Shared JSON `ObjectFields` (`#1630`: `+368.8%`), `BasinKV` NVMe Cold Tier (`#1628`: `-96.1%` RAM), `#1387` `8192`-tile fix, SSOT #30 (`95.6%`) — **`12,713` theorems** | [EN](./docs/releases/v3.14.1_report.md) / [JA](./docs/releases/v3.14.1_report.ja.md) |
+| **`v3.14.0`** | `2026-12-28` | **7-Tier `cache_salt` Isolation (`#1616`)**, Zero-D2H Disk Re-Park (`#1617`: `17.52×`), Formal Grammar EOS & Fast Masks (`#1584`/`#1595`/`#1609`: `+431%`), Unified BF16 TC CertHead (`#1602`), Qwen4 Fused INT8 QSA (`#1598`) & Batch Think Cut (`#1601`), Live Tool SSE (`#1583`), SSOT #27–#29 — **`12,423` theorems** | [EN](./docs/releases/v3.14.0_report.md) / [JA](./docs/releases/v3.14.0_report.ja.md) |
+| **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 6-Model Shared Layer (`#1554`/`#1555`: `6/6` Blueprints, Shared CUDA `39.4%` / Rust `78.4%`)**, `Qwen4` `INT8-g16` QSA (`-37.5%` VRAM) & `LiteralUnion` (`+81.4%`), `NemoChonk` Live GDP (`-99.98%` TTFT), `Qwen3.8` MTP (`4,736×`), `Muse-Glimmer` SWA (`4,096×`) — **`11,913` theorems** | [EN](./docs/releases/v3.13.0_report.md) / [JA](./docs/releases/v3.13.0_report.ja.md) |
+| **`v3.12.0`** | `2026-12-26` | **Composable Model-Block Architecture & Lean 4 `ModelBlueprint` (`#1529`)**, Cross-Model Shared Layer (`#1527`), `Muse-Glimmer` SWA Checkpoints (`14×–61×`) & DF2 Graph (`687 tok/s`), `Dory2` Masked Head/Row-7/WY-Suffix (`11,673×`), `kraken` `BitVec 64` (`#1533`), Hive Phase 3 — **`11,525` theorems** | [EN](./docs/releases/v3.12.0_report.md) / [JA](./docs/releases/v3.12.0_report.ja.md) |
+| **`v3.11.0`** | `2026-12-25` | **Private Hive 24/7 Idle-GPU Research Loop (`#1498`)**, Independent Aeneas/Charon Refinement (`#1499`: `11/11` theorems), `Dory2.0-4B` Strict JSON `2.72×` / `19.6K` Resend `13,507×` / Row-6 Fork `5.57×`, SSOT #22 + `KernelArmor`/`SafeFFI` — **`11,056` theorems** | [EN](./docs/releases/v3.11.0_report.md) / [JA](./docs/releases/v3.11.0_report.ja.md) |
 
 ---
 
 ## Contributing, Versioning & Credits
 
 - **Contributing & Agent Skill**: See **[CONTRIBUTING.md](./CONTRIBUTING.md)** for local 5-Gate verification and SM120 resource rules, and **[`.agents/skills/leansonic_contribute/SKILL.md`](./.agents/skills/leansonic_contribute/SKILL.md)** for the autonomous coding agent skill.
-- **Versioning Policy (`vX.Y.Z`)**: **Major (`X`)** = Lean formal spec / Trust Core changes or new LLM family support; **Minor (`Y`)** = integrated autonomous optimization milestones; **Patch (`Z`)** = pinned single-PR / hygiene snapshots.
+- **Versioning Policy (`vX.Y.Z`)**: **Major (`X`)** = Lean formal spec / Trust Core changes or new LLM family support; **Minor (`Y`)** = integrated autonomous optimization milestones; **Patch (`Z`)** = pinned single-PR / hygiene / re-benchmark snapshots.
 - **Acknowledgments**: `Qwen3.8` hybrid speculative decoding, side-stream Engram overlap, and wide prefill are clean-room implementations informed by MIT-licensed **[Basalt (`jesdga95/basalt`)](https://github.com/jesdga95/basalt)** and **[Strata (`Niko1221/Strata`)](https://github.com/Niko1221/Strata)**; see **[CREDITS.md](./CREDITS.md)** for subsystem attributions and Lean 4 proof coverage.
 - **License**: MIT License — see **[LICENSE](./LICENSE)**.
