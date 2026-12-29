@@ -189,6 +189,290 @@ pub enum TruncatedDistSortMode {
     Auto,
 }
 
+/// Full-vocabulary max & prefilter scan strategy for [`truncated_distribution_with_modes`] (`#1627`).
+///
+/// Backed by Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38MtpAvx2Prefilter1627.lean`:
+/// - `Auto` selects `Avx2F32CeilMask` (Arm D) on x86_64 CPUs with `avx2 + popcnt` and standard
+///   IEEE-754 `MXCSR` (`FTZ=0, DAZ=0, RNE`), failing closed to `Avx2F64Mask` (Arm C) whenever
+///   `next_up_f32_ge_f64_1627(cutoff_f64)` is out of finite `f32` range, and failing closed to
+///   exact scalar on any `NaN`/`±Inf`, `max_l == ±0.0`, `force_all == 1`, `Reference`, `greedy`,
+///   `!(1 <= top_k <= 128 && n >= 1024)`, or non-AVX2 CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruncatedDistScanMode {
+    /// Exact scalar reference (Arm A).
+    Scalar,
+    /// AVX2 32-wide max + all-finite guard only, scalar prefilter (Arm B).
+    Avx2MaxOnly,
+    /// AVX2 32-wide max + 8-wide exact `f64` cutoff mask (`_mm256_cvtps_pd`, Arm C).
+    Avx2F64Mask,
+    /// AVX2 32-wide max + 32-wide exact ceiling `f32` cutoff mask (`next_up_f32_ge_f64_1627`, Arm D).
+    Avx2F32CeilMask,
+    /// Production default: Arm D with automatic fail-closed fallback to Arm C and exact scalar.
+    #[default]
+    Auto,
+}
+
+/// Issue `#1627` (Arm D): Smallest finite `f32` `h` satisfying `(h as f64) >= c`.
+///
+/// Guarantees `x >= h <==> (x as f64) >= c` for EVERY finite `f32` `x`
+/// (`Qwen38MtpAvx2Prefilter1627.lean::arm_d_ceil_f32_cutoff_equiv_1627`).
+/// Returns `None` if `c` or the ceiling `h` is non-finite (caller fails closed to Arm C).
+#[inline]
+pub fn next_up_f32_ge_f64_1627(c: f64) -> Option<f32> {
+    let f64_ord = |v: f64| -> u64 {
+        let b = (v + 0.0).to_bits();
+        b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+    };
+    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+        (c.abs() + 1.0).to_bits(),
+        f64::MAX.to_bits(),
+    ) {
+        return None;
+    }
+    let mut h = c as f32;
+    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+        ((h as f64).abs() + 1.0).to_bits(),
+        f64::MAX.to_bits(),
+    ) {
+        return None;
+    }
+    if crate::generated_low_ir::curvek_ord_gt_r2_ir(f64_ord(c), f64_ord(h as f64)) {
+        h = h.next_up();
+        if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+            ((h as f64).abs() + 1.0).to_bits(),
+            f64::MAX.to_bits(),
+        ) {
+            return None;
+        }
+    }
+    Some(h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn find_max_and_all_finite_avx2_1627(logits: &[f32]) -> Option<f32> {
+    use std::arch::x86_64::*;
+
+    let mut mxcsr: u32 = 0;
+    std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+    if !crate::generated_low_ir::sampling_mxcsr_std_ieee754_1627_ir(mxcsr as u64) {
+        return None;
+    }
+    let n = logits.len();
+    let stride = crate::generated_low_ir::sampling_avx2_max_stride_1627_ir() as usize;
+    let lane8 = crate::generated_low_ir::sampling_avx2_f64_mask_stride_1627_ir() as usize;
+    if !crate::generated_low_ir::sampling_avx2_chunk_fits_1627_ir(0, stride as u64, n as u64) {
+        return None;
+    }
+    let ptr = logits.as_ptr();
+    let abs_u32 = crate::generated_low_ir::sampling_f32_abs_mask_1627_ir() as u32;
+    let abs_mask = _mm256_set1_epi32(abs_u32 as i32);
+    let mut m0 = _mm256_loadu_ps(ptr);
+    let mut m1 = _mm256_loadu_ps(ptr.add(lane8));
+    let mut m2 = _mm256_loadu_ps(ptr.add(lane8 * 2));
+    let mut m3 = _mm256_loadu_ps(ptr.add(lane8 * 3));
+    let mut a0 = _mm256_and_si256(_mm256_castps_si256(m0), abs_mask);
+    let mut a1 = _mm256_and_si256(_mm256_castps_si256(m1), abs_mask);
+    let mut a2 = _mm256_and_si256(_mm256_castps_si256(m2), abs_mask);
+    let mut a3 = _mm256_and_si256(_mm256_castps_si256(m3), abs_mask);
+
+    let mut i = stride;
+    while crate::generated_low_ir::sampling_avx2_chunk_fits_1627_ir(
+        i as u64,
+        stride as u64,
+        n as u64,
+    ) {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        let v1 = _mm256_loadu_ps(ptr.add(i + lane8));
+        let v2 = _mm256_loadu_ps(ptr.add(i + lane8 * 2));
+        let v3 = _mm256_loadu_ps(ptr.add(i + lane8 * 3));
+        m0 = _mm256_max_ps(m0, v0);
+        m1 = _mm256_max_ps(m1, v1);
+        m2 = _mm256_max_ps(m2, v2);
+        m3 = _mm256_max_ps(m3, v3);
+        a0 = _mm256_max_epu32(a0, _mm256_and_si256(_mm256_castps_si256(v0), abs_mask));
+        a1 = _mm256_max_epu32(a1, _mm256_and_si256(_mm256_castps_si256(v1), abs_mask));
+        a2 = _mm256_max_epu32(a2, _mm256_and_si256(_mm256_castps_si256(v2), abs_mask));
+        a3 = _mm256_max_epu32(a3, _mm256_and_si256(_mm256_castps_si256(v3), abs_mask));
+        i += stride;
+    }
+
+    let m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    let a = _mm256_max_epu32(_mm256_max_epu32(a0, a1), _mm256_max_epu32(a2, a3));
+    let mut mb = [0.0f32; 8];
+    let mut ab = [0u32; 8];
+    _mm256_storeu_ps(mb.as_mut_ptr(), m);
+    _mm256_storeu_si256(ab.as_mut_ptr().cast::<__m256i>(), a);
+
+    let mut max_abs = ab.into_iter().fold(0u32, u32::max);
+    let mut max_l = mb.into_iter().fold(mb[0], f32::max);
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, n as u64) {
+        let v = *logits.get_unchecked(i);
+        max_abs = max_abs.max(v.to_bits() & abs_u32);
+        max_l = max_l.max(v);
+        i += 1;
+    }
+    if !crate::generated_low_ir::sampling_f32_max_nonzero_finite_1627_ir(
+        max_abs as u64,
+        (max_l.to_bits() & abs_u32) as u64,
+    ) {
+        return None;
+    }
+    Some(max_l)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn prefilter_avx2_f64_1627(
+    logits: &[f32],
+    max_l_f64: f64,
+    cutoff_f64: f64,
+    cutoff_ord: u64,
+    inv_t: f64,
+    cands: &mut Vec<(u32, f64)>,
+) -> u64 {
+    use std::arch::x86_64::*;
+
+    let n = logits.len();
+    let stride = crate::generated_low_ir::sampling_avx2_f64_mask_stride_1627_ir() as usize;
+    let half = stride >> 1;
+    let ptr = logits.as_ptr();
+    let v_cut = _mm256_set1_pd(cutoff_f64);
+    let mut dropped_finite = 0u64;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_avx2_chunk_fits_1627_ir(
+        i as u64,
+        stride as u64,
+        n as u64,
+    ) {
+        let d_lo = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i)));
+        let d_hi = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i + half)));
+        let m_lo = _mm256_movemask_pd(_mm256_cmp_pd(d_lo, v_cut, _CMP_GE_OQ)) as u32;
+        let m_hi = _mm256_movemask_pd(_mm256_cmp_pd(d_hi, v_cut, _CMP_GE_OQ)) as u32;
+        let mut mask = m_lo | (m_hi << half);
+        dropped_finite += crate::generated_low_ir::sampling_avx2_dropped_in_chunk_1627_ir(
+            stride as u64,
+            mask.count_ones() as u64,
+        );
+        while crate::generated_low_ir::tree_has_children_1021_ir(mask as u64) {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let idx = i + bit;
+            let v_f64 = (*logits.get_unchecked(idx)) as f64;
+            let w = ((v_f64 - max_l_f64) * inv_t).exp();
+            if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                w.to_bits(),
+                f64::MAX.to_bits(),
+            ) {
+                cands.push((idx as u32, w));
+            }
+        }
+        i += stride;
+    }
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, n as u64) {
+        let v_f64 = (*logits.get_unchecked(i)) as f64;
+        let v_bits = (v_f64 + 0.0).to_bits();
+        let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
+        if crate::generated_low_ir::sampling_prefilter_include_1013_ir(v_ord, cutoff_ord, 0) {
+            let w = ((v_f64 - max_l_f64) * inv_t).exp();
+            if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                w.to_bits(),
+                f64::MAX.to_bits(),
+            ) {
+                cands.push((i as u32, w));
+            }
+        } else {
+            dropped_finite += 1;
+        }
+        i += 1;
+    }
+    dropped_finite
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn prefilter_avx2_f32_ceil_1627(
+    logits: &[f32],
+    max_l_f64: f64,
+    h_f32: f32,
+    cutoff_ord: u64,
+    inv_t: f64,
+    cands: &mut Vec<(u32, f64)>,
+) -> u64 {
+    use std::arch::x86_64::*;
+
+    let n = logits.len();
+    let stride = crate::generated_low_ir::sampling_avx2_max_stride_1627_ir() as usize;
+    let lane8 = crate::generated_low_ir::sampling_avx2_f64_mask_stride_1627_ir() as usize;
+    let ptr = logits.as_ptr();
+    let v_cut = _mm256_set1_ps(h_f32);
+    let mut dropped_finite = 0u64;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_avx2_chunk_fits_1627_ir(
+        i as u64,
+        stride as u64,
+        n as u64,
+    ) {
+        let m0 = _mm256_movemask_ps(_mm256_cmp_ps(
+            _mm256_loadu_ps(ptr.add(i)),
+            v_cut,
+            _CMP_GE_OQ,
+        )) as u32;
+        let m1 = _mm256_movemask_ps(_mm256_cmp_ps(
+            _mm256_loadu_ps(ptr.add(i + lane8)),
+            v_cut,
+            _CMP_GE_OQ,
+        )) as u32;
+        let m2 = _mm256_movemask_ps(_mm256_cmp_ps(
+            _mm256_loadu_ps(ptr.add(i + lane8 * 2)),
+            v_cut,
+            _CMP_GE_OQ,
+        )) as u32;
+        let m3 = _mm256_movemask_ps(_mm256_cmp_ps(
+            _mm256_loadu_ps(ptr.add(i + lane8 * 3)),
+            v_cut,
+            _CMP_GE_OQ,
+        )) as u32;
+        let mut mask = m0 | (m1 << lane8) | (m2 << (lane8 * 2)) | (m3 << (lane8 * 3));
+        dropped_finite += crate::generated_low_ir::sampling_avx2_dropped_in_chunk_1627_ir(
+            stride as u64,
+            mask.count_ones() as u64,
+        );
+        while crate::generated_low_ir::tree_has_children_1021_ir(mask as u64) {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let idx = i + bit;
+            let v_f64 = (*logits.get_unchecked(idx)) as f64;
+            let w = ((v_f64 - max_l_f64) * inv_t).exp();
+            if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                w.to_bits(),
+                f64::MAX.to_bits(),
+            ) {
+                cands.push((idx as u32, w));
+            }
+        }
+        i += stride;
+    }
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, n as u64) {
+        let v_f64 = (*logits.get_unchecked(i)) as f64;
+        let v_bits = (v_f64 + 0.0).to_bits();
+        let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
+        if crate::generated_low_ir::sampling_prefilter_include_1013_ir(v_ord, cutoff_ord, 0) {
+            let w = ((v_f64 - max_l_f64) * inv_t).exp();
+            if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                w.to_bits(),
+                f64::MAX.to_bits(),
+            ) {
+                cands.push((i as u32, w));
+            }
+        } else {
+            dropped_finite += 1;
+        }
+        i += 1;
+    }
+    dropped_finite
+}
+
 /// Issue `#1564` & `#1612`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
 ///
 /// Always returns the original `pre_topk_len = n` prior to any `top_k` truncation so `#1013`
@@ -239,6 +523,24 @@ pub fn truncated_distribution_with_mode(
     cfg: SamplingConfig,
     sort_mode: TruncatedDistSortMode,
 ) -> Vec<(u32, f64)> {
+    let scan_mode = if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(
+        sort_mode == TruncatedDistSortMode::Auto,
+    )) {
+        TruncatedDistScanMode::Scalar
+    } else {
+        TruncatedDistScanMode::Auto
+    };
+    truncated_distribution_with_modes(logits, cfg, sort_mode, scan_mode)
+}
+
+/// Same as [`truncated_distribution_with_mode`], with explicit `#1627` scan-mode selection
+/// (`Scalar`, `Avx2MaxOnly`, `Avx2F64Mask`, `Avx2F32CeilMask`, `Auto`).
+pub fn truncated_distribution_with_modes(
+    logits: &[f32],
+    cfg: SamplingConfig,
+    sort_mode: TruncatedDistSortMode,
+    scan_mode: TruncatedDistScanMode,
+) -> Vec<(u32, f64)> {
     if !crate::generated_low_ir::sampling_index_continue_995_ir(0, logits.len() as u64) {
         return Vec::new();
     }
@@ -264,12 +566,55 @@ pub fn truncated_distribution_with_mode(
     }
 
     let inv_t = 1.0 / (cfg.temperature as f64);
-    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, |a, b| {
-        if crate::generated_low_ir::curvek_ord_gt_r2_ir(f32_ord(b), f32_ord(a)) {
-            b
-        } else {
-            a
-        }
+    let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
+    let top_p_bits = top_p.to_bits();
+    let one_bits = 1.0_f64.to_bits();
+    let mut force_all = crate::generated_low_ir::sampling_initial_force_all_1020_ir(
+        top_p_bits,
+        one_bits,
+        cfg.top_k as u64,
+    );
+
+    // Issue `#1627`: AVX2+POPCNT Pass 1 (32-wide 4-acc max + all-finite & non-zero guard).
+    // Strictly gated to `Auto` sort mode, non-`Scalar` scan mode, finite positive `T`,
+    // `1 <= top_k <= 128`, `n >= 1024`, initial `force_all == 0`, and runtime AVX2+POPCNT.
+    let simd_eligible = sort_mode == TruncatedDistSortMode::Auto
+        && scan_mode != TruncatedDistScanMode::Scalar
+        && cfg.temperature.is_finite()
+        && cfg.temperature > 0.0
+        && crate::generated_low_ir::sampling_avx2_prefilter_eligible_1627_ir(
+            cfg.top_k as u64,
+            logits.len() as u64,
+            force_all,
+        );
+
+    #[cfg(target_arch = "x86_64")]
+    let avx2_max_l: Option<f32> = if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+        simd_eligible
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt"),
+    )) {
+        // SAFETY: Runtime check verified `avx2` and `popcnt` support; `find_max_and_all_finite_avx2_1627`
+        // verifies standard IEEE-754 MXCSR and reads strictly within `0..logits.len()`.
+        unsafe { find_max_and_all_finite_avx2_1627(logits) }
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2_max_l: Option<f32> = {
+        let _ = simd_eligible;
+        None
+    };
+
+    let all_finite_avx2 = avx2_max_l.is_some();
+    let max_l = avx2_max_l.unwrap_or_else(|| {
+        logits.iter().copied().fold(f32::NEG_INFINITY, |a, b| {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(f32_ord(b), f32_ord(a)) {
+                b
+            } else {
+                a
+            }
+        })
     });
     if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
         ((max_l as f64).abs() + 1.0).to_bits(),
@@ -286,45 +631,103 @@ pub fn truncated_distribution_with_mode(
     let cutoff_f64 = max_l_f64 - 20.0 * (cfg.temperature as f64);
     let cutoff_bits = (cutoff_f64 + 0.0).to_bits();
     let cutoff_ord = cutoff_bits ^ ((((cutoff_bits as i64) >> 63) as u64) | (1u64 << 63));
-    let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
-    let top_p_bits = top_p.to_bits();
-    let one_bits = 1.0_f64.to_bits();
-    let mut force_all = crate::generated_low_ir::sampling_initial_force_all_1020_ir(
-        top_p_bits,
-        one_bits,
-        cfg.top_k as u64,
-    );
     let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
 
     while crate::generated_low_ir::sampling_index_continue_995_ir(force_all, 2) {
         cands.clear();
         let mut dropped_finite = 0u64;
-        let mut i = 0usize;
-        while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
-        {
-            let v_f64 = logits[i] as f64;
-            let v_finite = crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
-                (v_f64.abs() + 1.0).to_bits(),
-                f64::MAX.to_bits(),
-            );
-            let v_bits = (v_f64 + 0.0).to_bits();
-            let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
-            if v_finite
-                && crate::generated_low_ir::sampling_prefilter_include_1013_ir(
-                    v_ord, cutoff_ord, force_all,
-                )
-            {
-                let w = ((v_f64 - max_l_f64) * inv_t).exp();
-                if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
-                    w.to_bits(),
-                    f64::MAX.to_bits(),
-                ) {
-                    cands.push((i as u32, w));
+        #[cfg(target_arch = "x86_64")]
+        let used_avx2_prefilter =
+            if crate::generated_low_ir::sampling_avx2_prefilter_eligible_1627_ir(
+                cfg.top_k as u64,
+                logits.len() as u64,
+                force_all,
+            ) && crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+                all_finite_avx2 && cutoff_f64.is_finite(),
+            )) {
+                let use_f32_ceil = matches!(
+                    scan_mode,
+                    TruncatedDistScanMode::Auto | TruncatedDistScanMode::Avx2F32CeilMask
+                );
+                let use_f64_mask = scan_mode == TruncatedDistScanMode::Avx2F64Mask;
+                if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(use_f32_ceil)) {
+                    let h_opt = next_up_f32_ge_f64_1627(cutoff_f64);
+                    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+                        h_opt.is_some(),
+                    )) {
+                        // SAFETY: `all_finite_avx2` verified `avx2 + popcnt`, standard MXCSR,
+                        // and all elements finite; `h_f32` satisfies exact ceiling equivalence.
+                        dropped_finite = unsafe {
+                            prefilter_avx2_f32_ceil_1627(
+                                logits,
+                                max_l_f64,
+                                h_opt.unwrap_or(0.0),
+                                cutoff_ord,
+                                inv_t,
+                                &mut cands,
+                            )
+                        };
+                    } else {
+                        // Fail-closed to Arm C (`f64` exact mask) when `cutoff_f64` exceeds `f32` range.
+                        dropped_finite = unsafe {
+                            prefilter_avx2_f64_1627(
+                                logits, max_l_f64, cutoff_f64, cutoff_ord, inv_t, &mut cands,
+                            )
+                        };
+                    }
+                    true
+                } else if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+                    use_f64_mask,
+                )) {
+                    // SAFETY: `all_finite_avx2` verified `avx2 + popcnt`, standard MXCSR, and all finite.
+                    dropped_finite = unsafe {
+                        prefilter_avx2_f64_1627(
+                            logits, max_l_f64, cutoff_f64, cutoff_ord, inv_t, &mut cands,
+                        )
+                    };
+                    true
+                } else {
+                    false
                 }
             } else {
-                dropped_finite += u64::from(v_finite);
+                false
+            };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_avx2_prefilter = {
+            let _ = all_finite_avx2;
+            false
+        };
+
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(used_avx2_prefilter)) {
+            let mut i = 0usize;
+            while crate::generated_low_ir::sampling_index_continue_995_ir(
+                i as u64,
+                logits.len() as u64,
+            ) {
+                let v_f64 = logits[i] as f64;
+                let v_finite = crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                    (v_f64.abs() + 1.0).to_bits(),
+                    f64::MAX.to_bits(),
+                );
+                let v_bits = (v_f64 + 0.0).to_bits();
+                let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
+                if v_finite
+                    && crate::generated_low_ir::sampling_prefilter_include_1013_ir(
+                        v_ord, cutoff_ord, force_all,
+                    )
+                {
+                    let w = ((v_f64 - max_l_f64) * inv_t).exp();
+                    if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                        w.to_bits(),
+                        f64::MAX.to_bits(),
+                    ) {
+                        cands.push((i as u32, w));
+                    }
+                } else {
+                    dropped_finite += u64::from(v_finite);
+                }
+                i += 1;
             }
-            i += 1;
         }
         if !crate::generated_low_ir::sampling_index_continue_995_ir(0, cands.len() as u64) {
             return vec![(0, 1.0)];
