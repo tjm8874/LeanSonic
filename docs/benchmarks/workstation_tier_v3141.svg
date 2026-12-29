@@ -1,0 +1,200 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="980" viewBox="0 0 1600 980">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="purpleBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="slateBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 22px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.3px; }
+      .sub { font-size: 13px; fill: #94a3b8; }
+      .badge { font-size: 12px; font-weight: 800; fill: #0b1020; }
+      .secTitle { font-size: 16.5px; font-weight: 800; fill: #f1f5f9; }
+      .secSub { font-size: 12px; fill: #94a3b8; }
+      .kpiLabel { font-size: 12px; font-weight: 700; fill: #94a3b8; }
+      .kpiVal { font-size: 25px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 11.5px; fill: #cbd5e1; }
+      .rowLabel { font-size: 13.5px; font-weight: 800; fill: #f1f5f9; }
+      .rowSub { font-size: 11px; fill: #94a3b8; }
+      .valIn { font-size: 12px; font-weight: 800; }
+      .valOut { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+      .small { font-size: 11.5px; fill: #cbd5e1; }
+      .tiny { font-size: 10.5px; fill: #94a3b8; }
+      .tierTitle { font-size: 16.5px; font-weight: 800; }
+      .tierBig { font-size: 21px; font-weight: 800; }
+    </style>
+  </defs>
+  <rect width="1600" height="980" fill="url(#bg)"/>
+  <!-- Header -->
+  <rect x="28" y="20" width="1544" height="82" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.5"/>
+  <rect x="44" y="32" width="286" height="24" rx="12" fill="url(#emeraldBar)"/>
+  <text x="187" y="48" text-anchor="middle" class="sans badge">WORKSTATION BLACKWELL • v3.14.1</text>
+  <text x="346" y="51" class="sans title">6-Model Real-Hardware Benchmarks — RTX PRO 5000 (72 GB) &amp; RTX PRO 4500 (32 GB)</text>
+  <text x="46" y="83" class="sans sub">Same-Binary v3.14.1 Live Measurements (Driver 595.112.07, sm_120a) • 12,713 Lean 4 Theorems (223 Modules, 0 sorry) • 100% 0-ULP</text>
+  <rect x="28" y="116" width="374" height="104" rx="12" fill="#131e36" stroke="#10b981" stroke-width="1.5"/>
+  <text x="46" y="140" class="sans kpiLabel">Qwen4-35B-A3B NVFP4 ★</text>
+  <text x="46" y="175" class="sans kpiVal" fill="#34d399">30,462 <tspan font-size="13" fill="#cbd5e1">16K</tspan> / 1,141 <tspan font-size="13" fill="#cbd5e1">DF2</tspan></text>
+  <text x="46" y="202" class="sans kpiSub">C=32 6,486 dec (E2E 6,317) • Solo 311.8 • 1M Ctx</text>
+  <rect x="418" y="116" width="374" height="104" rx="12" fill="#131e36" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="436" y="140" class="sans kpiLabel">Mistral-5-Nano (95B-A7B) ★</text>
+  <text x="436" y="175" class="sans kpiVal" fill="#38bdf8">12,924 <tspan font-size="13" fill="#cbd5e1">72G</tspan> / 9,157 <tspan font-size="13" fill="#cbd5e1">32G</tspan></text>
+  <text x="436" y="202" class="sans kpiSub">64K 11,897 / 8,500 • MTP 266–378 / 210–300 tok/s</text>
+  <rect x="808" y="116" width="374" height="104" rx="12" fill="#131e36" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="826" y="140" class="sans kpiLabel">Muse-Glimmer &amp; Dory2.0-4B ★</text>
+  <text x="826" y="175" class="sans kpiVal" fill="#c084fc">10,319 <tspan font-size="13" fill="#cbd5e1">MG 16K</tspan> / 182.0 <tspan font-size="13" fill="#cbd5e1">Dory2</tspan></text>
+  <text x="826" y="202" class="sans kpiSub">MG C=16 1,489 • Dory2 K=1 260.5 / 4.8K Hit 349×</text>
+  <rect x="1198" y="116" width="374" height="104" rx="12" fill="#131e36" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="1216" y="140" class="sans kpiLabel">Lean 4 Formal Core (v3.14.1)</text>
+  <text x="1216" y="175" class="sans kpiVal" fill="#fde047">12,713 <tspan font-size="13" fill="#cbd5e1">Thms</tspan> / 95.6% <tspan font-size="13" fill="#cbd5e1">SSOT</tspan></text>
+  <text x="1216" y="202" class="sans kpiSub">223 Modules • 100% Critical • 135/135 Mutants Killed</text>
+  <rect x="28" y="234" width="764" height="534" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="264" class="sans secTitle">1. 16K Cold Prefill — All 6 Models (tok/s)</text>
+  <text x="48" y="284" class="sans secSub">Color = RTX PRO 5000 72 GB (110 SMs) • Slate = RTX PRO 4500 32 GB (82 SMs)</text>
+  <rect x="530" y="252" width="14" height="10" rx="2" fill="url(#emeraldBar)"/>
+  <text x="550" y="261" class="sans tiny">PRO 5000 72 GB</text>
+  <rect x="656" y="252" width="14" height="10" rx="2" fill="url(#slateBar)"/>
+  <text x="676" y="261" class="sans tiny">PRO 4500 32 GB</text>
+  <text x="48" y="324" class="sans rowLabel">Qwen4-35B-A3B</text>
+  <text x="48" y="342" class="sans rowSub">NVFP4 auto (0-ULP 28,028)</text>
+  <rect x="224" y="308" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="308" width="518" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="234" y="323" class="sans valIn" fill="#06281e">30,462 tok/s</text>
+  <rect x="224" y="334" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="224" y="334" width="361" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="595" y="346" class="sans tiny" fill="#cbd5e1">21,215</text>
+  <text x="48" y="398" class="sans rowLabel">Inkling-2-Mini</text>
+  <text x="48" y="416" class="sans rowSub">NVFP4 24→48L Looped</text>
+  <rect x="224" y="382" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="382" width="263" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="234" y="397" class="sans valIn" fill="#06281e">15,448 tok/s</text>
+  <rect x="224" y="408" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="224" y="408" width="190" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="424" y="420" class="sans tiny" fill="#cbd5e1">11,185</text>
+  <text x="48" y="472" class="sans rowLabel">Mistral-5-Nano</text>
+  <text x="48" y="490" class="sans rowSub">95B-A7B INT8 KV (#1387 fixed)</text>
+  <rect x="224" y="456" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="456" width="220" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="234" y="471" class="sans valIn" fill="#06281e">12,924 tok/s</text>
+  <rect x="224" y="482" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="224" y="482" width="156" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="390" y="494" class="sans tiny" fill="#cbd5e1">9,157 (+20.9%)</text>
+  <text x="48" y="546" class="sans rowLabel">Muse-Glimmer-1.5</text>
+  <text x="48" y="564" class="sans rowSub">30B NVFP4 52L (BasinKV ready)</text>
+  <rect x="224" y="530" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="530" width="175" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="234" y="545" class="sans valIn" fill="#ffffff">10,319 tok/s</text>
+  <rect x="224" y="556" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="224" y="556" width="130" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="364" y="568" class="sans tiny" fill="#cbd5e1">7,665</text>
+  <text x="48" y="620" class="sans rowLabel">Qwen3.8-Flash-Next</text>
+  <text x="48" y="638" class="sans rowSub">3.5 bpw (72 GB + Host Engram)</text>
+  <rect x="224" y="604" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="604" width="131" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="365" y="619" class="sans valOut">7,728 tok/s</text>
+  <rect x="224" y="630" width="544" height="16" rx="4" fill="#172033"/>
+  <text x="234" y="642" class="sans tiny" fill="#94a3b8">72 GB only (40 GiB)</text>
+  <text x="48" y="694" class="sans rowLabel">Dory2.0-4B-Q8</text>
+  <text x="48" y="712" class="sans rowSub">4.0 GiB BF16 default (FP8 8,735)</text>
+  <rect x="224" y="678" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="224" y="678" width="113" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="347" y="693" class="sans valOut">6,669 tok/s</text>
+  <rect x="224" y="704" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="224" y="704" width="81" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="315" y="716" class="sans tiny" fill="#cbd5e1">4,744</text>
+  <rect x="808" y="234" width="764" height="534" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="828" y="264" class="sans secTitle">2. Speculative &amp; Solo Decode — All 6 Models (C=1, tok/s, 0-ULP)</text>
+  <text x="828" y="284" class="sans secSub">v3.14.1 Live Measurements • Secondary bar shows Solo / alternate tier</text>
+  <text x="828" y="324" class="sans rowLabel">Qwen4-35B-A3B</text>
+  <text x="828" y="342" class="sans rowSub">DFlash2 struct / Solo 311.8</text>
+  <rect x="1004" y="308" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="308" width="517" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="1014" y="323" class="sans valIn" fill="#06281e">1,140.7 tok/s (PRO 4500: 888.6)</text>
+  <rect x="1004" y="334" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="1004" y="334" width="141" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="1155" y="346" class="sans tiny" fill="#cbd5e1">Solo: 311.8 / 246.4</text>
+  <text x="828" y="398" class="sans rowLabel">Muse-Glimmer-1.5</text>
+  <text x="828" y="416" class="sans rowSub">DFlash2 JSON (17/17 3-Way)</text>
+  <rect x="1004" y="382" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="382" width="199" height="22" rx="5" fill="url(#purpleBar)"/>
+  <text x="1213" y="397" class="sans valOut">329–439 tok/s (C=16: 1,489 / 1,133)</text>
+  <rect x="1004" y="408" width="544" height="16" rx="4" fill="#172033"/>
+  <text x="1014" y="420" class="sans tiny" fill="#cbd5e1">64K 7,571 • 128K 5,665</text>
+  <text x="828" y="472" class="sans rowLabel">Inkling-2-Mini</text>
+  <text x="828" y="490" class="sans rowSub">DFlash2 (K=7) / Solo 220.8</text>
+  <rect x="1004" y="456" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="456" width="143" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="1157" y="471" class="sans valOut">314.8 tok/s (PRO 4500: 249.2)</text>
+  <rect x="1004" y="482" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="1004" y="482" width="100" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="1114" y="494" class="sans tiny" fill="#cbd5e1">Solo: 220.8 / 173.0</text>
+  <text x="828" y="546" class="sans rowLabel">Qwen3.8-Flash-Next</text>
+  <text x="828" y="564" class="sans rowSub">MTP spec=3 / Solo 170.8</text>
+  <rect x="1004" y="530" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="530" width="122" height="22" rx="5" fill="url(#goldBar)"/>
+  <text x="1136" y="545" class="sans valOut">268.9 tok/s (Sampled MTP -36.1%)</text>
+  <rect x="1004" y="556" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="1004" y="556" width="77" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="1091" y="568" class="sans tiny" fill="#cbd5e1">Solo: 170.8 (DMTP 336)</text>
+  <text x="828" y="620" class="sans rowLabel">Mistral-5-Nano</text>
+  <text x="828" y="638" class="sans rowSub">Native MTP (JSON / Conv)</text>
+  <rect x="1004" y="604" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="604" width="121" height="22" rx="5" fill="url(#cyanBar)"/>
+  <text x="1135" y="619" class="sans valOut">266.0 tok/s (peak 378.2 / 4500: 210.1)</text>
+  <rect x="1004" y="630" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="1004" y="630" width="111" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="1125" y="642" class="sans tiny" fill="#cbd5e1">Conv: 244.2 / 200.0</text>
+  <text x="828" y="694" class="sans rowLabel">Dory2.0-4B-Q8</text>
+  <text x="828" y="712" class="sans rowSub">K=1 Solo &amp; K=4 loop_draft</text>
+  <rect x="1004" y="678" width="544" height="22" rx="5" fill="#1e293b"/>
+  <rect x="1004" y="678" width="118" height="22" rx="5" fill="url(#emeraldBar)"/>
+  <text x="1132" y="693" class="sans valOut">K=1: 260.5 (4500: 188.2, 98% SOL)</text>
+  <rect x="1004" y="704" width="544" height="16" rx="4" fill="#172033"/>
+  <rect x="1004" y="704" width="83" height="16" rx="4" fill="url(#slateBar)"/>
+  <text x="1097" y="716" class="sans tiny" fill="#cbd5e1">K=4 Loop: 182.0 / 131.5 (1.59×)</text>
+  <rect x="28" y="782" width="1544" height="162" rx="14" fill="#111a2e" stroke="#253553" stroke-width="1.3"/>
+  <text x="48" y="810" class="sans secTitle">3. v3.14.1 Highlights &amp; 5-Gate Machine Verification Summary</text>
+  <rect x="46" y="824" width="366" height="104" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="60" y="846" class="sans rowLabel" fill="#38bdf8">v3.14.1 Additions (9 PRs + SSOT Fix)</text>
+  <text x="60" y="868" class="sans small">• #1637/#1646 Qwen3.8 Sampled MTP -36.1% E2E</text>
+  <text x="60" y="889" class="sans small">• #1630 Shared JSON ObjectFields +368.8% (4.7×)</text>
+  <text x="60" y="910" class="sans small">• #1387 Mistral-5 8192-Tile Macro Prefill Fix</text>
+  <rect x="426" y="824" width="366" height="104" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="440" y="846" class="sans rowLabel" fill="#c084fc">High Concurrency &amp; NVMe Cold Tier</text>
+  <text x="440" y="868" class="sans small">• Qwen4 C=32 INT8: 6,485.8 dec / 6,316.8 E2E</text>
+  <text x="440" y="889" class="sans small">• Muse-Glimmer C=16: 1,488.9 (PRO 4500: 1,132.7)</text>
+  <text x="440" y="910" class="sans small">• #1628 BasinKV NVMe Tier: -96.1% Host RAM</text>
+  <rect x="806" y="824" width="366" height="104" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="820" y="846" class="sans rowLabel" fill="#34d399">Fair Head-to-Head Receipts</text>
+  <text x="820" y="868" class="sans small">• Muse-Glimmer 3-Way: 17/17 Clean Sweep</text>
+  <text x="820" y="889" class="sans small">• Mistral-5 vs Basalt #490: 6/6 Sweep (+20.9%)</text>
+  <text x="820" y="910" class="sans small">• Qwen4 vs Basalt v0.8.0: 15/16 PRO 5000</text>
+  <rect x="1186" y="824" width="366" height="104" rx="10" fill="#142038" stroke="#334155" stroke-width="1"/>
+  <text x="1200" y="846" class="sans rowLabel" fill="#fde047">5 Machine Gates &amp; Safety</text>
+  <text x="1200" y="868" class="sans small">• Gate 1: 12,713 Theorems / 223 Mods / 0 sorry</text>
+  <text x="1200" y="889" class="sans small">• Gate 2: STACK: 0 / LOCAL: 0 / Critical 100%</text>
+  <text x="1200" y="910" class="sans small">• Gate 3: 100% 0-ULP / memcheck 0 errors</text>
+  <text x="28" y="966" class="sans tiny">LeanSonic v3.14.1 (2026-12-29) • Receipts: docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.{md,json} • MIT License</text>
+  <text x="1572" y="966" text-anchor="end" class="sans tiny">Real Hardware: NVIDIA RTX PRO 5000 72GB &amp; RTX PRO 4500 32GB Blackwell (Driver 595.112.07, sm_120a)</text>
+</svg>

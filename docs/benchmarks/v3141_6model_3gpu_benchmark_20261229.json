@@ -1,0 +1,179 @@
+{
+  "schema_version": "1.0",
+  "release": "v3.14.1",
+  "date_utc": "2026-12-29",
+  "lean4_theorems": 12713,
+  "lean4_modules": 223,
+  "lean4_sorry": 0,
+  "lean4_custom_axioms": 0,
+  "modularity_warnings": 11,
+  "faithfulness_mutants_killed": "135/135",
+  "aeneas_theorems": "11/11",
+  "overall_const_ssot_pct": 95.6,
+  "cuda_const_ssot_pct": 98.5,
+  "critical_domain_ssot_pct": 100.0,
+  "bugs_fixed_in_sweep": [
+    {
+      "id": "#1387-ncLayerMaxTiles",
+      "summary": "Unified duplicate ncLayerMaxTiles1387 (1024 -> NemoChonkV381Ssot1285.ncLayerMaxTiles1285 = 8192) restoring Mistral-5-Nano 16K/64K macro-prefill across all 3 Blackwell GPUs"
+    }
+  ],
+  "gpus": {
+    "pro5000_72gb": {
+      "name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "driver": "595.112.07",
+      "models": {
+        "qwen4_35b_a3b_nvfp4": {
+          "vram_gib": 20.1,
+          "pf16k_auto_tok_s": 30461.7,
+          "pf16k_auto_runs": [30589.7, 30333.7],
+          "pf16k_0ulp_tok_s": 27921.3,
+          "pf16k_0ulp_runs": [27693.5, 28027.5, 27815.0],
+          "solo_prose_tok_s": 311.8,
+          "df2_struct_nvfp4_tok_s": 1140.7,
+          "df2_prose_nvfp4_tok_s": 450.0,
+          "df2_conv_nvfp4_tok_s": 478.7,
+          "c32_int8_dec_tok_s": 6485.8,
+          "c32_int8_e2e_tok_s": 6316.8,
+          "c32_nvfp4_dec_tok_s": 6224.1,
+          "c32_nvfp4_e2e_tok_s": 6086.9
+        },
+        "mistral5_nano_95b_a7b": {
+          "vram_gib": 48.5,
+          "pf16k_tok_s": 12923.5,
+          "pf64k_tok_s": 11896.5,
+          "mtp_json_tok_s": 266.0,
+          "mtp_conv_tok_s": 244.2
+        },
+        "muse_glimmer_15_30b_nvfp4": {
+          "vram_gib": 16.4,
+          "pf16k_tok_s": 10318.5,
+          "pf16k_steady_tok_s": 10193.3,
+          "df2_json_tok_s": 244.6,
+          "df2_code_tok_s": 175.0
+        },
+        "inkling2_mini_nvfp4": {
+          "vram_gib": 17.8,
+          "pf16k_tok_s": 15447.9,
+          "solo_tok_s": 220.8,
+          "dflash2_k7_tok_s": 314.8,
+          "dspark_k7_tok_s": 280.5
+        },
+        "qwen38_flash_next_35bpw": {
+          "vram_gib": 40.0,
+          "pf16k_tok_s": 7727.9,
+          "solo_tok_s": 170.8,
+          "mtp_spec3_tok_s": 268.9
+        },
+        "dory2_4b_q8": {
+          "vram_gib": 4.0,
+          "pf4k_bf16_tok_s": 7194.4,
+          "pf16k_bf16_tok_s": 6668.6,
+          "k1_solo_tok_s": 260.47,
+          "k4_solo_tok_s": 114.31,
+          "k4_loop_draft_tok_s": 182.0,
+          "k4_16k_decode_tok_s": 102.78
+        }
+      }
+    },
+    "pro4500_32gb": {
+      "name": "NVIDIA RTX PRO 4500 Blackwell",
+      "arch": "sm_120a",
+      "sms": 82,
+      "driver": "595.112.07",
+      "models": {
+        "qwen4_35b_a3b_nvfp4": {
+          "vram_gib": 20.1,
+          "pf16k_auto_tok_s": 21214.8,
+          "solo_prose_tok_s": 246.4,
+          "df2_struct_int8_tok_s": 888.6,
+          "df2_prose_int8_tok_s": 405.3
+        },
+        "mistral5_nano_95b_a7b": {
+          "vram_gib": 27.8,
+          "resident_slots": "291/512",
+          "pf16k_tok_s": 9157.0,
+          "pf64k_tok_s": 8499.5,
+          "mtp_json_tok_s": 210.1,
+          "mtp_conv_tok_s": 200.0
+        },
+        "muse_glimmer_15_30b_nvfp4": {
+          "vram_gib": 16.4,
+          "pf16k_tok_s": 7665.3,
+          "pf16k_steady_tok_s": 7622.2,
+          "df2_json_tok_s": 439.0,
+          "df2_code_tok_s": 117.9
+        },
+        "inkling2_mini_nvfp4": {
+          "vram_gib": 17.8,
+          "pf16k_tok_s": 11184.8,
+          "solo_tok_s": 173.0,
+          "dflash2_k7_tok_s": 249.2,
+          "dspark_k7_tok_s": 220.7
+        },
+        "dory2_4b_q8": {
+          "vram_gib": 4.0,
+          "pf4k_bf16_tok_s": 5043.7,
+          "pf16k_bf16_tok_s": 4744.1,
+          "k1_solo_tok_s": 188.16,
+          "k4_solo_tok_s": 83.18,
+          "k4_loop_draft_tok_s": 131.45,
+          "k4_16k_decode_tok_s": 76.04,
+          "prefix_hit_4849_ms": 4.06,
+          "prefix_hit_4849_speedup": 349.2
+        }
+      }
+    },
+    "rtx5070ti_16gb": {
+      "name": "NVIDIA GeForce RTX 5070 Ti",
+      "arch": "sm_120a",
+      "sms": 70,
+      "driver": "595.99.02",
+      "models": {
+        "qwen4_35b_a3b_official_nvfp4": {
+          "vram_gib": 13.58,
+          "resident_layers": "27/40",
+          "pf16k_auto_tok_s": 10481.1,
+          "solo_prose_tok_s": 197.3,
+          "df2_struct_tok_s": 317.5,
+          "c4_shared_solo_tok_s": 174.3
+        },
+        "mistral5_nano_95b_a7b": {
+          "vram_gib": 13.19,
+          "resident_slots": "124/512",
+          "pf16k_tok_s": 6445.6,
+          "mtp_conv_tok_s": 129.8,
+          "mtp_json_tok_s": 124.1,
+          "mtp_prose_tok_s": 123.4
+        },
+        "muse_glimmer_15_30b_nvfp4": {
+          "vram_gib": 13.75,
+          "resident_layers": "43/52",
+          "pf16k_tok_s": 3674.4,
+          "df2_json_tok_s": 51.5,
+          "df2_code_tok_s": 31.1
+        },
+        "dory2_4b_q8": {
+          "vram_gib": 4.0,
+          "resident_layers": "52/52",
+          "pf4k_bf16_tok_s": 4119.3,
+          "pf16k_bf16_tok_s": 3906.7,
+          "k1_solo_tok_s": 193.15,
+          "k4_solo_tok_s": 85.36,
+          "k4_loop_draft_tok_s": 135.17,
+          "k4_16k_decode_tok_s": 77.91,
+          "prefix_hit_4849_ms": 5.27,
+          "prefix_hit_4849_speedup": 347.99
+        },
+        "inkling2_mini_official": {
+          "vram_gib": 15.45,
+          "resident_layers": "22/24",
+          "pf16k_tok_s": 7418.7,
+          "solo_tok_s": 139.1
+        }
+      }
+    }
+  }
+}

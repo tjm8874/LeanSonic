@@ -112,3 +112,21 @@ fn ssot_audit30_batch_b_low_ir_guards_exhaustive_parity_1633() {
         }
     }
 }
+
+#[test]
+fn nc_macro_layer_tiles_overflow_matches_ssot_8192_v3141() {
+    use leansonic_core::generated_low_ir::nc_macro_layer_tiles_overflow_1387_ir;
+    use leansonic_core::generated_spec::NC_LAYER_MAX_TILES_SSOT;
+
+    assert_eq!(NC_LAYER_MAX_TILES_SSOT, 8192);
+    // Regression guard: 16K macro-prefill generates ~2,810 tiles/layer, which must fit inside 8192.
+    assert!(!nc_macro_layer_tiles_overflow_1387_ir(0));
+    assert!(!nc_macro_layer_tiles_overflow_1387_ir(1024));
+    assert!(!nc_macro_layer_tiles_overflow_1387_ir(2815));
+    assert!(!nc_macro_layer_tiles_overflow_1387_ir(
+        NC_LAYER_MAX_TILES_SSOT as u64
+    ));
+    assert!(nc_macro_layer_tiles_overflow_1387_ir(
+        (NC_LAYER_MAX_TILES_SSOT + 1) as u64
+    ));
+}

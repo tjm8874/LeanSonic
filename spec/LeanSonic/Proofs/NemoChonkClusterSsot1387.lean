@@ -12,6 +12,7 @@
 
 import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.NemoChonk
+import LeanSonic.Proofs.NemoChonkV381Ssot1285
 
 namespace LeanSonic.Proofs.NemoChonkClusterSsot1387
 
@@ -73,7 +74,7 @@ def ncMoeLayers1387 : Nat := 28
 def ncNumExperts1387 : Nat := LeanSonic.Proofs.NemoChonk.ncNumExperts
 def ncDsaTopK1387 : Nat := 2048
 def ncDenseHidden1387 : Nat := 12288
-def ncLayerMaxTiles1387 : Nat := 1024
+def ncLayerMaxTiles1387 : Nat := LeanSonic.Proofs.NemoChonkV381Ssot1285.ncLayerMaxTiles1285
 def ncMtpVerifyMaxB1387 : Nat := 32
 def ncCpuMoeMaxB1387 : Nat := 4
 def ncCertHeadMaxM1387 : Nat := 16
@@ -564,9 +565,18 @@ def irNcMacroLayerTilesOverflow1387Expr : BoolExpr :=
 
 def irNcMacroLayerTilesOverflow1387Fn : FnDecl :=
   { name := "nc_macro_layer_tiles_overflow_1387_ir"
-    doc := "SSOT #1387: fail-closed guard checking layer MoE tile cursor against NC_LAYER_MAX_TILES (1024)."
+    doc := "SSOT #1387: fail-closed guard checking layer MoE tile cursor against NC_LAYER_MAX_TILES (8192)."
     params := [("tile_cursor", .u64)]
     body := .retBool irNcMacroLayerTilesOverflow1387Expr }
+
+theorem nc_layer_max_tiles_1387_eq_ssot :
+    ncLayerMaxTiles1387 = LeanSonic.Proofs.NemoChonkV381Ssot1285.ncLayerMaxTiles1285 := rfl
+
+theorem nc_macro_layer_tiles_overflow_boundary_1387 (env : Env) :
+    evalBool env irNcMacroLayerTilesOverflow1387Expr = true ↔
+    LeanSonic.Proofs.NemoChonkV381Ssot1285.ncLayerMaxTiles1285 < env.u64Val "tile_cursor" := by
+  simp [irNcMacroLayerTilesOverflow1387Expr, evalBool, evalU64, u64MaxNat,
+        ncLayerMaxTiles1387, LeanSonic.Proofs.NemoChonkV381Ssot1285.ncLayerMaxTiles1285]
 
 def irNcMacroGridYValid1387Expr : BoolExpr :=
   .and (.lt (.lit 0) (.var "grid_y")) (.le (.var "grid_y") (.lit ncCudaGridYMax1387))
