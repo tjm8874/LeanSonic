@@ -45,7 +45,7 @@
     ]
   },
   "source_digests_sha256": {
-    "crates/leansonic-core/src/generated_low_ir.rs": "0c4de0ca56d944d3edb9cc5ff0f9233d5d3dc3466fde99b55521becb8a92f04b",
+    "crates/leansonic-core/src/generated_low_ir.rs": "4f8625f161b8c4a3d9438ec6b4e120a47538d576aafcee9cc7eb00d779dda620",
     "crates/leansonic-core/src/generated_sku_portability.rs": "adcac71f9b1cab0732c94fc20d803cd5215fa99c68feb9e057914485295431dd",
     "crates/leansonic-core/src/vram_admission.rs": "d1c71f498bf7f9b218c5dc66d574d02f0363e68c66eb07ce490bc68c4b864551"
   },
