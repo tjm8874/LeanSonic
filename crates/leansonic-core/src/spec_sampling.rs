@@ -809,9 +809,11 @@ pub fn truncated_distribution_with_modes(
     let cutoff_bits = (cutoff_f64 + 0.0).to_bits();
     let cutoff_ord = cutoff_bits ^ ((((cutoff_bits as i64) >> 63) as u64) | (1u64 << 63));
     let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
+    let mut reusable_sum_all: Option<f64> = None;
 
     while crate::generated_low_ir::sampling_index_continue_995_ir(force_all, 2) {
         cands.clear();
+        reusable_sum_all = None;
         let mut dropped_finite = 0u64;
         #[cfg(target_arch = "x86_64")]
         let used_avx2_prefilter =
@@ -1026,28 +1028,46 @@ pub fn truncated_distribution_with_modes(
             force_all = 1;
             continue;
         }
+        if sort_mode == TruncatedDistSortMode::Auto
+            && crate::generated_low_ir::sampling_norm_reuse_sum_all_1646_ir(
+                cfg.top_k as u64,
+                top_p_bits,
+                one_bits,
+                logits.len() as u64,
+                cands.len() as u64,
+                dropped_tail,
+            )
+        {
+            reusable_sum_all = Some(sum_all);
+        }
         break;
     }
 
-    let mut sum_kept_acc = 0.0f64;
-    let mut sum_kept_comp = 0.0f64;
-    let mut ki = cands.len();
-    while crate::generated_low_ir::tree_has_children_1021_ir(ki as u64) {
-        ki -= 1;
-        let w = cands[ki].1;
-        let t = sum_kept_acc + w;
-        let diff = if crate::generated_low_ir::sampling_nucleus_stop_1013_ir(
-            sum_kept_acc.to_bits(),
-            w.to_bits(),
-        ) {
-            (sum_kept_acc - t) + w
-        } else {
-            (w - t) + sum_kept_acc
-        };
-        sum_kept_comp += diff;
-        sum_kept_acc = t;
-    }
-    let sum_kept = sum_kept_acc + sum_kept_comp;
+    let sum_kept = if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+        reusable_sum_all.is_some(),
+    )) {
+        reusable_sum_all.unwrap_or(0.0)
+    } else {
+        let mut sum_kept_acc = 0.0f64;
+        let mut sum_kept_comp = 0.0f64;
+        let mut ki = cands.len();
+        while crate::generated_low_ir::tree_has_children_1021_ir(ki as u64) {
+            ki -= 1;
+            let w = cands[ki].1;
+            let t = sum_kept_acc + w;
+            let diff = if crate::generated_low_ir::sampling_nucleus_stop_1013_ir(
+                sum_kept_acc.to_bits(),
+                w.to_bits(),
+            ) {
+                (sum_kept_acc - t) + w
+            } else {
+                (w - t) + sum_kept_acc
+            };
+            sum_kept_comp += diff;
+            sum_kept_acc = t;
+        }
+        sum_kept_acc + sum_kept_comp
+    };
     let inv_sum = 1.0 / sum_kept;
     let mut k = 0usize;
     while crate::generated_low_ir::sampling_index_continue_995_ir(k as u64, cands.len() as u64) {

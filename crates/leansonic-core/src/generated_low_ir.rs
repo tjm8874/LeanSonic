@@ -10649,6 +10649,22 @@ pub const fn sampling_radix_top32_shift_1637_ir() -> u64 {
     32u64
 }
 
+/// SSOT #1646: true iff final accepted full-vocab (248,320) row with top_k=0, top_p=1, dropped_tail=0 can reuse sum_all as sum_kept bit-identically.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_norm_reuse_sum_all_1646_ir(top_k: u64, top_p_bits: u64, one_bits: u64, vocab_len: u64, cand_len: u64, dropped_tail: u64) -> bool {
+    (((((top_k) == (0u64)) && ((top_p_bits) == (one_bits))) && (((vocab_len) == (248320u64)) && ((cand_len) == (248320u64)))) && ((dropped_tail) == (0u64)))
+}
+
+/// SSOT #1646: true iff descending full-vocab (248,320) q_dist with top_k=0, top_p=1 can read O(1) proposal_only_max_prob from head element.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_head_max_eligible_1646_ir(top_k: u64, top_p_bits: u64, one_bits: u64, vocab_len: u64, cand_len: u64) -> bool {
+    ((((top_k) == (0u64)) && ((top_p_bits) == (one_bits))) && (((vocab_len) == (248320u64)) && ((cand_len) == (248320u64))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
