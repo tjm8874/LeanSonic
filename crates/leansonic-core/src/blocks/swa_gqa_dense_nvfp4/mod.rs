@@ -2922,6 +2922,36 @@ impl SwaGqaDenseNvfp4Engine {
     /// post-decode snapshots whenever SWA or DFlash-2 rings have wrapped past `expected_prompt_len`,
     /// while cleanly slicing pure-prefill prefix rows `[0..expected_prompt_len)` when the rings
     /// remained unwrapped.
+    /// Issue `#1651`: Zero-allocation, zero-sync conservative upper-bound estimate (in Host RAM
+    /// bytes) of `snapshot_slot0_state_pure_prefill(expected_prompt_len, _)`, used by
+    /// `park_with_pinned_budget_fits_1651_ir` to reject oversized parks BEFORE allocating host buffers.
+    pub fn estimate_slot0_snapshot_bytes(&self, expected_prompt_len: usize) -> usize {
+        if self.basin_cfg.is_some() || expected_prompt_len == 0 {
+            return 0;
+        }
+        let pos = expected_prompt_len.min(self.gpu_full_cap);
+        let full_plane_bytes = pos.saturating_mul(MG_KV_DIM * 2);
+        let swa_rows = pos.min(self.swa_ring_cap);
+        let swa_plane_bytes = swa_rows.saturating_mul(MG_KV_DIM * 2);
+        let target_full_bytes = MG_FULL_LAYERS
+            .saturating_mul(2)
+            .saturating_mul(full_plane_bytes);
+        let target_swa_bytes = MG_SWA_LAYERS
+            .saturating_mul(2)
+            .saturating_mul(swa_plane_bytes);
+        let df2_bytes = if self.df2.is_some() {
+            let active_rows = pos.min(dflash2_nvfp4::DF2_SWA_RING);
+            dflash2_nvfp4::DF2_LAYERS
+                .saturating_mul(2)
+                .saturating_mul(active_rows.saturating_mul(dflash2_nvfp4::DF2_KV_DIM * 2))
+        } else {
+            0
+        };
+        target_full_bytes
+            .saturating_add(target_swa_bytes)
+            .saturating_add(df2_bytes)
+    }
+
     pub fn snapshot_slot0_state_pure_prefill(
         &self,
         expected_prompt_len: usize,

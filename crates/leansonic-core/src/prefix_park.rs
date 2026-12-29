@@ -161,6 +161,42 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         self.entries.is_empty()
     }
 
+    /// Issue `#1651`: Read-only inspection of the longest strict-prefix parked entry matching
+    /// `prompt_ids`. Returns `Some((matched_tokens, stored_bytes))` without popping or altering
+    /// `used_bytes`, enabling park-before-mutate planning and combined pop+park budget checks.
+    pub fn peek_longest_strict_prefix(&self, prompt_ids: &[u32]) -> Option<(usize, usize)> {
+        self.peek_longest_strict_prefix_with_salt(prompt_ids, 0)
+    }
+
+    /// Issue `#1651` + `#1616`: Tenant-isolated read-only strict-prefix peek.
+    pub fn peek_longest_strict_prefix_with_salt(
+        &self,
+        prompt_ids: &[u32],
+        cache_salt_tag: u64,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for e in &self.entries {
+            let plen = e.tokens.len();
+            let prefix_ok = plen >= self.min_tokens
+                && plen < prompt_ids.len()
+                && prompt_ids.starts_with(&e.tokens)
+                && park_snapshot_pos_invariant_1582_ir(
+                    plen as u64,
+                    e.snapshot.snap_pos() as u64,
+                    e.snapshot.is_pure_prefill(),
+                );
+            if crate::generated_low_ir::cache_salt_prefix_match_1616_ir(
+                prefix_ok,
+                e.cache_salt_tag,
+                cache_salt_tag,
+            ) && best.is_none_or(|(bl, _)| plen > bl)
+            {
+                best = Some((plen, e.snapshot.stored_bytes()));
+            }
+        }
+        best
+    }
+
     /// Pops and returns the longest strict-prefix parked entry matching `prompt_ids`
     /// (`min_tokens <= e.tokens.len() < prompt_ids.len()`, `prompt_ids.starts_with(&e.tokens)`,
     /// and passing Lean 4 `#1582` pure-prefill provenance).
@@ -277,48 +313,52 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         (dropped, freed_bytes)
     }
 
-    /// Parks `(tokens, snapshot)` under Lean 4 `park_snapshot_pos_invariant_1582_ir` +
-    /// `session_park_admit_1425_ir` admission control, reclaiming exact duplicates and
-    /// superseded strict-prefix prior turns (`#1582`, `basalt#5072`) BEFORE evicting
-    /// unrelated LRU entries. Triggers threshold-gated Linux `malloc_trim(0)` (`#830`).
-    pub fn park(&mut self, tokens: Vec<u32>, snapshot: S) -> bool {
-        self.park_with_salt(tokens, 0, snapshot)
-    }
-
-    /// Issue `#1616`: Tenant-isolated park recording `cache_salt_tag`.
-    pub fn park_with_salt(&mut self, tokens: Vec<u32>, cache_salt_tag: u64, snapshot: S) -> bool {
-        let entry_bytes = snapshot.stored_bytes();
-        if !park_snapshot_pos_invariant_1582_ir(
-            tokens.len() as u64,
-            snapshot.snap_pos() as u64,
-            snapshot.is_pure_prefill(),
-        ) {
+    /// Issue `#1651` (`Strata#12260`): Pre-allocation combined pop+park Host-RAM budget gate and
+    /// proactive headroom eviction.
+    ///
+    /// Checks Lean 4 `park_with_pinned_budget_fits_1651_ir(budget, pinned_restore_bytes, incoming_snap_bytes)`
+    /// BEFORE the caller allocates the outgoing GPU snapshot. When it returns `false`, existing
+    /// entries are left completely untouched and the caller MUST skip snapshot allocation so peak
+    /// live Host RAM (`pool_used + pinned_restore + outgoing_snap`) never spikes past `budget_bytes`.
+    /// When it returns `true`, superseded/duplicate/LRU entries are evicted down to
+    /// `park_pinned_headroom_1651_ir` so `used_bytes + pinned_restore_bytes + incoming_snap_bytes <= budget_bytes`
+    /// holds even DURING snapshot allocation.
+    pub fn evict_for_pinned_and_incoming(
+        &mut self,
+        incoming_tokens: &[u32],
+        cache_salt_tag: u64,
+        pinned_restore_bytes: usize,
+        incoming_snap_bytes: usize,
+    ) -> bool {
+        if incoming_tokens.len() < self.min_tokens
+            || !crate::generated_low_ir::park_with_pinned_budget_fits_1651_ir(
+                self.budget_bytes as u64,
+                pinned_restore_bytes as u64,
+                incoming_snap_bytes as u64,
+            )
+        {
             return false;
         }
-        if !session_park_admit_1425_ir(
-            self.budget_bytes > 0,
-            tokens.len() as u64,
-            self.min_tokens as u64,
-            entry_bytes as u64,
+        let max_retained = crate::generated_low_ir::park_pinned_headroom_1651_ir(
             self.budget_bytes as u64,
-        ) {
-            return false;
-        }
+            pinned_restore_bytes as u64,
+            incoming_snap_bytes as u64,
+        ) as usize;
         let mut freed = 0usize;
         if let Some(dup_idx) = self.entries.iter().position(|e| {
             crate::generated_low_ir::cache_salt_tag_matches_1616_ir(
                 e.cache_salt_tag,
                 cache_salt_tag,
-            ) && e.tokens == tokens
+            ) && e.tokens == incoming_tokens
         }) {
             let old = self.entries.swap_remove(dup_idx);
             let old_bytes = old.snapshot.stored_bytes();
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
             freed = freed.saturating_add(old_bytes);
         }
-        let (_, sup_freed) = self.drop_superseded_with_salt(&tokens, cache_salt_tag);
+        let (_, sup_freed) = self.drop_superseded_with_salt(incoming_tokens, cache_salt_tag);
         freed = freed.saturating_add(sup_freed);
-        while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
+        while self.used_bytes > max_retained {
             let Some((lru_idx, _)) = self
                 .entries
                 .iter()
@@ -336,6 +376,66 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         if crate::host_ram::should_trim_heap(freed) {
             let _ = crate::host_ram::release_free_heap_if_linux();
             self.heap_trims = self.heap_trims.saturating_add(1);
+        }
+        true
+    }
+
+    /// Parks `(tokens, snapshot)` under Lean 4 `park_snapshot_pos_invariant_1582_ir` +
+    /// `session_park_admit_1425_ir` admission control, reclaiming exact duplicates and
+    /// superseded strict-prefix prior turns (`#1582`, `basalt#5072`) BEFORE evicting
+    /// unrelated LRU entries. Triggers threshold-gated Linux `malloc_trim(0)` (`#830`).
+    pub fn park(&mut self, tokens: Vec<u32>, snapshot: S) -> bool {
+        self.park_with_pinned_budget_with_salt(tokens, 0, snapshot, 0)
+    }
+
+    /// Issue `#1616`: Tenant-isolated park recording `cache_salt_tag`.
+    pub fn park_with_salt(&mut self, tokens: Vec<u32>, cache_salt_tag: u64, snapshot: S) -> bool {
+        self.park_with_pinned_budget_with_salt(tokens, cache_salt_tag, snapshot, 0)
+    }
+
+    /// Issue `#1651`: Park while accounting for a currently live `pinned_restore_bytes` buffer
+    /// popped for GPU H2D restore so `used_bytes + pinned_restore_bytes <= budget_bytes` strictly.
+    pub fn park_with_pinned_budget(
+        &mut self,
+        tokens: Vec<u32>,
+        snapshot: S,
+        pinned_restore_bytes: usize,
+    ) -> bool {
+        self.park_with_pinned_budget_with_salt(tokens, 0, snapshot, pinned_restore_bytes)
+    }
+
+    /// Issue `#1651` + `#1616`: Tenant-isolated park with combined pinned-restore RAM budget.
+    pub fn park_with_pinned_budget_with_salt(
+        &mut self,
+        tokens: Vec<u32>,
+        cache_salt_tag: u64,
+        snapshot: S,
+        pinned_restore_bytes: usize,
+    ) -> bool {
+        let entry_bytes = snapshot.stored_bytes();
+        if !park_snapshot_pos_invariant_1582_ir(
+            tokens.len() as u64,
+            snapshot.snap_pos() as u64,
+            snapshot.is_pure_prefill(),
+        ) {
+            return false;
+        }
+        if !session_park_admit_1425_ir(
+            self.budget_bytes > 0,
+            tokens.len() as u64,
+            self.min_tokens as u64,
+            entry_bytes as u64,
+            self.budget_bytes as u64,
+        ) {
+            return false;
+        }
+        if !self.evict_for_pinned_and_incoming(
+            &tokens,
+            cache_salt_tag,
+            pinned_restore_bytes,
+            entry_bytes,
+        ) {
+            return false;
         }
         self.tick = self.tick.wrapping_add(1);
         self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
@@ -546,5 +646,111 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1651_opening_divergence_and_combined_pop_park_budget() {
+        use crate::generated_low_ir::{
+            park_on_opening_divergence_1651_ir, park_with_pinned_budget_fits_1651_ir,
+        };
+        use crate::generated_spec::PARK_OPENING_DIVERGENCE_CAP_1651_SSOT;
+
+        // 1. Bug A (`Strata#12277`): Long live conversation A (33,574 tokens sharing a 3,175-token
+        //    system prompt opening) vs short side request B (3,175 + 128 tokens).
+        //    Must trigger parking of A, while normal continuation (reused == live) & minor edit do not.
+        assert!(park_on_opening_divergence_1651_ir(
+            33_574,
+            3_175,
+            256,
+            PARK_OPENING_DIVERGENCE_CAP_1651_SSOT as u64,
+        ));
+        assert!(!park_on_opening_divergence_1651_ir(
+            33_574,
+            33_574,
+            256,
+            PARK_OPENING_DIVERGENCE_CAP_1651_SSOT as u64,
+        ));
+        assert!(!park_on_opening_divergence_1651_ir(
+            10_000,
+            8_000,
+            256,
+            PARK_OPENING_DIVERGENCE_CAP_1651_SSOT as u64,
+        ));
+
+        // 2. Bug B (`Strata#12260`): Tight budget where max(size(A), size(B)) <= budget < size(A) + size(B).
+        //    Budget = 1,000 B; parked B = 600 B; outgoing live A = 600 B.
+        let mut pool: UnifiedPrefixParkPool<DummySnap> =
+            UnifiedPrefixParkPool::with_min_tokens(1_000, 4);
+        let sess_b: Vec<u32> = (1..=8).collect();
+        let sess_a: Vec<u32> = (101..=120).collect();
+        assert!(pool.park(sess_b.clone(), DummySnap::pure(1, 600, sess_b.len())));
+        assert_eq!(pool.used_bytes(), 600);
+
+        // Read-only peek does not mutate pool or used_bytes.
+        let mut prompt_b_next = sess_b.clone();
+        prompt_b_next.push(999);
+        assert_eq!(
+            pool.peek_longest_strict_prefix(&prompt_b_next),
+            Some((8, 600))
+        );
+        assert_eq!(pool.used_bytes(), 600);
+
+        // Pop B (600 B live pinned restore buffer). Combined 600 + 600 = 1,200 > 1,000 -> MUST
+        // reject BEFORE allocating A's snapshot and keep peak live Host RAM <= 1,000 B!
+        let (_pop_toks, pop_snap) = pool
+            .pop_longest_strict_prefix(&prompt_b_next)
+            .expect("pop B");
+        let pinned_bytes = pop_snap.stored_bytes();
+        assert_eq!(pinned_bytes, 600);
+        assert!(!park_with_pinned_budget_fits_1651_ir(1_000, 600, 600));
+        assert!(!pool.evict_for_pinned_and_incoming(&sess_a, 0, pinned_bytes, 600));
+        assert!(
+            pool.used_bytes() + pinned_bytes <= pool.budget_bytes(),
+            "peak live Host RAM must stay <= budget_bytes"
+        );
+        // Even if caller somehow had a 600 B snapshot, park_with_pinned_budget rejects it fail-closed.
+        assert!(!pool.park_with_pinned_budget(
+            sess_a.clone(),
+            DummySnap::pure(2, 600, sess_a.len()),
+            pinned_bytes,
+        ));
+        assert_eq!(pool.used_bytes(), 0);
+        let _ = pop_snap;
+
+        // 3. When budget CAN hold pinned (400 B) + incoming (400 B) <= 1,000 B, proactive eviction
+        //    frees older LRU C (500 B) BEFORE allocation so pool + pinned + incoming <= 1,000 B!
+        let sess_c: Vec<u32> = (201..=210).collect();
+        assert!(pool.park(sess_c.clone(), DummySnap::pure(3, 500, sess_c.len())));
+        assert!(pool.park(sess_b.clone(), DummySnap::pure(4, 400, sess_b.len())));
+        assert_eq!(pool.used_bytes(), 900);
+        let (_, pop_b2) = pool
+            .pop_longest_strict_prefix(&prompt_b_next)
+            .expect("pop B2");
+        let pinned2 = pop_b2.stored_bytes();
+        assert_eq!(pinned2, 400);
+        assert_eq!(pool.used_bytes(), 500); // C still in pool (500 B)
+                                            // Before allocating A (400 B), pool(500) + pinned(400) + A(400) = 1300 > 1000 -> must evict C first!
+        assert!(pool.evict_for_pinned_and_incoming(&sess_a, 0, pinned2, 400));
+        assert_eq!(
+            pool.used_bytes(),
+            0,
+            "C must be evicted before allocating A"
+        );
+        assert!(pool.used_bytes() + pinned2 + 400 <= pool.budget_bytes());
+        assert!(pool.park_with_pinned_budget(
+            sess_a.clone(),
+            DummySnap::pure(5, 400, sess_a.len()),
+            pinned2,
+        ));
+        assert_eq!(pool.used_bytes() + pinned2, 800);
+        assert!(pool.used_bytes() + pinned2 <= pool.budget_bytes());
+        let _ = pop_b2;
+        // Returning to A later restores A cleanly!
+        let mut prompt_a_next = sess_a.clone();
+        prompt_a_next.push(777);
+        assert_eq!(
+            pool.peek_longest_strict_prefix(&prompt_a_next),
+            Some((20, 400))
+        );
     }
 }

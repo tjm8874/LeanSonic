@@ -93,6 +93,7 @@ import LeanSonic.Proofs.Qwen38MtpNormReuse1646
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
+import LeanSonic.Proofs.PrefixParkHardening1651
 import LeanSonic.Proofs.SelfSsotAudit27_1581
 import LeanSonic.Proofs.IncrementalToolStream1583
 import LeanSonic.Proofs.GrammarNumericDirect1584
@@ -2422,6 +2423,8 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransNvfp4Contexts1597 ++ ";"
     , "pub const RANS_BLOCK_BYTES_1597_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransBlockBytes1597 ++ ";"
+    , "pub const PARK_OPENING_DIVERGENCE_CAP_1651_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PrefixParkHardening1651.parkOpeningDivergenceCap1651 ++ ";"
     , ""
     ]
 
@@ -3831,6 +3834,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
         LeanSonic.Proofs.PrefixParkPurity1582.prefixParkPurity1582Fns ++
+        LeanSonic.Proofs.PrefixParkHardening1651.prefixParkHardening1651Fns ++
         LeanSonic.Proofs.SelfSsotAudit27_1581.selfSsotAudit27_1581Fns ++
         LeanSonic.Proofs.IncrementalToolStream1583.incrementalToolStream1583Fns ++
         LeanSonic.Proofs.GrammarNumericDirect1584.grammarNumericDirect1584Fns ++
