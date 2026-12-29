@@ -10889,6 +10889,30 @@ pub const fn basin_cold_post_append_fits_1638_ir(post_idx_bytes: u64, post_cache
     ((((post_idx_bytes).saturating_add(post_cache_bytes)).saturating_add(post_tail_bytes)) <= (host_budget_bytes))
 }
 
+/// SSOT #1634: canonical LeanSonic <resp_prefix>-tc<digits> non-empty part guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tc_tag_parts_valid_1634_ir(prefix_len: u64, suffix_digits_len: u64) -> bool {
+    (((0u64) < (prefix_len)) && ((0u64) < (suffix_digits_len)))
+}
+
+/// SSOT #1634: fail-closed eligibility guard for splitting client-merged multi-step assistant tool_calls.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_should_split_merged_tool_turn_1634_ir(all_tagged: bool, distinct_groups: u64, contiguous_runs: bool, all_tools_matched: bool) -> bool {
+    (((all_tagged && ((2u64) <= (distinct_groups))) && contiguous_runs) && all_tools_matched)
+}
+
+/// SSOT #1634: final split step placement guard (group_idx + 1 == group_count) preventing text/reasoning duplication.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_split_group_is_final_1634_ir(group_idx: u64, group_count: u64) -> bool {
+    (((group_idx).saturating_add(1u64)) == (group_count))
+}
+
 /// SSOT #1616: validate cache_salt byte length in 1..=256.
 #[inline]
 #[rustfmt::skip]
