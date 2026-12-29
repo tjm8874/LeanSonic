@@ -212,6 +212,154 @@ pub enum TruncatedDistScanMode {
     Auto,
 }
 
+/// Issue `#1653`: Excluded-mass `u128` exact-bound recheck mode on `top_k = 0, 0.5 <= top_p < 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TruncatedDistToppBoundMode {
+    /// Disabled (Arm A / Arm B): fallback directly to full-vocab `force_all = 1`.
+    Off,
+    /// Enabled (Arm C): verify exact `u128` excluded-mass bound before `force_all = 1`.
+    ExactU128,
+    /// Production default: Arm B only (`Off`), strictly honoring `#1653` Keep-or-Revert (`C/B = 0.9946 > 0.99` on Main `T=1, p=0.95`).
+    #[default]
+    Auto,
+}
+
+/// Issue `#1653` (Arm C): Exact `u128` excluded-mass upper-bound check before `force_all = 1`.
+///
+/// Backed by Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38TopPExactBound1653.lean`:
+/// - `topp_exact_u128_no_overflow_1653`: intermediate products `< 2^95 << 2^128`.
+/// - `topp_exact_excluded_bound_certifies_cutoff_1653` & `topp_exact_connects_to_1013_nucleus_keep_1653`:
+///   whenever `G*D < P*L`, `F*D >= P*H`, `E <= (F*D - P*H)/P`, and every positive excluded weight
+///   satisfies `w < cands.last().1`, the exact full-vocab nucleus keep count is `keep` with
+///   identical top-`keep` candidate order (zero vocab-length array allocation, zero full-vocab sort).
+#[allow(clippy::too_many_arguments)]
+fn try_certify_topp_excluded_bound_1653(
+    logits: &[f32],
+    cands: &[(u32, f64)],
+    keep: usize,
+    top_p_f32: f32,
+    top_p_f64: f64,
+    max_l_f64: f64,
+    cutoff_ord: u64,
+    h_f32_opt: Option<f32>,
+    inv_t: f64,
+) -> bool {
+    let denom = crate::generated_spec::TOPP_EXACT_DENOM_1653_SSOT;
+    let scale_shift = crate::generated_spec::TOPP_EXACT_SCALE_SHIFT_1653_SSOT;
+    let scale_f64 = (1u64 << scale_shift) as f64;
+    let p_f64 = top_p_f32 as f64;
+    let p_scaled = p_f64 * (denom as f64);
+    let p_num = p_scaled as u128;
+    if !crate::generated_low_ir::sampling_topp_exact_p_num_valid_1653_ir(p_num as u64)
+        || !crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(
+            (p_num as f64) != p_scaled || p_f64.to_bits() != top_p_f64.to_bits(),
+        ))
+    {
+        return false;
+    }
+    let one_bits = 1.0_f64.to_bits();
+    let mut l_sum = 0u128;
+    let mut h_sum = 0u128;
+    let mut f_sum = 0u128;
+    let mut g_sum = 0u128;
+    let mut ci = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(ci as u64, cands.len() as u64) {
+        let w = cands[ci].1;
+        if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+            w.to_bits(),
+            one_bits,
+        ) {
+            return false;
+        }
+        let sw = w * scale_f64;
+        let fl = sw.floor() as u128;
+        let ce = sw.ceil() as u128;
+        l_sum += fl;
+        h_sum += ce;
+        if crate::generated_low_ir::sampling_index_continue_995_ir(ci as u64, keep as u64) {
+            f_sum += fl;
+        }
+        if crate::generated_low_ir::sampling_index_continue_995_ir((ci + 1) as u64, keep as u64) {
+            g_sum += ce;
+        }
+        ci += 1;
+    }
+    let gd = g_sum * denom;
+    let pl = p_num * l_sum;
+    let fd = f_sum * denom;
+    let ph = p_num * h_sum;
+    if !crate::generated_low_ir::tree_has_children_1021_ir(u64::from(gd < pl && fd >= ph)) {
+        return false;
+    }
+    let limit = (fd - ph) / p_num;
+    let tail_min_bits = cands[cands.len() - 1].1.to_bits();
+    let mut e_sum = 0u128;
+    let mut i = 0usize;
+    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(h_f32_opt.is_some())) {
+        let h_f32 = h_f32_opt.unwrap_or(0.0);
+        while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
+        {
+            let v = logits[i];
+            if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(v < h_f32)) {
+                let w = ((v as f64 - max_l_f64) * inv_t).exp();
+                if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(w != 0.0)) {
+                    let w_bits = w.to_bits();
+                    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                        w_bits, one_bits,
+                    ) || !crate::generated_low_ir::sampling_index_continue_995_ir(
+                        w_bits,
+                        tail_min_bits,
+                    ) {
+                        return false;
+                    }
+                    e_sum += (w * scale_f64).ceil() as u128;
+                    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(e_sum > limit))
+                    {
+                        return false;
+                    }
+                }
+            }
+            i += 1;
+        }
+    } else {
+        while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
+        {
+            let v_f64 = logits[i] as f64;
+            let v_finite = crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                (v_f64.abs() + 1.0).to_bits(),
+                f64::MAX.to_bits(),
+            );
+            let v_bits = (v_f64 + 0.0).to_bits();
+            let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
+            if v_finite
+                && !crate::generated_low_ir::sampling_prefilter_include_1013_ir(
+                    v_ord, cutoff_ord, 0,
+                )
+            {
+                let w = ((v_f64 - max_l_f64) * inv_t).exp();
+                if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(w != 0.0)) {
+                    let w_bits = w.to_bits();
+                    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                        w_bits, one_bits,
+                    ) || !crate::generated_low_ir::sampling_index_continue_995_ir(
+                        w_bits,
+                        tail_min_bits,
+                    ) {
+                        return false;
+                    }
+                    e_sum += (w * scale_f64).ceil() as u128;
+                    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(e_sum > limit))
+                    {
+                        return false;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
 /// Issue `#1627` (Arm D): Smallest finite `f32` `h` satisfying `(h as f64) >= c`.
 ///
 /// Guarantees `x >= h <==> (x as f64) >= c` for EVERY finite `f32` `x`
@@ -718,6 +866,25 @@ pub fn truncated_distribution_with_modes(
     sort_mode: TruncatedDistSortMode,
     scan_mode: TruncatedDistScanMode,
 ) -> Vec<(u32, f64)> {
+    let topp_bound_mode = if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(
+        sort_mode == TruncatedDistSortMode::Auto && scan_mode != TruncatedDistScanMode::Scalar,
+    )) {
+        TruncatedDistToppBoundMode::Off
+    } else {
+        TruncatedDistToppBoundMode::Auto
+    };
+    truncated_distribution_with_all_modes(logits, cfg, sort_mode, scan_mode, topp_bound_mode)
+}
+
+/// Same as [`truncated_distribution_with_modes`], with explicit `#1653` exact `u128` excluded-mass
+/// bound mode (`Off` = Arm A/B, `ExactU128` = Arm C, `Auto` = production default).
+pub fn truncated_distribution_with_all_modes(
+    logits: &[f32],
+    cfg: SamplingConfig,
+    sort_mode: TruncatedDistSortMode,
+    scan_mode: TruncatedDistScanMode,
+    topp_bound_mode: TruncatedDistToppBoundMode,
+) -> Vec<(u32, f64)> {
     if !crate::generated_low_ir::sampling_index_continue_995_ir(0, logits.len() as u64) {
         return Vec::new();
     }
@@ -752,15 +919,17 @@ pub fn truncated_distribution_with_modes(
         cfg.top_k as u64,
     );
 
-    // Issue `#1627`: AVX2+POPCNT Pass 1 (32-wide 4-acc max + all-finite & non-zero guard).
+    // Issue `#1627` + `#1653`: AVX2+POPCNT Pass 1 (32-wide 4-acc max + all-finite & non-zero guard).
     // Strictly gated to `Auto` sort mode, non-`Scalar` scan mode, finite positive `T`,
-    // `1 <= top_k <= 128`, `n >= 1024`, initial `force_all == 0`, and runtime AVX2+POPCNT.
+    // (`1 <= top_k <= 128 && n >= 1024` OR `top_k == 0 && 0.5 <= top_p < 1.0 && n == 248320`),
+    // initial `force_all == 0`, and runtime AVX2+POPCNT.
     let simd_eligible = sort_mode == TruncatedDistSortMode::Auto
         && scan_mode != TruncatedDistScanMode::Scalar
         && cfg.temperature.is_finite()
         && cfg.temperature > 0.0
-        && crate::generated_low_ir::sampling_avx2_prefilter_eligible_1627_ir(
+        && crate::generated_low_ir::sampling_avx2_any_prefilter_eligible_1653_ir(
             cfg.top_k as u64,
+            top_p_bits,
             logits.len() as u64,
             force_all,
         );
@@ -815,10 +984,13 @@ pub fn truncated_distribution_with_modes(
         cands.clear();
         reusable_sum_all = None;
         let mut dropped_finite = 0u64;
+        #[allow(unused_mut)]
+        let mut avx2_ceil_h_f32: Option<f32> = None;
         #[cfg(target_arch = "x86_64")]
         let used_avx2_prefilter =
-            if crate::generated_low_ir::sampling_avx2_prefilter_eligible_1627_ir(
+            if crate::generated_low_ir::sampling_avx2_any_prefilter_eligible_1653_ir(
                 cfg.top_k as u64,
+                top_p_bits,
                 logits.len() as u64,
                 force_all,
             ) && crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
@@ -834,16 +1006,13 @@ pub fn truncated_distribution_with_modes(
                     if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
                         h_opt.is_some(),
                     )) {
+                        let h_val = h_opt.unwrap_or(0.0);
+                        avx2_ceil_h_f32 = Some(h_val);
                         // SAFETY: `all_finite_avx2` verified `avx2 + popcnt`, standard MXCSR,
-                        // and all elements finite; `h_f32` satisfies exact ceiling equivalence.
+                        // and all elements finite; `h_val` satisfies exact ceiling equivalence.
                         dropped_finite = unsafe {
                             prefilter_avx2_f32_ceil_1627(
-                                logits,
-                                max_l_f64,
-                                h_opt.unwrap_or(0.0),
-                                cutoff_ord,
-                                inv_t,
-                                &mut cands,
+                                logits, max_l_f64, h_val, cutoff_ord, inv_t, &mut cands,
                             )
                         };
                     } else {
@@ -990,8 +1159,38 @@ pub fn truncated_distribution_with_modes(
                 lower_cum.to_bits(),
                 top_p_bits,
             ) {
-                force_all = 1;
-                continue;
+                let try_exact_1653 = sort_mode == TruncatedDistSortMode::Auto
+                    && topp_bound_mode == TruncatedDistToppBoundMode::ExactU128
+                    && crate::generated_low_ir::sampling_topp_exact_bound_eligible_1653_ir(
+                        cfg.top_k as u64,
+                        top_p_bits,
+                        logits.len() as u64,
+                        force_all,
+                        dropped_tail,
+                        keep as u64,
+                        cands.len() as u64,
+                    );
+                let certified_1653 = if crate::generated_low_ir::tree_has_children_1021_ir(
+                    u64::from(try_exact_1653),
+                ) {
+                    try_certify_topp_excluded_bound_1653(
+                        logits,
+                        &cands,
+                        keep,
+                        cfg.top_p,
+                        top_p,
+                        max_l_f64,
+                        cutoff_ord,
+                        avx2_ceil_h_f32,
+                        inv_t,
+                    )
+                } else {
+                    false
+                };
+                if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(certified_1653)) {
+                    force_all = 1;
+                    continue;
+                }
             }
             let prev_high = ((prev_prefix + err_rad) / sum_lo).min(1.0);
             let cur_low = (prefix_mass - err_rad).max(0.0) / sum_hi;

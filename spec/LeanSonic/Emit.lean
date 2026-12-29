@@ -90,6 +90,7 @@ import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
 import LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627
 import LeanSonic.Proofs.Qwen38MtpRadixSort1637
 import LeanSonic.Proofs.Qwen38MtpNormReuse1646
+import LeanSonic.Proofs.Qwen38TopPExactBound1653
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
@@ -2425,6 +2426,10 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransBlockBytes1597 ++ ";"
     , "pub const PARK_OPENING_DIVERGENCE_CAP_1651_SSOT: usize = "
       ++ toString LeanSonic.Proofs.PrefixParkHardening1651.parkOpeningDivergenceCap1651 ++ ";"
+    , "pub const TOPP_EXACT_SCALE_SHIFT_1653_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactScaleShift1653 ++ ";"
+    , "pub const TOPP_EXACT_DENOM_1653_SSOT: u128 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactDenom1653 ++ ";"
     , ""
     ]
 
@@ -3830,6 +3835,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627.qwen38MtpAvx2Prefilter1627Fns ++
         LeanSonic.Proofs.Qwen38MtpRadixSort1637.qwen38MtpRadixSort1637Fns ++
         LeanSonic.Proofs.Qwen38MtpNormReuse1646.qwen38MtpNormReuse1646Fns ++
+        LeanSonic.Proofs.Qwen38TopPExactBound1653.qwen38TopPExactBound1653Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
