@@ -822,6 +822,25 @@ impl DraftPolicy {
         }
     }
 
+    /// Issue `#1635`: Zero-extra-row depth-2 bonus-token shadow calibration.
+    /// Updates depth-2 MTP acceptance calibration (`mtp_conf[b]` / `mtp_depth[1]`) from the
+    /// already-computed bonus token `ver[1]` without altering `mtp_first` or target output.
+    pub fn observe_depth2_shadow(&mut self, conf: f32, hit: bool) {
+        let hit = if hit { 1.0 } else { 0.0 };
+        match conf_bucket(conf) {
+            Some(b) => self.mtp_conf[b] += Self::ALPHA * (hit - self.mtp_conf[b]),
+            None => self.mtp_depth[1] += Self::ALPHA * (hit - self.mtp_depth[1]),
+        }
+        self.last_probe_cycle = self.cycles_seen;
+    }
+
+    /// Whether depth-2 bonus-token shadow calibration is due (uses Lean-verified probe cooldown
+    /// so normal high-depth `k >= 2` steps incur zero overhead).
+    #[inline]
+    pub fn depth2_shadow_probe_due(&self) -> bool {
+        suffix_probe_cooldown_ready_1259_ir(self.cycles_seen, self.last_probe_cycle)
+    }
+
     /// Records a verify of `drafts` that accepted the first `accepted` of them in `ms`.
     pub fn observe(&mut self, drafts: &CycleDrafts, accepted: usize, ms: f64) {
         for (d, &c) in drafts.mtp_confs.iter().enumerate() {

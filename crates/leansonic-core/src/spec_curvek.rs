@@ -145,6 +145,42 @@ impl CurveKSlotCurve {
         }
         s
     }
+
+    /// Zero-extra-row shadow calibration for 1-based depth `depth_1based` (`#1635`):
+    /// updates `survival[depth_1based - 1]` with monotone clamping without altering earlier steps.
+    pub fn observe_shadow_depth(&mut self, depth_1based: usize, hit: bool, alpha: f64) {
+        if !crate::generated_low_ir::curvek_shadow_depth_valid_1635_ir(
+            depth_1based as u64,
+            crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+        ) {
+            return;
+        }
+        let a = alpha.clamp(0.05, 0.5);
+        let obs = if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(!hit)) {
+            1.0
+        } else {
+            0.0
+        };
+        let pos = depth_1based - 1;
+        self.survival[pos] = ((1.0 - a) * self.survival[pos] + a * obs).clamp(0.0, 1.0);
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
+        let mut m = 1usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            m as u64,
+            crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+        ) {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(self.survival[m]),
+                f64_ord(self.survival[m - 1]),
+            ) {
+                self.survival[m] = self.survival[m - 1];
+            }
+            m += 1;
+        }
+    }
 }
 
 /// Hardware-aware Blackwell (`sm_120`) + online-EMA step-latency model `T_step(B, k)` (in ms).
@@ -488,6 +524,8 @@ pub struct CurveKController {
     pub alpha: f64,
     pub probe_interval: u32,
     zero_streak: u32,
+    pub depth_probe_interval: u32,
+    shallow_streak: u32,
     pub steps: u64,
     pub bucket_hist: [u64; CURVEK_MAX_K + 1],
 }
@@ -519,6 +557,9 @@ impl CurveKController {
             alpha: 0.22,
             probe_interval: crate::generated_low_ir::curvek_ctrl_probe_interval_1007_ir() as u32,
             zero_streak: 0,
+            depth_probe_interval: crate::generated_low_ir::curvek_depth_probe_interval_1635_ir()
+                as u32,
+            shallow_streak: 0,
             steps: 0,
             bucket_hist: [0; CURVEK_MAX_K + 1],
         }
@@ -548,6 +589,7 @@ impl CurveKController {
         }
         self.cost.reset();
         self.zero_streak = 0;
+        self.shallow_streak = 0;
         self.steps = 0;
         self.bucket_hist = [0; CURVEK_MAX_K + 1];
     }
@@ -637,6 +679,7 @@ impl CurveKController {
         }
         if crate::generated_low_ir::curvek_is_zero_r2_ir(best_k as u64) {
             self.zero_streak += 1;
+            self.shallow_streak = 0;
             if crate::generated_low_ir::curvek_ctrl_should_probe_1007_ir(
                 self.probe_interval as u64,
                 self.zero_streak as u64,
@@ -652,6 +695,36 @@ impl CurveKController {
             }
         } else {
             self.zero_streak = 0;
+            // Issue `#1635`: Escape shallow-depth (`1 <= best_k < cap`) lock-in by periodically
+            // probing the smallest valid bucket strictly larger than `best_k` (capped at `cap`).
+            if crate::generated_low_ir::curvek_is_shallow_locked_1635_ir(best_k as u64, cap as u64)
+            {
+                self.shallow_streak += 1;
+                if crate::generated_low_ir::curvek_should_depth_probe_1635_ir(
+                    self.depth_probe_interval as u64,
+                    self.shallow_streak as u64,
+                ) {
+                    self.shallow_streak = 0;
+                    let mut pi = 0usize;
+                    while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+                        pi as u64,
+                        cands.len() as u64,
+                    ) {
+                        let cand_k = cands[pi];
+                        if crate::generated_low_ir::curvek_next_probe_bucket_guard_1635_ir(
+                            cand_k as u64,
+                            best_k as u64,
+                            cap as u64,
+                        ) {
+                            best_k = cand_k;
+                            break;
+                        }
+                        pi += 1;
+                    }
+                }
+            } else {
+                self.shallow_streak = 0;
+            }
         }
         self.steps += 1;
         self.bucket_hist[best_k] += 1;
