@@ -867,8 +867,10 @@ enum Frame {
     NumExpDigits,
     /// Ordered object properties emitter: emits required fields deterministically,
     /// and optionally skips/emits non-required fields.
+    /// Issue `#1630`: immutable property table shared via `Arc` across derived states
+    /// of the same request (value-based `PartialEq`/`Hash` preserved; 0 deep parent clones).
     ObjectFields {
-        properties: Vec<(String, JsonSchema, bool)>,
+        properties: Arc<Vec<(String, JsonSchema, bool)>>,
         idx: usize,
         emitted_any: bool,
         additional_properties: bool,
@@ -1037,7 +1039,7 @@ impl GrammarState {
                             additional_properties,
                         } => {
                             self.stack.push(Frame::ObjectFields {
-                                properties,
+                                properties: Arc::new(properties),
                                 idx: 0,
                                 emitted_any: false,
                                 additional_properties,
