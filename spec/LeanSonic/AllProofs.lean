@@ -128,6 +128,7 @@ import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
 import LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627
+import LeanSonic.Proofs.Qwen38MtpRadixSort1637
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.QsaInt8ExactSelect1567

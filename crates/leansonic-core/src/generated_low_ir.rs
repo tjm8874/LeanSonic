@@ -10577,6 +10577,78 @@ pub const fn sampling_avx2_f64_mask_stride_1627_ir() -> u64 {
     8u64
 }
 
+/// SSOT #1637: eligibility gate for Qwen3.8 full-vocab (248,320) top-32-bit 8-bit LSD radix sort.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_full_vocab_eligible_1637_ir(top_k: u64, top_p_bits: u64, one_bits: u64, vocab_len: u64, cand_len: u64) -> bool {
+    ((((top_k) == (0u64)) && ((top_p_bits) == (one_bits))) && (((vocab_len) == (248320u64)) && ((cand_len) == (248320u64))))
+}
+
+/// SSOT #1637: true iff LSB-byte max count >= n / 2 (fall back to comparison sort).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_lsb_concentrated_1637_ir(max_cnt: u64, n: u64) -> bool {
+    ((n) <= ((max_cnt).saturating_add(max_cnt)))
+}
+
+/// SSOT #1637: true iff a single bucket holds all n items (skip scatter pass as exact no-op).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_skip_digit_1637_ir(max_cnt: u64, n: u64) -> bool {
+    ((max_cnt) == (n))
+}
+
+/// SSOT #1637: true iff an odd number of scatter passes executed (swap work buffer into cands).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_odd_passes_1637_ir(passes_done: u64) -> bool {
+    ((((passes_done) & (1u64))) == (1u64))
+}
+
+/// SSOT #1637: 8-bit radix bucket count (256).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_buckets_1637_ir() -> u64 {
+    256u64
+}
+
+/// SSOT #1637: 32-bit key byte pass count (4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_passes_1637_ir() -> u64 {
+    4u64
+}
+
+/// SSOT #1637: bits per LSD digit (8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_byte_bits_1637_ir() -> u64 {
+    8u64
+}
+
+/// SSOT #1637: 8-bit digit mask (0xFF = 255).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_byte_mask_1637_ir() -> u64 {
+    255u64
+}
+
+/// SSOT #1637: right shift for f64 top-32-bit key extraction (32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_radix_top32_shift_1637_ir() -> u64 {
+    32u64
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

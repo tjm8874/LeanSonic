@@ -473,15 +473,181 @@ unsafe fn prefilter_avx2_f32_ceil_1627(
     dropped_finite
 }
 
-/// Issue `#1564` & `#1612`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
+/// Issue `#1637`: Qwen3.8 full-vocabulary (`248,320`) top-32-bit 8-bit LSD stable radix sort
+/// with local equal-key repair.
+///
+/// Backed by Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38MtpRadixSort1637.lean`:
+/// - `pos_f64_top32_inv_order_1637`: smaller `!((w.to_bits() >> 32) as u32)` implies strictly larger `w`.
+/// - `lsd_prefix_sum_disjoint_1637` & `lsd_single_bucket_skip_noop_1637`: 4-pass 8-bit LSD scatter
+///   is a stable permutation, skipping any single-bucket digit without altering order.
+/// - `equal_key_no_adj_inversion_sorted_1637` & `repaired_global_total_order_1637`: sorting only
+///   equal-key runs containing an adjacent weight increase yields bit-exact `(w desc, id asc)` order.
+///
+/// Fails closed (returns `false` for caller fallback to `sort_unstable_by`) if any weight is
+/// non-positive/non-finite, token IDs are not strictly ascending, LSB max bucket count `>= n / 2`,
+/// or scratch allocation fails.
+fn radix_sort_top32_lsd_1637(cands: &mut Vec<(u32, f64)>) -> bool {
+    let n = cands.len();
+    let buckets = crate::generated_low_ir::sampling_radix_buckets_1637_ir() as usize;
+    let passes = crate::generated_low_ir::sampling_radix_passes_1637_ir() as usize;
+    let byte_bits = crate::generated_low_ir::sampling_radix_byte_bits_1637_ir() as u32;
+    let byte_mask = crate::generated_low_ir::sampling_radix_byte_mask_1637_ir() as u32;
+    let top32_shift = crate::generated_low_ir::sampling_radix_top32_shift_1637_ir() as u32;
+    let max_f64_bits = f64::MAX.to_bits();
+
+    let mut counts = [[0u32; 256]; 4];
+    let mut prev_id = 0u32;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, n as u64) {
+        let (id, w) = cands[i];
+        let bits = w.to_bits();
+        if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(bits, max_f64_bits) {
+            return false;
+        }
+        if crate::generated_low_ir::tree_has_children_1021_ir(i as u64)
+            && !crate::generated_low_ir::curvek_ord_gt_r2_ir(id as u64, prev_id as u64)
+        {
+            return false;
+        }
+        prev_id = id;
+        let mut k = !((bits >> top32_shift) as u32);
+        counts[0][(k & byte_mask) as usize] += 1;
+        k >>= byte_bits;
+        counts[1][(k & byte_mask) as usize] += 1;
+        k >>= byte_bits;
+        counts[2][(k & byte_mask) as usize] += 1;
+        k >>= byte_bits;
+        counts[3][(k & byte_mask) as usize] += 1;
+        i += 1;
+    }
+
+    let mut max_lsb = 0u32;
+    let mut b = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(b as u64, buckets as u64) {
+        max_lsb = max_lsb.max(counts[0][b]);
+        b += 1;
+    }
+    if crate::generated_low_ir::sampling_radix_lsb_concentrated_1637_ir(max_lsb as u64, n as u64) {
+        return false;
+    }
+
+    let mut work: Vec<(u32, f64)> = Vec::new();
+    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+        work.try_reserve_exact(n).is_err(),
+    )) {
+        return false;
+    }
+
+    let mut passes_done = 0u64;
+    let mut pass = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(pass as u64, passes as u64) {
+        let mut max_b = 0u32;
+        let mut sum = 0usize;
+        let mut offsets = [0usize; 256];
+        let mut bi = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(bi as u64, buckets as u64) {
+            let c = counts[pass][bi];
+            max_b = max_b.max(c);
+            offsets[bi] = sum;
+            sum += c as usize;
+            bi += 1;
+        }
+        if !crate::generated_low_ir::sampling_radix_skip_digit_1637_ir(max_b as u64, n as u64) {
+            let shift = (pass as u32) * byte_bits;
+            if crate::generated_low_ir::curvek_is_zero_r2_ir(passes_done) {
+                let dst = work.spare_capacity_mut();
+                let mut si = 0usize;
+                while crate::generated_low_ir::sampling_index_continue_995_ir(si as u64, n as u64) {
+                    let item = cands[si];
+                    let key = !((item.1.to_bits() >> top32_shift) as u32);
+                    let digit = ((key >> shift) & byte_mask) as usize;
+                    let pos = offsets[digit];
+                    offsets[digit] = pos + 1;
+                    dst[pos].write(item);
+                    si += 1;
+                }
+                // SAFETY: Exclusive prefix sum of `counts[pass]` summing to `n` partitions `0..n`
+                // bijectively (`lsd_prefix_sum_disjoint_1637`); all `n` slots were initialized.
+                unsafe {
+                    work.set_len(n);
+                }
+            } else if crate::generated_low_ir::sampling_radix_odd_passes_1637_ir(passes_done) {
+                let mut si = 0usize;
+                while crate::generated_low_ir::sampling_index_continue_995_ir(si as u64, n as u64) {
+                    let item = work[si];
+                    let key = !((item.1.to_bits() >> top32_shift) as u32);
+                    let digit = ((key >> shift) & byte_mask) as usize;
+                    let pos = offsets[digit];
+                    offsets[digit] = pos + 1;
+                    cands[pos] = item;
+                    si += 1;
+                }
+            } else {
+                let mut si = 0usize;
+                while crate::generated_low_ir::sampling_index_continue_995_ir(si as u64, n as u64) {
+                    let item = cands[si];
+                    let key = !((item.1.to_bits() >> top32_shift) as u32);
+                    let digit = ((key >> shift) & byte_mask) as usize;
+                    let pos = offsets[digit];
+                    offsets[digit] = pos + 1;
+                    work[pos] = item;
+                    si += 1;
+                }
+            }
+            passes_done += 1;
+        }
+        pass += 1;
+    }
+
+    if crate::generated_low_ir::sampling_radix_odd_passes_1637_ir(passes_done) {
+        core::mem::swap(cands, &mut work);
+    }
+    drop(work);
+
+    let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let mut j = 1usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(j as u64, n as u64) {
+        let cur_bits = cands[j].1.to_bits();
+        let prev_bits = cands[j - 1].1.to_bits();
+        if crate::generated_low_ir::curvek_ord_gt_r2_ir(cur_bits, prev_bits) {
+            let target_hi = cur_bits >> top32_shift;
+            let mut run_lo = j - 1;
+            while crate::generated_low_ir::tree_has_children_1021_ir(run_lo as u64)
+                && crate::generated_low_ir::tree_child_token_matches_1021_ir(
+                    cands[run_lo - 1].1.to_bits() >> top32_shift,
+                    target_hi,
+                )
+            {
+                run_lo -= 1;
+            }
+            let mut run_hi = j + 1;
+            while crate::generated_low_ir::sampling_index_continue_995_ir(run_hi as u64, n as u64)
+                && crate::generated_low_ir::tree_child_token_matches_1021_ir(
+                    cands[run_hi].1.to_bits() >> top32_shift,
+                    target_hi,
+                )
+            {
+                run_hi += 1;
+            }
+            cands[run_lo..run_hi].sort_unstable_by(cmp);
+            j = run_hi;
+        } else {
+            j += 1;
+        }
+    }
+    true
+}
+
+/// Issue `#1564`, `#1612`, `#1637`: Exact `0-ULP` candidate-count-adaptive sort & `top_k` truncation.
 ///
 /// Always returns the original `pre_topk_len = n` prior to any `top_k` truncation so `#1013`
 /// tail exclusion receives the exact un-truncated count.
 fn sort_and_truncate_cands_1564(
     cands: &mut Vec<(u32, f64)>,
     top_k: usize,
-    _top_p_bits: u64,
-    _one_bits: u64,
+    top_p_bits: u64,
+    one_bits: u64,
+    vocab_len: usize,
     sort_mode: TruncatedDistSortMode,
 ) -> u64 {
     let pre_topk_len = cands.len() as u64;
@@ -496,6 +662,17 @@ fn sort_and_truncate_cands_1564(
         cands.select_nth_unstable_by(top_k, cmp);
         cands.truncate(top_k);
         cands.sort_unstable_by(cmp);
+    } else if allow_b
+        && crate::generated_low_ir::sampling_radix_full_vocab_eligible_1637_ir(
+            top_k as u64,
+            top_p_bits,
+            one_bits,
+            vocab_len as u64,
+            pre_topk_len,
+        )
+        && radix_sort_top32_lsd_1637(cands)
+    {
+        // Sorted in exact `(w desc, id asc)` order by `#1637` LSD radix sort + local repair.
     } else {
         cands.sort_unstable_by(cmp);
         if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(top_k as u64, pre_topk_len)
@@ -735,8 +912,14 @@ pub fn truncated_distribution_with_modes(
 
         // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
         // Issue `#1564`: preserve original `pre_topk_len = n` prior to any `top_k` truncation.
-        let pre_topk_len =
-            sort_and_truncate_cands_1564(&mut cands, cfg.top_k, top_p_bits, one_bits, sort_mode);
+        let pre_topk_len = sort_and_truncate_cands_1564(
+            &mut cands,
+            cfg.top_k,
+            top_p_bits,
+            one_bits,
+            logits.len(),
+            sort_mode,
+        );
 
         // Ascending Neumaier summation prevents small tail weights from being absorbed (#1020).
         let mut sum_acc = 0.0f64;

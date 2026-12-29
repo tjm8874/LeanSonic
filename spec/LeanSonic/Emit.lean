@@ -87,6 +87,7 @@ import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
 import LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627
+import LeanSonic.Proofs.Qwen38MtpRadixSort1637
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
@@ -3776,6 +3777,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SpecSamplingIndexedResidual1560.specSamplingIndexedResidual1560Fns ++
         LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569.qwen38SampledMtpOpt1564_1569Fns ++
         LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627.qwen38MtpAvx2Prefilter1627Fns ++
+        LeanSonic.Proofs.Qwen38MtpRadixSort1637.qwen38MtpRadixSort1637Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
