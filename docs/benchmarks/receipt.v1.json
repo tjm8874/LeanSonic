@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 12777,
-  "module_count": 226,
+  "theorem_count": 12804,
+  "module_count": 227,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1473,7 +1473,19 @@
     "RANS_BLOCK_BYTES_1597_SSOT",
     "PARK_OPENING_DIVERGENCE_CAP_1651_SSOT",
     "TOPP_EXACT_SCALE_SHIFT_1653_SSOT",
-    "TOPP_EXACT_DENOM_1653_SSOT"
+    "TOPP_EXACT_DENOM_1653_SSOT",
+    "Q38_MIXED_EXPERT_BYTES_1650_SSOT",
+    "Q38_MIXED_TABLE_BYTES_1650_SSOT",
+    "Q38_BASIN_SLOTS_CAP_1650_SSOT",
+    "Q38_EXPERT_WEIGHT_HDR_END_1650_SSOT",
+    "NC_HIDDEN_DIM_1650_SSOT",
+    "POSIX_RTLD_NOW_1650_SSOT",
+    "SHA256_MAX_TAIL_BYTES_1650_SSOT",
+    "REASONING_HISTORY_ROOT_SIG_1650_SSOT",
+    "HIVE_LEDGER_FILE_1650_SSOT",
+    "HIVE_LEDGER_SHA_FILE_1650_SSOT",
+    "HIVE_STOP_SENTINEL_FILE_1650_SSOT",
+    "HIVE_CONTRACT_REV_1498_1650_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

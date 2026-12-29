@@ -11457,6 +11457,86 @@ pub const fn bevy_unified_cap_ok_1633_ir(a: u64, b: u64) -> bool {
     ((b) <= (a))
 }
 
+/// SSOT #1650: true iff verify_k > 8 requires both [0, 8] Split-KV offset halves.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn swa_splitkv_has_second_half_1650_ir(verify_k: u64) -> bool {
+    ((8u64) < (verify_k))
+}
+
+/// SSOT #1650: clamp planned Split-KV splits into [1, max(1, base_splits)].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn swa_splitkv_clamp_splits_1650_ir(splits: u64, base_splits: u64) -> u64 {
+    ({ let _a = 1u64; let _b = ({ let _a = splits; let _b = base_splits; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1650: slot-0 Host-RAM snapshot estimation eligible iff !has_basin && prompt_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn swa_slot0_snap_eligible_1650_ir(has_basin: bool, prompt_len: u64) -> bool {
+    ((!(has_basin)) && ((0u64) < (prompt_len)))
+}
+
+/// SSOT #1650: gate dense row-wise INT8 quantization in blocks/gdn_qsa_moe/weights.rs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_dense_q8_enabled_1650_ir(use_q8: bool) -> bool {
+    use_q8
+}
+
+/// SSOT #1650: bounded row/col loop guard idx < limit in blocks/gdn_qsa_moe/weights.rs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_weight_loop_continue_1650_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// SSOT #1650: true iff weight/KV copy plane has non-zero byte length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_weight_plane_has_bytes_1650_ir(byte_len: u64) -> bool {
+    ((0u64) < (byte_len))
+}
+
+/// SSOT #1650: DSA KV element width in bytes (1 for INT8, 2 for BF16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdp_dsa_kv_elem_bytes_1650_ir(kv_int8: bool) -> u64 {
+    (if kv_int8 { 1u64 } else { 2u64 })
+}
+
+/// SSOT #1650: clamp DSA KV snapshot position to max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdp_dsa_kv_pos_clamped_1650_ir(pos: u64, max_ctx: u64) -> u64 {
+    ({ let _a = pos; let _b = max_ctx; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1650: enable ExpPack BF16 compression iff !kv_int8 && use_exppack.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdp_dsa_kv_compress_enabled_1650_ir(kv_int8: bool, use_exppack: bool) -> bool {
+    ((!(kv_int8)) && use_exppack)
+}
+
+/// SSOT #1650: clamped MTP KV position when MTP is active, else 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdp_dsa_mtp_active_pos_1650_ir(has_mtp: bool, mtp_pos: u64, max_ctx: u64) -> u64 {
+    (if has_mtp { ({ let _a = mtp_pos; let _b = max_ctx; if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

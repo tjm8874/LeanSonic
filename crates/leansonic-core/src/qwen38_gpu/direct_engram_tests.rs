@@ -311,7 +311,16 @@ fn run_engram_gpu_0ulp_and_exact_size(fault: bool) -> Result<(), String> {
         123_456,
     ];
     let b_count = tokens.len();
-    let mut eg = GpuEngramEngine::new(&ctx, b_count, &meta, descs, &dict_pool, 8, 8)?;
+    let mut eg = GpuEngramEngine::new(
+        &ctx,
+        b_count,
+        &meta,
+        descs,
+        &dict_pool,
+        8,
+        8,
+        crate::qwen38_engram::CUDA_ENGRAM_SRC,
+    )?;
 
     let mut p2 = Q38_PLE_EOS_ID;
     let mut p1 = Q38_PLE_EOS_ID;
@@ -484,6 +493,7 @@ fn run_engram_unpack_compact16_0ulp_and_exact_size(fault: bool) -> Result<(), St
         &[0u8; 16],
         0,
         1,
+        crate::qwen38_engram::CUDA_ENGRAM_SRC,
     )?;
     let mut compact = vec![0u8; COMPACT16_PLE_BYTES];
     let mut cpu_ref = vec![0.0f32; Q38_D];

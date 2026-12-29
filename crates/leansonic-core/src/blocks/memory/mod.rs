@@ -2,6 +2,7 @@
 
 pub mod bounded_kv;
 pub mod ple_engram;
+pub mod tiered_engram;
 
 use crate::blocks::{BlockStateLayout, BlockStateOps};
 

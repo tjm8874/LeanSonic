@@ -1559,7 +1559,12 @@ pub fn plan_batched_df2_splitkv_splits(
         return (base_full as usize, base_swa as usize);
     }
     let w = (verify_k as u64).min(8);
-    let offsets: &[u64] = if verify_k > 8 { &[0, 8] } else { &[0] };
+    let offsets: &[u64] =
+        if crate::generated_low_ir::swa_splitkv_has_second_half_1650_ir(verify_k as u64) {
+            &[0, 8]
+        } else {
+            &[0]
+        };
     let mut s_full = 1u64;
     let mut s_swa = 1u64;
     for &pos_i32 in slot_positions {
@@ -1588,8 +1593,8 @@ pub fn plan_batched_df2_splitkv_splits(
         s_swa = mg_df2_splitkv_align4_1272_ir(s_swa, base_swa);
     }
     (
-        s_full.clamp(1, base_full) as usize,
-        s_swa.clamp(1, base_swa) as usize,
+        crate::generated_low_ir::swa_splitkv_clamp_splits_1650_ir(s_full, base_full) as usize,
+        crate::generated_low_ir::swa_splitkv_clamp_splits_1650_ir(s_swa, base_swa) as usize,
     )
 }
 
@@ -2926,7 +2931,10 @@ impl SwaGqaDenseNvfp4Engine {
     /// bytes) of `snapshot_slot0_state_pure_prefill(expected_prompt_len, _)`, used by
     /// `park_with_pinned_budget_fits_1651_ir` to reject oversized parks BEFORE allocating host buffers.
     pub fn estimate_slot0_snapshot_bytes(&self, expected_prompt_len: usize) -> usize {
-        if self.basin_cfg.is_some() || expected_prompt_len == 0 {
+        if !crate::generated_low_ir::swa_slot0_snap_eligible_1650_ir(
+            self.basin_cfg.is_some(),
+            expected_prompt_len as u64,
+        ) {
             return 0;
         }
         let pos = expected_prompt_len.min(self.gpu_full_cap);

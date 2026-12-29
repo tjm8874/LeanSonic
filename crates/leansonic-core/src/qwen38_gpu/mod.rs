@@ -1965,7 +1965,7 @@ const Q38_QSA_N_Q_HEAD: usize = crate::generated_spec::Q38_QSA_N_Q_HEAD_SSOT;
 const Q38_QSA_HD: usize = crate::generated_spec::Q38_QSA_HD_SSOT;
 const Q38_QSA_ROPE_DIM: usize = crate::generated_spec::Q38_QSA_ROPE_DIM_SSOT;
 
-const Q38_BASIN_SLOTS_CAP: usize = Q38_LAYERS + crate::qwen38_loop_adapter::Q38_LOOP_CORE_LEN;
+const Q38_BASIN_SLOTS_CAP: usize = crate::generated_spec::Q38_BASIN_SLOTS_CAP_1650_SSOT;
 
 pub(super) struct Q38BasinKvRuntime {
     pub(super) cfg: crate::basin_kv::BasinKvConfig,

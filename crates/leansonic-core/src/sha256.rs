@@ -26,7 +26,7 @@ const H0: [u32; 8] = [
 ];
 
 /// Maximum stack tail padding buffer size in bytes (`2 * 64 = 128 B`, proven in Lean 4 `#861`).
-pub const SHA256_MAX_TAIL_BYTES: usize = 128;
+pub const SHA256_MAX_TAIL_BYTES: usize = crate::generated_spec::SHA256_MAX_TAIL_BYTES_1650_SSOT;
 
 /// Execution backend for SHA-256 compression (`#861`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

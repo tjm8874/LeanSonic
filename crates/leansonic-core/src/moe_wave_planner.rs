@@ -47,7 +47,7 @@ pub const NC_COLD_WAVE_EXPS: usize = NC_COLD_WAVE_EXPS_SSOT;
 /// Matches `struct NcMoeWaveTileDesc` in `kernels/nemochonk_sm120.cu` (16 bytes).
 const NC_DIM: usize = crate::generated_spec::NC_DIM_SSOT;
 const NC_STREAMS: usize = crate::generated_spec::NC_NUM_RESIDUALS_SSOT;
-const NC_HIDDEN_DIM: usize = NC_DIM * NC_STREAMS;
+const NC_HIDDEN_DIM: usize = crate::generated_spec::NC_HIDDEN_DIM_1650_SSOT;
 const NC_MOE_EXPERTS: usize = crate::generated_spec::NC_NUM_EXPERTS_SSOT;
 const NC_MOE_TOPK: usize = crate::generated_spec::NC_TOP_K_SSOT;
 const NC_MOE_HIDDEN: usize = crate::generated_spec::NC_EXPERT_HIDDEN_SSOT;

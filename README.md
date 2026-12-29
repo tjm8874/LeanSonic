@@ -8,7 +8,7 @@ LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine f
 
 ## Latest Blackwell Benchmarks (`v3.14.1`, `sm_120a`)
 
-Verified on `v3.14.1` (**`12,777` Lean 4 theorems / `226` modules**) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
+Verified on `v3.14.1` (**`12,804` Lean 4 theorems / `227` modules**) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
 *Glossary:* **NVFP4** = Blackwell 4-bit FP4 weights/KV · **DFlash2** = 5-layer block-diffusion drafter · **MTP/DMTP** = native/block-diffusion multi-token drafter · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe N-gram offload · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`RTX PRO 5000 72 GB` & `RTX PRO 4500 32 GB`)
@@ -78,7 +78,7 @@ All 5 consumer-ready models run on a single physical **`RTX 5070 Ti 16 GB`** wit
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,777` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`12,804` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -172,7 +172,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 12,777 theorems across 226 modules (`0 sorry`, `0` custom axioms)         │
+│  • 12,804 theorems across 227 modules (`0 sorry`, `0` custom axioms)         │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘

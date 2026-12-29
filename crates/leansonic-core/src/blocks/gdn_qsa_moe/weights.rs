@@ -44,7 +44,7 @@ pub(crate) fn load_dense(
     let tv = st
         .get(name)
         .ok_or_else(|| format!("missing tensor {name}"))?;
-    if !use_q8 {
+    if !crate::generated_low_ir::gdn_qsa_dense_q8_enabled_1650_ir(use_q8) {
         return Ok(DenseWeight::Bf16(pool.from_host_bytes(tv.data)?));
     }
     let rows = tv.shape[0];
@@ -52,23 +52,30 @@ pub(crate) fn load_dense(
     let u16s = tv.as_u16_slice();
     let mut i8_buf = vec![0u8; rows * cols];
     let mut scales = vec![0.0f32; rows];
-    for r in 0..rows {
+    let mut r = 0usize;
+    while crate::generated_low_ir::gdn_qsa_weight_loop_continue_1650_ir(r as u64, rows as u64) {
         let row = &u16s[r * cols..(r + 1) * cols];
         let mut amax = 0.0f32;
-        for &u in row {
-            let v = f32::from_bits((u as u32) << 16).abs();
+        let mut ci = 0usize;
+        while crate::generated_low_ir::gdn_qsa_weight_loop_continue_1650_ir(ci as u64, cols as u64)
+        {
+            let v = f32::from_bits((row[ci] as u32) << 16).abs();
             if v > amax {
                 amax = v;
             }
+            ci += 1;
         }
         let sc = if amax > 1e-12 { amax / 127.0 } else { 1.0 };
         let inv = if amax > 1e-12 { 127.0 / amax } else { 0.0 };
         scales[r] = sc;
         let dst = &mut i8_buf[r * cols..(r + 1) * cols];
-        for (j, &u) in row.iter().enumerate() {
-            let v = f32::from_bits((u as u32) << 16);
+        let mut j = 0usize;
+        while crate::generated_low_ir::gdn_qsa_weight_loop_continue_1650_ir(j as u64, cols as u64) {
+            let v = f32::from_bits((row[j] as u32) << 16);
             dst[j] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+            j += 1;
         }
+        r += 1;
     }
     let data = pool.from_host_bytes(&i8_buf)?;
     let sc_bytes = unsafe { core::slice::from_raw_parts(scales.as_ptr().cast(), scales.len() * 4) };
