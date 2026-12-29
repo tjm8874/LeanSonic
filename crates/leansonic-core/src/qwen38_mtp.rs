@@ -773,7 +773,22 @@ pub fn spec_decode_tokens_auto(
                         )?;
                     }
                     1 => {
-                        mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+                        if low_ir::mtp_shadow_depth2_eligible_1635_ir(
+                            drafts.mtp_confs.len() as u64,
+                            a as u64,
+                            stopped,
+                            drafts.suffix.is_some(),
+                            window as u64,
+                        ) && policy.depth2_shadow_probe_due()
+                        {
+                            // `#1635`: Reuse accepted `d1` MTP step to score depth-2 against
+                            // already-computed bonus token `next = ver[1]` (`0` extra verify rows,
+                            // `0-ULP` target token invariance).
+                            let d2_shadow = mtp.step(row(eng, 0)?, seq[1], embed, lm_head)?;
+                            policy.observe_depth2_shadow(mtp.last_conf(), d2_shadow == next);
+                        } else {
+                            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+                        }
                     }
                     _ => {}
                 }

@@ -10913,6 +10913,54 @@ pub const fn serving_split_group_is_final_1634_ir(group_idx: u64, group_count: u
     (((group_idx).saturating_add(1u64)) == (group_count))
 }
 
+/// SSOT #1635: default shallow-depth re-probe interval (12 steps).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_depth_probe_interval_1635_ir() -> u64 {
+    12u64
+}
+
+/// SSOT #1635: true iff best_k is locked in shallow positive depth (0 < best_k < cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_is_shallow_locked_1635_ir(best_k: u64, cap: u64) -> bool {
+    (((0u64) < (best_k)) && ((best_k) < (cap)))
+}
+
+/// SSOT #1635: true iff shallow_streak reached positive depth_probe_interval.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_should_depth_probe_1635_ir(interval: u64, shallow_streak: u64) -> bool {
+    (((0u64) < (interval)) && ((interval) <= (shallow_streak)))
+}
+
+/// SSOT #1635: true iff cand_k strictly advances best_k within CUDA-Graph cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_next_probe_bucket_guard_1635_ir(cand_k: u64, best_k: u64, cap: u64) -> bool {
+    (((best_k) < (cand_k)) && ((cand_k) <= (cap)))
+}
+
+/// SSOT #1635: 1-based shadow depth bounds guard (1 <= depth_1based <= max_k).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_shadow_depth_valid_1635_ir(depth_1based: u64, max_k: u64) -> bool {
+    (((1u64) <= (depth_1based)) && ((depth_1based) <= (max_k)))
+}
+
+/// SSOT #1635: zero-extra-row depth-2 bonus-token shadow calibration gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_shadow_depth2_eligible_1635_ir(drafted_mtp: u64, accepted: u64, stopped: bool, has_suffix: bool, k_max: u64) -> bool {
+    ((((((drafted_mtp) == (1u64)) && ((accepted) == (1u64))) && (!(stopped))) && (!(has_suffix))) && ((2u64) <= (k_max)))
+}
+
 /// SSOT #1616: validate cache_salt byte length in 1..=256.
 #[inline]
 #[rustfmt::skip]

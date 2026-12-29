@@ -45,15 +45,15 @@
     ]
   },
   "source_digests_sha256": {
-    "crates/leansonic-core/src/generated_low_ir.rs": "ecba95771bf9c990adbeac719e7a0cfec41111df17fe8671bc7da7e1d295bdc2",
+    "crates/leansonic-core/src/generated_low_ir.rs": "0c4de0ca56d944d3edb9cc5ff0f9233d5d3dc3466fde99b55521becb8a92f04b",
     "crates/leansonic-core/src/generated_sku_portability.rs": "adcac71f9b1cab0732c94fc20d803cd5215fa99c68feb9e057914485295431dd",
     "crates/leansonic-core/src/vram_admission.rs": "d1c71f498bf7f9b218c5dc66d574d02f0363e68c66eb07ce490bc68c4b864551"
   },
   "artifact_digests_sha256": {
-    "llbc_sha256": "ec2cece7bac3dd4d8e7b97fd32fb8d42e21eee2b1b11a3eef942850060d74ed3",
+    "llbc_sha256": "8505b66a99f2c8f17c79f734760a1a30217d9e36ff6c2fc3615d71b6272c00d0",
     "generated_lean_sha256": "d8048275effae2dc5c376893c5a779f096e079f685c071d37f9a72b4307b913f",
     "generated_lean_bytes": 9514,
-    "llbc_bytes": 1070255
+    "llbc_bytes": 1072491
   },
   "function_manifest": {
     "verified_part_a_generated_low_ir": [
@@ -150,8 +150,8 @@
     }
   },
   "timings_sec": {
-    "charon_extract_sec": 2.743,
-    "aeneas_translate_sec": 0.358,
-    "lean_build_and_audit_sec": 3.765
+    "charon_extract_sec": 2.543,
+    "aeneas_translate_sec": 0.334,
+    "lean_build_and_audit_sec": 1.833
   }
 }
