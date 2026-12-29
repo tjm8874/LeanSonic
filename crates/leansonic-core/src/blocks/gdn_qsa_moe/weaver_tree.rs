@@ -154,13 +154,19 @@ impl WeaverTreePlan {
     /// Scans at most the last `2048` tokens (`< 2 us` on CPU, `0` allocations).
     pub fn suffix_bigram_next(history: &[u32], prev_tok: u32, cur_tok: u32) -> Option<u32> {
         let len = history.len();
-        if len < 3 {
+        if !crate::generated_low_ir::weaver_bigram_len_ok_1633_ir(len as u64) {
             return None;
         }
         let start = len.saturating_sub(2048);
         let mut i = len - 2;
-        while i > start {
-            if history[i] == cur_tok && history[i - 1] == prev_tok {
+        while crate::generated_low_ir::basin_cold_ram_cache_has_room_1633_ir(start as u64, i as u64)
+        {
+            if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(history[i] as u64, cur_tok as u64)
+                && crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                    history[i - 1] as u64,
+                    prev_tok as u64,
+                )
+            {
                 return Some(history[i + 1]);
             }
             i -= 1;
@@ -185,27 +191,32 @@ impl WeaverTreePlan {
         cap: usize,
     ) -> Option<Self> {
         let b_limit = max_b.min(Q4_VERIFY_MAX_B);
-        if b_limit < 3 || cap < 1 {
+        if !crate::generated_low_ir::weaver_bigram_len_ok_1633_ir(b_limit as u64)
+            || !crate::generated_low_ir::basin_cold_nonzero_1633_ir(cap as u64)
+        {
             return None;
         }
         let main_cap = main_drafts.len().min(cap).min(b_limit - 1);
-        if main_cap == 0 && mtp_drafts.is_empty() {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(main_cap as u64, 0)
+            && crate::generated_low_ir::basin_cold_eq_u64_1633_ir(mtp_drafts.len() as u64, 0)
+        {
             return None;
         }
 
         // Determine primary chain (placed LAST for rollback-free GDN O(1) swap!).
-        let primary: &[u32] = if main_cap > 0 {
-            &main_drafts[..main_cap]
-        } else {
-            let mc = mtp_drafts.len().min(cap).min(b_limit - 1);
-            &mtp_drafts[..mc]
-        };
-        if primary.is_empty() {
+        let primary: &[u32] =
+            if crate::generated_low_ir::basin_cold_nonzero_1633_ir(main_cap as u64) {
+                &main_drafts[..main_cap]
+            } else {
+                let mc = mtp_drafts.len().min(cap).min(b_limit - 1);
+                &mtp_drafts[..mc]
+            };
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(primary.len() as u64, 0) {
             return None;
         }
         let primary_len = primary.len();
         let mut free_slots = b_limit.saturating_sub(1 + primary_len);
-        if free_slots == 0 {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(free_slots as u64, 0) {
             return None;
         }
 
@@ -215,13 +226,21 @@ impl WeaverTreePlan {
         let mut root_branches: Vec<Vec<u32>> = Vec::with_capacity(2);
         let mut root_seen: Vec<u32> = vec![primary[0]];
 
-        if main_cap > 0 && !mtp_drafts.is_empty() && free_slots > 0 {
+        if crate::generated_low_ir::basin_cold_nonzero_1633_ir(main_cap as u64)
+            && crate::generated_low_ir::basin_cold_nonzero_1633_ir(mtp_drafts.len() as u64)
+            && crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+        {
             let m0 = mtp_drafts[0];
             if !root_seen.contains(&m0) {
                 root_seen.push(m0);
                 let mut br = vec![m0];
                 free_slots -= 1;
-                if mtp_drafts.len() >= 2 && free_slots > 0 && cap >= 2 {
+                if crate::generated_low_ir::basin_cold_ram_cache_full_1633_ir(
+                    mtp_drafts.len() as u64,
+                    2,
+                ) && crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+                    && crate::generated_low_ir::basin_cold_ram_cache_full_1633_ir(cap as u64, 2)
+                {
                     br.push(mtp_drafts[1]);
                     free_slots -= 1;
                 }
@@ -230,11 +249,16 @@ impl WeaverTreePlan {
         }
 
         if let Some((a0, cf0)) = alt_step0 {
-            if cf0 >= 0.20 && !root_seen.contains(&a0) && free_slots > 0 {
+            if cf0 >= 0.20
+                && !root_seen.contains(&a0)
+                && crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+            {
                 root_seen.push(a0);
                 let mut br = vec![a0];
                 free_slots -= 1;
-                if free_slots > 0 && cap >= 2 {
+                if crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+                    && crate::generated_low_ir::basin_cold_ram_cache_full_1633_ir(cap as u64, 2)
+                {
                     if let Some(suf1) = Self::suffix_bigram_next(history, cur_tok, a0) {
                         br.push(suf1);
                         free_slots -= 1;
@@ -247,13 +271,18 @@ impl WeaverTreePlan {
         // Collect secondary branch at `primary[0]` (depth 1 -> `alt_step1`, `cf >= 0.16`)
         // + parent-conditioned context suffix child!
         let mut step1_branch: Option<Vec<u32>> = None;
-        if main_cap >= 1 && free_slots > 0 && cap >= 2 {
+        if crate::generated_low_ir::basin_cold_nonzero_1633_ir(main_cap as u64)
+            && crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+            && crate::generated_low_ir::basin_cold_ram_cache_full_1633_ir(cap as u64, 2)
+        {
             if let Some((a1, cf1)) = alt_step1 {
                 let p1_main = primary.get(1).copied();
                 if p_d1 * cf1 >= 0.20 && Some(a1) != p1_main {
                     let mut br = vec![a1];
                     free_slots -= 1;
-                    if free_slots > 0 && cap >= 3 {
+                    if crate::generated_low_ir::basin_cold_nonzero_1633_ir(free_slots as u64)
+                        && crate::generated_low_ir::weaver_bigram_len_ok_1633_ir(cap as u64)
+                    {
                         if let Some(suf2) = Self::suffix_bigram_next(history, primary[0], a1) {
                             br.push(suf2);
                             let _ = free_slots.saturating_sub(1);
@@ -264,7 +293,12 @@ impl WeaverTreePlan {
             }
         }
 
-        if root_branches.is_empty() && step1_branch.is_none() {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(root_branches.len() as u64, 0)
+            && crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                u64::from(step1_branch.is_some()),
+                0,
+            )
+        {
             return None;
         }
 

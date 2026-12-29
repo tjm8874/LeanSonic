@@ -2160,7 +2160,7 @@ pub struct GenerationRequest {
 }
 
 /// Maximum byte length allowed for per-request `"cache_salt"` (`256` bytes, `#1616`).
-pub const MAX_CACHE_SALT_BYTES: usize = 256;
+pub const MAX_CACHE_SALT_BYTES: usize = crate::generated_spec::CACHE_SALT_MAX_BYTES_1633_SSOT;
 
 /// Validates a per-request `cache_salt` string against Lean 4 `CacheSaltIsolation1616`:
 /// byte length must be in `1..=256` and every byte must exclude NUL (`0x00`), C0 controls

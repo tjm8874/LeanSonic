@@ -31,14 +31,17 @@ use std::time::Instant;
 /// Canonical 4 KiB NVMe `O_DIRECT` sector alignment (`EngramPrefetch.lean` / `BasinKvColdTier1628.lean` SSOT).
 pub const BASIN_COLD_O_DIRECT_ALIGN: usize = crate::generated_spec::ENGRAM_O_DIRECT_ALIGN_SSOT;
 
-/// Default bounded Host RAM hot-block cache budget per layer in MiB (`8 MiB/layer` ≈ `126` INT8 blocks).
-pub const DEFAULT_COLD_RAM_CACHE_MIB: usize = 8;
+/// Default bounded Host RAM hot-block cache budget per layer in MiB (`8 MiB/layer` ≈ `126` INT8 blocks, Lean SSOT).
+pub const DEFAULT_COLD_RAM_CACHE_MIB: usize =
+    crate::generated_spec::BASIN_COLD_DEFAULT_RAM_CACHE_MIB_1633_SSOT;
 
-/// Default layer-ahead prefetch depth `L = 2` when `--basin-kv-tier nvme` is enabled.
-pub const DEFAULT_COLD_LOOKAHEAD: usize = 2;
+/// Default layer-ahead prefetch depth `L = 2` when `--basin-kv-tier nvme` is enabled (Lean SSOT).
+pub const DEFAULT_COLD_LOOKAHEAD: usize =
+    crate::generated_spec::BASIN_COLD_DEFAULT_LOOKAHEAD_1633_SSOT;
 
-/// Default background NVMe prefetch worker threads (`4` for parallel NVMe queue depth).
-pub const DEFAULT_COLD_IO_THREADS: usize = 4;
+/// Default background NVMe prefetch worker threads (`4` for parallel NVMe queue depth, Lean SSOT).
+pub const DEFAULT_COLD_IO_THREADS: usize =
+    crate::generated_spec::BASIN_COLD_DEFAULT_IO_THREADS_1633_SSOT;
 
 static COLD_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -92,7 +95,7 @@ impl AlignedColdBuf {
             .map_err(|e| format!("AlignedColdBuf layout error (len={len}): {e}"))?;
         // SAFETY: `len >= 4096 > 0` and `align == 4096` is a valid power of two.
         let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
+        if crate::generated_low_ir::basin_cold_nonzero_1633_ir(u64::from(ptr.is_null())) {
             return Err(format!("AlignedColdBuf allocation failed (len={len})"));
         }
         Ok(Self { ptr, layout, len })
@@ -328,7 +331,7 @@ pub fn resolve_cold_nvme_dir(explicit: Option<&Path>) -> PathBuf {
     }
     if let Ok(env_dir) = std::env::var("LEANSONIC_BASIN_KV_NVME_DIR") {
         let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
+        if crate::generated_low_ir::basin_cold_nonzero_1633_ir(trimmed.len() as u64) {
             return PathBuf::from(trimmed);
         }
     }
@@ -345,11 +348,11 @@ pub fn resolve_cold_direct_io() -> bool {
 
 /// Resolve persistent NVMe prefetch worker count (`LEANSONIC_BASIN_KV_IO_THREADS`, default `4`, clamped `1..=8`).
 pub fn resolve_cold_io_threads() -> usize {
-    std::env::var("LEANSONIC_BASIN_KV_IO_THREADS")
+    let raw = std::env::var("LEANSONIC_BASIN_KV_IO_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_COLD_IO_THREADS)
-        .clamp(1, 8)
+        .unwrap_or(DEFAULT_COLD_IO_THREADS);
+    crate::generated_low_ir::basin_cold_clamp_io_threads_1633_ir(raw as u64) as usize
 }
 
 /// Per-layer NVMe Cold Tier backing file + strictly bounded `O(1)` Host RAM hot-block cache (`#1628`).
@@ -453,7 +456,7 @@ impl BasinKvColdBacking {
     #[inline]
     pub fn get_ram_cached(&self, block_idx: usize) -> Option<Arc<ColdBlockRecord>> {
         let rec = self.ram_cache.get(&block_idx).map(Arc::clone);
-        if rec.is_some() {
+        if crate::generated_low_ir::basin_cold_nonzero_1633_ir(u64::from(rec.is_some())) {
             self.stats.ram_cache_hits.fetch_add(1, Ordering::Relaxed);
         }
         rec
@@ -485,7 +488,10 @@ impl BasinKvColdBacking {
             let slice = buf.as_mut_slice();
             let raw = rec.as_bytes();
             slice[..raw.len()].copy_from_slice(raw);
-            if raw.len() < self.layout.record_stride {
+            if crate::generated_low_ir::basin_cold_needs_pad_1633_ir(
+                raw.len() as u64,
+                self.layout.record_stride as u64,
+            ) {
                 slice[raw.len()..self.layout.record_stride].fill(0);
             }
             self.file
@@ -504,23 +510,33 @@ impl BasinKvColdBacking {
             .nvme_bytes_written
             .fetch_add(self.layout.record_stride as u64, Ordering::Relaxed);
 
-        if self.ram_cache_cap > 0 {
+        if crate::generated_low_ir::basin_cold_ram_cache_enabled_1633_ir(self.ram_cache_cap as u64)
+        {
             let arc_rec = Arc::new(rec);
             if let std::collections::hash_map::Entry::Occupied(mut e) =
                 self.ram_cache.entry(block_idx)
             {
                 e.insert(arc_rec);
             } else {
-                while self.ram_cache.len() >= self.ram_cache_cap {
+                while crate::generated_low_ir::basin_cold_ram_cache_full_1633_ir(
+                    self.ram_cache.len() as u64,
+                    self.ram_cache_cap as u64,
+                ) {
                     if let Some(evict_blk) = self.evict_order.pop_front() {
                         self.ram_cache.remove(&evict_blk);
                     } else {
                         break;
                     }
                 }
-                if self.ram_cache.len() < self.ram_cache_cap {
+                if crate::generated_low_ir::basin_cold_ram_cache_has_room_1633_ir(
+                    self.ram_cache.len() as u64,
+                    self.ram_cache_cap as u64,
+                ) {
                     self.ram_cache.insert(block_idx, arc_rec);
-                    if block_idx >= self.sink_blocks_pinned {
+                    if crate::generated_low_ir::basin_cold_block_evictable_1633_ir(
+                        block_idx as u64,
+                        self.sink_blocks_pinned as u64,
+                    ) {
                         self.evict_order.push_back(block_idx);
                     }
                 }
@@ -656,7 +672,8 @@ impl BasinKvPrefetchCoordinator {
             crate::generated_low_ir::basin_cold_clamp_lookahead_1628_ir(lookahead as u64) as usize;
         let ring_slots =
             crate::generated_low_ir::basin_cold_ring_slots_1628_ir(clamped_l as u64) as usize;
-        let n_workers = n_workers.clamp(1, 8);
+        let n_workers =
+            crate::generated_low_ir::basin_cold_clamp_io_threads_1633_ir(n_workers as u64) as usize;
         let slots = (0..ring_slots)
             .map(|_| Arc::new(RingSlotState::new()))
             .collect();
@@ -679,13 +696,22 @@ impl BasinKvPrefetchCoordinator {
                             Ok(g) => g,
                             Err(_) => return,
                         };
-                        while guard.jobs.is_empty() && !guard.shutdown {
+                        while crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                            guard.jobs.len() as u64,
+                            0,
+                        ) && !guard.shutdown
+                        {
                             guard = match cv.wait(guard) {
                                 Ok(g) => g,
                                 Err(_) => return,
                             };
                         }
-                        if guard.shutdown && guard.jobs.is_empty() {
+                        if guard.shutdown
+                            && crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                                guard.jobs.len() as u64,
+                                0,
+                            )
+                        {
                             return;
                         }
                         guard.jobs.pop_front()
@@ -694,10 +720,11 @@ impl BasinKvPrefetchCoordinator {
                         continue;
                     };
                     // Ensure thread-local 4 KiB-aligned buffer covers `job.layout.record_stride`.
-                    let need_realloc = local_buf
-                        .as_ref()
-                        .is_none_or(|b| b.as_slice().len() < job.layout.record_stride);
-                    if need_realloc {
+                    let cur_buf_len = local_buf.as_ref().map_or(0, |b| b.as_slice().len());
+                    if crate::generated_low_ir::basin_cold_buf_too_small_1633_ir(
+                        cur_buf_len as u64,
+                        job.layout.record_stride as u64,
+                    ) {
                         local_buf = AlignedColdBuf::new(job.layout.record_stride).ok();
                     }
                     let mut fetched: Vec<(usize, Arc<ColdBlockRecord>)> =
@@ -717,12 +744,18 @@ impl BasinKvPrefetchCoordinator {
                         }
                     }
                     if let Ok(mut sg) = job.slot.inner.lock() {
-                        if sg.generation == job.generation {
+                        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                            sg.generation,
+                            job.generation,
+                        ) {
                             for (blk, rec) in fetched {
                                 sg.blocks.insert(blk, rec);
                             }
                             sg.pending_chunks = sg.pending_chunks.saturating_sub(1);
-                            if sg.pending_chunks == 0 {
+                            if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+                                sg.pending_chunks as u64,
+                                0,
+                            ) {
                                 job.slot.ready_cv.notify_all();
                             }
                         }
@@ -757,7 +790,7 @@ impl BasinKvPrefetchCoordinator {
     /// Compute the Lean-verified layer-ahead prefetch target (`cur + L` or `None` if out of range).
     #[inline]
     pub fn prefetch_target_layer(&self, cur_layer: usize, total_layers: usize) -> Option<usize> {
-        if self.lookahead == 0 {
+        if !crate::generated_low_ir::basin_cold_nonzero_1633_ir(self.lookahead as u64) {
             return None;
         }
         let t = crate::generated_low_ir::basin_cold_prefetch_target_1628_ir(
@@ -765,7 +798,10 @@ impl BasinKvPrefetchCoordinator {
             self.lookahead as u64,
             total_layers as u64,
         ) as usize;
-        if t < total_layers {
+        if crate::generated_low_ir::basin_cold_target_in_bounds_1633_ir(
+            t as u64,
+            total_layers as u64,
+        ) {
             Some(t)
         } else {
             None
@@ -793,7 +829,7 @@ impl BasinKvPrefetchCoordinator {
         ) as usize;
         let slot = Arc::clone(&self.slots[slot_idx]);
         let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
-        if unique.is_empty() {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(unique.len() as u64, 0) {
             if let Ok(mut sg) = slot.inner.lock() {
                 sg.generation = generation;
                 sg.layer_idx = target_layer;
@@ -856,13 +892,21 @@ impl BasinKvPrefetchCoordinator {
         let Ok(mut sg) = slot.inner.lock() else {
             return (HashMap::new(), 0);
         };
-        if sg.layer_idx != layer_idx {
+        if !crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+            sg.layer_idx as u64,
+            layer_idx as u64,
+        ) {
             return (HashMap::new(), 0);
         }
         let mut wait_ns = 0u64;
-        if wait_if_in_flight && sg.pending_chunks > 0 {
+        if crate::generated_low_ir::basin_cold_should_wait_1633_ir(
+            u64::from(wait_if_in_flight),
+            sg.pending_chunks as u64,
+        ) {
             let expected_gen = sg.generation;
-            while sg.generation == expected_gen && sg.pending_chunks > 0 {
+            while crate::generated_low_ir::basin_cold_eq_u64_1633_ir(sg.generation, expected_gen)
+                && crate::generated_low_ir::basin_cold_nonzero_1633_ir(sg.pending_chunks as u64)
+            {
                 sg = match slot.ready_cv.wait(sg) {
                     Ok(g) => g,
                     Err(_) => return (HashMap::new(), 0),
@@ -870,7 +914,10 @@ impl BasinKvPrefetchCoordinator {
             }
             wait_ns = t0.elapsed().as_nanos() as u64;
         }
-        if sg.layer_idx != layer_idx {
+        if !crate::generated_low_ir::basin_cold_eq_u64_1633_ir(
+            sg.layer_idx as u64,
+            layer_idx as u64,
+        ) {
             return (HashMap::new(), wait_ns);
         }
         let blocks = std::mem::take(&mut sg.blocks);

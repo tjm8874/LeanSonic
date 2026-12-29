@@ -105,6 +105,7 @@ import LeanSonic.Proofs.CurveKDepthProbe1635
 import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.IncrementalDiskRepark1617
 import LeanSonic.Proofs.SelfSsotAudit29_1615
+import LeanSonic.Proofs.SelfSsotAudit30_1633
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601
@@ -2365,6 +2366,50 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpScalesTile1615 ++ ";"
     , "pub const QP_BF16_ROW_WIDTH_1615_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.qpBf16RowWidth1615 ++ ";"
+    , "pub const BASIN_COLD_DEFAULT_RAM_CACHE_MIB_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.basinColdDefaultRamCacheMib1633 ++ ";"
+    , "pub const BASIN_COLD_DEFAULT_LOOKAHEAD_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.basinColdDefaultLookahead1633 ++ ";"
+    , "pub const BASIN_COLD_DEFAULT_IO_THREADS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.basinColdDefaultIoThreads1633 ++ ";"
+    , "pub const BASIN_COLD_MAX_IO_THREADS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.basinColdMaxIoThreads1633 ++ ";"
+    , "pub const CACHE_SALT_MAX_BYTES_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.cacheSaltMaxBytes1633 ++ ";"
+    , "pub const Q4_BATCH_THINK_HEADROOM_1601_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.q4BatchThinkHeadroom1601Bytes1633 ++ ";"
+    , "pub const Q4_PROMPT_END_MIN_TOKENS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.q4PromptEndMinTokens1633 ++ ";"
+    , "pub const POSIX_FLOCK_LOCK_EX_1633_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.posixFlockLockEx1633 ++ ";"
+    , "pub const POSIX_FLOCK_LOCK_NB_1633_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.posixFlockLockNb1633 ++ ";"
+    , "pub const HIVE_MAX_HTTP_BODY_BYTES_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.hiveMaxHttpBodyBytes1633 ++ ";"
+    , "pub const MG_DF2_SWA_BLOCK_ROWS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.mgDf2SwaBlockRows1633 ++ ";"
+    , "pub const MG_DF2_SWA_NUM_BLOCKS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.mgDf2SwaNumBlocks1633 ++ ";"
+    , "pub const INK2_EXP_W13_BYTES_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.ink2ExpW13Bytes1633 ++ ";"
+    , "pub const INK2_EXPERT_BYTES_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.ink2ExpertBytes1633 ++ ";"
+    , "pub const INK2_LAYER_EXPERT_BYTES_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.ink2LayerExpertBytes1633 ++ ";"
+    , "pub const MXFP8_SCALE_BLOCK_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.mxfp8ScaleBlock1633 ++ ";"
+    , "pub const MXFP8_SCALE_MAX_BANKS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.mxfp8ScaleMaxBanks1633 ++ ";"
+    , "pub const MXFP8_MEAN_SCALE_MAX_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.mxfp8MeanScaleMax1633 ++ ";"
+    , "pub const EPISODIC_RECALL_MAGIC_1633_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.episodicRecallMagic1633 ++ ";"
+    , "pub const DORY2_TOK_IM_END_1633_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.dory2TokImEnd1633 ++ ";"
+    , "pub const Q38_QSA_ATTN_SPLITS_1633_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.q38QsaAttnSplits1633 ++ ";"
+    , "pub const FNV1A_64_PRIME_1633_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit30_1633.fnv1a64Prime1633 ++ ";"
     , "pub const RANS_PRECISION_BITS_1597_SSOT: u32 = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.ransPrecisionBits1597 ++ ";"
     , "pub const RANS_TOTAL_FREQ_1597_SSOT: u32 = "
@@ -3796,6 +3841,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.CacheSaltIsolation1616.cacheSaltIsolation1616Fns ++
         LeanSonic.Proofs.IncrementalDiskRepark1617.incrementalDiskRepark1617Fns ++
         LeanSonic.Proofs.SelfSsotAudit29_1615.selfSsotAudit29_1615Fns ++
+        LeanSonic.Proofs.SelfSsotAudit30_1633.selfSsotAudit30_1633Fns ++
         LeanSonic.Proofs.TiktokenShortMerge1600.tiktokenShortMerge1600Fns ++
         LeanSonic.Proofs.Qwen38MtpParallelRow01_1596.qwen38MtpParallelRow01_1596Fns ++
         LeanSonic.Proofs.Qwen4BatchThinkCut1601.qwen4BatchThinkCut1601Fns ++

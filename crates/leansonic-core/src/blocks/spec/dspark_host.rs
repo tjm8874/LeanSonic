@@ -1559,7 +1559,7 @@ impl std::hash::Hasher for MixHasher {
 }
 
 impl ContextCopyIndex {
-    const BASE: u64 = 0x0000_0100_0000_01b3;
+    const BASE: u64 = crate::generated_spec::FNV1A_64_PRIME_1633_SSOT;
 
     pub fn new(min_match: usize) -> Self {
         Self {

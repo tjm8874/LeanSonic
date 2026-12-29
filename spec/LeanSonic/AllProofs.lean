@@ -147,6 +147,7 @@ import LeanSonic.Proofs.CurveKDepthProbe1635
 import LeanSonic.Proofs.CacheSaltIsolation1616
 import LeanSonic.Proofs.IncrementalDiskRepark1617
 import LeanSonic.Proofs.SelfSsotAudit29_1615
+import LeanSonic.Proofs.SelfSsotAudit30_1633
 import LeanSonic.Proofs.TiktokenShortMerge1600
 import LeanSonic.Proofs.Qwen38MtpParallelRow01_1596
 import LeanSonic.Proofs.Qwen4BatchThinkCut1601

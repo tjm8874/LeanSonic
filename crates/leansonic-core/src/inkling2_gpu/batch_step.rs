@@ -51,7 +51,8 @@ impl Inkling2GpuEngine {
             }
             if let (Some(&first_il), Some(pf)) = (spilled_schedule.first(), &self.d_w13_prefetch) {
                 if let TierBuf::HostPinned(hp0) = &self.expert_weights[first_il][0] {
-                    const EXP_W13_BYTES: usize = 2 * FF * (D / 2);
+                    const EXP_W13_BYTES: usize =
+                        crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
                     let pf_n = pf.pf_exps.min(N_EXP);
                     unsafe {
                         check_cu(

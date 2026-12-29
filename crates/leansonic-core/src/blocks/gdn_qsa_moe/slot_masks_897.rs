@@ -18,7 +18,7 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr, DeviceBuf};
 use core::ffi::c_void;
 
 /// Maximum concurrent physical Qwen4 serving slots supported by per-slot mask isolation (`#897`).
-pub(crate) const MAX_MASK_SLOTS_897: usize = 32;
+pub(crate) const MAX_MASK_SLOTS_897: usize = crate::generated_spec::MS_MAX_SLOTS_1403_SSOT;
 
 /// Per-slot mask state bank for physical slots `0..32` (`#897`).
 ///
