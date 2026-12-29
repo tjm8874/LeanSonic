@@ -83,6 +83,7 @@ import LeanSonic.Proofs.Dory2WyHistAndShortSuffix1518_1519
 import LeanSonic.Proofs.ToolChoiceFastPaths1513_1514
 import LeanSonic.Proofs.Inkling2BatchPrefillAndToolSpec1523_1524
 import LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541
+import LeanSonic.Proofs.Inkling2CancelCheckpoint1652
 import LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549
 import LeanSonic.Proofs.SpecSamplingIndexedResidual1560
 import LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569
@@ -3819,6 +3820,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAudit1545_1546.hardeningAudit1545_1546Fns ++
         LeanSonic.Proofs.SelfSsotAudit25_1544.selfSsotAudit25_1544Fns ++
         LeanSonic.Proofs.Inkling2ForcedPrefixAndFracPrefill1540_1541.inkling2ForcedPrefixAndFracPrefill1540_1541Fns ++
+        LeanSonic.Proofs.Inkling2CancelCheckpoint1652.inkling2CancelCheckpoint1652Fns ++
         LeanSonic.Proofs.MuseGlimmerSwaLiveExactAndBlockShare1548_1549.mgSwaLiveExactAndBlockShare1548_1549Fns ++
         LeanSonic.Proofs.SpecSamplingIndexedResidual1560.specSamplingIndexedResidual1560Fns ++
         LeanSonic.Proofs.Qwen38SampledMtpOpt1564_1569.qwen38SampledMtpOpt1564_1569Fns ++
