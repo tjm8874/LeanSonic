@@ -11265,6 +11265,118 @@ pub const fn audit29_u64_eq_1615_ir(a: u64, b: u64) -> bool {
     ((a) == (b))
 }
 
+/// SSOT #1633: true iff bounded BasinKV cold-tier RAM hot cache cap > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ram_cache_enabled_1633_ir(a: u64) -> bool {
+    ((0u64) < (a))
+}
+
+/// SSOT #1633: true iff bounded BasinKV cold-tier RAM hot cache has reached cap (len >= cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ram_cache_full_1633_ir(a: u64, b: u64) -> bool {
+    ((b) <= (a))
+}
+
+/// SSOT #1633: true iff bounded BasinKV cold-tier RAM hot cache has room (len < cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_ram_cache_has_room_1633_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1633: true iff block_idx >= sink_blocks_pinned (eligible for FIFO eviction).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_block_evictable_1633_ir(a: u64, b: u64) -> bool {
+    ((b) <= (a))
+}
+
+/// SSOT #1633: true iff raw payload bytes < 4 KiB-aligned record_stride (zero-pad tail).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_needs_pad_1633_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1633: true iff prefetch target layer index < total_layers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_target_in_bounds_1633_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1633: exact u64 equality guard for generation/layer matching in BasinKV cold ring.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_eq_u64_1633_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// SSOT #1633: true iff count/flag > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_nonzero_1633_ir(a: u64) -> bool {
+    ((0u64) < (a))
+}
+
+/// SSOT #1633: true iff aligned staging buffer len < required record_stride.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_buf_too_small_1633_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1633: clamp BasinKV cold-tier NVMe prefetch thread count into [1, 8].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_clamp_io_threads_1633_ir(a: u64) -> u64 {
+    (if ((a) < (1u64)) { 1u64 } else { (if ((8u64) < (a)) { 8u64 } else { a }) })
+}
+
+/// SSOT #1633: true iff wait_if_in_flight != 0 and pending_chunks > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_should_wait_1633_ir(a: u64, b: u64) -> bool {
+    (((0u64) < (a)) && ((0u64) < (b)))
+}
+
+/// SSOT #1633: true iff free VRAM >= required headroom bytes (e.g. 512 MiB #1601).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_vram_headroom_ok_1633_ir(a: u64, b: u64) -> bool {
+    ((b) <= (a))
+}
+
+/// SSOT #1633: true iff token history length >= 3 for suffix bigram continuation lookup.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_bigram_len_ok_1633_ir(a: u64) -> bool {
+    ((3u64) <= (a))
+}
+
+/// SSOT #1633: true iff unified NVFP4 cache raw capacity >= min_unified_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_unified_cap_ok_1633_ir(a: u64, b: u64) -> bool {
+    ((b) <= (a))
+}
+
 /// Lean #1600 LowRustIR: true iff piece length is in `[2, 128)` for stack-allocated `[u8; 128]`/`[u32; 128]` adjacent-rank BPE merge.
 #[inline]
 #[rustfmt::skip]

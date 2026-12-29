@@ -1703,7 +1703,7 @@ impl Inkling2GpuEngine {
         }
 
         if eng.spilled_expert_layers > 0 {
-            const EXP_W13_BYTES: usize = 2 * FF * (D / 2);
+            const EXP_W13_BYTES: usize = crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
             let (free_pre, _) = eng.ctx.mem_info()?;
             let pf_exps = (free_pre.saturating_sub(user_reserve.saturating_add(48 * 1024 * 1024))
                 / EXP_W13_BYTES)
@@ -1949,7 +1949,7 @@ impl Inkling2GpuEngine {
         if !self.use_moe_dp4a || self.ternary_up_scratch.is_some() {
             return Ok(());
         }
-        const EXPERT_BYTES: usize = D * FF;
+        const EXPERT_BYTES: usize = crate::generated_spec::INK2_EXPERT_BYTES_1633_SSOT;
         let scratch = &self.prefill.layer_workspace.pair_output;
         let batch = (scratch.byte_len / EXPERT_BYTES).min(N_EXP);
         if batch == 0 {
@@ -2035,7 +2035,7 @@ impl Inkling2GpuEngine {
         let mut budget = mib
             .saturating_mul(1 << 20)
             .min(free.saturating_sub(reserve.saturating_add(growth)));
-        const BYTES: usize = N_EXP * FF * D;
+        const BYTES: usize = crate::generated_spec::INK2_LAYER_EXPERT_BYTES_1633_SSOT;
         let mut cached = 0;
         // Complete any queued weight decoding before the independent startup pack launches.
         self.ctx.sync_compute()?;

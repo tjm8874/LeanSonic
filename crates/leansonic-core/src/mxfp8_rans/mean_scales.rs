@@ -3,7 +3,7 @@
 use super::scale_context::{encode_with_context, valid_shape, ScaleDecoder};
 use super::*;
 
-const MAX: usize = 8 * 255;
+const MAX: usize = crate::generated_spec::MXFP8_MEAN_SCALE_MAX_1633_SSOT;
 struct MeanContext {
     left: [u8; MAX + 1],
     above: [u8; MAX + 1],

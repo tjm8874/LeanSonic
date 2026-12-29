@@ -506,8 +506,8 @@ pub mod lock {
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
+    const LOCK_EX: i32 = leansonic_core::generated_spec::POSIX_FLOCK_LOCK_EX_1633_SSOT;
+    const LOCK_NB: i32 = leansonic_core::generated_spec::POSIX_FLOCK_LOCK_NB_1633_SSOT;
 
     /// Unified cross-convention physical GPU lock (`#1498`): acquires ALL canonical lock paths
     /// for a physical GPU in deterministic lexicographical order so `leansonic_contribute`

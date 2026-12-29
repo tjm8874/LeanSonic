@@ -1979,7 +1979,8 @@ impl Q4SlotCacheManager {
     /// cold prefill is faster than checkpoint capture + restore, so skipping avoids wasted
     /// D2H traffic and co-resident slot ITL stalls on short requests while preserving `>= 99%`
     /// reuse on long multi-turn / `<think>`-strip sessions.
-    pub const PROMPT_END_MIN_TOKENS: usize = 512;
+    pub const PROMPT_END_MIN_TOKENS: usize =
+        leansonic_core::generated_spec::Q4_PROMPT_END_MIN_TOKENS_1633_SSOT;
 
     pub fn save_prompt_end(&mut self, gpu: &mut Qwen4GpuEngine, slot: usize, prompt: &[u32]) {
         // Issue #1032: Prefer draining the zero-extra-pass 64-aligned `ExactFp32` in-prefill

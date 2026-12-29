@@ -758,8 +758,8 @@ impl MuseGlimmerDflash2Gpu {
         ctx_len: usize,
         blocks: &[(usize, &[u8])],
     ) -> Result<(), String> {
-        const BLOCK_ROWS: usize = 64;
-        const NUM_BLOCKS: usize = DF2_SWA_RING / BLOCK_ROWS;
+        const BLOCK_ROWS: usize = crate::generated_spec::MG_DF2_SWA_BLOCK_ROWS_1633_SSOT;
+        const NUM_BLOCKS: usize = crate::generated_spec::MG_DF2_SWA_NUM_BLOCKS_1633_SSOT;
         if blocks.len() != NUM_BLOCKS {
             return Err(format!(
                 "mg_df2 restore_slot0_kv_from_blocks_raw: expected {NUM_BLOCKS} blocks, got {}",

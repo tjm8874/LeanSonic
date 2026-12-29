@@ -55,7 +55,7 @@ pub enum Dory2KvMode {
 }
 
 #[cfg(test)]
-const DORY2_TOK_IM_END: u32 = 2;
+const DORY2_TOK_IM_END: u32 = crate::generated_spec::DORY2_TOK_IM_END_1633_SSOT;
 
 pub static NEXT_DORY2_ENGINE_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);
 pub static NEXT_DORY2_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(DORY2_ID_COUNTER_INIT_1465_SSOT);

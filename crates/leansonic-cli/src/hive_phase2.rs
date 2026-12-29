@@ -35,7 +35,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize =
+    leansonic_core::generated_spec::HIVE_MAX_HTTP_BODY_BYTES_1633_SSOT;
 
 // ---------------------------------------------------------------------------
 // Boot ID, Disk Quota & Foreground Probe Helpers (portable POSIX, zero unsafe)

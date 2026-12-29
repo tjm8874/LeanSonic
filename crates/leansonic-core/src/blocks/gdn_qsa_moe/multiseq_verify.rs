@@ -790,10 +790,10 @@ impl Qwen4GpuEngine {
         if self.ms_verify_snap.is_some() {
             return true;
         }
-        const HEADROOM_1601: usize = 512 * 1024 * 1024;
-        self.ctx
-            .mem_info()
-            .is_ok_and(|(free, _)| free >= HEADROOM_1601)
+        const HEADROOM_1601: usize = crate::generated_spec::Q4_BATCH_THINK_HEADROOM_1601_SSOT;
+        self.ctx.mem_info().is_ok_and(|(free, _)| {
+            low_ir::gdn_qsa_vram_headroom_ok_1633_ir(free as u64, HEADROOM_1601 as u64)
+        })
     }
 
     /// Returns true if all `slots` can safely run `verify_batch_slots` (both dense `< 2048` and

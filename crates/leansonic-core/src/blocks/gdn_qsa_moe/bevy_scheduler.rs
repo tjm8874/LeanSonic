@@ -61,7 +61,7 @@ impl BevyExpertCache {
         layers: &[Q4LayerGpu],
         spilled_layers: usize,
     ) -> Result<Option<Self>, String> {
-        if spilled_layers == 0 {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(spilled_layers as u64, 0) {
             return Ok(None);
         }
         let mut spilled_nvfp4_indices = Vec::new();
@@ -70,7 +70,8 @@ impl BevyExpertCache {
                 spilled_nvfp4_indices.push(li);
             }
         }
-        if spilled_nvfp4_indices.is_empty() {
+        if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(spilled_nvfp4_indices.len() as u64, 0)
+        {
             return Ok(None);
         }
 
@@ -100,7 +101,12 @@ impl BevyExpertCache {
                 .ok()
                 .as_deref()
                 == Some("1");
-        if unified_want && unified_raw_cap < min_unified_cap {
+        if unified_want
+            && !crate::generated_low_ir::bevy_unified_cap_ok_1633_ir(
+                unified_raw_cap as u64,
+                min_unified_cap as u64,
+            )
+        {
             eprintln!(
                 "[qwen4] unified NVFP4 cache disabled: only {} MiB headroom ({} < {} min slots); falling back to shared_stage",
                 unified_avail / (1024 * 1024),

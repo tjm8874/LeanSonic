@@ -1,8 +1,8 @@
 //! Lossless MXFP8 expert codes conditioned on their existing E8M0 block scale.
 use super::*;
 
-const BLOCK: usize = 32;
-const MAX_BANKS: usize = 8;
+const BLOCK: usize = crate::generated_spec::MXFP8_SCALE_BLOCK_1633_SSOT;
+const MAX_BANKS: usize = crate::generated_spec::MXFP8_SCALE_MAX_BANKS_1633_SSOT;
 
 fn bank_map(cuts: &[u8]) -> [u8; 256] {
     std::array::from_fn(|value| cuts.partition_point(|&cut| usize::from(cut) <= value) as u8)

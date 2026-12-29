@@ -84,7 +84,7 @@ impl QsaFastKernels {
     }
 }
 
-pub(super) const QSA_ATTN_SPLITS: usize = 66;
+pub(super) const QSA_ATTN_SPLITS: usize = crate::generated_spec::Q38_QSA_ATTN_SPLITS_1633_SSOT;
 
 pub(super) struct QsaDecodeScratch {
     pub(super) sel_blocks: DeviceBuf, // [512] i32
