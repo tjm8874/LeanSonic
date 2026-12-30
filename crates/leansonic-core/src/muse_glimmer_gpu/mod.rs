@@ -33,10 +33,30 @@ impl MuseGlimmerGpuEngine {
     /// Validates the declarative `Muse-Glimmer-1.5` `ModelBlueprint` via Lean 4 IR and loads
     /// the composable `SwaGqaDenseNvfp4Engine` with `kernels/muse_glimmer_sm120.cu`.
     pub fn load_from_dir(dir: &Path, max_ctx: usize) -> Result<Self, String> {
-        let bp_desc = muse_glimmer_blueprint_descriptor(1, max_ctx.max(1), true)?;
+        let planned_slots = std::env::var("LEANSONIC_SEQS")
+            .ok()
+            .or_else(|| std::env::var("LEANSONIC_MG_CONCURRENCY").ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        Self::load_from_dir_with_hints(dir, max_ctx, true, planned_slots)
+    }
+
+    /// Drafter- and slot-aware loader (`#1661`): reclaims `2,304 MiB` (`52/52` VRAM residency on
+    /// 16 GB GPUs!) when `want_dflash2 == false` and reserves multi-slot KV/DFlash-2 headroom when
+    /// `planned_slots > 1` (`37/52` resident at `C = 16` with `0 OOM`).
+    pub fn load_from_dir_with_hints(
+        dir: &Path,
+        max_ctx: usize,
+        want_dflash2: bool,
+        planned_slots: usize,
+    ) -> Result<Self, String> {
+        let slots_clamped = planned_slots.clamp(1, 16);
+        let bp_desc =
+            muse_glimmer_blueprint_descriptor(slots_clamped, max_ctx.max(1), want_dflash2)?;
         let _bp_validated = BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;
         let src = cuda_mg_src();
-        Self::load_from_dir_with_cuda(dir, max_ctx, &src)
+        Self::load_from_dir_with_cuda_and_hints(dir, max_ctx, want_dflash2, slots_clamped, &src)
     }
 
     /// Loads the sibling `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 block with CUDA Graph capture.

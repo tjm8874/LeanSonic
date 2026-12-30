@@ -534,8 +534,9 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8192)
                 .max(prompt_ids.len() + max_tokens + 64);
-            let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir, max_ctx)?;
             let want_df2 = spec_auto || spec_opt != Some(0);
+            let mut gpu =
+                MuseGlimmerGpuEngine::load_from_dir_with_hints(dir, max_ctx, want_df2, 1)?;
             let has_df2 = if want_df2 {
                 gpu.load_dflash2_from_dir(dir)?
             } else {
@@ -1876,17 +1877,24 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     if is_muse_glimmer {
-        let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir_path, max_ctx)?;
-        if !use_graph {
-            gpu.set_use_graph(false);
-        }
         let mg_conc: usize = env::var("LEANSONIC_MG_CONCURRENCY")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .clamp(1, 16);
+        let want_df2 = spec_opt.unwrap_or(0) > 0 || spec_auto;
+        let mut gpu =
+            MuseGlimmerGpuEngine::load_from_dir_with_hints(dir_path, max_ctx, want_df2, mg_conc)?;
+        if !use_graph {
+            gpu.set_use_graph(false);
+        }
         if mg_conc > 1 {
             gpu.init_slots(mg_conc)?;
+            let use_df2 = if want_df2 {
+                gpu.load_dflash2_from_dir(dir_path)?
+            } else {
+                false
+            };
             for r in 0..repeat {
                 for s in 0..mg_conc {
                     gpu.reset_slot(s);
@@ -1900,15 +1908,34 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 let slots: Vec<usize> = (0..mg_conc).collect();
                 let mut per_slot: Vec<Vec<u32>> = cur_toks.iter().map(|&t| vec![t]).collect();
                 let t1 = Instant::now();
-                for _ in 1..n_gen {
-                    let next = gpu.decode_batch_slots(&slots, &cur_toks)?;
-                    for (i, &tok) in next.iter().enumerate() {
-                        per_slot[i].push(tok);
+                let mut steps = 0usize;
+                if use_df2 && gpu.can_decode_batch_df2(&slots) {
+                    while per_slot.iter().any(|v| v.len() < n_gen)
+                        && gpu.can_decode_batch_df2(&slots)
+                    {
+                        let acc_all = gpu.decode_batch_slots_df2(&slots, &cur_toks)?;
+                        steps += 1;
+                        for (i, acc) in acc_all.into_iter().enumerate() {
+                            for tid in acc {
+                                if per_slot[i].len() < n_gen {
+                                    per_slot[i].push(tid);
+                                }
+                                cur_toks[i] = tid;
+                            }
+                        }
                     }
-                    cur_toks = next;
+                } else {
+                    for _ in 1..n_gen {
+                        let next = gpu.decode_batch_slots(&slots, &cur_toks)?;
+                        steps += 1;
+                        for (i, &tok) in next.iter().enumerate() {
+                            per_slot[i].push(tok);
+                        }
+                        cur_toks = next;
+                    }
                 }
                 let decode_s = t1.elapsed().as_secs_f64();
-                let total_toks = mg_conc * n_gen.saturating_sub(1);
+                let total_toks: usize = per_slot.iter().map(|v| v.len().saturating_sub(1)).sum();
                 let agg_tps = if decode_s > 0.0 {
                     total_toks as f64 / decode_s
                 } else {
@@ -1916,15 +1943,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 };
                 let all_equal = per_slot.windows(2).all(|w| w[0] == w[1]);
                 println!(
-                    "[muse-glimmer C={mg_conc}] rep={}/{} prefill_all={:.2}ms decode_agg={:.1} tok/s ({:.1} tok/s/user, {:.2} ms/step, {} toks in {:.3}s, slot_parity={})",
+                    "[muse-glimmer C={mg_conc} df2={use_df2}] rep={}/{} prefill_all={:.2}ms decode_agg={:.1} tok/s ({:.1} tok/s/user, {:.2} ms/step, {} toks in {:.3}s, steps={}, slot_parity={})",
                     r + 1,
                     repeat,
                     prefill_ms,
                     agg_tps,
                     agg_tps / (mg_conc as f64),
-                    (decode_s * 1000.0) / (n_gen.saturating_sub(1).max(1) as f64),
+                    (decode_s * 1000.0) / (steps.max(1) as f64),
                     total_toks,
                     decode_s,
+                    steps,
                     all_equal
                 );
                 if r + 1 == repeat {
@@ -3028,16 +3056,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(16384);
-            let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir, max_ctx)?;
             let seqs: usize = env::var("LEANSONIC_SEQS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1)
                 .clamp(1, 16);
+            let want_df2 = spec_auto || spec_opt != Some(0);
+            let mut gpu =
+                MuseGlimmerGpuEngine::load_from_dir_with_hints(dir, max_ctx, want_df2, seqs)?;
             if seqs > 1 {
                 gpu.init_slots(seqs)?;
             }
-            let want_df2 = spec_auto || spec_opt != Some(0);
             let has_df2 = if want_df2 {
                 gpu.load_dflash2_from_dir(dir)?
             } else {

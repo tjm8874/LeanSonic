@@ -50,12 +50,12 @@ use crate::generated_low_ir::{
     mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
-    MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
-    MG_BASIN_STAGE_HEADROOM_BYTES_SSOT, MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT,
-    MG_BASIN_STAGE_SLICE_ALIGN_SSOT, MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT,
-    MG_EPS_POST_NORM_SSOT, MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT,
-    MG_HEADS_SSOT, MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT,
-    MG_LAYERS_SSOT, MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
+    MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT, MG_BASIN_STAGE_HEADROOM_BYTES_SSOT,
+    MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT, MG_BASIN_STAGE_SLICE_ALIGN_SSOT,
+    MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
+    MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT, MG_HEADS_SSOT,
+    MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT,
+    MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
     MG_MIN_SPLITKV_SPLITS_SSOT, MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT,
     MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_RECENT_TOKENS_CAP_1442_SSOT,
     MG_RECENT_TOKENS_DRAIN_1442_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT, MG_SOLO_VERIFY_BUCKETS_SSOT,
@@ -1798,6 +1798,22 @@ impl SwaGqaDenseNvfp4Engine {
         max_ctx: usize,
         cuda_src: &str,
     ) -> Result<Self, String> {
+        let planned_slots = std::env::var("LEANSONIC_SEQS")
+            .ok()
+            .or_else(|| std::env::var("LEANSONIC_MG_CONCURRENCY").ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        Self::load_from_dir_with_cuda_and_hints(dir, max_ctx, true, planned_slots, cuda_src)
+    }
+
+    pub fn load_from_dir_with_cuda_and_hints(
+        dir: &Path,
+        max_ctx: usize,
+        want_dflash2: bool,
+        planned_slots: usize,
+        cuda_src: &str,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let device_ordinal = std::env::var("LEANSONIC_GPU")
             .ok()
@@ -1827,22 +1843,61 @@ impl SwaGqaDenseNvfp4Engine {
         let lm_head =
             Nvfp4WeightGpu::load_with_swiz_unified(&ctx, &st, "lm_head", make_swiz, unified_swiz)?;
 
-        // Plan A (#1293): compute exact resident layers from real free VRAM AFTER `lm_head`.
-        // On >=24 GB GPUs returns `52` (0 staging slots, 0 offload overhead).
-        // On 16 GB Blackwell (`RTX 5070 Ti`) auto-selects ~42 resident + 10 offloaded + 2 staging.
+        // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, auto-ON on 16 GB recipe when `max_ctx > 4096`)
+        // for 13 Global NoPE layers (#1241, #1293); computed up front so `#1661` knows exact `gpu_full_cap`.
+        let basin_enabled = match std::env::var("LEANSONIC_MG_BASIN_KV").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => force_16gb_recipe && max_ctx > 4096,
+        };
+        let basin_cfg = if basin_enabled {
+            let mut cfg = crate::basin_kv::BasinKvConfig::ink2_default(true);
+            let w = std::env::var("LEANSONIC_MG_BASIN_W")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2048);
+            let w = (w.clamp(1536, max_ctx.max(1536)) / 32) * 32;
+            let loc = std::env::var("LEANSONIC_MG_BASIN_LOCAL")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1024);
+            let loc = (loc.clamp(256, w.saturating_sub(256)) / 32) * 32;
+            cfg.working_set = w;
+            cfg.sinks = 128;
+            cfg.local_window = loc;
+            cfg.block_size = 32;
+            cfg.alpha = 0.25;
+            cfg.host_budget_bytes = 128usize * 1024 * 1024 * 1024;
+            Some(cfg)
+        } else {
+            None
+        };
+        let gpu_full_cap = match basin_cfg {
+            Some(cfg) => max_ctx.min(cfg.working_set + 512),
+            None => max_ctx,
+        };
+
+        // Plan A (#1293) + #1661: compute exact resident layers from real free VRAM AFTER `lm_head`,
+        // accounting for `want_dflash2` (`52/52` resident on 16 GB when `--spec 0`!) and `planned_slots`
+        // (`37/52` resident at `C = 16` + `DFlash-2` with `0 OOM`).
         let free_after_lm_head = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
         let layer_bytes_est = if unified_swiz {
             MG_LAYER_UNIFIED_BYTES_SSOT
         } else {
             MG_LAYER_UNIFIED_BYTES_SSOT + 30_408_704
         };
+        let reserve_1661 = crate::generated_low_ir::mg_16gb_reserve_bytes_1661_ir(
+            u64::from(want_dflash2),
+            planned_slots.max(1) as u64,
+            gpu_full_cap as u64,
+        );
         let resident_layers = if let Ok(v) = std::env::var("LEANSONIC_MG_RESIDENT_LAYERS") {
             v.parse::<usize>().unwrap_or(MG_LAYERS).min(MG_LAYERS)
         } else if force_16gb_recipe {
             mg_16gb_auto_resident_layers_1293_ir(
                 free_after_lm_head as u64,
                 layer_bytes_est as u64,
-                MG_16GB_RESERVE_BYTES_SSOT as u64,
+                reserve_1661,
                 MG_LAYERS as u64,
             ) as usize
         } else {
@@ -1887,39 +1942,6 @@ impl SwaGqaDenseNvfp4Engine {
             None
         };
 
-        // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, auto-ON on 16 GB recipe when `max_ctx > 4096`)
-        // for 13 Global NoPE layers (#1241, #1293).
-        let basin_enabled = match std::env::var("LEANSONIC_MG_BASIN_KV").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => force_16gb_recipe && max_ctx > 4096,
-        };
-        let basin_cfg = if basin_enabled {
-            let mut cfg = crate::basin_kv::BasinKvConfig::ink2_default(true);
-            let w = std::env::var("LEANSONIC_MG_BASIN_W")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2048);
-            let w = (w.clamp(1536, max_ctx.max(1536)) / 32) * 32;
-            let loc = std::env::var("LEANSONIC_MG_BASIN_LOCAL")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1024);
-            let loc = (loc.clamp(256, w.saturating_sub(256)) / 32) * 32;
-            cfg.working_set = w;
-            cfg.sinks = 128;
-            cfg.local_window = loc;
-            cfg.block_size = 32;
-            cfg.alpha = 0.25;
-            cfg.host_budget_bytes = 128usize * 1024 * 1024 * 1024;
-            Some(cfg)
-        } else {
-            None
-        };
-        let gpu_full_cap = match basin_cfg {
-            Some(cfg) => max_ctx.min(cfg.working_set + 512),
-            None => max_ctx,
-        };
         let full_kv_bytes = gpu_full_cap * MG_KV_DIM * 2;
         let mut full_k = Vec::with_capacity(MG_FULL_LAYERS);
         let mut full_v = Vec::with_capacity(MG_FULL_LAYERS);
@@ -1935,11 +1957,10 @@ impl SwaGqaDenseNvfp4Engine {
             let parsed = v.parse::<usize>().unwrap_or(512);
             (parsed.clamp(MG_MAX_CHUNK, 2048) / 64) * 64
         } else {
-            let reserve_bytes: usize = if force_16gb_recipe {
-                2200 * 1024 * 1024 // DFlash-2 unified+mapped (~1.75 GiB) + driver headroom (#1293)
-            } else {
-                3 * 1024 * 1024 * 1024 // 3 GiB for DFlash-2 + driver headroom
-            };
+            let reserve_bytes = crate::generated_low_ir::mg_16gb_chunk_reserve_bytes_1661_ir(
+                u64::from(force_16gb_recipe),
+                u64::from(want_dflash2),
+            ) as usize;
             let bytes_per_tok: usize = 420 * 1024; // target + df2 scratch + SWA extra
             let max_by_vram = free_bytes.saturating_sub(reserve_bytes) / bytes_per_tok;
             let auto_cap = if force_16gb_recipe {
