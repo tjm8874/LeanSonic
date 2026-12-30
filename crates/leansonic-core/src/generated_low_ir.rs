@@ -10825,6 +10825,22 @@ pub const fn q4_16gb_moe_reserve_bytes_1660_ir(is_16gb_tier: u64, is_nvfp4: u64,
     (if (((is_16gb_tier) == (0u64)) || ((is_nvfp4) == (0u64))) { 805306368u64 } else { ({ let base: u64 = (if ((want_drafter) == (0u64)) { 1073741824u64 } else { 1610612736u64 }); ({ let capped_slots: u64 = ({ let _a = planned_slots; let _b = 32u64; if _a <= _b { _a } else { _b } }); (if ((capped_slots) <= (1u64)) { base } else { ({ let extra: u64 = (capped_slots).saturating_sub(1u64); ({ let kv_per_tok: u64 = (if ((kv_mode) == (2u64)) { 5760u64 } else { (if ((kv_mode) == (1u64)) { 10320u64 } else { 20480u64 }) }); ({ let extra_kv: u64 = ((max_ctx).saturating_mul(kv_per_tok)).saturating_sub(20971520u64); ({ let per_slot: u64 = ((if ((want_drafter) == (0u64)) { 88080384u64 } else { 100663296u64 })).saturating_add(extra_kv); ({ let ms_shared: u64 = (if ((want_drafter) == (0u64)) { 83886080u64 } else { 201326592u64 }); ((base).saturating_add(ms_shared)).saturating_add((extra).saturating_mul(per_slot)) }) }) }) }) }) }) }) }) })
 }
 
+/// SSOT #1661: drafter- and slot-aware 16 GB VRAM reserve in bytes for Muse-Glimmer-1.5-30B-NVFP4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_16gb_reserve_bytes_1661_ir(want_dflash2: u64, planned_slots: u64, gpu_full_cap: u64) -> u64 {
+    ({ let base_solo: u64 = (if ((want_dflash2) == (0u64)) { 805306368u64 } else { 3221225472u64 }); ({ let capped_slots: u64 = ({ let _a = planned_slots; let _b = 16u64; if _a <= _b { _a } else { _b } }); (if ((capped_slots) <= (1u64)) { base_solo } else { ({ let extra: u64 = (capped_slots).saturating_sub(1u64); ({ let full_slot_bytes: u64 = (gpu_full_cap).saturating_mul(13312u64); ({ let df2_extra: u64 = (if ((want_dflash2) == (0u64)) { 0u64 } else { 46137344u64 }); ({ let per_extra: u64 = ((102236160u64).saturating_add(full_slot_bytes)).saturating_add(df2_extra); ({ let tight_base: u64 = (if ((want_dflash2) == (0u64)) { 536870912u64 } else { 2709520384u64 }); ({ let _a = base_solo; let _b = (tight_base).saturating_add((extra).saturating_mul(per_extra)); if _a >= _b { _a } else { _b } }) }) }) }) }) }) }) }) })
+}
+
+/// SSOT #1661: post-weight-load chunk_cap VRAM reserve (256 MiB when 16 GB --spec 0, 2,200 MiB with DFlash-2, 3 GiB on >=20 GiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_16gb_chunk_reserve_bytes_1661_ir(force_16gb_recipe: u64, want_dflash2: u64) -> u64 {
+    (if ((force_16gb_recipe) == (0u64)) { 3221225472u64 } else { (if ((want_dflash2) == (0u64)) { 268435456u64 } else { 2306867200u64 }) })
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
