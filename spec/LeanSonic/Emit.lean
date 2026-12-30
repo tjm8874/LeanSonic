@@ -56,6 +56,7 @@ import LeanSonic.Proofs.Qwen4HybridPrefill1664B
 import LeanSonic.Proofs.Dory2IncrementalStream1681
 import LeanSonic.Proofs.NemoChonkDenseDefault1677
 import LeanSonic.Proofs.NemoChonkWideSuffix1678
+import LeanSonic.Proofs.NemoChonkMacroWy1679
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -911,6 +912,10 @@ private def emitRustSpecPart2 : List String :=
     , "pub const NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixPreMinMatch1678 ++ ";"
     , "pub const NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixPostMinMatch1678 ++ ";"
     , "pub const NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixLazyScratchMinFreeBytes1678 ++ ";"
+    , "pub const NC_GDP_WY_BLOCK_THREADS_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyBlockThreads1679 ++ ";"
+    , "pub const NC_GDP_WY_SCAN_SPLITS_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSplits1679 ++ ";"
+    , "pub const NC_GDP_WY_PREP_SMEM_BYTES_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyPrepSmemBytes1679 ++ ";"
+    , "pub const NC_GDP_WY_SCAN_SMEM_BYTES_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSmemBytes1679 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -2975,6 +2980,23 @@ def emitCudaHeader : String :=
     , "static constexpr int kQ38PrefillGroupElems1597     = " ++ toString LeanSonic.Proofs.SelfSsotAudit28_1597.q38PrefillGroupElems1597 ++ ";"
     , "static_assert(kQsaDecQ8MetaStride1597 == 1056 && kQ38PrefillBitsPerVec1597 == 4 && kQ38PrefillGroupElems1597 == 32, \"#1597 Audit #28 CUDA SSOT\");"
     , ""
+    , "// Issue `#1679`: Mistral-5-Nano 16K Macro-Prefill 2-CTA/SM 8-Warp GDP WY Recurrence SSOT"
+    , "static constexpr int kNcGdpWyBlockThreads1679      = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyBlockThreads1679 ++ ";"
+    , "static constexpr int kNcGdpWyWarps1679             = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyWarps1679 ++ ";"
+    , "static constexpr int kNcGdpWyHalfDk1679            = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyHalfDk1679 ++ ";"
+    , "static constexpr int kNcGdpWyHalfStride1679        = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyHalfStride1679 ++ ";"
+    , "static constexpr int kNcGdpWyFullStride1679        = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyFullStride1679 ++ ";"
+    , "static constexpr int kNcGdpWyAStride1679           = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyAStride1679 ++ ";"
+    , "static constexpr int kNcGdpWyScanOddStride1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanOddStride1679 ++ ";"
+    , "static constexpr int kNcGdpWyScanWkRows1679        = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanWkRows1679 ++ ";"
+    , "static constexpr int kNcGdpWyScanSplits1679        = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSplits1679 ++ ";"
+    , "static constexpr int kNcGdpWyActiveLowerTiles1679  = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyActiveLowerTiles1679 ++ ";"
+    , "static constexpr int kNcGdpWyWarp0InvRows1679      = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyWarp0InvRows1679 ++ ";"
+    , "static constexpr int kNcGdpWyBarSyncThreads1679    = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyBarSyncThreads1679 ++ ";"
+    , "static constexpr int kNcGdpWyPrepSmemBytes1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyPrepSmemBytes1679 ++ ";"
+    , "static constexpr int kNcGdpWyScanSmemBytes1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSmemBytes1679 ++ ";"
+    , "static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, \"#1679 GDP WY <= 31,744 B 2-CTA/SM cliff\");"
+    , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
     , "static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), \"GDN slot pool no-clobber\");"
@@ -3935,6 +3957,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2IncrementalStream1681.dory2IncrementalStream1681Fns ++
         LeanSonic.Proofs.NemoChonkDenseDefault1677.nemoChonkDenseDefault1677Fns ++
         LeanSonic.Proofs.NemoChonkWideSuffix1678.nemoChonkWideSuffix1678Fns ++
+        LeanSonic.Proofs.NemoChonkMacroWy1679.nemoChonkMacroWy1679Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

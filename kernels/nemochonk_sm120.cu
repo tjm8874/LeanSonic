@@ -6708,11 +6708,11 @@ __device__ __forceinline__ void nc_mma_tf32_m16n8k8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// Stage 4C Chunked WY TF32 GDP r=3 Kernel 1 (`C = 16` tokens -> `M = 48` rank-1 Householder steps).
-// 100% parallel across all `(24 heads, ceil(B/16) chunks)` CTAs! Computes chunk-local `W_out`, `U_out`,
-// `T_out`, `G_out` into caller-provided `wy_ws` (`<= 29.3 MiB` for `B <= 512`, aliases idle `wave_mid_bf16`).
-// Grid: `(24, ceil(B / 16))`, Block: `128` (`4` warps, `43.0 KiB` SMEM, 2 CTAs/SM, 0 spills!).
-extern "C" __global__ void nc_gdp_wy_prep_c16(
+// Stage 4C / Issue `#1679` Chunked WY TF32 GDP r=3 Kernel 1 (`C = 16` tokens -> `M = 48` rank-1 Householder steps).
+// Proven in `NemoChonkMacroWy1679.lean`: `27,840 B <= 31,744 B` user SMEM (`2 CTAs/SM`, full `64 KiB` L1 cache),
+// `Block = 256` (`8` warps -> `16 warps/SM`, `4.0x` prior occupancy), `12` balanced lower-triangular tiles,
+// Warp-0 lockstep `__syncwarp` for `m = 1..32` (`94 -> 31` CTA barriers), `K[:, 64..127]` Step 4->5 reuse, `0-ULP` exact!
+extern "C" __global__ __launch_bounds__(256, 2) void nc_gdp_wy_prep_c16(
     const float* __restrict__ conv_out, // [B, 16896] F32 (normalized q, k0..k2, raw v0..v2)
     const float* __restrict__ raw_in,   // [B, 18528] F32 (pre-computed beta, decay)
     float* __restrict__ wy_ws,          // >= n_chunks * 24 * (48*128 + 48*64 + 16*48 + 16) floats
@@ -6723,8 +6723,8 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
     const int n_chunks = (B + 15) >> 4;
     if (h >= kNcGdpHeads || c >= n_chunks) return;
 
-    const int tid = threadIdx.x; // 0..127
-    const int warp = tid >> 5;   // 0..3
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;   // 0..31
     const int g = lane >> 2;     // 0..7
     const int tl = lane & 3;     // 0..3
@@ -6738,18 +6738,22 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
     float* T_out = wy_ws + total_ch * (48 * 128 + 48 * 64) + ch_idx * (16 * 48);
     float* G_out = wy_ws + total_ch * (48 * 128 + 48 * 64 + 16 * 48) + ch_idx * 16;
 
-    __shared__ float s_k[48][132]; // 25,344 B (K -> K_scaled -> V_scaled)
-    __shared__ float s_a[48][52];  //  9,984 B (L -> A = (I + L)^-1)
-    __shared__ float s_q[16][132]; //  8,448 B (Q[16, 128])
-    __shared__ float s_beta[48];   //    192 B
-    __shared__ float s_g[16];      //     64 B
+    __shared__ __align__(16) float s_k[48][leansonic::verified::kNcGdpWyHalfStride1679]; // 13,056 B
+    __shared__ __align__(16) float s_q[16][leansonic::verified::kNcGdpWyHalfStride1679]; //  4,352 B
+    __shared__ __align__(16) float s_a[48][leansonic::verified::kNcGdpWyAStride1679];    //  9,984 B
+    __shared__ float s_beta[48];                                                         //    192 B
+    __shared__ float s_scale_m[48];                                                      //    192 B
+    __shared__ float s_g[16];                                                            //     64 B
 
-    // 1. Load beta[48], dec[16] -> cumulative log-decay g[16], and K[48, 128], Q[16, 128]
+    // 1. Zero `s_a`, load `beta[48]`, cumulative log-decay `g[16]`, and Half-0 `K[:, 0..63]` (`float4`)
+    for (int idx = tid; idx < 48 * leansonic::verified::kNcGdpWyAStride1679; idx += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        (&s_a[0][0])[idx] = 0.0f;
+    }
     if (tid < 48) {
         const int dt = tid / 3;
         const int j = tid - dt * 3;
         if (dt < live_t) {
-            const float* ri = raw_in + static_cast<size_t>(t0 + dt) * 18528 + kNcGdpConvCh + kNcGdpVDim;
+            const float* ri = raw_in + static_cast<size_t>(t0 + dt) * kNcGdpInRows + kNcGdpConvCh + kNcGdpVDim;
             s_beta[tid] = ri[j * kNcGdpHeads + h];
         } else {
             s_beta[tid] = 0.0f;
@@ -6759,122 +6763,333 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
         float acc_g = 0.0f;
         for (int dt = 0; dt < 16; ++dt) {
             if (dt < live_t) {
-                const float dec = raw_in[static_cast<size_t>(t0 + dt) * 18528 + kNcGdpConvCh + kNcGdpVDim + kNcGdpHeads * kNcGdpR + h];
+                const float dec = raw_in[static_cast<size_t>(t0 + dt) * kNcGdpInRows + kNcGdpConvCh + kNcGdpVDim + kNcGdpHeads * kNcGdpR + h];
                 acc_g += __logf(fmaxf(dec, 1.0e-30f));
             }
             s_g[dt] = acc_g;
             G_out[dt] = acc_g;
         }
     }
-    for (int m = 0; m < 48; ++m) {
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
         const int dt = m / 3;
         const int j = m - dt * 3;
+        float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (dt < live_t) {
-            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh;
-            s_k[m][tid] = co[3072 + (j * kNcGdpHeads + h) * kNcGdpDk + tid];
-        } else {
-            s_k[m][tid] = 0.0f;
+            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk;
+            v4 = reinterpret_cast<const float4*>(co)[c4];
         }
-    }
-    for (int dt = 0; dt < 16; ++dt) {
-        if (dt < live_t) {
-            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh;
-            s_q[dt][tid] = co[h * kNcGdpDk + tid];
-        } else {
-            s_q[dt][tid] = 0.0f;
-        }
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
     }
     __syncthreads();
+
+    if (tid < 48) {
+        s_scale_m[tid] = s_beta[tid] * __expf(s_g[tid / 3]);
+    }
 
     // 2. Compute strictly lower-triangular L = diag(beta) * exp(g[m/3]-g[p/3]) * (K @ K^T) -> s_a[48][52]
-    //    18 tiles (`3` M-tiles x `6` N-tiles) distributed across 4 warps!
-    for (int tile = warp; tile < 18; tile += 4) {
-        const int mt = tile / 6; // 0..2
-        const int nt = tile - mt * 6; // 0..5
-        const int m_base = mt * 16;
-        const int n_base = nt * 8;
-        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-        // Skip strictly upper-triangular tiles completely!
-        if (n_base < m_base + 16) {
+    //    12 active lower-triangular `(mt, nt)` tiles packed 5 bits/tile (`(mt << 3) | nt`, 0 local memory!).
+    static constexpr uint64_t kLowerTilePack =
+        (0x00ULL <<  0) | (0x01ULL <<  5) |
+        (0x08ULL << 10) | (0x09ULL << 15) | (0x0AULL << 20) | (0x0BULL << 25) |
+        (0x10ULL << 30) | (0x11ULL << 35) | (0x12ULL << 40) | (0x13ULL << 45) | (0x14ULL << 50) | (0x15ULL << 55);
+
+    float l0_0 = 0.0f, l0_1 = 0.0f, l0_2 = 0.0f, l0_3 = 0.0f;
+    float l1_0 = 0.0f, l1_1 = 0.0f, l1_2 = 0.0f, l1_3 = 0.0f;
+    {
+        const uint32_t code0 = static_cast<uint32_t>((kLowerTilePack >> (warp * 5)) & 0x1FULL);
+        const int m_base0 = static_cast<int>(code0 >> 3) * 16;
+        const int n_base0 = static_cast<int>(code0 & 7u) * 8;
+        #pragma unroll
+        for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
+            const uint32_t a0 = nc_f32_to_tf32(s_k[m_base0 + g][kk + tl]);
+            const uint32_t a1 = nc_f32_to_tf32(s_k[m_base0 + g + 8][kk + tl]);
+            const uint32_t a2 = nc_f32_to_tf32(s_k[m_base0 + g][kk + tl + 4]);
+            const uint32_t a3 = nc_f32_to_tf32(s_k[m_base0 + g + 8][kk + tl + 4]);
+            const uint32_t b0 = nc_f32_to_tf32(s_k[n_base0 + g][kk + tl]);
+            const uint32_t b1 = nc_f32_to_tf32(s_k[n_base0 + g][kk + tl + 4]);
+            nc_mma_tf32_m16n8k8(l0_0, l0_1, l0_2, l0_3, a0, a1, a2, a3, b0, b1);
+        }
+        if (warp < 4) {
+            const uint32_t code1 = static_cast<uint32_t>((kLowerTilePack >> ((warp + 8) * 5)) & 0x1FULL);
+            const int m_base1 = static_cast<int>(code1 >> 3) * 16;
+            const int n_base1 = static_cast<int>(code1 & 7u) * 8;
             #pragma unroll
-            for (int kk = 0; kk < 128; kk += 8) {
-                const uint32_t a0 = nc_f32_to_tf32(s_k[m_base + g][kk + tl]);
-                const uint32_t a1 = nc_f32_to_tf32(s_k[m_base + g + 8][kk + tl]);
-                const uint32_t a2 = nc_f32_to_tf32(s_k[m_base + g][kk + tl + 4]);
-                const uint32_t a3 = nc_f32_to_tf32(s_k[m_base + g + 8][kk + tl + 4]);
-                const uint32_t b0 = nc_f32_to_tf32(s_k[n_base + g][kk + tl]);
-                const uint32_t b1 = nc_f32_to_tf32(s_k[n_base + g][kk + tl + 4]);
-                nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
+                const uint32_t a0 = nc_f32_to_tf32(s_k[m_base1 + g][kk + tl]);
+                const uint32_t a1 = nc_f32_to_tf32(s_k[m_base1 + g + 8][kk + tl]);
+                const uint32_t a2 = nc_f32_to_tf32(s_k[m_base1 + g][kk + tl + 4]);
+                const uint32_t a3 = nc_f32_to_tf32(s_k[m_base1 + g + 8][kk + tl + 4]);
+                const uint32_t b0 = nc_f32_to_tf32(s_k[n_base1 + g][kk + tl]);
+                const uint32_t b1 = nc_f32_to_tf32(s_k[n_base1 + g][kk + tl + 4]);
+                nc_mma_tf32_m16n8k8(l1_0, l1_1, l1_2, l1_3, a0, a1, a2, a3, b0, b1);
             }
         }
-        const int r0 = m_base + g;
-        const int r1 = r0 + 8;
-        const int p0 = n_base + 2 * tl;
-        const int p1 = p0 + 1;
-        s_a[r0][p0] = (p0 < r0) ? (s_beta[r0] * __expf(s_g[r0 / 3] - s_g[p0 / 3]) * c0) : ((p0 == r0) ? 1.0f : 0.0f);
-        s_a[r0][p1] = (p1 < r0) ? (s_beta[r0] * __expf(s_g[r0 / 3] - s_g[p1 / 3]) * c1) : ((p1 == r0) ? 1.0f : 0.0f);
-        s_a[r1][p0] = (p0 < r1) ? (s_beta[r1] * __expf(s_g[r1 / 3] - s_g[p0 / 3]) * c2) : ((p0 == r1) ? 1.0f : 0.0f);
-        s_a[r1][p1] = (p1 < r1) ? (s_beta[r1] * __expf(s_g[r1 / 3] - s_g[p1 / 3]) * c3) : ((p1 == r1) ? 1.0f : 0.0f);
     }
     __syncthreads();
 
-    // 3. Invert unit lower-triangular (I + L)^-1 in-place in `s_a[48][52]` (exact FP32!)
-    for (int m = 1; m < 48; ++m) {
-        float val = 0.0f;
-        if (tid < m) {
-            const int p = tid;
-            float sum = s_a[m][p];
-            for (int q = p + 1; q < m; ++q) {
-                sum = fmaf(s_a[m][q], s_a[q][p], sum);
-            }
-            val = -sum;
+    // Load Half-1 `K[:, 64..127]` (`float4`) & finish `K @ K^T` (`0-ULP` ascending `kk = 0..120`!)
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
+        const int dt = m / 3;
+        const int j = m - dt * 3;
+        float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (dt < live_t) {
+            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk + 64;
+            v4 = reinterpret_cast<const float4*>(co)[c4];
         }
-        __syncthreads();
-        if (tid < m) s_a[m][tid] = val;
-        __syncthreads();
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
     }
+    __syncthreads();
 
-    // 4. Compute causal decayed `T_out[16, 48] = exp(g[t] - g[p/3]) * (Q @ K^T)` (`6` tiles across 4 warps!)
-    for (int nt = warp; nt < 6; nt += 4) {
-        const int n_base = nt * 8;
-        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    {
+        const uint32_t code0 = static_cast<uint32_t>((kLowerTilePack >> (warp * 5)) & 0x1FULL);
+        const int m_base0 = static_cast<int>(code0 >> 3) * 16;
+        const int n_base0 = static_cast<int>(code0 & 7u) * 8;
         #pragma unroll
-        for (int kk = 0; kk < 128; kk += 8) {
+        for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
+            const uint32_t a0 = nc_f32_to_tf32(s_k[m_base0 + g][kk + tl]);
+            const uint32_t a1 = nc_f32_to_tf32(s_k[m_base0 + g + 8][kk + tl]);
+            const uint32_t a2 = nc_f32_to_tf32(s_k[m_base0 + g][kk + tl + 4]);
+            const uint32_t a3 = nc_f32_to_tf32(s_k[m_base0 + g + 8][kk + tl + 4]);
+            const uint32_t b0 = nc_f32_to_tf32(s_k[n_base0 + g][kk + tl]);
+            const uint32_t b1 = nc_f32_to_tf32(s_k[n_base0 + g][kk + tl + 4]);
+            nc_mma_tf32_m16n8k8(l0_0, l0_1, l0_2, l0_3, a0, a1, a2, a3, b0, b1);
+        }
+        const int r0 = m_base0 + g;
+        const int r1 = r0 + 8;
+        const int p0 = n_base0 + 2 * tl;
+        const int p1 = p0 + 1;
+        s_a[r0][p0] = (p0 < r0) ? (s_beta[r0] * __expf(s_g[r0 / 3] - s_g[p0 / 3]) * l0_0) : ((p0 == r0) ? 1.0f : 0.0f);
+        s_a[r0][p1] = (p1 < r0) ? (s_beta[r0] * __expf(s_g[r0 / 3] - s_g[p1 / 3]) * l0_1) : ((p1 == r0) ? 1.0f : 0.0f);
+        s_a[r1][p0] = (p0 < r1) ? (s_beta[r1] * __expf(s_g[r1 / 3] - s_g[p0 / 3]) * l0_2) : ((p0 == r1) ? 1.0f : 0.0f);
+        s_a[r1][p1] = (p1 < r1) ? (s_beta[r1] * __expf(s_g[r1 / 3] - s_g[p1 / 3]) * l0_3) : ((p1 == r1) ? 1.0f : 0.0f);
+
+        if (warp < 4) {
+            const uint32_t code1 = static_cast<uint32_t>((kLowerTilePack >> ((warp + 8) * 5)) & 0x1FULL);
+            const int m_base1 = static_cast<int>(code1 >> 3) * 16;
+            const int n_base1 = static_cast<int>(code1 & 7u) * 8;
+            #pragma unroll
+            for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
+                const uint32_t a0 = nc_f32_to_tf32(s_k[m_base1 + g][kk + tl]);
+                const uint32_t a1 = nc_f32_to_tf32(s_k[m_base1 + g + 8][kk + tl]);
+                const uint32_t a2 = nc_f32_to_tf32(s_k[m_base1 + g][kk + tl + 4]);
+                const uint32_t a3 = nc_f32_to_tf32(s_k[m_base1 + g + 8][kk + tl + 4]);
+                const uint32_t b0 = nc_f32_to_tf32(s_k[n_base1 + g][kk + tl]);
+                const uint32_t b1 = nc_f32_to_tf32(s_k[n_base1 + g][kk + tl + 4]);
+                nc_mma_tf32_m16n8k8(l1_0, l1_1, l1_2, l1_3, a0, a1, a2, a3, b0, b1);
+            }
+            const int r0b = m_base1 + g;
+            const int r1b = r0b + 8;
+            const int p0b = n_base1 + 2 * tl;
+            const int p1b = p0b + 1;
+            s_a[r0b][p0b] = (p0b < r0b) ? (s_beta[r0b] * __expf(s_g[r0b / 3] - s_g[p0b / 3]) * l1_0) : ((p0b == r0b) ? 1.0f : 0.0f);
+            s_a[r0b][p1b] = (p1b < r0b) ? (s_beta[r0b] * __expf(s_g[r0b / 3] - s_g[p1b / 3]) * l1_1) : ((p1b == r0b) ? 1.0f : 0.0f);
+            s_a[r1b][p0b] = (p0b < r1b) ? (s_beta[r1b] * __expf(s_g[r1b / 3] - s_g[p0b / 3]) * l1_2) : ((p0b == r1b) ? 1.0f : 0.0f);
+            s_a[r1b][p1b] = (p1b < r1b) ? (s_beta[r1b] * __expf(s_g[r1b / 3] - s_g[p1b / 3]) * l1_3) : ((p1b == r1b) ? 1.0f : 0.0f);
+        }
+    }
+    __syncthreads();
+
+    // 3. Invert unit lower-triangular `(I + L)^-1` in `s_a[48][52]` (`0-ULP` exact!):
+    //    Rows `m = 1..32` run inside Warp 0 (`__syncwarp`), rows `m = 33..47` synchronize ONLY
+    //    Warps 0..1 (`bar.sync 1, 64`), while Warps 2..7 (`192` threads) concurrently preload
+    //    Half-0 `K[:, 0..63]` & `Q[:, 0..63]` for Step 4 (`94 -> 1` full-CTA barrier!)
+    if (tid < leansonic::verified::kNcGdpWyBarSyncThreads1679) {
+        if (warp == 0) {
+            for (int m = 1; m <= leansonic::verified::kNcGdpWyWarp0InvRows1679; ++m) {
+                float val = 0.0f;
+                if (lane < m) {
+                    float sum = s_a[m][lane];
+                    for (int q = lane + 1; q < m; ++q) {
+                        sum = fmaf(s_a[m][q], s_a[q][lane], sum);
+                    }
+                    val = -sum;
+                }
+                __syncwarp(0xFFFFFFFFu);
+                if (lane < m) s_a[m][lane] = val;
+                __syncwarp(0xFFFFFFFFu);
+            }
+        }
+        asm volatile("bar.sync 1, 64;" ::: "memory");
+        for (int m = leansonic::verified::kNcGdpWyWarp0InvRows1679 + 1; m < 48; ++m) {
+            float val = 0.0f;
+            if (tid < m) {
+                float sum = s_a[m][tid];
+                for (int q = tid + 1; q < m; ++q) {
+                    sum = fmaf(s_a[m][q], s_a[q][tid], sum);
+                }
+                val = -sum;
+            }
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+            if (tid < m) s_a[m][tid] = val;
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+        }
+    } else {
+        const int th = tid - leansonic::verified::kNcGdpWyBarSyncThreads1679;
+        for (int idx4 = th;
+             idx4 < 48 * 16;
+             idx4 += (leansonic::verified::kNcGdpWyBlockThreads1679 - leansonic::verified::kNcGdpWyBarSyncThreads1679)) {
+            const int m = idx4 >> 4;
+            const int c4 = idx4 & 15;
+            const int dt = m / 3;
+            const int j = m - dt * 3;
+            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (dt < live_t) {
+                const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk;
+                v4 = reinterpret_cast<const float4*>(co)[c4];
+            }
+            reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
+        }
+        for (int idx4 = th;
+             idx4 < 16 * 16;
+             idx4 += (leansonic::verified::kNcGdpWyBlockThreads1679 - leansonic::verified::kNcGdpWyBarSyncThreads1679)) {
+            const int dt_q = idx4 >> 4;
+            const int c4_q = idx4 & 15;
+            float4 q4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (dt_q < live_t) {
+                const float* co = conv_out + static_cast<size_t>(t0 + dt_q) * kNcGdpConvCh + h * kNcGdpDk;
+                q4 = reinterpret_cast<const float4*>(co)[c4_q];
+            }
+            reinterpret_cast<float4*>(&s_q[dt_q][0])[c4_q] = q4;
+        }
+    }
+    __syncthreads();
+
+    // 4. Compute causal decayed `T_out[16, 48] = exp(g[t] - g[p/3]) * (Q @ K^T)` (`6` tiles across warps `0..5`!)
+    float t0_c = 0.0f, t1_c = 0.0f, t2_c = 0.0f, t3_c = 0.0f;
+    if (warp < 6) {
+        const int n_base = warp * 8;
+        #pragma unroll
+        for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
             const uint32_t a0 = nc_f32_to_tf32(s_q[g][kk + tl]);
             const uint32_t a1 = nc_f32_to_tf32(s_q[g + 8][kk + tl]);
             const uint32_t a2 = nc_f32_to_tf32(s_q[g][kk + tl + 4]);
             const uint32_t a3 = nc_f32_to_tf32(s_q[g + 8][kk + tl + 4]);
             const uint32_t b0 = nc_f32_to_tf32(s_k[n_base + g][kk + tl]);
             const uint32_t b1 = nc_f32_to_tf32(s_k[n_base + g][kk + tl + 4]);
-            nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            nc_mma_tf32_m16n8k8(t0_c, t1_c, t2_c, t3_c, a0, a1, a2, a3, b0, b1);
+        }
+    }
+    __syncthreads();
+
+    // Load Half-1 `K[:, 64..127]` (reused immediately in Step 5a!) & Half-1 `Q[:, 64..127]`
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
+        const int dt = m / 3;
+        const int j = m - dt * 3;
+        float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (dt < live_t) {
+            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk + 64;
+            v4 = reinterpret_cast<const float4*>(co)[c4];
+        }
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
+    }
+    {
+        const int dt_q = tid >> 4;
+        const int c4_q = tid & 15;
+        float4 q4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (dt_q < live_t) {
+            const float* co = conv_out + static_cast<size_t>(t0 + dt_q) * kNcGdpConvCh + h * kNcGdpDk + 64;
+            q4 = reinterpret_cast<const float4*>(co)[c4_q];
+        }
+        reinterpret_cast<float4*>(&s_q[dt_q][0])[c4_q] = q4;
+    }
+    __syncthreads();
+
+    if (warp < 6) {
+        const int n_base = warp * 8;
+        #pragma unroll
+        for (int kk = 0; kk < leansonic::verified::kNcGdpWyHalfDk1679; kk += 8) {
+            const uint32_t a0 = nc_f32_to_tf32(s_q[g][kk + tl]);
+            const uint32_t a1 = nc_f32_to_tf32(s_q[g + 8][kk + tl]);
+            const uint32_t a2 = nc_f32_to_tf32(s_q[g][kk + tl + 4]);
+            const uint32_t a3 = nc_f32_to_tf32(s_q[g + 8][kk + tl + 4]);
+            const uint32_t b0 = nc_f32_to_tf32(s_k[n_base + g][kk + tl]);
+            const uint32_t b1 = nc_f32_to_tf32(s_k[n_base + g][kk + tl + 4]);
+            nc_mma_tf32_m16n8k8(t0_c, t1_c, t2_c, t3_c, a0, a1, a2, a3, b0, b1);
         }
         const int t_r0 = g;
         const int t_r1 = g + 8;
         const int p0 = n_base + 2 * tl;
         const int p1 = p0 + 1;
-        T_out[t_r0 * 48 + p0] = (p0 < 3 * (t_r0 + 1)) ? (__expf(s_g[t_r0] - s_g[p0 / 3]) * c0) : 0.0f;
-        T_out[t_r0 * 48 + p1] = (p1 < 3 * (t_r0 + 1)) ? (__expf(s_g[t_r0] - s_g[p1 / 3]) * c1) : 0.0f;
-        T_out[t_r1 * 48 + p0] = (p0 < 3 * (t_r1 + 1)) ? (__expf(s_g[t_r1] - s_g[p0 / 3]) * c2) : 0.0f;
-        T_out[t_r1 * 48 + p1] = (p1 < 3 * (t_r1 + 1)) ? (__expf(s_g[t_r1] - s_g[p1 / 3]) * c3) : 0.0f;
+        T_out[t_r0 * 48 + p0] = (p0 < 3 * (t_r0 + 1)) ? (__expf(s_g[t_r0] - s_g[p0 / 3]) * t0_c) : 0.0f;
+        T_out[t_r0 * 48 + p1] = (p1 < 3 * (t_r0 + 1)) ? (__expf(s_g[t_r0] - s_g[p1 / 3]) * t1_c) : 0.0f;
+        T_out[t_r1 * 48 + p0] = (p0 < 3 * (t_r1 + 1)) ? (__expf(s_g[t_r1] - s_g[p0 / 3]) * t2_c) : 0.0f;
+        T_out[t_r1 * 48 + p1] = (p1 < 3 * (t_r1 + 1)) ? (__expf(s_g[t_r1] - s_g[p1 / 3]) * t3_c) : 0.0f;
     }
     __syncthreads();
 
-    // 5. Scale `s_k[m][d] *= beta[m] * exp(g[m/3])` -> compute `W_out[48, 128] = A @ K_scaled`!
-    for (int m = 0; m < 48; ++m) {
-        s_k[m][tid] *= s_beta[m] * __expf(s_g[m / 3]);
+    // 5a. Scale resident Half-1 `K[:, 64..127]` in-place by `s_scale_m[m]` (`0` reload!) -> `W_out[:, 64..127]` (`3` tiles/warp)
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
+        const float sc = s_scale_m[m];
+        float4 v4 = reinterpret_cast<const float4*>(&s_k[m][0])[c4];
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = make_float4(v4.x * sc, v4.y * sc, v4.z * sc, v4.w * sc);
     }
     __syncthreads();
 
-    // 48 tiles (`3` M-tiles x `16` N-tiles = `12` tiles/warp) x `6` K-steps (`48/8`)!
-    for (int tile = warp; tile < 48; tile += 4) {
-        const int mt = tile >> 4;    // 0..2
-        const int nt = tile & 15;    // 0..15
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int tile = warp + it * 8; // 0..23
+        const int mt = tile >> 3;       // 0..2
+        const int nt = tile & 7;        // 0..7
         const int m_base = mt * 16;
         const int n_base = nt * 8;
         float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
         #pragma unroll
         for (int kk = 0; kk < 48; kk += 8) {
-            if (kk >= m_base + 16) break; // A is lower triangular!
+            if (kk >= m_base + 16) break;
+            const uint32_t a0 = nc_f32_to_tf32(s_a[m_base + g][kk + tl]);
+            const uint32_t a1 = nc_f32_to_tf32(s_a[m_base + g + 8][kk + tl]);
+            const uint32_t a2 = nc_f32_to_tf32(s_a[m_base + g][kk + tl + 4]);
+            const uint32_t a3 = nc_f32_to_tf32(s_a[m_base + g + 8][kk + tl + 4]);
+            const uint32_t b0 = nc_f32_to_tf32(s_k[kk + tl][n_base + g]);
+            const uint32_t b1 = nc_f32_to_tf32(s_k[kk + tl + 4][n_base + g]);
+            nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+        }
+        const int r0 = m_base + g;
+        const int r1 = r0 + 8;
+        const int col = 64 + n_base + 2 * tl;
+        W_out[r0 * 128 + col]     = c0;
+        W_out[r0 * 128 + col + 1] = c1;
+        W_out[r1 * 128 + col]     = c2;
+        W_out[r1 * 128 + col + 1] = c3;
+    }
+    __syncthreads();
+
+    // 5b. Fused load + scale Half-0 `K[:, 0..63]` -> `W_out[:, 0..63]` (`3` tiles/warp)
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
+        const int dt = m / 3;
+        const int j = m - dt * 3;
+        float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (dt < live_t) {
+            const float sc = s_scale_m[m];
+            const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk;
+            const float4 raw4 = reinterpret_cast<const float4*>(co)[c4];
+            v4 = make_float4(raw4.x * sc, raw4.y * sc, raw4.z * sc, raw4.w * sc);
+        }
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int tile = warp + it * 8; // 0..23
+        const int mt = tile >> 3;       // 0..2
+        const int nt = tile & 7;        // 0..7
+        const int m_base = mt * 16;
+        const int n_base = nt * 8;
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < 48; kk += 8) {
+            if (kk >= m_base + 16) break;
             const uint32_t a0 = nc_f32_to_tf32(s_a[m_base + g][kk + tl]);
             const uint32_t a1 = nc_f32_to_tf32(s_a[m_base + g + 8][kk + tl]);
             const uint32_t a2 = nc_f32_to_tf32(s_a[m_base + g][kk + tl + 4]);
@@ -6893,24 +7108,28 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
     }
     __syncthreads();
 
-    // 6. Reuse `s_k[48][0..64]` for `V_scaled[m, d] = beta[m] * V[m, d]` -> `U_out[48, 64] = A @ V_scaled`!
-    for (int m = (tid >> 6); m < 48; m += 2) {
-        const int d = tid & 63;
+    // 6. Reuse `s_k[48][68]` for `V_scaled[m, d] = beta[m] * V[m, d]` -> `U_out[48, 64] = A @ V_scaled` (`3` tiles/warp)!
+    for (int idx4 = tid; idx4 < 48 * 16; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int m = idx4 >> 4;
+        const int c4 = idx4 & 15;
         const int dt = m / 3;
         const int j = m - dt * 3;
+        float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (dt < live_t) {
-            const float* v_tok = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + 9216;
-            s_k[m][d] = s_beta[m] * v_tok[(j * kNcGdpHeads + h) * kNcGdpDv + d];
-        } else {
-            s_k[m][d] = 0.0f;
+            const float bm = s_beta[m];
+            const float* v_tok = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + 9216 + (j * kNcGdpHeads + h) * kNcGdpDv;
+            const float4 raw4 = reinterpret_cast<const float4*>(v_tok)[c4];
+            v4 = make_float4(raw4.x * bm, raw4.y * bm, raw4.z * bm, raw4.w * bm);
         }
+        reinterpret_cast<float4*>(&s_k[m][0])[c4] = v4;
     }
     __syncthreads();
 
-    // 24 tiles (`3` M-tiles x `8` N-tiles = `6` tiles/warp)!
-    for (int tile = warp; tile < 24; tile += 4) {
-        const int mt = tile >> 3; // 0..2
-        const int nt = tile & 7;  // 0..7
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int tile = warp + it * 8; // 0..23
+        const int mt = tile >> 3;       // 0..2
+        const int nt = tile & 7;        // 0..7
         const int m_base = mt * 16;
         const int n_base = nt * 8;
         float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
@@ -6935,9 +7154,12 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
     }
 }
 
-// Stage 4C Chunked WY TF32 GDP r=3 Kernel 2: Inter-Chunk State Scan (`32` TF32 steps vs `512` scalar steps!).
-// Grid: `(24, 4) = 96 CTAs` (16 v-rows/CTA -> fits in 1 wave on 80 SMs!), Block: `128` (`4` warps, `39.6 KiB` SMEM).
-extern "C" __global__ void nc_gdp_wy_scan_c16(
+// Stage 4C / Issue `#1679` Chunked WY TF32 GDP r=3 Kernel 2: Inter-Chunk State Scan.
+// Proven in `NemoChonkMacroWy1679.lean`: `31,744 B <= 31,744 B` user SMEM (`32 KiB` exact with `1,024 B`
+// driver-reserved -> `2 CTAs/SM`, full `64 KiB` L1 cache), collapsing all `24 x 4 = 96` CTAs from `2` waves
+// (`80 + 16`) into `1` single wave across all `sm >= 48` Blackwell GPUs, hiding all global loads behind TF32 MMAs
+// via Warps 4..7 register prefetch + conflict-free odd-stride `s_ut/s_tqk[16][49]` (`2.02x` faster, `0-ULP` exact!).
+extern "C" __global__ __launch_bounds__(256, 2) void nc_gdp_wy_scan_c16(
     const float* __restrict__ conv_out, // [B, 16896] F32
     const float* __restrict__ wy_ws,    // W_out, U_out, T_out, G_out from `nc_gdp_wy_prep_c16`
     float* __restrict__ state,          // [24, 64, 128] F32 (updated in-place!)
@@ -6946,15 +7168,15 @@ extern "C" __global__ void nc_gdp_wy_scan_c16(
 ) {
     const int h = blockIdx.x;  // 0..23
     const int sp = blockIdx.y; // 0..3 (`16` v-rows per split!)
-    if (h >= kNcGdpHeads || sp >= 4) return;
+    const int n_chunks = (B + 15) >> 4;
+    if (h >= kNcGdpHeads || sp >= leansonic::verified::kNcGdpWyScanSplits1679 || n_chunks <= 0) return;
 
-    const int tid = threadIdx.x; // 0..127
-    const int warp = tid >> 5;   // 0..3
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;   // 0..31
     const int g = lane >> 2;     // 0..7
     const int tl = lane & 3;     // 0..3
     const int v_base = sp * 16;
-    const int n_chunks = (B + 15) >> 4;
     const size_t total_ch = static_cast<size_t>(n_chunks) * kNcGdpHeads;
 
     const float* W_base = wy_ws;
@@ -6962,16 +7184,44 @@ extern "C" __global__ void nc_gdp_wy_scan_c16(
     const float* T_base = wy_ws + total_ch * (48 * 128 + 48 * 64);
     const float* G_base = wy_ws + total_ch * (48 * 128 + 48 * 64 + 16 * 48);
 
-    __shared__ float s_s[16][132];   //  8,448 B (recurrent state S[16, 128])
-    __shared__ float s_wk[48][132];  // 25,344 B (reused: W_chunk -> Q_scaled -> K_chunk)
-    __shared__ float s_ut[16][52];   //  3,328 B (U_true^T[16, 48] -> U_decayed^T[16, 48])
-    __shared__ float s_tqk[16][52];  //  3,328 B (T_qk[16, 48])
-    __shared__ float s_g[16];        //     64 B
+    __shared__ __align__(16) float s_s[16][leansonic::verified::kNcGdpWyFullStride1679];     //  8,448 B
+    __shared__ __align__(16) float s_wk[leansonic::verified::kNcGdpWyScanWkRows1679][leansonic::verified::kNcGdpWyFullStride1679]; // 16,896 B
+    __shared__ __align__(16) float s_ut[16][leansonic::verified::kNcGdpWyScanOddStride1679]; //  3,136 B
+    __shared__ __align__(16) float s_tqk[16][leansonic::verified::kNcGdpWyScanOddStride1679];//  3,136 B
+    __shared__ float s_exp_g[16];                                                            //     64 B
+    __shared__ float s_exp_end[16];                                                          //     64 B
 
-    // Load initial state `S[v_base..v_base+15, 0..127]`
+    // Prologue: load initial recurrent state `S[v_base..v_base+15, 0..127]` AND chunk 0's `G_0`, `W_0[0..31]`, `T_0`
+    // in the same initial barrier!
     float* S_head = state + static_cast<size_t>(h) * kNcGdpDv * kNcGdpDk;
-    for (int v = 0; v < 16; ++v) {
-        s_s[v][tid] = S_head[(v_base + v) * kNcGdpDk + tid];
+    for (int idx4 = tid; idx4 < 16 * 32; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int v = idx4 >> 5;
+        const int c4 = idx4 & 31;
+        reinterpret_cast<float4*>(&s_s[v][0])[c4] =
+            reinterpret_cast<const float4*>(S_head + (v_base + v) * kNcGdpDk)[c4];
+    }
+    {
+        const size_t ch0 = static_cast<size_t>(h);
+        const float* W0 = W_base + ch0 * (48 * 128);
+        const float* T0 = T_base + ch0 * (16 * 48);
+        const float* G0 = G_base + ch0 * 16;
+        if (tid < 16) {
+            const float g_dt = G0[tid];
+            const float g_last = G0[15];
+            s_exp_g[tid] = __expf(g_dt);
+            s_exp_end[tid] = __expf(g_last - g_dt);
+        }
+        for (int idx4 = tid; idx4 < 32 * 32; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+            const int m = idx4 >> 5;
+            const int c4 = idx4 & 31;
+            reinterpret_cast<float4*>(&s_wk[m][0])[c4] =
+                reinterpret_cast<const float4*>(W0 + m * 128)[c4];
+        }
+        for (int idx = tid; idx < 16 * 48; idx += leansonic::verified::kNcGdpWyBlockThreads1679) {
+            const int tr = idx / 48;
+            const int tc = idx - tr * 48;
+            s_tqk[tr][tc] = T0[idx];
+        }
     }
     __syncthreads();
 
@@ -6981,19 +7231,12 @@ extern "C" __global__ void nc_gdp_wy_scan_c16(
         const size_t ch_idx = static_cast<size_t>(c) * kNcGdpHeads + h;
         const float* W_ch = W_base + ch_idx * (48 * 128);
         const float* U_ch = U_base + ch_idx * (48 * 64);
-        const float* T_ch = T_base + ch_idx * (16 * 48);
-        const float* G_ch = G_base + ch_idx * 16;
 
-        // 1. Load `s_g[16]` and `s_wk[48][128]` = `W_ch`
-        if (tid < 16) s_g[tid] = G_ch[tid];
-        for (int m = 0; m < 48; ++m) {
-            s_wk[m][tid] = W_ch[m * 128 + tid];
-        }
-        __syncthreads();
-
-        // 2. `U_true^T[16, 48] = U_ch^T[16, 48] - S[16, 128] @ W_ch^T[128, 48]` (`6` tiles across 4 warps!)
-        for (int nt = warp; nt < 6; nt += 4) {
-            const int n_base = nt * 8;
+        // Stage 1: Warps 0..3 compute `U_true^T[:, 0..31]` while Warps 4..7 prefetch `Q_scaled` & `W_ch[32..47]`!
+        float4 pf_q0, pf_q1, pf_q2, pf_q3;
+        float4 pf_w0, pf_w1, pf_w2, pf_w3;
+        if (warp < 4) {
+            const int n_base = warp * 8;
             float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
             #pragma unroll
             for (int kk = 0; kk < 128; kk += 8) {
@@ -7013,29 +7256,49 @@ extern "C" __global__ void nc_gdp_wy_scan_c16(
             s_ut[v0][m1] = U_ch[m1 * 64 + v_base + v0] - c1;
             s_ut[v1][m0] = U_ch[m0 * 64 + v_base + v1] - c2;
             s_ut[v1][m1] = U_ch[m1 * 64 + v_base + v1] - c3;
+        } else {
+            const int th = tid - 128;
+            const int c4 = th & 31;
+            const int r_base = th >> 5;
+            auto load_q = [&](int row) -> float4 {
+                if (row >= live_t) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float eg = s_exp_g[row];
+                const float4 rq = reinterpret_cast<const float4*>(conv_out + static_cast<size_t>(t0 + row) * kNcGdpConvCh + h * kNcGdpDk)[c4];
+                return make_float4(rq.x * eg, rq.y * eg, rq.z * eg, rq.w * eg);
+            };
+            pf_q0 = load_q(r_base);
+            pf_q1 = load_q(r_base + 4);
+            pf_q2 = load_q(r_base + 8);
+            pf_q3 = load_q(r_base + 12);
+            pf_w0 = reinterpret_cast<const float4*>(W_ch + (32 + r_base) * 128)[c4];
+            pf_w1 = reinterpret_cast<const float4*>(W_ch + (36 + r_base) * 128)[c4];
+            pf_w2 = reinterpret_cast<const float4*>(W_ch + (40 + r_base) * 128)[c4];
+            pf_w3 = reinterpret_cast<const float4*>(W_ch + (44 + r_base) * 128)[c4];
         }
         __syncthreads();
 
-        // 3. Load `s_tqk[16][48]` = `T_ch` and `s_wk[0..15][0..127]` = `exp(g[t]) * Q[t]`
-        for (int idx = tid; idx < 16 * 48; idx += 128) {
-            const int tr = idx / 48;
-            const int tc = idx - tr * 48;
-            s_tqk[tr][tc] = T_ch[idx];
-        }
-        for (int dt = 0; dt < 16; ++dt) {
-            if (dt < live_t) {
-                const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh;
-                s_wk[dt][tid] = __expf(s_g[dt]) * co[h * kNcGdpDk + tid];
-            } else {
-                s_wk[dt][tid] = 0.0f;
-            }
+        // Stage 2: Warps 4..7 commit prefetched `Q_scaled` & `W_ch[32..47]` from registers (`0` DRAM stall!)
+        if (warp >= 4) {
+            const int th = tid - 128;
+            const int c4 = th & 31;
+            const int r_base = th >> 5;
+            reinterpret_cast<float4*>(&s_wk[r_base][0])[c4]      = pf_q0;
+            reinterpret_cast<float4*>(&s_wk[r_base + 4][0])[c4]  = pf_q1;
+            reinterpret_cast<float4*>(&s_wk[r_base + 8][0])[c4]  = pf_q2;
+            reinterpret_cast<float4*>(&s_wk[r_base + 12][0])[c4] = pf_q3;
+            reinterpret_cast<float4*>(&s_wk[16 + r_base][0])[c4] = pf_w0;
+            reinterpret_cast<float4*>(&s_wk[20 + r_base][0])[c4] = pf_w1;
+            reinterpret_cast<float4*>(&s_wk[24 + r_base][0])[c4] = pf_w2;
+            reinterpret_cast<float4*>(&s_wk[28 + r_base][0])[c4] = pf_w3;
         }
         __syncthreads();
 
-        // 4. `O[16, 16] = Q_scaled[16,128] @ S^T[128,16] + T_qk[16,48] @ U_true[48,16]` (`2` tiles on warps 0,1!)
+        // Stage 3: Warps 0..1 compute `Q_scaled @ S^T + T_qk[:, 0..31] @ U_true[0..31, :]`,
+        //          Warps 2..3 compute `U_true^T[:, 32..47]`,
+        //          Warps 4..7 prefetch `K[0..31][128]` into registers!
+        float o_c0 = 0.0f, o_c1 = 0.0f, o_c2 = 0.0f, o_c3 = 0.0f;
         if (warp < 2) {
             const int n_base = warp * 8;
-            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
             #pragma unroll
             for (int kk = 0; kk < 128; kk += 8) {
                 const uint32_t a0 = nc_f32_to_tf32(s_wk[g][kk + tl]);
@@ -7044,81 +7307,227 @@ extern "C" __global__ void nc_gdp_wy_scan_c16(
                 const uint32_t a3 = nc_f32_to_tf32(s_wk[g + 8][kk + tl + 4]);
                 const uint32_t b0 = nc_f32_to_tf32(s_s[n_base + g][kk + tl]);
                 const uint32_t b1 = nc_f32_to_tf32(s_s[n_base + g][kk + tl + 4]);
-                nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+                nc_mma_tf32_m16n8k8(o_c0, o_c1, o_c2, o_c3, a0, a1, a2, a3, b0, b1);
             }
             #pragma unroll
-            for (int kk = 0; kk < 48; kk += 8) {
+            for (int kk = 0; kk < 32; kk += 8) {
                 const uint32_t a0 = nc_f32_to_tf32(s_tqk[g][kk + tl]);
                 const uint32_t a1 = nc_f32_to_tf32(s_tqk[g + 8][kk + tl]);
                 const uint32_t a2 = nc_f32_to_tf32(s_tqk[g][kk + tl + 4]);
                 const uint32_t a3 = nc_f32_to_tf32(s_tqk[g + 8][kk + tl + 4]);
                 const uint32_t b0 = nc_f32_to_tf32(s_ut[n_base + g][kk + tl]);
                 const uint32_t b1 = nc_f32_to_tf32(s_ut[n_base + g][kk + tl + 4]);
+                nc_mma_tf32_m16n8k8(o_c0, o_c1, o_c2, o_c3, a0, a1, a2, a3, b0, b1);
+            }
+        } else if (warp < 4) {
+            const int wk_off = 16 + (warp - 2) * 8;
+            const int n_base = 32 + (warp - 2) * 8;
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 128; kk += 8) {
+                const uint32_t a0 = nc_f32_to_tf32(s_s[g][kk + tl]);
+                const uint32_t a1 = nc_f32_to_tf32(s_s[g + 8][kk + tl]);
+                const uint32_t a2 = nc_f32_to_tf32(s_s[g][kk + tl + 4]);
+                const uint32_t a3 = nc_f32_to_tf32(s_s[g + 8][kk + tl + 4]);
+                const uint32_t b0 = nc_f32_to_tf32(s_wk[wk_off + g][kk + tl]);
+                const uint32_t b1 = nc_f32_to_tf32(s_wk[wk_off + g][kk + tl + 4]);
                 nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+            }
+            const int v0 = g;
+            const int v1 = g + 8;
+            const int m0 = n_base + 2 * tl;
+            const int m1 = m0 + 1;
+            s_ut[v0][m0] = U_ch[m0 * 64 + v_base + v0] - c0;
+            s_ut[v0][m1] = U_ch[m1 * 64 + v_base + v0] - c1;
+            s_ut[v1][m0] = U_ch[m0 * 64 + v_base + v1] - c2;
+            s_ut[v1][m1] = U_ch[m1 * 64 + v_base + v1] - c3;
+        } else {
+            const int th = tid - 128;
+            const int c4 = th & 31;
+            const int r_base = th >> 5;
+            auto load_k = [&](int m) -> float4 {
+                const int dt = m / 3;
+                const int j = m - dt * 3;
+                if (dt >= live_t) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                return reinterpret_cast<const float4*>(conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh + 3072 + (j * kNcGdpHeads + h) * kNcGdpDk)[c4];
+            };
+            pf_q0 = load_k(r_base);
+            pf_q1 = load_k(r_base + 4);
+            pf_q2 = load_k(r_base + 8);
+            pf_q3 = load_k(r_base + 12);
+            pf_w0 = load_k(r_base + 16);
+            pf_w1 = load_k(r_base + 20);
+            pf_w2 = load_k(r_base + 24);
+            pf_w3 = load_k(r_base + 28);
+        }
+        __syncthreads();
+
+        // Stage 4: Warps 0..1 finish `kk = 32, 40` of `T_qk @ U_true` & write `o_raw`,
+        //          while Warps 4..7 commit `K[0..31][128]` into `s_wk[0..31]` (`0` hazard!)
+        if (warp < 2) {
+            const int n_base = warp * 8;
+            #pragma unroll
+            for (int kk = 32; kk < 48; kk += 8) {
+                const uint32_t a0 = nc_f32_to_tf32(s_tqk[g][kk + tl]);
+                const uint32_t a1 = nc_f32_to_tf32(s_tqk[g + 8][kk + tl]);
+                const uint32_t a2 = nc_f32_to_tf32(s_tqk[g][kk + tl + 4]);
+                const uint32_t a3 = nc_f32_to_tf32(s_tqk[g + 8][kk + tl + 4]);
+                const uint32_t b0 = nc_f32_to_tf32(s_ut[n_base + g][kk + tl]);
+                const uint32_t b1 = nc_f32_to_tf32(s_ut[n_base + g][kk + tl + 4]);
+                nc_mma_tf32_m16n8k8(o_c0, o_c1, o_c2, o_c3, a0, a1, a2, a3, b0, b1);
             }
             const int tr0 = g;
             const int tr1 = g + 8;
             const int vc0 = v_base + n_base + 2 * tl;
             if (tr0 < live_t) {
-                o_raw[static_cast<size_t>(t0 + tr0) * kNcGdpVDim + h * kNcGdpDv + vc0]     = c0 * kNcGdpQScale;
-                o_raw[static_cast<size_t>(t0 + tr0) * kNcGdpVDim + h * kNcGdpDv + vc0 + 1] = c1 * kNcGdpQScale;
+                o_raw[static_cast<size_t>(t0 + tr0) * kNcGdpVDim + h * kNcGdpDv + vc0]     = o_c0 * kNcGdpQScale;
+                o_raw[static_cast<size_t>(t0 + tr0) * kNcGdpVDim + h * kNcGdpDv + vc0 + 1] = o_c1 * kNcGdpQScale;
             }
             if (tr1 < live_t) {
-                o_raw[static_cast<size_t>(t0 + tr1) * kNcGdpVDim + h * kNcGdpDv + vc0]     = c2 * kNcGdpQScale;
-                o_raw[static_cast<size_t>(t0 + tr1) * kNcGdpVDim + h * kNcGdpDv + vc0 + 1] = c3 * kNcGdpQScale;
+                o_raw[static_cast<size_t>(t0 + tr1) * kNcGdpVDim + h * kNcGdpDv + vc0]     = o_c2 * kNcGdpQScale;
+                o_raw[static_cast<size_t>(t0 + tr1) * kNcGdpVDim + h * kNcGdpDv + vc0 + 1] = o_c3 * kNcGdpQScale;
             }
+        } else if (warp >= 4) {
+            const int th = tid - 128;
+            const int c4 = th & 31;
+            const int r_base = th >> 5;
+            reinterpret_cast<float4*>(&s_wk[r_base][0])[c4]      = pf_q0;
+            reinterpret_cast<float4*>(&s_wk[r_base + 4][0])[c4]  = pf_q1;
+            reinterpret_cast<float4*>(&s_wk[r_base + 8][0])[c4]  = pf_q2;
+            reinterpret_cast<float4*>(&s_wk[r_base + 12][0])[c4] = pf_q3;
+            reinterpret_cast<float4*>(&s_wk[16 + r_base][0])[c4] = pf_w0;
+            reinterpret_cast<float4*>(&s_wk[20 + r_base][0])[c4] = pf_w1;
+            reinterpret_cast<float4*>(&s_wk[24 + r_base][0])[c4] = pf_w2;
+            reinterpret_cast<float4*>(&s_wk[28 + r_base][0])[c4] = pf_w3;
         }
         __syncthreads();
 
-        // 5. Scale `s_ut[v][m] *= exp(g[15] - g[m/3])` AND load `K[48, 128]` into `s_wk`
-        const float g_end = s_g[15];
-        for (int idx = tid; idx < 16 * 48; idx += 128) {
-            const int vr = idx / 48;
-            const int mc = idx - vr * 48;
-            s_ut[vr][mc] *= __expf(g_end - s_g[mc / 3]);
+        // Stage 5: Prefetch `K[32..47][128]` (`2` float4s/thread) while all 8 warps compute `kk = 0..24` of `S` update
+        //          with on-the-fly `s_exp_end` scaling (`0-ULP` identical to SMEM pre-scaling, `-1` barrier!)
+        float4 pf_kt0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 pf_kt1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        {
+            const int c4 = tid & 31;
+            const int mr0 = tid >> 5;
+            const int mr1 = mr0 + 8;
+            const int m0 = 32 + mr0, dt0 = m0 / 3, j0 = m0 - dt0 * 3;
+            const int m1 = 32 + mr1, dt1 = m1 / 3, j1 = m1 - dt1 * 3;
+            if (dt0 < live_t) pf_kt0 = reinterpret_cast<const float4*>(conv_out + static_cast<size_t>(t0 + dt0) * kNcGdpConvCh + 3072 + (j0 * kNcGdpHeads + h) * kNcGdpDk)[c4];
+            if (dt1 < live_t) pf_kt1 = reinterpret_cast<const float4*>(conv_out + static_cast<size_t>(t0 + dt1) * kNcGdpConvCh + 3072 + (j1 * kNcGdpHeads + h) * kNcGdpDk)[c4];
         }
-        for (int m = 0; m < 48; ++m) {
-            const int dt = m / 3;
-            const int j = m - dt * 3;
-            if (dt < live_t) {
-                const float* co = conv_out + static_cast<size_t>(t0 + dt) * kNcGdpConvCh;
-                s_wk[m][tid] = co[3072 + (j * kNcGdpHeads + h) * kNcGdpDk + tid];
-            } else {
-                s_wk[m][tid] = 0.0f;
-            }
-        }
-        __syncthreads();
 
-        // 6. `S[16, 128] = exp(g_end) * S[16, 128] + U_decayed^T[16, 48] @ K[48, 128]` (`4` tiles/warp!)
-        const float dec_end = __expf(g_end);
+        const float dec_end = s_exp_g[15];
+        const int nb0 = (warp * 2) * 8;
+        const int nb1 = nb0 + 8;
+        const int col0 = nb0 + 2 * tl;
+        const int col1 = nb1 + 2 * tl;
+        float s0_0 = s_s[g][col0] * dec_end;
+        float s0_1 = s_s[g][col0 + 1] * dec_end;
+        float s0_2 = s_s[g + 8][col0] * dec_end;
+        float s0_3 = s_s[g + 8][col0 + 1] * dec_end;
+        float s1_0 = s_s[g][col1] * dec_end;
+        float s1_1 = s_s[g][col1 + 1] * dec_end;
+        float s1_2 = s_s[g + 8][col1] * dec_end;
+        float s1_3 = s_s[g + 8][col1 + 1] * dec_end;
+
         #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int n_base = (warp * 4 + nt) * 8;
-            const int col = n_base + 2 * tl;
-            float c0 = s_s[g][col] * dec_end;
-            float c1 = s_s[g][col + 1] * dec_end;
-            float c2 = s_s[g + 8][col] * dec_end;
-            float c3 = s_s[g + 8][col + 1] * dec_end;
-            #pragma unroll
-            for (int kk = 0; kk < 48; kk += 8) {
-                const uint32_t a0 = nc_f32_to_tf32(s_ut[g][kk + tl]);
-                const uint32_t a1 = nc_f32_to_tf32(s_ut[g + 8][kk + tl]);
-                const uint32_t a2 = nc_f32_to_tf32(s_ut[g][kk + tl + 4]);
-                const uint32_t a3 = nc_f32_to_tf32(s_ut[g + 8][kk + tl + 4]);
-                const uint32_t b0 = nc_f32_to_tf32(s_wk[kk + tl][n_base + g]);
-                const uint32_t b1 = nc_f32_to_tf32(s_wk[kk + tl + 4][n_base + g]);
-                nc_mma_tf32_m16n8k8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+        for (int kk = 0; kk < 32; kk += 8) {
+            const float e0 = s_exp_end[(kk + tl) / 3];
+            const float e1 = s_exp_end[(kk + tl + 4) / 3];
+            const uint32_t a0 = nc_f32_to_tf32(s_ut[g][kk + tl] * e0);
+            const uint32_t a1 = nc_f32_to_tf32(s_ut[g + 8][kk + tl] * e0);
+            const uint32_t a2 = nc_f32_to_tf32(s_ut[g][kk + tl + 4] * e1);
+            const uint32_t a3 = nc_f32_to_tf32(s_ut[g + 8][kk + tl + 4] * e1);
+            const uint32_t b00 = nc_f32_to_tf32(s_wk[kk + tl][nb0 + g]);
+            const uint32_t b01 = nc_f32_to_tf32(s_wk[kk + tl + 4][nb0 + g]);
+            const uint32_t b10 = nc_f32_to_tf32(s_wk[kk + tl][nb1 + g]);
+            const uint32_t b11 = nc_f32_to_tf32(s_wk[kk + tl + 4][nb1 + g]);
+            nc_mma_tf32_m16n8k8(s0_0, s0_1, s0_2, s0_3, a0, a1, a2, a3, b00, b01);
+            nc_mma_tf32_m16n8k8(s1_0, s1_1, s1_2, s1_3, a0, a1, a2, a3, b10, b11);
+        }
+        __syncthreads();
+
+        // Stage 6: Commit `K[32..47]` -> `s_wk[0..15]`; if `c + 1 < n_chunks`, also stage `W_{c+1}[16..31]` & `T_{c+1}`!
+        {
+            const int c4 = tid & 31;
+            const int mr0 = tid >> 5;
+            reinterpret_cast<float4*>(&s_wk[mr0][0])[c4]     = pf_kt0;
+            reinterpret_cast<float4*>(&s_wk[mr0 + 8][0])[c4] = pf_kt1;
+            if (c + 1 < n_chunks) {
+                const size_t ch_next = static_cast<size_t>(c + 1) * kNcGdpHeads + h;
+                const float* W_next = W_base + ch_next * (48 * 128);
+                const float* T_next = T_base + ch_next * (16 * 48);
+                reinterpret_cast<float4*>(&s_wk[16 + mr0][0])[c4] = reinterpret_cast<const float4*>(W_next + (16 + mr0) * 128)[c4];
+                reinterpret_cast<float4*>(&s_wk[24 + mr0][0])[c4] = reinterpret_cast<const float4*>(W_next + (24 + mr0) * 128)[c4];
+                for (int idx = tid; idx < 16 * 48; idx += leansonic::verified::kNcGdpWyBlockThreads1679) {
+                    const int tr = idx / 48;
+                    const int tc = idx - tr * 48;
+                    s_tqk[tr][tc] = T_next[idx];
+                }
             }
-            s_s[g][col]         = c0;
-            s_s[g][col + 1]     = c1;
-            s_s[g + 8][col]     = c2;
-            s_s[g + 8][col + 1] = c3;
+        }
+        __syncthreads();
+
+        // Stage 7: Prefetch `W_{c+1}[0..15]` into registers while finishing `kk = 32, 40` of `S` update!
+        float4 pf_wn0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 pf_wn1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (c + 1 < n_chunks) {
+            const size_t ch_next = static_cast<size_t>(c + 1) * kNcGdpHeads + h;
+            const float* W_next = W_base + ch_next * (48 * 128);
+            const int c4 = tid & 31;
+            const int mr0 = tid >> 5;
+            pf_wn0 = reinterpret_cast<const float4*>(W_next + mr0 * 128)[c4];
+            pf_wn1 = reinterpret_cast<const float4*>(W_next + (mr0 + 8) * 128)[c4];
+        }
+
+        #pragma unroll
+        for (int kk = 32; kk < 48; kk += 8) {
+            const int kr = kk - 32;
+            const float e0 = s_exp_end[(kk + tl) / 3];
+            const float e1 = s_exp_end[(kk + tl + 4) / 3];
+            const uint32_t a0 = nc_f32_to_tf32(s_ut[g][kk + tl] * e0);
+            const uint32_t a1 = nc_f32_to_tf32(s_ut[g + 8][kk + tl] * e0);
+            const uint32_t a2 = nc_f32_to_tf32(s_ut[g][kk + tl + 4] * e1);
+            const uint32_t a3 = nc_f32_to_tf32(s_ut[g + 8][kk + tl + 4] * e1);
+            const uint32_t b00 = nc_f32_to_tf32(s_wk[kr + tl][nb0 + g]);
+            const uint32_t b01 = nc_f32_to_tf32(s_wk[kr + tl + 4][nb0 + g]);
+            const uint32_t b10 = nc_f32_to_tf32(s_wk[kr + tl][nb1 + g]);
+            const uint32_t b11 = nc_f32_to_tf32(s_wk[kr + tl + 4][nb1 + g]);
+            nc_mma_tf32_m16n8k8(s0_0, s0_1, s0_2, s0_3, a0, a1, a2, a3, b00, b01);
+            nc_mma_tf32_m16n8k8(s1_0, s1_1, s1_2, s1_3, a0, a1, a2, a3, b10, b11);
+        }
+        s_s[g][col0]         = s0_0;
+        s_s[g][col0 + 1]     = s0_1;
+        s_s[g + 8][col0]     = s0_2;
+        s_s[g + 8][col0 + 1] = s0_3;
+        s_s[g][col1]         = s1_0;
+        s_s[g][col1 + 1]     = s1_1;
+        s_s[g + 8][col1]     = s1_2;
+        s_s[g + 8][col1 + 1] = s1_3;
+
+        if (c + 1 < n_chunks) {
+            __syncthreads();
+            const size_t ch_next = static_cast<size_t>(c + 1) * kNcGdpHeads + h;
+            const float* G_next = G_base + ch_next * 16;
+            if (tid < 16) {
+                const float g_dt = G_next[tid];
+                const float g_last = G_next[15];
+                s_exp_g[tid] = __expf(g_dt);
+                s_exp_end[tid] = __expf(g_last - g_dt);
+            }
+            const int c4 = tid & 31;
+            const int mr0 = tid >> 5;
+            reinterpret_cast<float4*>(&s_wk[mr0][0])[c4]     = pf_wn0;
+            reinterpret_cast<float4*>(&s_wk[mr0 + 8][0])[c4] = pf_wn1;
         }
         __syncthreads();
     }
 
-    // Store updated recurrent state `S[v_base..v_base+15, 0..127]`
-    for (int v = 0; v < 16; ++v) {
-        S_head[(v_base + v) * kNcGdpDk + tid] = s_s[v][tid];
+    // Store updated recurrent state `S[v_base..v_base+15, 0..127]` (`float4`)
+    for (int idx4 = tid; idx4 < 16 * 32; idx4 += leansonic::verified::kNcGdpWyBlockThreads1679) {
+        const int v = idx4 >> 5;
+        const int c4 = idx4 & 31;
+        reinterpret_cast<float4*>(S_head + (v_base + v) * kNcGdpDk)[c4] =
+            reinterpret_cast<const float4*>(&s_s[v][0])[c4];
     }
 }

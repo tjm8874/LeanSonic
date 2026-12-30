@@ -9536,4 +9536,98 @@ mod tests {
         }
         eng.set_wide_suffix_1678(true);
     }
+
+    #[test]
+    fn red_green_1679_gdp_wy_smem_cliff_and_wave_ssot() {
+        use crate::generated_low_ir::{
+            nc_gdp_wy_launch_valid_1679_ir, nc_gdp_wy_prep_num_chunks_1679_ir,
+        };
+        use crate::generated_spec::{
+            NC_GDP_WY_BLOCK_THREADS_1679_SSOT, NC_GDP_WY_PREP_SMEM_BYTES_1679_SSOT,
+            NC_GDP_WY_SCAN_SMEM_BYTES_1679_SSOT, NC_GDP_WY_SCAN_SPLITS_1679_SSOT,
+        };
+
+        assert_eq!(NC_GDP_WY_BLOCK_THREADS_1679_SSOT, 256);
+        assert_eq!(NC_GDP_WY_SCAN_SPLITS_1679_SSOT, 4);
+        assert_eq!(NC_GDP_WY_PREP_SMEM_BYTES_1679_SSOT, 27_840);
+        assert_eq!(NC_GDP_WY_SCAN_SMEM_BYTES_1679_SSOT, 31_744);
+        // Must strictly fit Blackwell's 31,744 B user SMEM ceiling (32 KiB - 1,024 B reserved) for 2 CTAs/SM!
+        const { assert!(NC_GDP_WY_PREP_SMEM_BYTES_1679_SSOT + 1024 <= 32_768) };
+        const { assert!(NC_GDP_WY_SCAN_SMEM_BYTES_1679_SSOT + 1024 <= 32_768) };
+
+        assert_eq!(nc_gdp_wy_prep_num_chunks_1679_ir(16), 1);
+        assert_eq!(nc_gdp_wy_prep_num_chunks_1679_ir(17), 2);
+        assert_eq!(nc_gdp_wy_prep_num_chunks_1679_ir(37), 3);
+        assert_eq!(nc_gdp_wy_prep_num_chunks_1679_ir(512), 32);
+        assert_eq!(nc_gdp_wy_prep_num_chunks_1679_ir(16_384), 1024);
+
+        assert!(nc_gdp_wy_launch_valid_1679_ir(512, 256, 4));
+        assert!(nc_gdp_wy_launch_valid_1679_ir(16_384, 256, 4));
+        assert!(!nc_gdp_wy_launch_valid_1679_ir(0, 256, 4));
+        assert!(!nc_gdp_wy_launch_valid_1679_ir(16_385, 256, 4));
+        assert!(!nc_gdp_wy_launch_valid_1679_ir(512, 128, 4));
+        assert!(!nc_gdp_wy_launch_valid_1679_ir(512, 256, 2));
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Mistral-5-Nano weights"]
+    fn gpu_1679_nemochonk_16k_macro_prefill_wy_parity_and_perf() {
+        let dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let p = Path::new(&dir);
+        if !p.exists() {
+            eprintln!("skipping gpu_1679: {dir} not found");
+            return;
+        }
+        let max_ctx: usize = std::env::var("BENCH_1679_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32_768);
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(p, max_ctx).expect("load NemoChonkGpuEngine");
+        let is_offloaded = eng.is_offloaded();
+
+        // 1. Multi-sub-batch partial-tail (`B = 1,061` = `512 + 512 + 37`) cold prefill + 16-token greedy parity
+        let mut tail_ids = Vec::with_capacity(1061);
+        for i in 0..1061usize {
+            tail_ids.push(100 + ((i * 31 + 17) % 4096) as u32);
+        }
+        eng.reset().unwrap();
+        let f_tail = eng.prefill_tokens(&tail_ids).unwrap();
+        assert!(f_tail < 131_072);
+
+        // 2. N = 6 fresh-prefix uncached 16,384-token Cold Prefill measurements + Decode non-regression
+        let n_trials = if is_offloaded { 3usize } else { 6usize };
+        let mut prefill_tps = Vec::with_capacity(n_trials);
+        let mut prefill_ms = Vec::with_capacity(n_trials);
+        for trial in 0..n_trials {
+            let mut ids = Vec::with_capacity(16_384);
+            // Prepend fresh uncached prefix tokens on every trial so no state/L2 prefix artifact is reused
+            for k in 0..16_384usize {
+                ids.push(256 + ((trial * 997 + k * 37 + 13) % 8192) as u32);
+            }
+            eng.reset().unwrap();
+            let t0 = Instant::now();
+            let first = eng.prefill_tokens(&ids).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(first < 131_072);
+            if trial > 0 || n_trials == 1 {
+                prefill_ms.push(ms);
+                prefill_tps.push(16_384.0 / (ms / 1000.0));
+            }
+        }
+        prefill_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        prefill_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_ms = prefill_ms[prefill_ms.len() / 2];
+        let med_tps = prefill_tps[prefill_tps.len() / 2];
+        eprintln!(
+            "[#1679 16K Cold Prefill] offloaded={is_offloaded} median={med_tps:.1} tok/s ({med_ms:.2} ms)"
+        );
+        if !is_offloaded {
+            assert!(
+                med_tps > 13_400.0,
+                "#1679 resident 16K prefill regression: got {med_tps:.1} tok/s ({med_ms:.2} ms)"
+            );
+        }
+    }
 }

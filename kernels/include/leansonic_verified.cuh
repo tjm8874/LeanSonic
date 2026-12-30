@@ -424,6 +424,23 @@ static constexpr int kQ38PrefillBitsPerVec1597     = 4;
 static constexpr int kQ38PrefillGroupElems1597     = 32;
 static_assert(kQsaDecQ8MetaStride1597 == 1056 && kQ38PrefillBitsPerVec1597 == 4 && kQ38PrefillGroupElems1597 == 32, "#1597 Audit #28 CUDA SSOT");
 
+// Issue `#1679`: Mistral-5-Nano 16K Macro-Prefill 2-CTA/SM 8-Warp GDP WY Recurrence SSOT
+static constexpr int kNcGdpWyBlockThreads1679      = 256;
+static constexpr int kNcGdpWyWarps1679             = 8;
+static constexpr int kNcGdpWyHalfDk1679            = 64;
+static constexpr int kNcGdpWyHalfStride1679        = 68;
+static constexpr int kNcGdpWyFullStride1679        = 132;
+static constexpr int kNcGdpWyAStride1679           = 52;
+static constexpr int kNcGdpWyScanOddStride1679     = 49;
+static constexpr int kNcGdpWyScanWkRows1679        = 32;
+static constexpr int kNcGdpWyScanSplits1679        = 4;
+static constexpr int kNcGdpWyActiveLowerTiles1679  = 12;
+static constexpr int kNcGdpWyWarp0InvRows1679      = 32;
+static constexpr int kNcGdpWyBarSyncThreads1679    = 64;
+static constexpr int kNcGdpWyPrepSmemBytes1679     = 27840;
+static constexpr int kNcGdpWyScanSmemBytes1679     = 31744;
+static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, "#1679 GDP WY <= 31,744 B 2-CTA/SM cliff");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

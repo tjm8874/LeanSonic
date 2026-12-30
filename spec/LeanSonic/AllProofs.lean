@@ -142,6 +142,7 @@ import LeanSonic.Proofs.Qwen4HybridPrefill1664B
 import LeanSonic.Proofs.Dory2IncrementalStream1681
 import LeanSonic.Proofs.NemoChonkDenseDefault1677
 import LeanSonic.Proofs.NemoChonkWideSuffix1678
+import LeanSonic.Proofs.NemoChonkMacroWy1679
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.QsaInt8ExactSelect1567
