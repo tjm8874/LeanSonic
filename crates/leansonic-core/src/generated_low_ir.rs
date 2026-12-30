@@ -11041,6 +11041,30 @@ pub const fn q4_pf_cpu_expert_share_1664b_ir(batch_tokens: u64, cpu_gflops: u64,
     (if (((cpu_gflops) == (0u64)) || ((pcie_gbps) == (0u64))) { 0u64 } else { (if (((1770u64).saturating_mul(cpu_gflops)) <= (((({ let _a = 1u64; let _b = ((batch_tokens) >> 5u32); if _a >= _b { _a } else { _b } })).saturating_mul(6291u64)).saturating_mul(pcie_gbps))) { 0u64 } else { ({ let _a = 64u64; let _b = (match ((256u64).saturating_mul((1770u64).saturating_mul(cpu_gflops))).checked_div(({ let _a = 1u64; let _b = ((1770u64).saturating_mul(cpu_gflops)).saturating_add(((({ let _a = 1u64; let _b = ((batch_tokens) >> 5u32); if _a >= _b { _a } else { _b } })).saturating_mul(6291u64)).saturating_mul(pcie_gbps)); if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }) })
 }
 
+/// SSOT #1681: monotone fail-closed `<tool_call>` XML holdback latch (false whenever `tools_active == false`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_stream_latch_tool_xml_1681_ir(tools_active: bool, already_latched: bool, saw_tool_tok: bool, found_open_tag: bool) -> bool {
+    (tools_active && (already_latched || (saw_tool_tok || found_open_tag)))
+}
+
+/// SSOT #1681: computes exact visible byte prefix safe to flush incrementally (`vis_len` when `!tools_active`, `open_tag_pos` when `<tool_call>` latched, `<= 10 B` tail `<` holdback otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_stream_safe_vis_limit_1681_ir(tools_active: bool, latched_tool_xml: bool, vis_len: u64, vis_cursor: u64, open_tag_pos: u64, tail_lt_holdback: u64) -> u64 {
+    (if (!(tools_active)) { vis_len } else { (if latched_tool_xml { ({ let _a = vis_cursor; let _b = ({ let _a = open_tag_pos; let _b = vis_len; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }) } else { ({ let _a = vis_cursor; let _b = (vis_len).saturating_sub(({ let _a = tail_lt_holdback; let _b = 10u64; if _a <= _b { _a } else { _b } })); if _a >= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1681: resolves effective `Dory2.0-4B` CLI `bench` speculative `gamma` (`0` = Solo, `1..=7` = `loop_draft` + `Suffix`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_bench_spec_gamma_1681_ir(spec_auto: bool, has_spec_opt: bool, spec_val: u64, num_loops: u64, draft_loops: u64) -> u64 {
+    (if (((1u64) <= (draft_loops)) && (((draft_loops) < (num_loops)) && ((num_loops) <= (4u64)))) { (if spec_auto { 4u64 } else { (if ((!(has_spec_opt)) || ((spec_val) == (0u64))) { 0u64 } else { ({ let _a = spec_val; let _b = 7u64; if _a <= _b { _a } else { _b } }) }) }) } else { 0u64 })
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
