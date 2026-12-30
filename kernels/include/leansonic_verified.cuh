@@ -394,6 +394,11 @@ static constexpr int kQ38MtpGroups32_1565          = 80;
 static constexpr uint32_t kFlistWeylMult1565       = 1640531527u;
 static_assert(kQ38DmtpD1565 == kQ38DmtpGroups1565 * 16 && kQ38DmtpDyn1565 == 4 * kQ38DmtpGroups1565, "#1565 qwen38_dmtp group/dyn SSOT");
 static_assert(kQ38MtpHcD1565 == 4 * kQ38MtpD1565 && kQ38MtpVocab4_1565 * 4 == kQ38DmtpVocab1565, "#1565 qwen38_mtp SSOT");
+static constexpr int kQ4Df2DmtpModeIdx1663         = 272;
+static constexpr int kQ4Df2DmtpT1Idx1663           = 273;
+static constexpr int kQ4Df2DmtpProbIdx1663         = 274;
+static constexpr int kQ4Df2DmtpTauIdx1663          = 275;
+static_assert(64 + kQ4Df2DmtpModeIdx1663 * 4 == 1152 && 64 + (kQ4Df2DmtpTauIdx1663 + 1) * 4 <= 2048, "#1663 Qwen4 linear dMTP disjoint pinned_out SSOT");
 
 // Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT
 static constexpr int kQsaDecQ8MinBlocks1567        = 16384;

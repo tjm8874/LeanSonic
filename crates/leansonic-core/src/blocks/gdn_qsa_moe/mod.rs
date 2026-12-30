@@ -1405,6 +1405,10 @@ pub struct Qwen4GpuEngine {
     pub(crate) has_multilingual_tok: core::cell::Cell<bool>,
     pub tree_spec_enabled: bool,
     pub weaver_tree_enabled: bool,
+    /// Issue `#1663`: Linear hybrid `1L MTP + 5L DFlash-2` (`dMTP`) policy (`0` = Off, `1..=3` = Linear modes).
+    pub linear_dmtp_mode_1663: u8,
+    /// Issue `#1663`: Ultra-high-EMA (`>= 5.00`) structured suffix hijack guard keeping graphed `fast_b8` `B = 8` `DFlash-2`.
+    pub ultra_high_ema_decline_suffix_1663: bool,
     pub pctree: weaver_tree::PcTreeConfig,
     pub taps_budget_max: Option<usize>,
     pub tree_spec_tau: Option<f32>,
