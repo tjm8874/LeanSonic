@@ -203,6 +203,29 @@ impl Qwen4GpuEngine {
         force_q8_dense: Option<bool>,
         cuda_src: &str,
     ) -> Result<Self, String> {
+        let planned_slots = std::env::var("LEANSONIC_SEQS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        Self::load_from_dir_with_cuda_and_slots(
+            dir,
+            max_ctx,
+            force_q8_dense,
+            planned_slots,
+            true,
+            cuda_src,
+        )
+    }
+
+    pub fn load_from_dir_with_cuda_and_slots(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        force_q8_dense: Option<bool>,
+        planned_slots: usize,
+        want_drafter: bool,
+        cuda_src: &str,
+    ) -> Result<Self, String> {
         let dir = dir.as_ref();
         let t0 = Instant::now();
         let ctx = CudaContextHandle::init(0)?;
@@ -1022,14 +1045,14 @@ impl Qwen4GpuEngine {
         let free_vram = vram_budget_override.map_or(raw_free_vram, |b| {
             raw_free_vram.min(b.saturating_sub(used_before_moe))
         });
-        let reserve = if is_16gb_tier && is_nvfp4 {
-            // Issue #703 Track 2 & 3: Reserve 1.5 GiB headroom on 16 GB Official NVFP4 so
-            // DFlash 2 (~450 MiB) + per-layer Bevy VRAM expert cache (~800 MiB) + KV both fit
-            // without falling back to shared-pool thrashing.
-            1536 * 1024 * 1024
-        } else {
-            768 * 1024 * 1024
-        };
+        let reserve = crate::generated_low_ir::q4_16gb_moe_reserve_bytes_1660_ir(
+            u64::from(is_16gb_tier),
+            u64::from(is_nvfp4),
+            planned_slots.max(1) as u64,
+            max_ctx as u64,
+            kv_mode.max(0) as u64,
+            u64::from(want_drafter),
+        ) as usize;
         let target_resident =
             solve_qwen4_moe_residency(free_vram, reserve, avg_moe_bytes, is_flist, kv_mode);
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
@@ -2272,7 +2295,10 @@ impl Qwen4GpuEngine {
         );
         let hc_bf16_env_allowed =
             std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
-        let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024 && !unified_nvfp4_opt {
+        let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024
+            && !unified_nvfp4_opt
+            && !(is_16gb_tier && planned_slots > 1)
+        {
             let all_hc_bq = !matches!(final_hc.mix_down, DenseWeight::Bf16(_))
                 && layers.iter().all(|layer| {
                     matches!(

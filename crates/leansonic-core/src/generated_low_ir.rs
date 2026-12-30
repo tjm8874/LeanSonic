@@ -10769,6 +10769,62 @@ pub const fn sampling_topp_exp_hist_tail_strict_gt_1658_ir(w_last_bits: u64) -> 
     (((4481081629233643520u64) < (w_last_bits)) && ((w_last_bits) <= (4607182418800017408u64)))
 }
 
+/// SSOT #1660: bound fallback lm_head_launch sub-batch rows by d_logits_c4 capacity (byte_len / 993280) and <= 32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_lm_head_chunk_rows_1660_ir(b: u64, off: u64, logits_byte_len: u64) -> u64 {
+    ({ let _a = (b).saturating_sub(off); let _b = ({ let _a = 32u64; let _b = (match (logits_byte_len).checked_div(993280u64) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1660: unified Bevy router prefetch & execution eligibility on spilled NVFP4 MoE verify (1 <= b <= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_bevy_verify_eligible_1660_ir(is_resident: u64, bevy_enabled: u64, b: u64) -> bool {
+    (((is_resident) == (0u64)) && (((bevy_enabled) != (0u64)) && (((1u64) <= (b)) && ((b) <= (64u64)))))
+}
+
+/// SSOT #1660: allow multi-slot verify CUDA Graph capture iff spilled_layers == 0, !failed, and num_graphs < 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_verify_graph_capture_allowed_1660_ir(spilled_layers: u64, failed: u64, num_graphs: u64) -> bool {
+    (((spilled_layers) == (0u64)) && (((failed) == (0u64)) && ((num_graphs) < (16u64))))
+}
+
+/// SSOT #1660: reallocate pf_scratch for verify_batch_slots if missing, compact (BF16 HC), or max_b < req_b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_verify_pf_scratch_needs_realloc_1660_ir(has_pf: u64, is_compact: u64, is_nvfp4_compact: u64, pf_max_b: u64, req_b: u64) -> bool {
+    (((has_pf) == (0u64)) || (((is_compact) != (0u64)) || (((is_nvfp4_compact) != (0u64)) || ((pf_max_b) < (req_b)))))
+}
+
+/// SSOT #1660: Q4MsVerifySnap max_b = 256 when fully VRAM-resident, 64 when spilled_layers > 0 (-324 MiB VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_spilled_verify_snap_max_b_1660_ir(spilled_layers: u64) -> u64 {
+    (if ((spilled_layers) == (0u64)) { 256u64 } else { 64u64 })
+}
+
+/// SSOT #1660: cap per-slot draft length k when spilled_layers > 0 so active_slots * (1 + k) <= 64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_spilled_cap_k_draft_1660_ir(spilled_layers: u64, active_slots: u64, k_draft: u64) -> u64 {
+    ({ let k_clamped: u64 = ({ let _a = k_draft; let _b = 7u64; if _a <= _b { _a } else { _b } }); (if ((spilled_layers) == (0u64)) { k_clamped } else { (if ((active_slots) == (0u64)) { 0u64 } else { ({ let _a = k_clamped; let _b = ((match (64u64).checked_div(active_slots) { Some(v) => v, None => 0u64 })).saturating_sub(1u64); if _a <= _b { _a } else { _b } }) }) }) })
+}
+
+/// SSOT #1660: multi-slot and drafter-aware 16 GB NVFP4 MoE VRAM reserve in bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_16gb_moe_reserve_bytes_1660_ir(is_16gb_tier: u64, is_nvfp4: u64, planned_slots: u64, max_ctx: u64, kv_mode: u64, want_drafter: u64) -> u64 {
+    (if (((is_16gb_tier) == (0u64)) || ((is_nvfp4) == (0u64))) { 805306368u64 } else { ({ let base: u64 = (if ((want_drafter) == (0u64)) { 1073741824u64 } else { 1610612736u64 }); ({ let capped_slots: u64 = ({ let _a = planned_slots; let _b = 32u64; if _a <= _b { _a } else { _b } }); (if ((capped_slots) <= (1u64)) { base } else { ({ let extra: u64 = (capped_slots).saturating_sub(1u64); ({ let kv_per_tok: u64 = (if ((kv_mode) == (2u64)) { 5760u64 } else { (if ((kv_mode) == (1u64)) { 10320u64 } else { 20480u64 }) }); ({ let extra_kv: u64 = ((max_ctx).saturating_mul(kv_per_tok)).saturating_sub(20971520u64); ({ let per_slot: u64 = ((if ((want_drafter) == (0u64)) { 88080384u64 } else { 100663296u64 })).saturating_add(extra_kv); ({ let ms_shared: u64 = (if ((want_drafter) == (0u64)) { 83886080u64 } else { 201326592u64 }); ((base).saturating_add(ms_shared)).saturating_add((extra).saturating_mul(per_slot)) }) }) }) }) }) }) }) }) })
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

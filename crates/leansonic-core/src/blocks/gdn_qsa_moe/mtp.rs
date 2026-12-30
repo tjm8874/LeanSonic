@@ -506,13 +506,7 @@ impl Qwen4GpuEngine {
         if buckets.is_empty() {
             return Ok(Vec::new());
         }
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                upper.max(32),
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(upper.max(32))?;
         let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
         if self
             .d_logits_c4
@@ -1070,13 +1064,7 @@ impl Qwen4GpuEngine {
                 Vec::new(),
             ));
         }
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                32,
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(32)?;
         let base_pos = self.pos - 1;
         if !low_ir::q4_mtp_ctx_admit_1366_ir(base_pos as u64, k_mtp as u64, self.max_ctx as u64)
             || self.mtp.as_ref().unwrap().step_graph_failed
@@ -1290,13 +1278,7 @@ impl Qwen4GpuEngine {
             self.mtp.as_ref().unwrap().pending_toks.len() as u64,
             toks.len() as u64,
         ) {
-            if self.pf_scratch.is_none() {
-                self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                    &self.ctx,
-                    self.spilled_layers,
-                    MTP_COMMIT_CHUNK,
-                )?);
-            }
+            self.ensure_verify_pf_scratch_1660(MTP_COMMIT_CHUNK)?;
             self.flush_mtp_pending()?;
         }
         let mtp = self.mtp.as_mut().unwrap();
@@ -1321,13 +1303,7 @@ impl Qwen4GpuEngine {
             rem = &rem[take..];
             cur_src += (take * Q4_HC_D * 4) as u64;
             if !rem.is_empty() {
-                if self.pf_scratch.is_none() {
-                    self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                        &self.ctx,
-                        self.spilled_layers,
-                        MTP_COMMIT_CHUNK,
-                    )?);
-                }
+                self.ensure_verify_pf_scratch_1660(MTP_COMMIT_CHUNK)?;
                 self.flush_mtp_pending()?;
                 return self.enqueue_mtp_pending(cur_src, rem);
             }
@@ -1710,13 +1686,7 @@ impl Qwen4GpuEngine {
         if !low_ir::df2_nonzero_len_1153_ir(next_toks.len() as u64) || self.mtp.is_none() {
             return Ok(());
         }
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                MTP_COMMIT_CHUNK,
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(MTP_COMMIT_CHUNK)?;
         let n_tot = next_toks.len().min(self.max_ctx.saturating_sub(start_pos));
         let (pending_hc_ptr, h_host_ptr, h_dev_ptr, can_graph_commit) = {
             let mtp = self.mtp.as_ref().unwrap();
@@ -2838,13 +2808,7 @@ impl Qwen4GpuEngine {
         {
             return Ok(Vec::new());
         }
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                32,
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(32)?;
         self.flush_mtp_pending()?;
         let mut drafts = Vec::with_capacity(k);
         let mut tok = cur_tok;
@@ -3738,13 +3702,7 @@ impl Qwen4GpuEngine {
         let eff_parent = low_ir::q4_vf_select_u64_1366_ir(is_tree, split_parent as u64, 0) as usize;
         let eff_split_m =
             low_ir::q4_vf_select_u64_1366_ir(is_tree, split_m as u64, b as u64) as usize;
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                b.max(32),
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(b.max(32))?;
         let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
         if self
             .d_logits_c4

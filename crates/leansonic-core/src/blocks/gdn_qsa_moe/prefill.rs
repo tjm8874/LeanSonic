@@ -161,9 +161,8 @@ impl Qwen4GpuEngine {
                 || target_32g_b.is_some_and(|tb| tb > pf.max_b)
         });
         if need_scratch_realloc {
-            if target_32g_b.is_some() {
-                self.ctx.sync_compute()?;
-            }
+            self.ctx.sync_compute()?;
+            self.invalidate_pf_scratch_graphs_1660();
             self.pf_scratch = None;
         }
         if self.pf_scratch.is_none() {
@@ -3174,8 +3173,12 @@ impl Qwen4GpuEngine {
         // `DFlash 2` verify buffers (`verify_snap` + `d_logits_c4` + CUDA Graphs) receive full VRAM.
         if (self.spilled_layers > 0 || (is_16gb_tier && self.dflash2.is_some()))
             && ragged.is_none()
-            && self.pf_scratch.as_ref().is_some_and(|pf| pf.max_b > 128)
+            && self
+                .pf_scratch
+                .as_ref()
+                .is_some_and(|pf| pf.max_b > 128 || pf.is_compact || pf.is_nvfp4_compact)
         {
+            self.invalidate_pf_scratch_graphs_1660();
             self.pf_scratch = None;
         }
         Ok(vec![last_next])
