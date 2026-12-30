@@ -11281,6 +11281,62 @@ pub const fn dory2_multislot_defer_long_prefill_1682_ir(admitted_long: bool, act
     (admitted_long && (active_nonempty && ((512u64) < (prompt_len))))
 }
 
+/// SSOT #1680: clamps `LEANSONIC_SEQS` into `[1, 16]` for `NemoChonkGpuEngine` / `NemoChonkServingBackend`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_multislot_clamp_seqs_1680_ir(seqs: u64) -> u64 {
+    ({ let _a = 1u64; let _b = ({ let _a = seqs; let _b = 16u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1680: bijective flat pointer-table index `seq_slot * 32 + gdp_idx` for per-slot GDP/Conv state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_multislot_gdp_flat_idx_1680_ir(seq_slot: u64, gdp_idx: u64) -> u64 {
+    ((seq_slot).saturating_mul(32u64)).saturating_add(gdp_idx)
+}
+
+/// SSOT #1680: bijective flat pointer-table index `seq_slot * 8 + dsa_idx` for per-slot DSA KV/Indexer caches.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_multislot_dsa_flat_idx_1680_ir(seq_slot: u64, dsa_idx: u64) -> u64 {
+    ((seq_slot).saturating_mul(8u64)).saturating_add(dsa_idx)
+}
+
+/// SSOT #1680: computes `64`-token-aligned per-slot `max_ctx` within `free_vram_bytes` (reserving `2 GiB` safety headroom + extra GDP/Conv slot banks).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_multislot_ctx_cap_1680_ir(requested_ctx: u64, seqs: u64, kv_int8: bool, free_vram_bytes: u64) -> u64 {
+    (if ((seqs) <= (1u64)) { requested_ctx } else { ({ let _a = requested_ctx; let _b = ({ let _a = 512u64; let _b = ((match ((match ((free_vram_bytes).saturating_sub((2147483648u64).saturating_add(((seqs).saturating_sub(1u64)).saturating_mul(31653888u64)))).checked_div(((seqs).saturating_sub(1u64)).saturating_mul((if kv_int8 { 5216u64 } else { 10240u64 }))) { Some(v) => v, None => 0u64 })).checked_div(64u64) { Some(v) => v, None => 0u64 })).saturating_mul(64u64); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1680: defers a second `> 512`-token prefill until active slots advance one batched decode step (`false` when idle or short prompt).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_multislot_defer_long_prefill_1680_ir(admitted_long: bool, active_nonempty: bool, prompt_len: u64) -> bool {
+    (admitted_long && (active_nonempty && ((512u64) < (prompt_len))))
+}
+
+/// SSOT #1680: selects `MAX_GROUP_K = 3` (`24 KiB <= 31,744 B` `2 CTAs/SM`) deduplicated resident NVFP4 MoE for `5 <= b <= 16`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_moe_use_group_dedup_b16_1680_ir(is_offloaded: bool, b: u64) -> bool {
+    ((!(is_offloaded)) && (((5u64) <= (b)) && ((b) <= (16u64))))
+}
+
+/// SSOT #1680: selects `16 KiB` (`3 CTAs/SM`) conflict-free SMEM-tiled `16`-row NVFP4 GEMV for `5 <= b <= 16` and `256`-aligned `K`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_use_b16_smem_1680_ir(b: u64, k: u64) -> bool {
+    (((5u64) <= (b)) && (((b) <= (16u64)) && (((match (k).checked_rem(256u64) { Some(v) => v, None => 0u64 })) == (0u64))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

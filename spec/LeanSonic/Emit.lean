@@ -58,6 +58,7 @@ import LeanSonic.Proofs.NemoChonkDenseDefault1677
 import LeanSonic.Proofs.NemoChonkWideSuffix1678
 import LeanSonic.Proofs.NemoChonkMacroWy1679
 import LeanSonic.Proofs.Dory2MultiSlotServing1682
+import LeanSonic.Proofs.NemoChonkMultiSlotServing1680
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -923,6 +924,13 @@ private def emitRustSpecPart2 : List String :=
     , "pub const DORY2_MULTISLOT_DEFAULT_CTX_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotDefaultCtx1682 ++ ";"
     , "pub const DORY2_MULTISLOT_MIN_CTX_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotMinCtx1682 ++ ";"
     , "pub const DORY2_MULTISLOT_LONG_PROMPT_TOK_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotLongPromptTok1682 ++ ";"
+    , "pub const NC_MAX_SEQ_SLOTS_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMaxSeqSlots1680 ++ ";"
+    , "pub const NC_MULTISLOT_DEFAULT_CTX_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMultiSlotDefaultCtx1680 ++ ";"
+    , "pub const NC_MULTISLOT_MIN_CTX_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMultiSlotMinCtx1680 ++ ";"
+    , "pub const NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMultiSlotLongPromptTok1680 ++ ";"
+    , "pub const NC_MOE_DEDUP_MAX_GROUP_K_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
+    , "pub const NC_MOE_DEDUP_MAX_GROUPS_B16_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
+    , "pub const NC_MOE_W2_DEDUP_B16_SMEM_BYTES_1680_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeW2DedupB16SmemBytes1680 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -3010,6 +3018,15 @@ def emitCudaHeader : String :=
     , "static constexpr int kDory2TargetAttnSlots1682     = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2TargetAttnSlots1682 ++ ";"
     , "static_assert(kDory2MaxSeqSlots1682 == 16 && kDory2TargetGdpSlots1682 == 56 && kDory2TargetAttnSlots1682 == 15, \"#1682 Dory2 Multi-Slot SSOT\");"
     , ""
+    , "// Issue `#1680`: Mistral-5-Nano (`NemoChonk`) Multi-Slot (`C = 2..16`) Batched Decode SSOT"
+    , "static constexpr int kNcMaxSeqSlots1680             = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMaxSeqSlots1680 ++ ";"
+    , "static constexpr int kNcGdpLayers1680               = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncGdpLayers1680 ++ ";"
+    , "static constexpr int kNcDsaLayers1680               = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncDsaLayers1680 ++ ";"
+    , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
+    , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
+    , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
+    , "static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers1680 == 8 && kNcMoeDedupMaxGroupK1680 == 3 && kNcMoeDedupMaxGroupsB16_1680 == 160 && kNcNvfp4B16SmemTileSb1680 == 32, \"#1680 NemoChonk Multi-Slot SSOT\");"
+    , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
     , "static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), \"GDN slot pool no-clobber\");"
@@ -3972,6 +3989,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkWideSuffix1678.nemoChonkWideSuffix1678Fns ++
         LeanSonic.Proofs.NemoChonkMacroWy1679.nemoChonkMacroWy1679Fns ++
         LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotServing1682Fns ++
+        LeanSonic.Proofs.NemoChonkMultiSlotServing1680.nemoChonkMultiSlotServing1680Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

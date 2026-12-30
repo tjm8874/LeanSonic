@@ -3472,19 +3472,34 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         if is_nemochonk_dir(dir) {
             let tok = TekkenTokenizer::load_from_dir(dir)
                 .map_err(|e| format!("load tekken.json from {}: {e}", dir.display()))?;
+            let seqs = leansonic_core::generated_low_ir::nc_multislot_clamp_seqs_1680_ir(
+                env::var("LEANSONIC_SEQS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1),
+            ) as usize;
+            let default_ctx = if seqs > 1 {
+                leansonic_core::generated_spec::NC_MULTISLOT_DEFAULT_CTX_1680_SSOT
+            } else {
+                16384
+            };
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(16384);
-            if max_ctx > 2048 && env::var("LEANSONIC_NC_KV_INT8").is_err() {
+                .unwrap_or(default_ctx);
+            if (max_ctx > 2048 || seqs > 1) && env::var("LEANSONIC_NC_KV_INT8").is_err() {
                 env::set_var("LEANSONIC_NC_KV_INT8", "1");
             }
-            let gpu = NemoChonkGpuEngine::load_from_dir(dir, max_ctx)?;
+            let mut gpu = NemoChonkGpuEngine::load_from_dir(dir, max_ctx)?;
+            if seqs > 1 {
+                gpu.init_slots(seqs)?;
+            }
+            let effective_ctx = gpu.max_ctx();
             let want_mtp = spec_auto || spec_opt != Some(0);
             let backend: Arc<dyn ServingBackend> = Arc::new(
                 serve_nemochonk::NemoChonkServingBackend::new(gpu, tok, effort, want_mtp),
             );
-            let salt_cap = max_ctx.saturating_mul(16);
+            let salt_cap = effective_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
                 &host,
                 port,

@@ -447,6 +447,15 @@ static constexpr int kDory2TargetGdpSlots1682      = 56;
 static constexpr int kDory2TargetAttnSlots1682     = 15;
 static_assert(kDory2MaxSeqSlots1682 == 16 && kDory2TargetGdpSlots1682 == 56 && kDory2TargetAttnSlots1682 == 15, "#1682 Dory2 Multi-Slot SSOT");
 
+// Issue `#1680`: Mistral-5-Nano (`NemoChonk`) Multi-Slot (`C = 2..16`) Batched Decode SSOT
+static constexpr int kNcMaxSeqSlots1680             = 16;
+static constexpr int kNcGdpLayers1680               = 32;
+static constexpr int kNcDsaLayers1680               = 8;
+static constexpr int kNcMoeDedupMaxGroupK1680       = 3;
+static constexpr int kNcMoeDedupMaxGroupsB16_1680   = 160;
+static constexpr int kNcNvfp4B16SmemTileSb1680      = 32;
+static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers1680 == 8 && kNcMoeDedupMaxGroupK1680 == 3 && kNcMoeDedupMaxGroupsB16_1680 == 160 && kNcNvfp4B16SmemTileSb1680 == 32, "#1680 NemoChonk Multi-Slot SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");
