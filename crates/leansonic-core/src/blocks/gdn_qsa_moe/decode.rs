@@ -402,6 +402,15 @@ impl Qwen4GpuEngine {
             // Shared expert + Router Top-8 (Issue #765 Track 1: dual-stream Shared-Expert overlap
             // with Routed MoE `router` + `top8` + `up`, joined before `down_reduce` epilogue, `0-ULP`).
             let layer = &self.layers[l];
+            let dual_lut_on = !layer.moe.is_resident()
+                && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                && self.dual_lut_active_now_1664(1);
+            let layer_top8_ids_ptr = if dual_lut_on {
+                self.dual_lut_layer_ids_ptr_1664(l)
+                    .unwrap_or(self.d_top8_ids.ptr)
+            } else {
+                self.d_top8_ids.ptr
+            };
             let moe_tier = if layer.moe.is_resident() {
                 "Resident"
             } else {
@@ -409,7 +418,7 @@ impl Qwen4GpuEngine {
             };
             let _nvtx_moe = crate::nvtx_range!("Qwen4::Decode::L{:02}::MoE::{}", l, moe_tier);
             let sh_overlap = self.use_sh_overlap
-                && layer.moe.is_resident()
+                && (layer.moe.is_resident() || dual_lut_on)
                 && !self.use_mxf4_moe_decode
                 && self.moe_calib_capture.borrow().is_none();
             let sh_exec_stream = if sh_overlap {
@@ -433,7 +442,7 @@ impl Qwen4GpuEngine {
                 )?;
                 {
                     let mut rl = self.d_router_logits.ptr;
-                    let mut ids = self.d_top8_ids.ptr;
+                    let mut ids = layer_top8_ids_ptr;
                     let mut ws = self.d_top8_w.ptr;
                     let mut args: [*mut c_void; 3] = [
                         (&mut rl as *mut CUdeviceptr).cast(),
@@ -444,8 +453,11 @@ impl Qwen4GpuEngine {
                 }
                 // Issue `#768` Track 2: For spilled NVFP4 layers, overlap async router DtoH
                 // with Shared Expert compute so `BevyRunaheadCache` begins PCIe H2D early!
-                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
-                    self.prefetch_bevy_router_async(l, self.d_top8_ids.ptr, 1)?;
+                if !dual_lut_on
+                    && !layer.moe.is_resident()
+                    && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                {
+                    self.prefetch_bevy_router_async(l, layer_top8_ids_ptr, 1)?;
                 }
             }
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
@@ -575,7 +587,7 @@ impl Qwen4GpuEngine {
                 )?;
                 {
                     let mut rl = self.d_router_logits.ptr;
-                    let mut ids = self.d_top8_ids.ptr;
+                    let mut ids = layer_top8_ids_ptr;
                     let mut ws = self.d_top8_w.ptr;
                     let mut args: [*mut c_void; 3] = [
                         (&mut rl as *mut CUdeviceptr).cast(),
@@ -586,8 +598,11 @@ impl Qwen4GpuEngine {
                 }
                 // Issue `#768` Track 2: For spilled NVFP4 layers, overlap async router DtoH
                 // with Shared Expert compute so `BevyRunaheadCache` begins PCIe H2D early!
-                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
-                    self.prefetch_bevy_router_async(l, self.d_top8_ids.ptr, 1)?;
+                if !dual_lut_on
+                    && !layer.moe.is_resident()
+                    && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                {
+                    self.prefetch_bevy_router_async(l, layer_top8_ids_ptr, 1)?;
                 }
             }
 
@@ -696,97 +711,112 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    let used_bevy = !gate_up.is_vram()
-                        && self.run_spilled_nvfp4_moe_bevy(
+                    if dual_lut_on && !gate_up.is_vram() {
+                        self.launch_dual_lut_nvfp4_moe_1664(
                             l,
                             self.d_x.ptr,
-                            self.d_top8_ids.ptr,
+                            layer_top8_ids_ptr,
                             self.d_top8_w.ptr,
-                            self.d_solo_exp_offsets.ptr,
-                            self.d_solo_exp_tok.ptr,
-                            self.d_solo_exp_slot.ptr,
                             self.d_moe_mid.ptr,
-                            self.d_qkv.ptr,
-                            self.d_solo_moe_down_out.ptr,
                             self.d_sh_out.ptr,
                             self.d_sh_gate.ptr,
                             self.d_branch.ptr,
                             1,
-                        )?;
-                    if used_bevy {
-                        // Handled via Bevy Per-Expert VRAM cache + bulk PCIe 5.0 H2D DMA (`#703`, `0-ULP`).
-                    } else if self.use_mxf4_moe_decode {
-                        self.run_nvfp4_moe_mxf4_n8(
-                            gate_up.dev_ptr(),
-                            gate_up_sc.dev_ptr(),
-                            gate_up_sc2.dev_ptr(),
-                            down.dev_ptr(),
-                            down_sc.dev_ptr(),
-                            down_sc2.dev_ptr(),
-                            self.d_x.ptr,
-                            self.d_top8_ids.ptr,
-                            self.d_top8_w.ptr,
-                            self.d_solo_exp_offsets.ptr,
-                            self.d_solo_exp_tok.ptr,
-                            self.d_solo_exp_slot.ptr,
-                            self.d_moe_mid.ptr,
-                            self.d_qkv.ptr,
-                            self.d_solo_moe_down_out.ptr,
-                            self.d_sh_out.ptr,
-                            self.d_sh_gate.ptr,
-                            self.d_branch.ptr,
-                            1,
+                            sh_overlap,
                         )?;
                     } else {
-                        let mut gu = gate_up.dev_ptr();
-                        let mut gus = gate_up_sc.dev_ptr();
-                        let mut gus2 = gate_up_sc2.dev_ptr();
-                        let mut x = self.d_x.ptr;
-                        let mut ids = self.d_top8_ids.ptr;
-                        let mut mid = self.d_moe_mid.ptr;
-                        let mut a1: [*mut c_void; 6] = [
-                            (&mut gu as *mut CUdeviceptr).cast(),
-                            (&mut gus as *mut CUdeviceptr).cast(),
-                            (&mut gus2 as *mut CUdeviceptr).cast(),
-                            (&mut x as *mut CUdeviceptr).cast(),
-                            (&mut ids as *mut CUdeviceptr).cast(),
-                            (&mut mid as *mut CUdeviceptr).cast(),
-                        ];
-                        self.launch_pdl(
-                            self.fns.moe_nvfp4_up_swiglu,
-                            (Q4_MOE_FF / 16) as u32,
-                            Q4_TOP_K as u32,
-                            256,
-                            &mut a1,
-                        )?;
-                        let mut dn = down.dev_ptr();
-                        let mut dns = down_sc.dev_ptr();
-                        let mut dns2 = down_sc2.dev_ptr();
-                        let mut ws = self.d_top8_w.ptr;
-                        let mut so = self.d_sh_out.ptr;
-                        let mut sg = self.d_sh_gate.ptr;
-                        let mut out = self.d_branch.ptr;
-                        let mut a2: [*mut c_void; 9] = [
-                            (&mut dn as *mut CUdeviceptr).cast(),
-                            (&mut dns as *mut CUdeviceptr).cast(),
-                            (&mut dns2 as *mut CUdeviceptr).cast(),
-                            (&mut mid as *mut CUdeviceptr).cast(),
-                            (&mut ids as *mut CUdeviceptr).cast(),
-                            (&mut ws as *mut CUdeviceptr).cast(),
-                            (&mut so as *mut CUdeviceptr).cast(),
-                            (&mut sg as *mut CUdeviceptr).cast(),
-                            (&mut out as *mut CUdeviceptr).cast(),
-                        ];
-                        if sh_overlap {
-                            self.sh_wait_join()?;
+                        let used_bevy = !gate_up.is_vram()
+                            && self.run_spilled_nvfp4_moe_bevy(
+                                l,
+                                self.d_x.ptr,
+                                self.d_top8_ids.ptr,
+                                self.d_top8_w.ptr,
+                                self.d_solo_exp_offsets.ptr,
+                                self.d_solo_exp_tok.ptr,
+                                self.d_solo_exp_slot.ptr,
+                                self.d_moe_mid.ptr,
+                                self.d_qkv.ptr,
+                                self.d_solo_moe_down_out.ptr,
+                                self.d_sh_out.ptr,
+                                self.d_sh_gate.ptr,
+                                self.d_branch.ptr,
+                                1,
+                            )?;
+                        if used_bevy {
+                            // Handled via Bevy Per-Expert VRAM cache + bulk PCIe 5.0 H2D DMA (`#703`, `0-ULP`).
+                        } else if self.use_mxf4_moe_decode {
+                            self.run_nvfp4_moe_mxf4_n8(
+                                gate_up.dev_ptr(),
+                                gate_up_sc.dev_ptr(),
+                                gate_up_sc2.dev_ptr(),
+                                down.dev_ptr(),
+                                down_sc.dev_ptr(),
+                                down_sc2.dev_ptr(),
+                                self.d_x.ptr,
+                                self.d_top8_ids.ptr,
+                                self.d_top8_w.ptr,
+                                self.d_solo_exp_offsets.ptr,
+                                self.d_solo_exp_tok.ptr,
+                                self.d_solo_exp_slot.ptr,
+                                self.d_moe_mid.ptr,
+                                self.d_qkv.ptr,
+                                self.d_solo_moe_down_out.ptr,
+                                self.d_sh_out.ptr,
+                                self.d_sh_gate.ptr,
+                                self.d_branch.ptr,
+                                1,
+                            )?;
+                        } else {
+                            let mut gu = gate_up.dev_ptr();
+                            let mut gus = gate_up_sc.dev_ptr();
+                            let mut gus2 = gate_up_sc2.dev_ptr();
+                            let mut x = self.d_x.ptr;
+                            let mut ids = self.d_top8_ids.ptr;
+                            let mut mid = self.d_moe_mid.ptr;
+                            let mut a1: [*mut c_void; 6] = [
+                                (&mut gu as *mut CUdeviceptr).cast(),
+                                (&mut gus as *mut CUdeviceptr).cast(),
+                                (&mut gus2 as *mut CUdeviceptr).cast(),
+                                (&mut x as *mut CUdeviceptr).cast(),
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch_pdl(
+                                self.fns.moe_nvfp4_up_swiglu,
+                                (Q4_MOE_FF / 16) as u32,
+                                Q4_TOP_K as u32,
+                                256,
+                                &mut a1,
+                            )?;
+                            let mut dn = down.dev_ptr();
+                            let mut dns = down_sc.dev_ptr();
+                            let mut dns2 = down_sc2.dev_ptr();
+                            let mut ws = self.d_top8_w.ptr;
+                            let mut so = self.d_sh_out.ptr;
+                            let mut sg = self.d_sh_gate.ptr;
+                            let mut out = self.d_branch.ptr;
+                            let mut a2: [*mut c_void; 9] = [
+                                (&mut dn as *mut CUdeviceptr).cast(),
+                                (&mut dns as *mut CUdeviceptr).cast(),
+                                (&mut dns2 as *mut CUdeviceptr).cast(),
+                                (&mut mid as *mut CUdeviceptr).cast(),
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut ws as *mut CUdeviceptr).cast(),
+                                (&mut so as *mut CUdeviceptr).cast(),
+                                (&mut sg as *mut CUdeviceptr).cast(),
+                                (&mut out as *mut CUdeviceptr).cast(),
+                            ];
+                            if sh_overlap {
+                                self.sh_wait_join()?;
+                            }
+                            self.launch_pdl(
+                                self.fns.moe_nvfp4_down_reduce,
+                                (Q4_D / 16) as u32,
+                                1,
+                                128,
+                                &mut a2,
+                            )?;
                         }
-                        self.launch_pdl(
-                            self.fns.moe_nvfp4_down_reduce,
-                            (Q4_D / 16) as u32,
-                            1,
-                            128,
-                            &mut a2,
-                        )?;
                     }
                 }
                 MoeWeightsGpu::Flist {
@@ -1166,19 +1196,28 @@ impl Qwen4GpuEngine {
             self.decode_graph_nologits = [None, None];
             self.decode_prefix_graph = [None, None];
         }
-        let use_graph = self.active_slot == 0
-            && !self.graph_capture_failed
-            && !(self.spilled_layers > 0 && self.bevy_enabled)
-            && {
-                #[cfg(test)]
-                {
-                    !self.exact_cpu_topk_ref
-                }
-                #[cfg(not(test))]
-                {
-                    true
-                }
-            };
+        let dual_lut_on = self.ensure_dual_lut_step_1664(1)?;
+        let eff_spilled_graph = if self.bevy_enabled {
+            self.spilled_layers as u64
+        } else {
+            0
+        };
+        let use_graph = crate::generated_low_ir::q4_dual_lut_graph_allowed_1664_ir(
+            self.active_slot as u64,
+            eff_spilled_graph,
+            dual_lut_on,
+            self.graph_capture_failed,
+            1,
+        ) && {
+            #[cfg(test)]
+            {
+                !self.exact_cpu_topk_ref
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
         let use_prefix_graph = !use_graph
             && self.active_slot == 0
             && !self.graph_capture_failed
@@ -1278,7 +1317,13 @@ impl Qwen4GpuEngine {
             }
         }
         if !compute_logits {
+            if dual_lut_on {
+                self.enqueue_dual_lut_window_ids_dtoh_1664()?;
+            }
             self.ctx.sync_compute()?;
+            if dual_lut_on {
+                self.step_dual_lut_hot_promotion_1664(1)?;
+            }
             return Ok(0);
         }
 
@@ -1300,13 +1345,22 @@ impl Qwen4GpuEngine {
         self.logits_dirty_allow_bitset.set(used_masked_cert_head);
 
         if self.sampling_temp > 0.0 && !self.allow_bitset_active {
+            if dual_lut_on {
+                self.enqueue_dual_lut_window_ids_dtoh_1664()?;
+            }
             self.ctx.sync_compute()?;
+            if dual_lut_on {
+                self.step_dual_lut_hot_promotion_1664(1)?;
+            }
             let sampled = self.sample_row_from_pinned(0, self.pos - 1);
             self.observe_tok_slice(&[sampled]);
             return Ok(sampled);
         }
 
         let mut next_tok = 0i32;
+        if dual_lut_on {
+            self.enqueue_dual_lut_window_ids_dtoh_1664()?;
+        }
         self.ctx.sync_compute()?;
         unsafe {
             check_cu(
@@ -1317,6 +1371,9 @@ impl Qwen4GpuEngine {
                 ),
                 "cuMemcpyDtoH(argmax)",
             )?;
+        }
+        if dual_lut_on {
+            self.step_dual_lut_hot_promotion_1664(1)?;
         }
         Ok(next_tok as u32)
     }

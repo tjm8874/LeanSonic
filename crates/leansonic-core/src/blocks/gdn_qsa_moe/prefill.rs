@@ -173,8 +173,7 @@ impl Qwen4GpuEngine {
                 tokens.len() as u64,
                 ragged.is_some(),
             ) {
-                self.ctx.sync_compute()?;
-                *self.bevy_cache.borrow_mut() = None;
+                self.release_bevy_cache_and_graphs_1664()?;
             }
             let reserve_for_stage = if want_spilled_stage {
                 Q4_PF_STAGE_MIN_FREE_BYTES

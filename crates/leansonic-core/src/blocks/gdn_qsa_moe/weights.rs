@@ -1065,12 +1065,33 @@ impl Qwen4GpuEngine {
         // layers can be packed into contiguous 10-layer exact `DeviceArenaPlan` groups (#772),
         // eliminating per-tensor AND per-layer CUDA 2 MiB physical granule rounding waste!
         let mut layer_use_vram = [false; Q4_LAYERS];
-        let unified_nvfp4_opt = is_nvfp4
-            && target_resident < Q4_LAYERS
-            && std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
-                .ok()
-                .as_deref()
-                == Some("1");
+        let unified_env_mode: u64 = match std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false") => 0,
+            Some("1" | "on" | "true") => 2,
+            _ => 1,
+        };
+        let host_avail_mib: u64 = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemAvailable:")?;
+                    let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    Some(kib / 1024)
+                })
+            })
+            .unwrap_or(65_536);
+        let unified_nvfp4_opt = crate::generated_low_ir::q4_16gb_unified_pool_admit_1664_ir(
+            is_nvfp4,
+            target_resident as u64,
+            unified_env_mode,
+            planned_slots.max(1) as u64,
+            (free_vram / (1024 * 1024)) as u64,
+            host_avail_mib,
+        );
         if unified_nvfp4_opt {
             spilled_layers = Q4_LAYERS;
         } else {

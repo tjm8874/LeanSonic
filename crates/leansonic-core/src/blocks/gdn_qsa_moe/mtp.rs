@@ -440,12 +440,17 @@ impl Qwen4GpuEngine {
         df2.sampling_temp = self.sampling_temp;
         df2.sampling_top_p = self.sampling_top_p;
         df2.sampling_seed = self.sampling_seed;
-        df2.curvek = crate::spec_curvek::CurveKController::for_qwen4_dflash2(
-            n_seqs,
-            self.spilled_layers > 0,
+        let eff_spilled_df2 = low_ir::q4_eff_spilled_layers_for_spec_1664_ir(
+            self.spilled_layers as u64,
+            self.is_dual_lut_capable_1664(),
         );
+        if self.bevy_cache.borrow().is_some() {
+            self.release_bevy_cache_and_graphs_1664()?;
+        }
+        df2.curvek =
+            crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, eff_spilled_df2 > 0);
         df2.curvek.probe_interval = 4;
-        if !self.dense_quant_profile.is_all_bf16() && self.spilled_layers == 0 {
+        if !self.dense_quant_profile.is_all_bf16() && eff_spilled_df2 == 0 {
             if matches!(self.layers[0].moe, MoeWeightsGpu::Nvfp4 { .. }) {
                 df2.curvek.cost.solo_verify_ms = 4.82;
                 df2.curvek.cost.draft_base_ms = 0.65;
@@ -4087,17 +4092,23 @@ impl Qwen4GpuEngine {
                 vs.clear_graphs();
             }
         }
-        let use_graph =
-            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed && {
-                #[cfg(test)]
-                {
-                    !self.exact_cpu_topk_ref
-                }
-                #[cfg(not(test))]
-                {
-                    true
-                }
-            };
+        let dual_lut_on = self.ensure_dual_lut_step_1664(b)?;
+        let use_graph = low_ir::q4_dual_lut_graph_allowed_1664_ir(
+            self.active_slot as u64,
+            self.spilled_layers as u64,
+            dual_lut_on,
+            self.graph_capture_failed,
+            b as u64,
+        ) && {
+            #[cfg(test)]
+            {
+                !self.exact_cpu_topk_ref
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
         let use_prefix_graph = !use_graph
             && self.active_slot == 0
             && self.spilled_layers > 0
@@ -4274,6 +4285,9 @@ impl Qwen4GpuEngine {
             if df2.aux_overlap_c1_eligible(b) {
                 df2.mark_aux_precomputed_c1(b);
             }
+        }
+        if dual_lut_on {
+            self.enqueue_dual_lut_window_ids_dtoh_1664()?;
         }
 
         self.ctx.sync_compute()?;
@@ -4648,13 +4662,23 @@ impl Qwen4GpuEngine {
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
         self.logits_dirty_allow_bitset.set(dirty_allow_bitset);
+        if dual_lut_on {
+            let n_acc_rows =
+                low_ir::q4_accepted_verify_rows_1664_ir(is_tree, acc as u64, b as u64) as usize;
+            self.step_dual_lut_hot_promotion_1664(n_acc_rows)?;
+        }
 
         // Zero-Copy Dual-Parity Verify State Commit/Rollback (`0 B` SSM DtoD on BOTH full & partial accept!):
         // - `record_verify_forward` keeps `ssm_state` untouched (`P_par`) and writes speculative post-`b` SSM state into `gdn_ssm0` (`P_{1-par}`).
         // - On linear full accept (`!is_tree && acc == d_len` on slot 0): O(1) CPU pointer swap `ssm_state <-> gdn_ssm0` + `ssm_parity ^= 1` (`0 B` GDDR7 copied, `0` launches!).
         // - On partial / 2-branch tree accept: upload 16B `[eff_parent, eff_split_m, win_m, last_row]` and replay `rollback_graphs[par][k_keep]` (`0` graph re-captures!).
-        let use_state_graph =
-            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+        let use_state_graph = low_ir::q4_dual_lut_graph_allowed_1664_ir(
+            self.active_slot as u64,
+            self.spilled_layers as u64,
+            dual_lut_on,
+            self.graph_capture_failed,
+            b as u64,
+        );
         if low_ir::q4_verify_full_linear_accept_1366_ir(is_tree, acc as u64, d_len as u64) {
             if low_ir::q4_verify_is_slot0_1366_ir(self.active_slot as u64) {
                 self.swap_ssm_with_verify_snap();
@@ -5772,6 +5796,14 @@ impl Qwen4GpuEngine {
                 }
             }
             let layer = &self.layers[l];
+            let dual_lut_on = !layer.moe.is_resident()
+                && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                && self.dual_lut_active_now_1664(b);
+            let layer_top8_ids_ptr = if dual_lut_on {
+                self.dual_lut_layer_ids_ptr_1664(l).unwrap_or(pf_top8_ids)
+            } else {
+                pf_top8_ids
+            };
             let sh_overlap_b8 = self.use_sh_overlap
                 && b <= 16
                 && !self.use_mxf4_moe_decode
@@ -5818,7 +5850,7 @@ impl Qwen4GpuEngine {
                                 })
                         );
                     let mut rl = pf_router_logits;
-                    let mut ids = pf_top8_ids;
+                    let mut ids = layer_top8_ids_ptr;
                     let mut ws = pf_top8_w;
                     let mut xf = low_ir::q4_vf_select_u64_1366_ir(fuse_r_i8, pf_x, 0);
                     let mut xq = low_ir::q4_vf_select_u64_1366_ir(fuse_r_i8, pf_flist_xq, 0);
@@ -5838,7 +5870,9 @@ impl Qwen4GpuEngine {
                             pf_ref.x_quant_fmt.set(0);
                         }
                     }
-                    if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                    if !dual_lut_on
+                        && !layer.moe.is_resident()
+                        && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
                     {
                         self.prefetch_bevy_router_async(l, pf_top8_ids, b)?;
                     }
@@ -6153,7 +6187,25 @@ impl Qwen4GpuEngine {
                     down_sc,
                     down_sc2,
                 } => {
-                    let used_bevy = !gate_up.is_vram()
+                    let used_dual_lut = if dual_lut_on && !gate_up.is_vram() {
+                        self.launch_dual_lut_nvfp4_moe_1664(
+                            l,
+                            pf_x,
+                            layer_top8_ids_ptr,
+                            pf_top8_w,
+                            pf_moe_mid,
+                            pf_sh_out,
+                            pf_sh_gate,
+                            pf_branch,
+                            b,
+                            false,
+                        )?;
+                        true
+                    } else {
+                        false
+                    };
+                    let used_bevy = !used_dual_lut
+                        && !gate_up.is_vram()
                         && self.run_spilled_nvfp4_moe_bevy(
                             l,
                             pf_x,
@@ -6170,7 +6222,7 @@ impl Qwen4GpuEngine {
                             pf_branch,
                             b,
                         )?;
-                    if used_bevy {
+                    if used_dual_lut || used_bevy {
                         // Handled via Bevy Per-Expert VRAM cache + bulk PCIe 5.0 H2D DMA (`#703`, `0-ULP`).
                     } else if self.use_mxf4_moe_decode {
                         self.run_nvfp4_moe_mxf4_n8(
@@ -7119,6 +7171,10 @@ impl Qwen4GpuEngine {
         //    step/cumulative softmax confidence (`step_tau` / `tau`, falling back to Solo when `d_df2 == 0`!).
         if self.dflash2.is_some() {
             let slot = self.active_slot;
+            let eff_spilled_spec = low_ir::q4_eff_spilled_layers_for_spec_1664_ir(
+                self.spilled_layers as u64,
+                self.is_dual_lut_capable_1664(),
+            );
             let k_rec = if let Some(df2) = &mut self.dflash2 {
                 let ema_milli = low_ir::q4_vf_select_u64_1366_ir(
                     df2.gate.ema_acc.is_finite() && df2.gate.ema_acc > 0.0,
@@ -7127,7 +7183,7 @@ impl Qwen4GpuEngine {
                 );
                 match low_ir::q4_spec_df2_k_mode_1366_ir(
                     df2.fixed_k,
-                    self.spilled_layers as u64,
+                    eff_spilled_spec,
                     df2.gate.windows,
                     self.sampling_temp > 0.0,
                     ema_milli,
@@ -7141,7 +7197,7 @@ impl Qwen4GpuEngine {
                 cap.min(7)
             };
             if !low_ir::df2_nonzero_len_1153_ir(k_rec as u64) {
-                let was_warm_solo = self.spilled_layers > 0
+                let was_warm_solo = eff_spilled_spec > 0
                     || self.active_slot != 0
                     || self.graph_capture_failed
                     || self.decode_graph_logits[self.ssm_parity as usize].is_some();
@@ -7366,7 +7422,7 @@ impl Qwen4GpuEngine {
                             .map(|d| d.curvek.cost.clone())
                             .unwrap_or_else(|| {
                                 crate::spec_curvek::CurveKCostModel::qwen4_dflash2(
-                                    self.spilled_layers > 0,
+                                    eff_spilled_spec > 0,
                                 )
                             });
                         crate::blocks::gdn_qsa_moe::WeaverTreePlan::build_taps_pruned(

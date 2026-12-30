@@ -1277,17 +1277,23 @@ impl Qwen4GpuEngine {
             }
             self.verify_sparse_active = need_sparse;
         }
-        let use_verify_graph =
-            self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed && {
-                #[cfg(test)]
-                {
-                    !self.exact_cpu_topk_ref
-                }
-                #[cfg(not(test))]
-                {
-                    true
-                }
-            };
+        let dual_lut_on = self.ensure_dual_lut_step_1664(b)?;
+        let use_verify_graph = crate::generated_low_ir::q4_dual_lut_graph_allowed_1664_ir(
+            self.active_slot as u64,
+            self.spilled_layers as u64,
+            dual_lut_on,
+            self.graph_capture_failed,
+            b as u64,
+        ) && {
+            #[cfg(test)]
+            {
+                !self.exact_cpu_topk_ref
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
         if use_verify_graph {
             let par = self.ssm_parity as usize;
             let has_g = self
@@ -1329,7 +1335,13 @@ impl Qwen4GpuEngine {
                 df2.mark_aux_precomputed_c1(b);
             }
         }
+        if dual_lut_on {
+            self.enqueue_dual_lut_window_ids_dtoh_1664()?;
+        }
         self.ctx.sync_compute()?;
+        if dual_lut_on {
+            self.step_dual_lut_hot_promotion_1664(1)?;
+        }
 
         // Read greedy predictions for all `b` tree nodes and walk the accepted path from root `0`.
         let mut preds_i32 = [0i32; Q4_VERIFY_MAX_B];
@@ -1495,8 +1507,13 @@ impl Qwen4GpuEngine {
             self.launch(self.fns.rb_conv_qsa_all, 32, 41, 256, &mut a_cq)?;
         } else {
             let par = self.ssm_parity as usize;
-            let use_state_graph =
-                self.active_slot == 0 && self.spilled_layers == 0 && !self.graph_capture_failed;
+            let use_state_graph = crate::generated_low_ir::q4_dual_lut_graph_allowed_1664_ir(
+                self.active_slot as u64,
+                self.spilled_layers as u64,
+                dual_lut_on,
+                self.graph_capture_failed,
+                b as u64,
+            );
             if use_state_graph {
                 let has_rg = self
                     .verify_snap

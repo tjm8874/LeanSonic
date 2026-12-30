@@ -12,10 +12,12 @@ use crate::generated_low_ir::{
 };
 use crate::generated_spec::{
     BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
-    BEVY_MAX_SLOT_HITS_SSOT, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT, Q4_NUM_EXPERTS_SSOT,
-    Q4_NVFP4_DNSC2_STRIDE_SSOT, Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT,
-    Q4_NVFP4_EXPERT_BYTES_SSOT, Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT,
-    Q4_NVFP4_GU_STRIDE_SSOT,
+    BEVY_MAX_SLOT_HITS_SSOT, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT,
+    Q4_DUAL_LUT_LAYER_STRIDE_BYTES_1664_SSOT, Q4_DUAL_LUT_MAX_B_1664_SSOT,
+    Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT, Q4_NUM_EXPERTS_SSOT, Q4_NVFP4_DNSC2_STRIDE_SSOT,
+    Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT, Q4_NVFP4_EXPERT_BYTES_SSOT,
+    Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT, Q4_NVFP4_GU_STRIDE_SSOT,
+    Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT, Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,16 +29,22 @@ pub struct BevyExpertCache {
     /// Shared staging cache used when free VRAM is too tight for per-layer caches (`54..108 MiB`).
     pub shared_stage: Option<BevyLayerCache>,
     pub shared_last_layer: Option<usize>,
-    /// Unified 40-layer per-expert hot pool (`#1191`, opt-in `LEANSONIC_NVFP4_UNIFIED_CACHE=1`).
+    /// Unified 40-layer per-expert hot pool (`#1191`, `#1664` default on 16 GB NVFP4 `C = 1`).
     pub unified: Option<UnifiedExpertPool>,
     pub h_slot_lut: Option<PinnedHostBuf>,
     pub d_slot_lut: Option<DeviceBuf>,
+    pub d_window_top8_ids: Option<DeviceBuf>,
+    pub h_window_top8_ids: Option<PinnedHostBuf>,
     pub h_top8_ids: PinnedHostBuf,
     pub h_remapped_ids: PinnedHostBuf,
     pub d_remapped_ids: DeviceBuf,
     pub ev_router_dtoh: CUevent,
     pub ev_gu_done: CUevent,
     pub ev_dn_done: CUevent,
+    pub ev_lut_unmapped: CUevent,
+    pub ev_promo_done: CUevent,
+    pub promo_in_flight: bool,
+    pub promo_batch_scratch: Vec<(u8, u8, u16)>,
     pub router_prefetched_layer: Option<(usize, usize)>,
     pub scratch: BevyWaveScratch,
     pub stats: BevyStats,
@@ -45,7 +53,13 @@ pub struct BevyExpertCache {
 
 impl Drop for BevyExpertCache {
     fn drop(&mut self) {
-        for ev in [self.ev_router_dtoh, self.ev_gu_done, self.ev_dn_done] {
+        for ev in [
+            self.ev_router_dtoh,
+            self.ev_gu_done,
+            self.ev_dn_done,
+            self.ev_lut_unmapped,
+            self.ev_promo_done,
+        ] {
             if !ev.is_null() {
                 let _ = unsafe { (self.ctx.api.cuEventDestroy_v2)(ev) };
             }
@@ -54,12 +68,13 @@ impl Drop for BevyExpertCache {
 }
 
 impl BevyExpertCache {
-    /// Allocates per-layer VRAM expert caches for all spilled `Nvfp4` layers within the
-    /// remaining free VRAM budget (respecting `LEANSONIC_VRAM_BUDGET_MIB`).
-    pub(super) fn alloc_for_engine(
+    /// Allocates per-layer or unified 40-layer VRAM expert caches for all spilled `Nvfp4` layers
+    /// within the remaining free VRAM budget (respecting `LEANSONIC_VRAM_BUDGET_MIB` and `#1664` headroom).
+    pub(super) fn alloc_for_engine_with_headroom(
         ctx: &Arc<CudaContextHandle>,
         layers: &[Q4LayerGpu],
         spilled_layers: usize,
+        unified_headroom_mib: usize,
     ) -> Result<Option<Self>, String> {
         if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(spilled_layers as u64, 0) {
             return Ok(None);
@@ -94,13 +109,17 @@ impl BevyExpertCache {
         let per_layer_bytes = cache_budget / spilled_nvfp4_indices.len();
 
         let min_unified_cap = Q4_LAYERS * Q4_TOP_K;
-        let unified_avail = effective_free.saturating_sub(640 * 1024 * 1024);
+        let unified_avail =
+            effective_free.saturating_sub(unified_headroom_mib.saturating_mul(1024 * 1024));
         let unified_raw_cap = unified_avail / Q4_NVFP4_EXPERT_BYTES;
-        let unified_want = spilled_nvfp4_indices.len() == Q4_LAYERS
-            && std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
+        let unified_disabled_env = matches!(
+            std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
                 .ok()
-                .as_deref()
-                == Some("1");
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false")
+        );
+        let unified_want = spilled_nvfp4_indices.len() == Q4_LAYERS && !unified_disabled_env;
         if unified_want
             && !crate::generated_low_ir::bevy_unified_cap_ok_1633_ir(
                 unified_raw_cap as u64,
@@ -121,8 +140,10 @@ impl BevyExpertCache {
         let mut unified: Option<UnifiedExpertPool> = None;
         let mut h_slot_lut: Option<PinnedHostBuf> = None;
         let mut d_slot_lut: Option<DeviceBuf> = None;
+        let mut d_window_top8_ids: Option<DeviceBuf> = None;
+        let mut h_window_top8_ids: Option<PinnedHostBuf> = None;
         let mode_desc = if unified_opt {
-            // Reserve 640 MiB headroom for KV + short prefill scratch; keep max hot experts across all 40 layers.
+            // Reserve order-invariant headroom for lazy verify buffers + CUDA Graphs (`#1664`).
             let cap = unified_raw_cap.min(Q4_LAYERS * Q4_NUM_EXPERTS);
             unified = Some(UnifiedExpertPool::alloc(ctx, cap)?);
             let h_lut = PinnedHostBuf::alloc_zeroed(ctx, Q4_LAYERS * Q4_NUM_EXPERTS * 4)?;
@@ -134,9 +155,25 @@ impl BevyExpertCache {
                 lut_s.fill(-1);
             }
             h_slot_lut = Some(h_lut);
-            d_slot_lut = Some(DeviceBuf::alloc_zeroed(
+            let d_lut_buf = DeviceBuf::alloc_zeroed(ctx, Q4_LAYERS * Q4_NUM_EXPERTS * 4)?;
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(
+                        d_lut_buf.ptr,
+                        h_slot_lut.as_ref().unwrap().host_ptr.cast(),
+                        Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                    ),
+                    "init_d_slot_lut_neg1",
+                )?;
+            }
+            d_slot_lut = Some(d_lut_buf);
+            d_window_top8_ids = Some(DeviceBuf::alloc_zeroed(
                 ctx,
-                Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT,
+            )?);
+            h_window_top8_ids = Some(PinnedHostBuf::alloc_zeroed(
+                ctx,
+                Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT,
             )?);
             // Optional uniform prompt-agnostic pre-warm (set `LEANSONIC_NVFP4_UNIFIED_PREWARM=0` to skip).
             let do_prewarm = std::env::var("LEANSONIC_NVFP4_UNIFIED_PREWARM")
@@ -175,6 +212,7 @@ impl BevyExpertCache {
                         let su = su_u16 as usize;
                         pool.table.owner_of[su] = (li as u8, eu as u8);
                         pool.table.slot_of[li][eu] = su as i32;
+                        pool.table.freq[li][eu] = Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT;
                         h_lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
                         assigned += 1;
                     }
@@ -418,6 +456,8 @@ impl BevyExpertCache {
         let ev_router_dtoh = make_ev("cuEventCreate(bevy_router_dtoh)")?;
         let ev_gu_done = make_ev("cuEventCreate(bevy_gu_done)")?;
         let ev_dn_done = make_ev("cuEventCreate(bevy_dn_done)")?;
+        let ev_lut_unmapped = make_ev("cuEventCreate(bevy_lut_unmapped)")?;
+        let ev_promo_done = make_ev("cuEventCreate(bevy_promo_done)")?;
 
         eprintln!("[BevyRunaheadCache] Allocated {mode_desc} (0-ULP == Spilled)");
 
@@ -428,12 +468,18 @@ impl BevyExpertCache {
             unified,
             h_slot_lut,
             d_slot_lut,
+            d_window_top8_ids,
+            h_window_top8_ids,
             h_top8_ids,
             h_remapped_ids,
             d_remapped_ids,
             ev_router_dtoh,
             ev_gu_done,
             ev_dn_done,
+            ev_lut_unmapped,
+            ev_promo_done,
+            promo_in_flight: false,
+            promo_batch_scratch: Vec::with_capacity(Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT),
             router_prefetched_layer: None,
             scratch: BevyWaveScratch::default(),
             stats: BevyStats::default(),
@@ -443,6 +489,590 @@ impl BevyExpertCache {
 }
 
 impl Qwen4GpuEngine {
+    #[inline]
+    pub(crate) fn compute_unified_pool_headroom_mib_1664(&self) -> usize {
+        let has_drafter = self.dflash2.is_some() || self.mtp.is_some();
+        let has_verify_pf = self
+            .pf_scratch
+            .as_ref()
+            .is_some_and(|pf| !pf.is_compact && !pf.is_nvfp4_compact && pf.max_b >= 32);
+        crate::generated_low_ir::q4_unified_pool_headroom_mib_1664_ir(
+            has_drafter,
+            self.verify_snap.is_some(),
+            self.d_logits_c4.is_some(),
+            has_verify_pf,
+        ) as usize
+    }
+
+    #[inline]
+    pub(crate) fn is_dual_lut_capable_1664(&self) -> bool {
+        self.spilled_layers == Q4_LAYERS
+            && self.bevy_enabled
+            && !self.use_mxf4_moe_decode
+            && self.active_slot == 0
+            && !self.loop_active()
+            && self.layers.first().is_some_and(|l| {
+                matches!(l.moe, MoeWeightsGpu::Nvfp4 { .. }) && !l.moe.is_resident()
+            })
+    }
+
+    /// Releases `BevyExpertCache` safely after synchronizing both streams and invalidating any
+    /// CUDA Graphs that captured `UnifiedExpertPool` / `d_slot_lut` device pointers (`#1664`).
+    pub(crate) fn release_bevy_cache_and_graphs_1664(&mut self) -> Result<(), String> {
+        if self.bevy_cache.borrow().is_none() {
+            return Ok(());
+        }
+        self.ctx.sync_compute()?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(self.ctx.h2d_stream),
+                "cuStreamSynchronize(release_bevy_h2d_1664)",
+            )?;
+        }
+        *self.bevy_cache.borrow_mut() = None;
+        self.decode_graph_logits = [None, None];
+        self.decode_graph_nologits = [None, None];
+        self.decode_prefix_graph = [None, None];
+        if let Some(vs) = &mut self.verify_snap {
+            vs.clear_graphs();
+        }
+        Ok(())
+    }
+
+    /// Blocking quiesce of any in-flight background `h2d_stream` promotions before entering
+    /// non-dual-LUT unified callers (`prepare_unified_pf_slots`, `run_unified_nvfp4_moe_bevy`).
+    pub(crate) fn flush_dual_lut_promotions_blocking_1664(&self) -> Result<(), String> {
+        let need_flush = self
+            .bevy_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|bc| bc.promo_in_flight);
+        if !need_flush {
+            return Ok(());
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(self.ctx.h2d_stream),
+                "cuStreamSynchronize(flush_promo_h2d_1664)",
+            )?;
+        }
+        self.retire_and_upload_dual_lut_1664(true)
+    }
+
+    fn retire_and_upload_dual_lut_1664(&self, force_retired: bool) -> Result<(), String> {
+        let mut bc_guard = self.bevy_cache.borrow_mut();
+        let Some(bc) = bc_guard.as_mut() else {
+            return Ok(());
+        };
+        if !bc.promo_in_flight {
+            return Ok(());
+        }
+        if !force_retired {
+            let q = unsafe { (self.ctx.api.cuEventQuery)(bc.ev_promo_done) };
+            if q != 0 {
+                return Ok(());
+            }
+        }
+        bc.promo_in_flight = false;
+        let (Some(pool), Some(h_lut_buf), Some(d_lut_buf)) = (
+            bc.unified.as_mut(),
+            bc.h_slot_lut.as_ref(),
+            bc.d_slot_lut.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let lut_all = unsafe {
+            core::slice::from_raw_parts_mut(
+                h_lut_buf.host_ptr as *mut i32,
+                Q4_LAYERS * Q4_NUM_EXPERTS,
+            )
+        };
+        let retired = pool.table.retire_inflight_promotions_1664(lut_all);
+        if retired > 0 {
+            bc.stats.async_retired += retired as u64;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_lut_buf.ptr,
+                        h_lut_buf.host_ptr.cast(),
+                        Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoDAsync(retire_dual_slot_lut_1664)",
+                )?;
+            }
+            pool.table.layer_lut_dirty = [false; Q4_LAYERS];
+        }
+        Ok(())
+    }
+
+    /// Ensures the `#1664` zero-sync dual-tier pool is allocated BEFORE CUDA Graph capture/replay
+    /// and retires any completed background `h2d_stream` promotions without blocking `compute_stream`.
+    pub(crate) fn ensure_dual_lut_step_1664(&self, b: usize) -> Result<bool, String> {
+        if self.spilled_layers == Q4_LAYERS
+            && self.bevy_enabled
+            && self.bevy_cache.borrow().is_none()
+        {
+            let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
+            let allocated = BevyExpertCache::alloc_for_engine_with_headroom(
+                &self.ctx,
+                &self.layers,
+                self.spilled_layers,
+                headroom_mib,
+            )?;
+            *self.bevy_cache.borrow_mut() = allocated;
+        }
+        let has_dual_pool = self.bevy_cache.borrow().as_ref().is_some_and(|bc| {
+            bc.unified.is_some() && bc.d_slot_lut.is_some() && bc.d_window_top8_ids.is_some()
+        });
+        let ok = crate::generated_low_ir::q4_dual_lut_step_eligible_1664_ir(
+            has_dual_pool,
+            self.use_mxf4_moe_decode,
+            self.active_slot as u64,
+            self.loop_active(),
+            b as u64,
+        );
+        if ok {
+            self.retire_and_upload_dual_lut_1664(false)?;
+        }
+        Ok(ok)
+    }
+
+    #[inline]
+    pub(crate) fn dual_lut_active_now_1664(&self, b: usize) -> bool {
+        let has_dual_pool = self.bevy_cache.borrow().as_ref().is_some_and(|bc| {
+            bc.unified.is_some() && bc.d_slot_lut.is_some() && bc.d_window_top8_ids.is_some()
+        });
+        crate::generated_low_ir::q4_dual_lut_step_eligible_1664_ir(
+            has_dual_pool,
+            self.use_mxf4_moe_decode,
+            self.active_slot as u64,
+            self.loop_active(),
+            b as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn dual_lut_layer_ids_ptr_1664(&self, li: usize) -> Option<CUdeviceptr> {
+        let bc_guard = self.bevy_cache.borrow();
+        let d_win = bc_guard.as_ref()?.d_window_top8_ids.as_ref()?;
+        Some(d_win.ptr + (li * Q4_DUAL_LUT_LAYER_STRIDE_BYTES_1664_SSOT) as u64)
+    }
+
+    /// Launches `q4_moe_nvfp4_{up,down}_dual_1664` with zero CPU syncs (`100% 0-ULP`, CUDA-Graph-capturable).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_dual_lut_nvfp4_moe_1664(
+        &self,
+        li: usize,
+        x_ptr: CUdeviceptr,
+        top8_ids_ptr: CUdeviceptr,
+        top8_w_ptr: CUdeviceptr,
+        moe_mid_ptr: CUdeviceptr,
+        sh_out_ptr: CUdeviceptr,
+        sh_gate_ptr: CUdeviceptr,
+        branch_ptr: CUdeviceptr,
+        b: usize,
+        wait_sh_join: bool,
+    ) -> Result<(), String> {
+        let (h_gu, h_gusc, h_gusc2, h_dn, h_dnsc, h_dnsc2) = match &self.layers[li].moe {
+            MoeWeightsGpu::Nvfp4 {
+                gate_up: TierBuf::HostPinned(gu),
+                gate_up_sc: TierBuf::HostPinned(gusc),
+                gate_up_sc2: TierBuf::HostPinned(gusc2),
+                down: TierBuf::HostPinned(dn),
+                down_sc: TierBuf::HostPinned(dnsc),
+                down_sc2: TierBuf::HostPinned(dnsc2),
+            } => (
+                gu.dev_ptr,
+                gusc.dev_ptr,
+                gusc2.dev_ptr,
+                dn.dev_ptr,
+                dnsc.dev_ptr,
+                dnsc2.dev_ptr,
+            ),
+            _ => return Err(format!("dual_lut layer {li} is not HostPinned Nvfp4")),
+        };
+        let (v_gu, v_gusc, v_gusc2, v_dn, v_dnsc, v_dnsc2, d_layer_lut) = {
+            let bc_ref = self.bevy_cache.borrow();
+            let bc = bc_ref
+                .as_ref()
+                .ok_or_else(|| "missing bevy_cache in dual_lut".to_string())?;
+            let pool = bc
+                .unified
+                .as_ref()
+                .ok_or_else(|| "missing unified pool in dual_lut".to_string())?;
+            let d_lut = bc
+                .d_slot_lut
+                .as_ref()
+                .ok_or_else(|| "missing d_slot_lut in dual_lut".to_string())?;
+            (
+                pool.gate_up.ptr,
+                pool.gate_up_sc.ptr,
+                pool.gate_up_sc2.ptr,
+                pool.down.ptr,
+                pool.down_sc.ptr,
+                pool.down_sc2.ptr,
+                d_lut.ptr + (li * Q4_NUM_EXPERTS * 4) as u64,
+            )
+        };
+        {
+            let (
+                mut vgu,
+                mut vgusc,
+                mut vgusc2,
+                mut hgu,
+                mut hgusc,
+                mut hgusc2,
+                mut lut,
+                mut x,
+                mut ids,
+                mut mid,
+            ) = (
+                v_gu,
+                v_gusc,
+                v_gusc2,
+                h_gu,
+                h_gusc,
+                h_gusc2,
+                d_layer_lut,
+                x_ptr,
+                top8_ids_ptr,
+                moe_mid_ptr,
+            );
+            let mut a1: [*mut c_void; 10] = [
+                (&mut vgu as *mut CUdeviceptr).cast(),
+                (&mut vgusc as *mut CUdeviceptr).cast(),
+                (&mut vgusc2 as *mut CUdeviceptr).cast(),
+                (&mut hgu as *mut CUdeviceptr).cast(),
+                (&mut hgusc as *mut CUdeviceptr).cast(),
+                (&mut hgusc2 as *mut CUdeviceptr).cast(),
+                (&mut lut as *mut CUdeviceptr).cast(),
+                (&mut x as *mut CUdeviceptr).cast(),
+                (&mut ids as *mut CUdeviceptr).cast(),
+                (&mut mid as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.moe_nvfp4_up_dual_1664,
+                (Q4_MOE_FF / 16) as u32,
+                (b * Q4_TOP_K) as u32,
+                256,
+                &mut a1,
+            )?;
+        }
+        if wait_sh_join {
+            self.sh_wait_join()?;
+        }
+        {
+            let (
+                mut vdn,
+                mut vdnsc,
+                mut vdnsc2,
+                mut hdn,
+                mut hdnsc,
+                mut hdnsc2,
+                mut lut,
+                mut mid,
+                mut ids,
+                mut ws,
+                mut so,
+                mut sg,
+                mut bo,
+            ) = (
+                v_dn,
+                v_dnsc,
+                v_dnsc2,
+                h_dn,
+                h_dnsc,
+                h_dnsc2,
+                d_layer_lut,
+                moe_mid_ptr,
+                top8_ids_ptr,
+                top8_w_ptr,
+                sh_out_ptr,
+                sh_gate_ptr,
+                branch_ptr,
+            );
+            let mut a2: [*mut c_void; 13] = [
+                (&mut vdn as *mut CUdeviceptr).cast(),
+                (&mut vdnsc as *mut CUdeviceptr).cast(),
+                (&mut vdnsc2 as *mut CUdeviceptr).cast(),
+                (&mut hdn as *mut CUdeviceptr).cast(),
+                (&mut hdnsc as *mut CUdeviceptr).cast(),
+                (&mut hdnsc2 as *mut CUdeviceptr).cast(),
+                (&mut lut as *mut CUdeviceptr).cast(),
+                (&mut mid as *mut CUdeviceptr).cast(),
+                (&mut ids as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut so as *mut CUdeviceptr).cast(),
+                (&mut sg as *mut CUdeviceptr).cast(),
+                (&mut bo as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.moe_nvfp4_down_dual_1664,
+                (Q4_D / 16) as u32,
+                b as u32,
+                128,
+                &mut a2,
+            )
+        }
+    }
+
+    /// Enqueues one `20 KiB` async DtoH copy of `[40, 16, 8]` routed IDs right before end-of-step `sync_compute()`.
+    pub(crate) fn enqueue_dual_lut_window_ids_dtoh_1664(&self) -> Result<(), String> {
+        let bc_ref = self.bevy_cache.borrow();
+        let Some(bc) = bc_ref.as_ref() else {
+            return Ok(());
+        };
+        let (Some(d_win), Some(h_win)) =
+            (bc.d_window_top8_ids.as_ref(), bc.h_window_top8_ids.as_ref())
+        else {
+            return Ok(());
+        };
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                    h_win.host_ptr.cast(),
+                    d_win.ptr,
+                    Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT,
+                    self.ctx.compute_stream,
+                ),
+                "DtoHAsync(dual_lut_window_top8_ids_1664)",
+            )
+        }
+    }
+
+    /// Runs accepted-only frequency decay + two-phase non-blocking background `ctx.h2d_stream`
+    /// hot-expert promotion right after `sync_compute()` while `compute_stream` is idle (`#1664`).
+    pub(crate) fn step_dual_lut_hot_promotion_1664(
+        &self,
+        n_accepted_rows: usize,
+    ) -> Result<(), String> {
+        if n_accepted_rows == 0 {
+            return Ok(());
+        }
+        let t_sched = Instant::now();
+        let mut bc_guard = self.bevy_cache.borrow_mut();
+        let Some(bc) = bc_guard.as_mut() else {
+            return Ok(());
+        };
+        if bc.promo_in_flight {
+            let q = unsafe { (self.ctx.api.cuEventQuery)(bc.ev_promo_done) };
+            if q == 0 {
+                bc.promo_in_flight = false;
+                if let (Some(pool), Some(h_lut_buf)) = (bc.unified.as_mut(), bc.h_slot_lut.as_ref())
+                {
+                    let lut_all = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            h_lut_buf.host_ptr as *mut i32,
+                            Q4_LAYERS * Q4_NUM_EXPERTS,
+                        )
+                    };
+                    let retired = pool.table.retire_inflight_promotions_1664(lut_all);
+                    bc.stats.async_retired += retired as u64;
+                }
+            }
+        }
+        let allow_new = !bc.promo_in_flight;
+        let mut batch = core::mem::take(&mut bc.promo_batch_scratch);
+        let (
+            win_hits,
+            win_misses,
+            any_lut_dirty,
+            h_lut_ptr,
+            d_lut_ptr,
+            c_gu,
+            c_gusc,
+            c_gusc2,
+            c_dn,
+            c_dnsc,
+            c_dnsc2,
+            ev_unmap,
+            ev_done,
+        ) = {
+            let (Some(pool), Some(h_lut_buf), Some(d_lut_buf), Some(h_win_buf)) = (
+                bc.unified.as_mut(),
+                bc.h_slot_lut.as_ref(),
+                bc.d_slot_lut.as_ref(),
+                bc.h_window_top8_ids.as_ref(),
+            ) else {
+                bc.promo_batch_scratch = batch;
+                return Ok(());
+            };
+            let lut_all = unsafe {
+                core::slice::from_raw_parts_mut(
+                    h_lut_buf.host_ptr as *mut i32,
+                    Q4_LAYERS * Q4_NUM_EXPERTS,
+                )
+            };
+            let win_ids = unsafe {
+                core::slice::from_raw_parts(
+                    h_win_buf.host_ptr as *const i32,
+                    Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT / 4,
+                )
+            };
+            let (hits, misses) = pool.table.record_accepted_window_and_plan_promotions_1664(
+                win_ids,
+                Q4_DUAL_LUT_MAX_B_1664_SSOT,
+                n_accepted_rows,
+                allow_new,
+                lut_all,
+                &mut batch,
+            );
+            let dirty = pool.table.layer_lut_dirty.iter().any(|&d| d);
+            if dirty {
+                pool.table.layer_lut_dirty = [false; Q4_LAYERS];
+            }
+            (
+                hits,
+                misses,
+                dirty,
+                h_lut_buf.host_ptr,
+                d_lut_buf.ptr,
+                pool.gate_up.ptr,
+                pool.gate_up_sc.ptr,
+                pool.gate_up_sc2.ptr,
+                pool.down.ptr,
+                pool.down_sc.ptr,
+                pool.down_sc2.ptr,
+                bc.ev_lut_unmapped,
+                bc.ev_promo_done,
+            )
+        };
+
+        if any_lut_dirty {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_lut_ptr,
+                        h_lut_ptr.cast(),
+                        Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoDAsync(step_dual_slot_lut_1664)",
+                )?;
+            }
+        }
+
+        let n_promos = batch.len();
+        if n_promos > 0 {
+            let dma_res: Result<(), String> = unsafe {
+                (|| {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(ev_unmap, self.ctx.compute_stream),
+                        "cuEventRecord(ev_lut_unmapped_1664)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(self.ctx.h2d_stream, ev_unmap, 0),
+                        "cuStreamWaitEvent(h2d_wait_lut_unmapped_1664)",
+                    )?;
+                    let s = self.ctx.h2d_stream;
+                    let h2d = self.ctx.api.cuMemcpyHtoDAsync_v2;
+                    for &(nl, ne, su_u16) in &batch {
+                        let (li, eu, su) = (nl as usize, ne as usize, su_u16 as usize);
+                        let (h_gu, h_gusc, h_gusc2, h_dn, h_dnsc, h_dnsc2) =
+                            match &self.layers[li].moe {
+                                MoeWeightsGpu::Nvfp4 {
+                                    gate_up: TierBuf::HostPinned(gu),
+                                    gate_up_sc: TierBuf::HostPinned(gusc),
+                                    gate_up_sc2: TierBuf::HostPinned(gusc2),
+                                    down: TierBuf::HostPinned(dn),
+                                    down_sc: TierBuf::HostPinned(dnsc),
+                                    down_sc2: TierBuf::HostPinned(dnsc2),
+                                } => (
+                                    gu.host_ptr,
+                                    gusc.host_ptr,
+                                    gusc2.host_ptr,
+                                    dn.host_ptr,
+                                    dnsc.host_ptr,
+                                    dnsc2.host_ptr,
+                                ),
+                                _ => continue,
+                            };
+                        check_cu(
+                            (h2d)(
+                                c_gu + (su * Q4_NVFP4_GU_STRIDE) as u64,
+                                h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                Q4_NVFP4_GU_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_gu_1664)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_gusc + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                Q4_NVFP4_GUSC_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_gusc_1664)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_gusc2 + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                Q4_NVFP4_GUSC2_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_gusc2_1664)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_dn + (su * Q4_NVFP4_DN_STRIDE) as u64,
+                                h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                Q4_NVFP4_DN_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_dn_1664)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_dnsc + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                Q4_NVFP4_DNSC_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_dnsc_1664)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_dnsc2 + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                Q4_NVFP4_DNSC2_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(promo_dnsc2_1664)",
+                        )?;
+                    }
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(ev_done, s),
+                        "cuEventRecord(ev_promo_done_1664)",
+                    )?;
+                    Ok(())
+                })()
+            };
+            if let Err(e) = dma_res {
+                if let Some(pool) = bc.unified.as_mut() {
+                    pool.table.rollback_inflight_promotions_1664();
+                }
+                batch.clear();
+                bc.promo_batch_scratch = batch;
+                return Err(e);
+            }
+            bc.promo_in_flight = true;
+            bc.stats.async_promotions += n_promos as u64;
+            bc.stats.h2d_bytes += (n_promos * Q4_NVFP4_EXPERT_BYTES) as u64;
+        }
+        bc.stats.layer_calls += Q4_LAYERS as u64;
+        bc.stats.total_waves += Q4_LAYERS as u64;
+        bc.stats.ready_waves += Q4_LAYERS as u64;
+        bc.stats.cache_hits += win_hits;
+        bc.stats.cache_misses += win_misses;
+        bc.stats.zero_copy_fallbacks += win_misses;
+        bc.stats.sched_ns += t_sched.elapsed().as_nanos() as u64;
+        batch.clear();
+        bc.promo_batch_scratch = batch;
+        Ok(())
+    }
     /// Issue `#768` Track 2: Enqueues an async DtoH copy of `pf_top8_ids` on `compute_stream`
     /// right after `moe_router_top8` (BEFORE Shared Expert runs!) and records `ev_router_dtoh`,
     /// allowing `run_spilled_nvfp4_moe_bevy` to overlap CPU scheduling + `h2d_stream` DMA
@@ -456,10 +1086,15 @@ impl Qwen4GpuEngine {
         if !self.bevy_enabled || c == 0 || c > 128 {
             return Ok(());
         }
+        let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
         let mut bc_guard = self.bevy_cache.borrow_mut();
         if bc_guard.is_none() && self.spilled_layers > 0 {
-            *bc_guard =
-                BevyExpertCache::alloc_for_engine(&self.ctx, &self.layers, self.spilled_layers)?;
+            *bc_guard = BevyExpertCache::alloc_for_engine_with_headroom(
+                &self.ctx,
+                &self.layers,
+                self.spilled_layers,
+                headroom_mib,
+            )?;
         }
         if let Some(bc) = bc_guard.as_mut() {
             let has_layer_cache = bc.unified.is_some()
@@ -511,15 +1146,17 @@ impl Qwen4GpuEngine {
         if !self.bevy_enabled || c == 0 || c > 128 {
             return Ok(false);
         }
+        let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
         let is_unified;
         let was_prefetched;
         {
             let mut bc_guard = self.bevy_cache.borrow_mut();
             if bc_guard.is_none() && self.spilled_layers > 0 {
-                *bc_guard = BevyExpertCache::alloc_for_engine(
+                *bc_guard = BevyExpertCache::alloc_for_engine_with_headroom(
                     &self.ctx,
                     &self.layers,
                     self.spilled_layers,
+                    headroom_mib,
                 )?;
             }
             is_unified = bc_guard.as_ref().is_some_and(|bc| bc.unified.is_some());
@@ -548,6 +1185,7 @@ impl Qwen4GpuEngine {
             }
         }
         if is_unified {
+            self.flush_dual_lut_promotions_blocking_1664()?;
             return self.run_unified_nvfp4_moe_bevy(
                 li,
                 was_prefetched,
@@ -919,14 +1557,16 @@ impl Qwen4GpuEngine {
         if !self.bevy_enabled || b == 0 || b >= 128 {
             return Ok(None);
         }
+        let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
         let was_prefetched;
         {
             let mut bc_guard = self.bevy_cache.borrow_mut();
             if bc_guard.is_none() && self.spilled_layers > 0 {
-                *bc_guard = BevyExpertCache::alloc_for_engine(
+                *bc_guard = BevyExpertCache::alloc_for_engine_with_headroom(
                     &self.ctx,
                     &self.layers,
                     self.spilled_layers,
+                    headroom_mib,
                 )?;
             }
             if bc_guard.as_ref().is_none_or(|bc| bc.unified.is_none()) {
@@ -936,6 +1576,7 @@ impl Qwen4GpuEngine {
                 .as_mut()
                 .is_some_and(|bc| bc.router_prefetched_layer.take() == Some((li, b)));
         }
+        self.flush_dual_lut_promotions_blocking_1664()?;
         let (h_gu, h_gusc, h_gusc2, h_dn, h_dnsc, h_dnsc2) = match &self.layers[li].moe {
             MoeWeightsGpu::Nvfp4 {
                 gate_up: TierBuf::HostPinned(gu),

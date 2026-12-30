@@ -51,6 +51,7 @@ import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
 import LeanSonic.Proofs.MuseGlimmerHybridSuffix1662
 import LeanSonic.Proofs.Qwen4LinearDmtp1663
+import LeanSonic.Proofs.Qwen4HotExpertPool1664A
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -885,6 +886,13 @@ private def emitRustSpecPart2 : List String :=
     , "pub const Q4_DF2_DMTP_PROB_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpProbIdx1663 ++ ";"
     , "pub const Q4_DF2_DMTP_TAU_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpTauIdx1663 ++ ";"
     , "pub const Q4_LINEAR_DMTP_PIN_TAU_MILLI_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4LinearDmtpPinTauMilli1663 ++ ";"
+    , "pub const Q4_DUAL_LUT_MAX_B_1664_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4DualLutMaxB1664 ++ ";"
+    , "pub const Q4_DUAL_LUT_LAYER_STRIDE_BYTES_1664_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4DualLutLayerStrideBytes1664 ++ ";"
+    , "pub const Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4DualLutWindowBufBytes1664 ++ ";"
+    , "pub const Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4SlotInFlightOwner1664 ++ ";"
+    , "pub const Q4_SLOT_FREE_OWNER_1664_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4SlotFreeOwner1664 ++ ";"
+    , "pub const Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT: u16 = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4PromoPrewarmInitFreq1664 ++ ";"
+    , "pub const Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4PromoMaxSwapsPerWindow1664 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -2924,6 +2932,9 @@ def emitCudaHeader : String :=
     , "static constexpr int kQ4Df2DmtpProbIdx1663         = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpProbIdx1663 ++ ";"
     , "static constexpr int kQ4Df2DmtpTauIdx1663          = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpTauIdx1663 ++ ";"
     , "static_assert(64 + kQ4Df2DmtpModeIdx1663 * 4 == 1152 && 64 + (kQ4Df2DmtpTauIdx1663 + 1) * 4 <= 2048, \"#1663 Qwen4 linear dMTP disjoint pinned_out SSOT\");"
+    , "static constexpr int kQ4DualLutMaxB1664            = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4DualLutMaxB1664 ++ ";"
+    , "static constexpr int kQ4DualLutLayerStrideB1664    = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4DualLutLayerStrideBytes1664 ++ ";"
+    , "static_assert(kQ4DualLutLayerStrideB1664 == kQ4DualLutMaxB1664 * 8 * 4 && (kQ4DualLutLayerStrideB1664 % 128) == 0, \"#1664A Qwen4 dual-LUT window stride SSOT\");"
     , ""
     , "// Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT"
     , "static constexpr int kQsaDecQ8MinBlocks1567        = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MinBlocks1567 ++ ";"
@@ -3901,6 +3912,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmer16GbResidency1661.museGlimmer16GbResidency1661Fns ++
         LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.museGlimmerHybridSuffix1662Fns ++
         LeanSonic.Proofs.Qwen4LinearDmtp1663.qwen4LinearDmtp1663Fns ++
+        LeanSonic.Proofs.Qwen4HotExpertPool1664A.qwen4HotExpertPool1664AFns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

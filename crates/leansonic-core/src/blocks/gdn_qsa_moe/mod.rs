@@ -167,6 +167,8 @@ pub(crate) struct Q4Kernels {
     // Phase 5 (v2.5.3) Native ModelOpt NVFP4 MoE kernels
     pub(crate) moe_nvfp4_up_swiglu: VerifiedCuFunction,
     pub(crate) moe_nvfp4_down_reduce: VerifiedCuFunction,
+    pub(crate) moe_nvfp4_up_dual_1664: VerifiedCuFunction,
+    pub(crate) moe_nvfp4_down_dual_1664: VerifiedCuFunction,
     pub(crate) reuse_plan: VerifiedCuFunction,
     pub(crate) reuse_pair: VerifiedCuFunction,
     pub(crate) reuse_shared: VerifiedCuFunction,
@@ -460,6 +462,8 @@ impl Q4Kernels {
             mtp_proxy_top1_prob: load("q4_mtp_proxy_top1_prob")?,
             moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
             moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
+            moe_nvfp4_up_dual_1664: load("q4_moe_nvfp4_up_dual_1664")?,
+            moe_nvfp4_down_dual_1664: load("q4_moe_nvfp4_down_dual_1664")?,
             reuse_plan: load("q4_reuse_plan")?,
             reuse_pair: load("q4_reuse_pair")?,
             reuse_shared: load("q4_reuse_shared")?,
