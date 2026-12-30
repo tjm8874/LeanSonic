@@ -11129,6 +11129,94 @@ pub const fn nc_bf16_batch_use_lt_wide_1677_ir(b: u64) -> bool {
     ((32u64) < (b))
 }
 
+/// SSOT #1678: permits zero-weight Stage-A pattern/suffix speculative proposals whenever `rem_tokens >= 2 && rem_ctx >= 2`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_spec_step_can_try_1678_ir(rem_tokens: u64, rem_ctx: u64) -> bool {
+    (((2u64) <= (rem_tokens)) && ((2u64) <= (rem_ctx)))
+}
+
+/// SSOT #1678: gates Stage-A pre-MTP wide suffix lookup (`enabled && cooldown == 0 && max_draft >= 3`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_pre_eligible_1678_ir(enabled: bool, cooldown: u64, max_draft: u64) -> bool {
+    (enabled && (((cooldown) == (0u64)) && ((3u64) <= (max_draft))))
+}
+
+/// SSOT #1678: cold-to-confirmed pre-MTP admission (`streak == 0 -> match >= 8, prop >= 4`; `streak >= 1 -> match >= 5, prop >= 3`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_pre_admit_1678_ir(has_cursor: bool, streak: u64, match_len: u64, prop_len: u64) -> bool {
+    ((has_cursor || (((if ((1u64) <= (streak)) { 5u64 } else { 8u64 })) <= (match_len))) && (((if ((1u64) <= (streak)) { 3u64 } else { 4u64 })) <= (prop_len)))
+}
+
+/// SSOT #1678: gates Stage-B post-MTP wide suffix extension (`enabled && cooldown == 0 && cur_drafts >= 1 && cur_drafts + 2 <= max_draft`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_post_eligible_1678_ir(enabled: bool, cooldown: u64, cur_drafts: u64, max_draft: u64) -> bool {
+    (enabled && (((cooldown) == (0u64)) && (((1u64) <= (cur_drafts)) && (((cur_drafts).saturating_add(2u64)) <= (max_draft)))))
+}
+
+/// SSOT #1678: cold-to-confirmed post-MTP admission (`streak == 0 -> match >= 8`; `streak >= 1 -> match >= 5`; `prop >= 2`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_post_admit_1678_ir(has_cursor: bool, streak: u64, match_len: u64, prop_len: u64) -> bool {
+    ((has_cursor || (((if ((1u64) <= (streak)) { 5u64 } else { 8u64 })) <= (match_len))) && ((2u64) <= (prop_len)))
+}
+
+/// SSOT #1678: cold-to-confirmed gapped template admission (`streak == 0 -> prefix >= 6, delim >= 1, total >= 8`; `streak >= 1 -> prefix >= 5, delim >= 0`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_gapped_admit_1678_ir(streak: u64, prefix_m: u64, delim_a: u64) -> bool {
+    (if ((1u64) <= (streak)) { ((5u64) <= (prefix_m)) } else { (((6u64) <= (prefix_m)) && (((1u64) <= (delim_a)) && ((8u64) <= ((prefix_m).saturating_add(delim_a))))) })
+}
+
+/// SSOT #1678: graduated wide suffix draft cap (`max_draft` once `streak >= 1 || match_len >= 16`, else `16` for `match_len >= 10`, else `12`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_draft_cap_1678_ir(streak: u64, match_len: u64, max_draft: u64) -> u64 {
+    (if (((1u64) <= (streak)) || ((16u64) <= (match_len))) { max_draft } else { (if ((10u64) <= (match_len)) { ({ let _a = max_draft; let _b = 16u64; if _a <= _b { _a } else { _b } }) } else { ({ let _a = max_draft; let _b = 12u64; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1678: updates wide suffix rejection cooldown (`0` on `accepted >= 6` or full accept `>= 3`, clamped backoff on reject, `-1` decay when not probed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_next_cooldown_1678_ir(did_probe: bool, accepted: u64, drafted: u64, cur_cooldown: u64, cur_backoff: u64) -> u64 {
+    ({ let b_clamped: u64 = ({ let _a = ({ let _a = cur_backoff; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } }); (if did_probe { (if (((6u64) <= (accepted)) || (((3u64) <= (drafted)) && ((drafted) <= (accepted)))) { 0u64 } else { b_clamped }) } else { (cur_cooldown).saturating_sub(1u64) }) })
+}
+
+/// SSOT #1678: exponential rejection backoff (`1 -> 2 -> 4 -> 8 -> 16` on failure, reset to `1` on payoff/full-accept).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_next_backoff_1678_ir(did_probe: bool, accepted: u64, drafted: u64, cur_backoff: u64) -> u64 {
+    ({ let b_clamped: u64 = ({ let _a = ({ let _a = cur_backoff; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } }); (if did_probe { (if (((6u64) <= (accepted)) || (((3u64) <= (drafted)) && ((drafted) <= (accepted)))) { 1u64 } else { ({ let _a = (b_clamped).saturating_mul(2u64); let _b = 16u64; if _a <= _b { _a } else { _b } }) }) } else { b_clamped }) })
+}
+
+/// SSOT #1678: confirmed wide suffix payoff streak counter (`+1` up to `1024` on payoff/full-accept, reset to `0` on failure).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_next_streak_1678_ir(did_probe: bool, accepted: u64, drafted: u64, cur_streak: u64) -> u64 {
+    (if did_probe { (if (((6u64) <= (accepted)) || (((3u64) <= (drafted)) && ((drafted) <= (accepted)))) { ({ let _a = (cur_streak).saturating_add(1u64); let _b = 1024u64; if _a <= _b { _a } else { _b } }) } else { 0u64 }) } else { ({ let _a = cur_streak; let _b = 1024u64; if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1678: routes wide post-MTP accepted rows (`accepted_drafts > 3`) into `#1349` batched MTP KV sync (`0` serial `B = 1` MTP launches).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_suffix_defer_post_mtp_sync_1678_ir(can_defer: bool, accepted_drafts: u64) -> bool {
+    (can_defer && ((3u64) < (accepted_drafts)))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

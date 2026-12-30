@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::copy_drafter::suffix_policy::SuffixDrafter;
 use crate::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
@@ -70,7 +71,13 @@ use crate::generated_low_ir::{
     nc_offload_headroom_for_vram_1303_ir, nc_offload_lookahead_active_1387_ir,
     nc_offload_wait_dma_before_moe_1387_ir, nc_prefill_is_last_chunk_1387_ir,
     nc_prefill_use_macro_1387_ir, nc_small_batch_wshare_1387_ir, nc_tekken_text_nonempty_1387_ir,
-    nc_wide_conn_valid_1387_ir, pattern_extrap_enabled_1297_ir, pattern_verify_window_len_1297_ir,
+    nc_wide_conn_valid_1387_ir, nc_wide_spec_step_can_try_1678_ir,
+    nc_wide_suffix_defer_post_mtp_sync_1678_ir, nc_wide_suffix_draft_cap_1678_ir,
+    nc_wide_suffix_next_backoff_1678_ir, nc_wide_suffix_next_cooldown_1678_ir,
+    nc_wide_suffix_next_streak_1678_ir, nc_wide_suffix_post_admit_1678_ir,
+    nc_wide_suffix_post_eligible_1678_ir, nc_wide_suffix_pre_admit_1678_ir,
+    nc_wide_suffix_pre_eligible_1678_ir, pattern_extrap_enabled_1297_ir,
+    pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT,
@@ -90,9 +97,12 @@ use crate::generated_spec::{
     NC_OUT_PROJ_NONE_1398_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
     NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
     NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT,
-    NC_WIDE_MAX_FORGET_SSOT,
+    NC_WIDE_MAX_FORGET_SSOT, NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT,
+    NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT, NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT,
 };
-use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
+use crate::pattern_extrap::{
+    extrapolate_gapped_or_min_suffix_1678, extrapolate_pattern_tokens, pattern_extrap_env_enabled,
+};
 use crate::safetensors::ShardedSafeTensors;
 
 // CUDA source injected by thin Blueprint adapter (`#1555`).
@@ -1274,6 +1284,8 @@ pub struct NemoChonkGpuEngine {
     pub(crate) verify_idx_share: bool,
     // Issue #1297: zero-weight Repeat/Periodic-Cycle/Constant-Step/Periodic-Step pattern extrapolation + wide verify.
     pub(crate) pattern_extrap: bool,
+    // Issue #1678: two-stage wide (`B <= 32`) prompt+output SuffixDrafter + gapped template speculative decode.
+    pub(crate) wide_suffix_1678: bool,
     // Issue #1331: 4-step KV prefetch unrolling for Split-KV DSA MQA decode (default true, 0-ULP exact).
     pub(crate) mqa_prefetch_u4: bool,
     // Issue #1350: load-time cached hot-path env toggles (0 getenv calls in prefill/decode loops).
@@ -2182,6 +2194,10 @@ impl NemoChonkGpuEngine {
                 Ok("0") | Ok("false")
             ),
             pattern_extrap: pattern_extrap_env_enabled(),
+            wide_suffix_1678: !matches!(
+                std::env::var("LEANSONIC_NC_WIDE_SUFFIX").as_deref(),
+                Ok("0") | Ok("false")
+            ),
             mqa_prefetch_u4: true,
             use_wy_gdp: std::env::var("LEANSONIC_NC_GDP_WY").ok().as_deref() != Some("0"),
             pattern_max_b_override: std::env::var("LEANSONIC_NC_PATTERN_MAX_B")
@@ -2288,6 +2304,35 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1297` greedy Repeat/Periodic/Constant-Step pattern extrapolation (for same-binary A/B testing).
     pub fn set_pattern_extrap(&mut self, enable: bool) {
         self.pattern_extrap = enable;
+    }
+
+    /// Toggles `#1678` wide (`B <= 32`) prompt+output `SuffixDrafter` + gapped template decode (for same-engine ABBA).
+    pub fn set_wide_suffix_1678(&mut self, enable: bool) {
+        self.wide_suffix_1678 = enable;
+    }
+
+    /// Issue `#1678`: Lazily allocates a compact (`b_macro = NC_MACRO_SUB_B`) resident verify/MTP-sync
+    /// scratch buffer on short prompts (`prompt_len < 128`) so `#1349` batched MTP KV sync (`0` serial
+    /// `B = 1` MTP launches) and `#1339`/`#1364` shared long-context DSA verify work out-of-the-box.
+    pub(crate) fn ensure_verify_macro_scratch_1678(&mut self) {
+        if nc_wide_suffix_pre_eligible_1678_ir(
+            self.wide_suffix_1678
+                && self.mtp_defer_sync
+                && !self.is_offloaded()
+                && self.macro_prefill.is_none(),
+            0,
+            NC_MACRO_SUB_B as u64,
+        ) {
+            let (free_bytes, _) = self.ctx.mem_info().unwrap_or((0, 0));
+            if !nc_cursor_has_more_1387_ir(
+                free_bytes as u64,
+                NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT,
+            ) {
+                self.macro_prefill =
+                    NcMacroPrefillScratch::alloc(&self.ctx, self.max_ctx, false, NC_MACRO_SUB_B)
+                        .ok();
+            }
+        }
     }
 
     /// Toggles `#1331` 4-step KV prefetch unrolling in Split-KV DSA MQA decode (for same-binary A/B testing).
@@ -5796,42 +5841,44 @@ impl NemoChonkGpuEngine {
                 stream,
             ),
             NcLinearPtr::Mxfp8 { data, scale } => {
-                if let Some(ref scr) = self.dequant_bf16_scratch {
-                    if nc_dequant_scratch_fits_1677_ir(
-                        scr.byte_len as u64,
-                        m.max(0) as u64,
-                        k.max(0) as u64,
-                    ) {
-                        let mut p_d = data;
-                        let mut p_s = scale;
-                        let mut p_o = scr.ptr;
-                        let mut pm = m;
-                        let mut pk = k;
-                        let mut args: [*mut c_void; 5] = [
-                            (&mut p_d as *mut CUdeviceptr).cast(),
-                            (&mut p_s as *mut CUdeviceptr).cast(),
-                            (&mut p_o as *mut CUdeviceptr).cast(),
-                            (&mut pm as *mut i32).cast(),
-                            (&mut pk as *mut i32).cast(),
-                        ];
-                        let pairs = ((m as u64) * (k as u64)) / 2;
-                        self.launch(
-                            self.fns.dequant_mxfp8_to_bf16,
-                            (pairs.div_ceil(256) as u32, 1, 1),
-                            (256, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
-                        return self.launch_bf16_linear_batch(
-                            scr.ptr,
-                            x_ptr,
-                            out_f32_ptr,
-                            m,
-                            k,
-                            b,
-                            accumulate,
-                            stream,
-                        );
+                if nc_bf16_batch_use_lt_wide_1677_ir(b.max(0) as u64) {
+                    if let Some(ref scr) = self.dequant_bf16_scratch {
+                        if nc_dequant_scratch_fits_1677_ir(
+                            scr.byte_len as u64,
+                            m.max(0) as u64,
+                            k.max(0) as u64,
+                        ) {
+                            let mut p_d = data;
+                            let mut p_s = scale;
+                            let mut p_o = scr.ptr;
+                            let mut pm = m;
+                            let mut pk = k;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut p_d as *mut CUdeviceptr).cast(),
+                                (&mut p_s as *mut CUdeviceptr).cast(),
+                                (&mut p_o as *mut CUdeviceptr).cast(),
+                                (&mut pm as *mut i32).cast(),
+                                (&mut pk as *mut i32).cast(),
+                            ];
+                            let pairs = ((m as u64) * (k as u64)) / 2;
+                            self.launch(
+                                self.fns.dequant_mxfp8_to_bf16,
+                                (pairs.div_ceil(256) as u32, 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                            return self.launch_bf16_linear_batch(
+                                scr.ptr,
+                                x_ptr,
+                                out_f32_ptr,
+                                m,
+                                k,
+                                b,
+                                accumulate,
+                                stream,
+                            );
+                        }
                     }
                 }
                 // Issue #1677: When `dequant_bf16_scratch` is omitted (`Nvfp4TrunkFp8Head`) or
@@ -5861,44 +5908,46 @@ impl NemoChonkGpuEngine {
                 scale,
                 scale2,
             } => {
-                if let Some(ref scr) = self.dequant_bf16_scratch {
-                    if nc_dequant_scratch_fits_1677_ir(
-                        scr.byte_len as u64,
-                        m.max(0) as u64,
-                        k.max(0) as u64,
-                    ) {
-                        let mut p_d = data;
-                        let mut p_s = scale;
-                        let mut p_s2 = scale2;
-                        let mut p_o = scr.ptr;
-                        let mut pm = m;
-                        let mut pk = k;
-                        let mut args: [*mut c_void; 6] = [
-                            (&mut p_d as *mut CUdeviceptr).cast(),
-                            (&mut p_s as *mut CUdeviceptr).cast(),
-                            (&mut p_s2 as *mut CUdeviceptr).cast(),
-                            (&mut p_o as *mut CUdeviceptr).cast(),
-                            (&mut pm as *mut i32).cast(),
-                            (&mut pk as *mut i32).cast(),
-                        ];
-                        let pairs = ((m as u64) * (k as u64)) / 2;
-                        self.launch(
-                            self.fns.dequant_nvfp4_to_bf16,
-                            (pairs.div_ceil(256) as u32, 1, 1),
-                            (256, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
-                        return self.launch_bf16_linear_batch(
-                            scr.ptr,
-                            x_ptr,
-                            out_f32_ptr,
-                            m,
-                            k,
-                            b,
-                            accumulate,
-                            stream,
-                        );
+                if nc_bf16_batch_use_lt_wide_1677_ir(b.max(0) as u64) {
+                    if let Some(ref scr) = self.dequant_bf16_scratch {
+                        if nc_dequant_scratch_fits_1677_ir(
+                            scr.byte_len as u64,
+                            m.max(0) as u64,
+                            k.max(0) as u64,
+                        ) {
+                            let mut p_d = data;
+                            let mut p_s = scale;
+                            let mut p_s2 = scale2;
+                            let mut p_o = scr.ptr;
+                            let mut pm = m;
+                            let mut pk = k;
+                            let mut args: [*mut c_void; 6] = [
+                                (&mut p_d as *mut CUdeviceptr).cast(),
+                                (&mut p_s as *mut CUdeviceptr).cast(),
+                                (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                (&mut p_o as *mut CUdeviceptr).cast(),
+                                (&mut pm as *mut i32).cast(),
+                                (&mut pk as *mut i32).cast(),
+                            ];
+                            let pairs = ((m as u64) * (k as u64)) / 2;
+                            self.launch(
+                                self.fns.dequant_nvfp4_to_bf16,
+                                (pairs.div_ceil(256) as u32, 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                            return self.launch_bf16_linear_batch(
+                                scr.ptr,
+                                x_ptr,
+                                out_f32_ptr,
+                                m,
+                                k,
+                                b,
+                                accumulate,
+                                stream,
+                            );
+                        }
                     }
                 }
                 // Slice into `<= 4`-row fast NVFP4 GEMV batches when `dequant_bf16_scratch` is omitted
@@ -9687,6 +9736,16 @@ impl NemoChonkGpuEngine {
 
         let mut history: Vec<u32> = self.prompt_history.clone();
         history.push(cur);
+        let mut suffix_drafter =
+            if nc_wide_suffix_pre_eligible_1678_ir(self.wide_suffix_1678, 0, NC_MACRO_SUB_B as u64)
+            {
+                SuffixDrafter::with_history(&history)
+            } else {
+                SuffixDrafter::new()
+            };
+        let mut wide_sfx_cooldown: u64 = 0;
+        let mut wide_sfx_backoff: u64 = 1;
+        let mut wide_sfx_streak: u64 = 0;
 
         let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
         let mut mtp_kv_pos: usize = self.mtp_kv_pos;
@@ -9708,12 +9767,21 @@ impl NemoChonkGpuEngine {
             // Issue #1303: Step-boundary-only live OS free-VRAM Elastic VMM check (`0-ULP` invariant).
             let _ = self.poll_elastic_vram_step_boundary()?;
             let rem = max_tokens - emitted;
-            // Fallback to single token only at final token or max_ctx/DSA boundary
-            // (`#1282` / `#1285` Lean 4 SSOT `nc_mtp_can_speculate_1285_ir` shared with prefill!).
-            if nc_mtp_step_fallback_solo_1387_ir(
-                rem as u64,
-                nc_mtp_can_speculate(self.pos, self.max_ctx, self.kv_int8),
+            let target_rem_ctx = self.max_ctx.saturating_sub(self.pos);
+            let can_mtp = nc_mtp_can_speculate(self.pos, self.max_ctx, self.kv_int8);
+            // Fallback to single token immediately only at final token / max_ctx boundary
+            // (`#1678`: when `wide_suffix_1678` is active, Stage-A zero-weight proposals may still
+            // verify up to `self.max_ctx` past `pos >= 2048` even when 1-layer BF16 MTP KV stops at 2048!).
+            let immediate_solo = if nc_wide_suffix_pre_eligible_1678_ir(
+                self.wide_suffix_1678,
+                0,
+                NC_MACRO_SUB_B as u64,
             ) {
+                !nc_wide_spec_step_can_try_1678_ir(rem as u64, target_rem_ctx as u64)
+            } else {
+                nc_mtp_step_fallback_solo_1387_ir(rem as u64, can_mtp)
+            };
+            if immediate_solo {
                 commit_unsynced = false;
                 cur = self.forward_token_greedy_id_only(cur)?;
                 if stop_tokens.contains(&cur) {
@@ -9721,6 +9789,13 @@ impl NemoChonkGpuEngine {
                 }
                 on_token(cur);
                 history.push(cur);
+                if nc_wide_suffix_pre_eligible_1678_ir(
+                    self.wide_suffix_1678,
+                    0,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    suffix_drafter.push(cur);
+                }
                 emitted += 1;
                 h_ptr = if use_normed_h {
                     self.x_buf.ptr
@@ -9731,50 +9806,176 @@ impl NemoChonkGpuEngine {
                 continue;
             }
 
-            // 1. Issue #1297: Try zero-weight greedy pattern extrapolation (Repeat / Periodic-Cycle /
-            //    Constant-Step / Periodic-Step) with wide verify window (`B <= 32` resident /
-            //    `B <= 16` offload) BEFORE invoking the 1-layer native MTP drafter!
-            let rem_ctx = if self.kv_int8 {
-                self.max_ctx.saturating_sub(self.pos)
+            // 1. Stage A (`#1297` + `#1678`): Try zero-weight greedy pattern extrapolation,
+            //    prompt+output `SuffixDrafter`, and gapped variable-slot template re-sync with wide
+            //    verify window (`B <= 32` resident / `B <= 16` offload) BEFORE invoking native MTP!
+            let rem_ctx = if nc_wide_suffix_pre_eligible_1678_ir(
+                self.wide_suffix_1678,
+                0,
+                NC_MACRO_SUB_B as u64,
+            ) || self.kv_int8
+            {
+                target_rem_ctx
             } else {
-                self.max_ctx
-                    .saturating_sub(self.pos)
-                    .min(NC_DSA_TOPK.saturating_sub(self.pos))
+                target_rem_ctx.min(NC_DSA_TOPK.saturating_sub(self.pos))
             };
+            let max_verify_w = self.pattern_verify_max_b();
+            let max_draft = max_verify_w
+                .saturating_sub(1)
+                .min(rem.saturating_sub(1))
+                .min(rem_ctx.saturating_sub(1));
             let mut cands = Vec::new();
             let mut chained_target_preds: Option<Vec<u32>> = None;
             let mut used_pattern = false;
-            if self.pattern_extrap && pattern_extrap_enabled_1297_ir(true, false, rem_ctx as u64) {
-                let max_verify_w = self.pattern_verify_max_b();
-                let max_draft = max_verify_w
-                    .saturating_sub(1)
-                    .min(rem.saturating_sub(1))
-                    .min(rem_ctx.saturating_sub(1));
-                if nc_cursor_has_more_1387_ir(0, max_draft as u64) {
-                    if let Some(prop) = extrapolate_pattern_tokens(
-                        &history,
-                        &[],
-                        max_draft,
-                        NC_VOCAB,
-                        true,
+            let mut probed_wide_suffix = false;
+            if self.pattern_extrap
+                && pattern_extrap_enabled_1297_ir(true, false, rem_ctx as u64)
+                && nc_cursor_has_more_1387_ir(0, max_draft as u64)
+            {
+                if let Some(prop) = extrapolate_pattern_tokens(
+                    &history,
+                    &[],
+                    max_draft,
+                    NC_VOCAB,
+                    true,
+                    false,
+                    rem_ctx,
+                ) {
+                    let win_len = pattern_verify_window_len_1297_ir(
+                        prop.tokens.len() as u64,
+                        rem as u64,
+                        rem_ctx as u64,
+                        max_verify_w as u64,
+                    ) as usize;
+                    let take = win_len.saturating_sub(1).min(prop.tokens.len());
+                    if nc_cursor_has_more_1387_ir(0, take as u64) {
+                        cands.reserve(1 + take);
+                        cands.push(cur);
+                        cands.extend_from_slice(&prop.tokens[..take]);
+                        used_pattern = true;
+                    }
+                }
+            }
+            if nc_wide_suffix_pre_eligible_1678_ir(
+                !used_pattern && self.wide_suffix_1678,
+                wide_sfx_cooldown,
+                max_draft as u64,
+            ) {
+                let min_direct = if nc_cursor_has_more_1387_ir(0, wide_sfx_streak) {
+                    NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                } else {
+                    NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                };
+                // Step A1: 5-rule multi-occurrence structured template synthesizer + exact
+                // unpredictable-slot truncator over the recent 2048-token window.
+                if let Some((toks, eff_m)) = extrapolate_gapped_or_min_suffix_1678(
+                    &history,
+                    &[],
+                    wide_sfx_streak,
+                    min_direct,
+                    max_draft,
+                    NC_VOCAB,
+                ) {
+                    let cap = nc_wide_suffix_draft_cap_1678_ir(
+                        wide_sfx_streak,
+                        eff_m as u64,
+                        max_draft as u64,
+                    ) as usize;
+                    let take = toks.len().min(cap);
+                    if nc_wide_suffix_pre_admit_1678_ir(
                         false,
-                        rem_ctx,
+                        wide_sfx_streak,
+                        eff_m as u64,
+                        take as u64,
                     ) {
-                        let win_len = pattern_verify_window_len_1297_ir(
-                            prop.tokens.len() as u64,
-                            rem as u64,
-                            rem_ctx as u64,
-                            max_verify_w as u64,
+                        suffix_drafter.reset_cursor();
+                        cands.reserve(1 + take);
+                        cands.push(cur);
+                        cands.extend_from_slice(&toks[..take]);
+                        used_pattern = true;
+                        probed_wide_suffix = true;
+                    }
+                }
+                // Step A2: Full-context (`0..max_ctx`) O(1) SuffixDrafter fallback for long-range
+                // verbatim prompt/code/RAG spans outside the 2048-token template window
+                // (requires active cursor, confirmed streak, or long `>= 16` match via `draft_cap == max_draft`).
+                if nc_wide_suffix_pre_eligible_1678_ir(
+                    !used_pattern,
+                    wide_sfx_cooldown,
+                    max_draft as u64,
+                ) {
+                    let had_cursor = suffix_drafter.cursor().is_some();
+                    if let Some((prop, anchor_pos)) =
+                        suffix_drafter.propose_with_anchor(&[], max_draft)
+                    {
+                        let cap = nc_wide_suffix_draft_cap_1678_ir(
+                            wide_sfx_streak,
+                            prop.match_len as u64,
+                            max_draft as u64,
                         ) as usize;
-                        let take = win_len.saturating_sub(1).min(prop.tokens.len());
-                        if nc_cursor_has_more_1387_ir(0, take as u64) {
+                        let long_or_warm = had_cursor
+                            || nc_cursor_has_more_1387_ir(0, wide_sfx_streak)
+                            || nc_prefill_is_last_chunk_1387_ir(cap as u64, max_draft as u64);
+                        let take = prop.tokens.len().min(cap);
+                        if nc_wide_suffix_pre_admit_1678_ir(
+                            had_cursor,
+                            wide_sfx_streak,
+                            prop.match_len as u64,
+                            take as u64,
+                        ) && nc_wide_suffix_pre_eligible_1678_ir(
+                            long_or_warm,
+                            0,
+                            NC_MACRO_SUB_B as u64,
+                        ) {
+                            suffix_drafter.arm_cursor(anchor_pos, prop.match_len);
                             cands.reserve(1 + take);
                             cands.push(cur);
                             cands.extend_from_slice(&prop.tokens[..take]);
                             used_pattern = true;
+                            probed_wide_suffix = true;
                         }
                     }
                 }
+            }
+            // When Stage A finds no zero-weight proposal and 1-layer native MTP cannot speculate
+            // (e.g., BF16 KV at `pos >= 2045`), execute one solo greedy step and resume Stage A!
+            if nc_mtp_step_fallback_solo_1387_ir(rem as u64, used_pattern || can_mtp) {
+                wide_sfx_cooldown = nc_wide_suffix_next_cooldown_1678_ir(
+                    false,
+                    0,
+                    0,
+                    wide_sfx_cooldown,
+                    wide_sfx_backoff,
+                );
+                commit_unsynced = false;
+                cur = self.forward_token_greedy_id_only(cur)?;
+                if stop_tokens.contains(&cur) {
+                    return Ok((emitted, true, stats));
+                }
+                on_token(cur);
+                history.push(cur);
+                if nc_wide_suffix_pre_eligible_1678_ir(
+                    self.wide_suffix_1678,
+                    0,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    suffix_drafter.push(cur);
+                }
+                emitted += 1;
+                h_ptr = if use_normed_h {
+                    self.x_buf.ptr
+                } else {
+                    self.last_h_raw_f32.ptr
+                };
+                h_is_bf16 = use_normed_h;
+                continue;
+            }
+            if nc_wide_suffix_pre_eligible_1678_ir(
+                used_pattern && self.wide_suffix_1678,
+                0,
+                NC_MACRO_SUB_B as u64,
+            ) {
+                self.ensure_verify_macro_scratch_1678();
             }
 
             let t_dr = Instant::now();
@@ -9935,6 +10136,97 @@ impl NemoChonkGpuEngine {
                         }
                         draft_tok = next_draft;
                     }
+                    // Stage B (`#1678`): After `1..=3` native MTP draft tokens cross a variable
+                    // field (`"id": 17,` / `"value": 119,`), extend `cands` up to `B <= 32` using
+                    // 5-rule multi-occurrence template synthesis or long-range `SuffixDrafter`!
+                    let cur_drafts = cands.len().saturating_sub(1);
+                    if nc_wide_suffix_post_eligible_1678_ir(
+                        self.wide_suffix_1678,
+                        wide_sfx_cooldown,
+                        cur_drafts as u64,
+                        max_draft as u64,
+                    ) {
+                        let rem_budget = max_draft - cur_drafts;
+                        let min_direct = if nc_cursor_has_more_1387_ir(0, wide_sfx_streak) {
+                            NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                        } else {
+                            NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                        };
+                        let mut extended_post = false;
+                        if let Some((toks, eff_m)) = extrapolate_gapped_or_min_suffix_1678(
+                            &history,
+                            &cands[1..],
+                            wide_sfx_streak,
+                            min_direct,
+                            rem_budget,
+                            NC_VOCAB,
+                        ) {
+                            let total_cap = nc_wide_suffix_draft_cap_1678_ir(
+                                wide_sfx_streak,
+                                eff_m as u64,
+                                max_draft as u64,
+                            ) as usize;
+                            let take = toks.len().min(total_cap.saturating_sub(cur_drafts));
+                            if nc_wide_suffix_post_admit_1678_ir(
+                                false,
+                                wide_sfx_streak,
+                                eff_m as u64,
+                                take as u64,
+                            ) {
+                                suffix_drafter.reset_cursor();
+                                cands.extend_from_slice(&toks[..take]);
+                                probed_wide_suffix = true;
+                                extended_post = true;
+                            }
+                        }
+                        if nc_wide_suffix_post_eligible_1678_ir(
+                            !extended_post,
+                            wide_sfx_cooldown,
+                            cur_drafts as u64,
+                            max_draft as u64,
+                        ) {
+                            let had_cursor = suffix_drafter.cursor().is_some();
+                            if let Some((prop, anchor_pos)) =
+                                suffix_drafter.propose_with_anchor(&cands[1..], rem_budget)
+                            {
+                                let total_cap = nc_wide_suffix_draft_cap_1678_ir(
+                                    wide_sfx_streak,
+                                    prop.match_len as u64,
+                                    max_draft as u64,
+                                ) as usize;
+                                let long_or_warm = had_cursor
+                                    || nc_cursor_has_more_1387_ir(0, wide_sfx_streak)
+                                    || nc_prefill_is_last_chunk_1387_ir(
+                                        total_cap as u64,
+                                        max_draft as u64,
+                                    );
+                                let take =
+                                    prop.tokens.len().min(total_cap.saturating_sub(cur_drafts));
+                                if nc_wide_suffix_post_admit_1678_ir(
+                                    had_cursor,
+                                    wide_sfx_streak,
+                                    prop.match_len as u64,
+                                    take as u64,
+                                ) && nc_wide_suffix_pre_eligible_1678_ir(
+                                    long_or_warm,
+                                    0,
+                                    NC_MACRO_SUB_B as u64,
+                                ) {
+                                    suffix_drafter.arm_cursor(anchor_pos, prop.match_len);
+                                    cands.extend_from_slice(&prop.tokens[..take]);
+                                    probed_wide_suffix = true;
+                                    extended_post = true;
+                                }
+                            }
+                        }
+                        if nc_wide_suffix_pre_eligible_1678_ir(
+                            extended_post,
+                            0,
+                            NC_MACRO_SUB_B as u64,
+                        ) {
+                            self.ensure_verify_macro_scratch_1678();
+                        }
+                    }
                 }
             }
             let actual_draft_n = cands.len() - 1;
@@ -9970,9 +10262,31 @@ impl NemoChonkGpuEngine {
             let accepted_row = accepted_drafts; // 0..=actual_draft_n
             let bonus_tok = target_preds[accepted_row];
             stats.total_accepted += accepted_drafts as u64;
-            if used_pattern {
+            if used_pattern || probed_wide_suffix {
                 stats.pattern_steps += 1;
                 stats.pattern_accepted += accepted_drafts as u64;
+            }
+            if nc_wide_suffix_pre_eligible_1678_ir(self.wide_suffix_1678, 0, NC_MACRO_SUB_B as u64)
+            {
+                wide_sfx_cooldown = nc_wide_suffix_next_cooldown_1678_ir(
+                    probed_wide_suffix,
+                    accepted_drafts as u64,
+                    actual_draft_n as u64,
+                    wide_sfx_cooldown,
+                    wide_sfx_backoff,
+                );
+                wide_sfx_backoff = nc_wide_suffix_next_backoff_1678_ir(
+                    probed_wide_suffix,
+                    accepted_drafts as u64,
+                    actual_draft_n as u64,
+                    wide_sfx_backoff,
+                );
+                wide_sfx_streak = nc_wide_suffix_next_streak_1678_ir(
+                    probed_wide_suffix,
+                    accepted_drafts as u64,
+                    actual_draft_n as u64,
+                    wide_sfx_streak,
+                );
             }
             if nc_prefill_is_last_chunk_1387_ir(accepted_drafts as u64, actual_draft_n as u64) {
                 stats.full_accepts += 1;
@@ -10019,6 +10333,54 @@ impl NemoChonkGpuEngine {
                 } else {
                     self.ctx.sync_compute()?;
                 }
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            } else if nc_wide_suffix_defer_post_mtp_sync_1678_ir(
+                self.wide_suffix_1678 && self.mtp_defer_sync && self.macro_prefill.is_some(),
+                accepted_drafts as u64,
+            ) {
+                // Issue #1678: Native MTP `d = 0` already synced `(h_ptr, cur)` into `mtp_kv_pos`;
+                // advance `mtp_kv_pos` by 1 and stage wide accepted rows `0..accepted_drafts` into
+                // `#1349` batched MTP KV sync (`0` serial `B = 1` MTP launches!).
+                mtp_kv_pos = (mtp_kv_pos + 1).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+                self.mtp_kv_pos = mtp_kv_pos;
+                let logical_pos = self.mtp_kv_pos + self.pending_mtp_toks.len();
+                let cap = accepted_drafts.min(max_sync_pos.saturating_sub(logical_pos));
+                if nc_cursor_has_more_1387_ir(0, cap as u64) {
+                    if !nc_tekken_text_nonempty_1387_ir(self.pending_mtp_toks.len() as u64) {
+                        self.pending_mtp_h_is_bf16 = use_normed_h;
+                    }
+                    let row_bytes = if use_normed_h { NC_DIM * 2 } else { NC_DIM * 4 };
+                    let src_ptr = if use_normed_h {
+                        self.prefill_h_norm_bf16.ptr
+                    } else {
+                        self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr
+                    };
+                    let bytes = cap * row_bytes;
+                    let off = self.pending_mtp_h.len();
+                    self.pending_mtp_h.resize(off + bytes, 0);
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                self.pending_mtp_h[off..off + bytes].as_mut_ptr().cast(),
+                                src_ptr,
+                                bytes,
+                            ),
+                            "DtoH(defer_post_mtp_accepted_1678)",
+                        )?;
+                    }
+                    self.pending_mtp_toks.extend_from_slice(&cands[1..=cap]);
+                }
+                if nc_mtp_needs_flush_1349_ir(
+                    true,
+                    self.pending_mtp_toks.len() as u64,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    let _ = self.flush_pending_mtp_kv()?;
+                    mtp_kv_pos = self.mtp_kv_pos;
+                } else {
+                    self.ctx.sync_compute()?;
+                }
+                commit_unsynced = false;
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             } else {
                 // Sync MTP KV cache for accepted drafts `1..=accepted_drafts` using exact target hidden states!
@@ -10067,6 +10429,13 @@ impl NemoChonkGpuEngine {
                 }
                 on_token(t);
                 history.push(t);
+                if nc_wide_suffix_pre_eligible_1678_ir(
+                    self.wide_suffix_1678,
+                    0,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    suffix_drafter.push(t);
+                }
                 emitted += 1;
                 stats.total_tokens_emitted += 1;
             }
@@ -10085,6 +10454,13 @@ impl NemoChonkGpuEngine {
                 }
                 on_token(bonus_tok);
                 history.push(bonus_tok);
+                if nc_wide_suffix_pre_eligible_1678_ir(
+                    self.wide_suffix_1678,
+                    0,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    suffix_drafter.push(bonus_tok);
+                }
                 emitted += 1;
                 stats.total_tokens_emitted += 1;
             }

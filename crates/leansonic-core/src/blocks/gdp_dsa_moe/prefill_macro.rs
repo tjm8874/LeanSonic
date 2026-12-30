@@ -1202,12 +1202,22 @@ impl NemoChonkGpuEngine {
         }
         self.prompt_history.extend_from_slice(delta_ids);
 
-        // Ensure lazy macro-prefill scratch is allocated and sized appropriately.
+        // Ensure lazy macro-prefill scratch is allocated and sized appropriately
+        // (`#1678`: upgrade compact lazy decode scratch `b_macro == NC_MACRO_SUB_B` when a larger
+        // macro prefill arrives).
         let need_alloc = match self.macro_prefill.as_ref() {
             None => true,
-            Some(sc) => sc.max_ctx_alloc < self.max_ctx,
+            Some(sc) => {
+                nc_cursor_has_more_1387_ir(sc.max_ctx_alloc as u64, self.max_ctx as u64)
+                    || (nc_cursor_has_more_1387_ir(sc.b_macro as u64, (self.pos + total) as u64)
+                        && nc_cursor_has_more_1387_ir(
+                            sc.b_macro as u64,
+                            (NC_MACRO_SUB_B * 2) as u64,
+                        ))
+            }
         };
         if need_alloc {
+            self.macro_prefill = None;
             let sc = NcMacroPrefillScratch::alloc(
                 &self.ctx,
                 self.max_ctx,
