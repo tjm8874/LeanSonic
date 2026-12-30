@@ -26,13 +26,17 @@ use crate::cuda_ffi::{
 use crate::generated_low_ir::{
     bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_prewarm_contig_ok_ir,
     bevy_top8_slice_valid_ir, bevy_valid_expert_id_ir, bevy_wave_fits_ir,
+    q4_promo_beats_victim_1664_ir, q4_promo_decay_freq_1664_ir, q4_promo_hit_freq_1664_ir,
 };
 use crate::generated_spec::{
     BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
-    BEVY_MAX_SLOT_HITS_SSOT, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT, Q4_NUM_EXPERTS_SSOT,
-    Q4_NVFP4_DNSC2_STRIDE_SSOT, Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT,
-    Q4_NVFP4_EXPERT_BYTES_SSOT, Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT,
-    Q4_NVFP4_GU_STRIDE_SSOT,
+    BEVY_MAX_SLOT_HITS_SSOT, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT,
+    Q4_DUAL_LUT_LAYER_STRIDE_BYTES_1664_SSOT, Q4_DUAL_LUT_MAX_B_1664_SSOT,
+    Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT, Q4_NUM_EXPERTS_SSOT, Q4_NVFP4_DNSC2_STRIDE_SSOT,
+    Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT, Q4_NVFP4_EXPERT_BYTES_SSOT,
+    Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT, Q4_NVFP4_GU_STRIDE_SSOT,
+    Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT, Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT,
+    Q4_SLOT_FREE_OWNER_1664_SSOT, Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT,
 };
 
 const Q4_LAYERS: usize = crate::generated_spec::Q4_LAYERS_1336_SSOT;
@@ -356,7 +360,7 @@ pub fn plan_ready_first_waves(cache: &BevyLayerCache, top8_ids: &[i32], c: usize
     waves
 }
 
-/// Telemetry counters for `#534` Bevy runahead scheduling & PCIe DMA hiding.
+/// Telemetry counters for `#534` Bevy runahead scheduling & `#1664` async hot-expert promotion.
 #[derive(Clone, Debug, Default)]
 pub struct BevyStats {
     pub layer_calls: u64,
@@ -366,9 +370,12 @@ pub struct BevyStats {
     pub cache_misses: u64,
     pub h2d_bytes: u64,
     pub sched_ns: u64,
+    pub async_promotions: u64,
+    pub async_retired: u64,
+    pub zero_copy_fallbacks: u64,
 }
 
-/// Pure CPU slot-index state machine for the unified 40-layer clock-LFU expert pool (`#1191`).
+/// Pure CPU slot-index state machine for the unified 40-layer clock-LFU expert pool (`#1191`, `#1664`).
 pub struct UnifiedSlotTable {
     pub cap_slots: usize,
     pub slot_of: Vec<[i32; Q4_NUM_EXPERTS]>,
@@ -379,6 +386,8 @@ pub struct UnifiedSlotTable {
     pub layer_lut_dirty: [bool; Q4_LAYERS],
     pub clock_hand: usize,
     pub pin_epoch: u32,
+    pub freq: Vec<[u16; Q4_NUM_EXPERTS]>,
+    pub in_flight_promos: Vec<(u8, u8, u16)>,
 }
 
 impl UnifiedSlotTable {
@@ -387,13 +396,15 @@ impl UnifiedSlotTable {
         Self {
             cap_slots: cap,
             slot_of: vec![[-1i32; Q4_NUM_EXPERTS]; Q4_LAYERS],
-            owner_of: vec![(u8::MAX, 0u8); cap],
+            owner_of: vec![(Q4_SLOT_FREE_OWNER_1664_SSOT, 0u8); cap],
             slot_hits: vec![0u8; cap],
             pinned_stamp: vec![0u32; cap],
             free_slots: (0..cap as u16).rev().collect(),
             layer_lut_dirty: [true; Q4_LAYERS],
             clock_hand: 0,
             pin_epoch: 0,
+            freq: vec![[0u16; Q4_NUM_EXPERTS]; Q4_LAYERS],
+            in_flight_promos: Vec::with_capacity(Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT),
         }
     }
 
@@ -500,7 +511,9 @@ impl UnifiedSlotTable {
                     if self.clock_hand == cap {
                         self.clock_hand = 0;
                     }
-                    if self.pinned_stamp[s] == epoch {
+                    if self.pinned_stamp[s] == epoch
+                        || self.owner_of[s].0 == Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT
+                    {
                         continue;
                     }
                     if self.slot_hits[s] > 0 {
@@ -534,6 +547,192 @@ impl UnifiedSlotTable {
             }
         }
         Ok((hits, scratch.to_dma.len()))
+    }
+
+    /// Issue `#1664` Phase A (Phase 2 Retire): publishes completed background `ctx.h2d_stream`
+    /// promotions into `slot_of` / `lut_all` after `cuEventQuery(ev_promo_done) == CUDA_SUCCESS`.
+    pub fn retire_inflight_promotions_1664(&mut self, lut_all: &mut [i32]) -> usize {
+        if self.in_flight_promos.is_empty() || lut_all.len() < Q4_LAYERS * Q4_NUM_EXPERTS {
+            return 0;
+        }
+        let mut retired = 0usize;
+        for (nl, ne, su_u16) in self.in_flight_promos.drain(..) {
+            let (li, eu, su) = (nl as usize, ne as usize, su_u16 as usize);
+            if li < Q4_LAYERS
+                && eu < Q4_NUM_EXPERTS
+                && su < self.cap_slots
+                && self.owner_of[su].0 == Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT
+                && self.slot_of[li][eu] < 0
+            {
+                self.owner_of[su] = (nl, ne);
+                self.slot_of[li][eu] = su as i32;
+                lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
+                self.slot_hits[su] = 2;
+                self.layer_lut_dirty[li] = true;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Fail-closed rollback if background H2D DMA submission fails: returns in-flight slots to `free_slots`.
+    pub fn rollback_inflight_promotions_1664(&mut self) {
+        for (_, _, su_u16) in self.in_flight_promos.drain(..) {
+            let su = su_u16 as usize;
+            if su < self.cap_slots && self.owner_of[su].0 == Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT {
+                self.owner_of[su] = (Q4_SLOT_FREE_OWNER_1664_SSOT, 0);
+                self.slot_hits[su] = 0;
+                self.pinned_stamp[su] = 0;
+                self.free_slots.push(su_u16);
+            }
+        }
+    }
+
+    /// Issue `#1664` Phase A: updates `0.85x`-decayed frequencies ONLY over accepted rows
+    /// `0..n_accepted_rows` (ignoring rejected draft rows!) and plans up to `N_swap <= 16`
+    /// two-phase non-aliasing victim unmaps for background `ctx.h2d_stream` promotion.
+    pub fn record_accepted_window_and_plan_promotions_1664(
+        &mut self,
+        window_top8_all: &[i32],
+        b_stride: usize,
+        n_accepted_rows: usize,
+        allow_new_batch: bool,
+        lut_all: &mut [i32],
+        out_batch: &mut Vec<(u8, u8, u16)>,
+    ) -> (u64, u64) {
+        out_batch.clear();
+        let rows = n_accepted_rows.min(b_stride);
+        if rows == 0
+            || lut_all.len() < Q4_LAYERS * Q4_NUM_EXPERTS
+            || window_top8_all.len() < Q4_LAYERS * b_stride * Q4_TOP_K
+        {
+            return (0, 0);
+        }
+        self.pin_epoch = self.pin_epoch.wrapping_add(1);
+        if self.pin_epoch == 0 {
+            self.pinned_stamp.fill(0);
+            self.pin_epoch = 1;
+        }
+        let epoch = self.pin_epoch;
+
+        for layer_freq in &mut self.freq {
+            for f in layer_freq.iter_mut() {
+                *f = q4_promo_decay_freq_1664_ir(*f as u64) as u16;
+            }
+        }
+
+        let mut win_hits = 0u64;
+        let mut win_misses = 0u64;
+        let mut missing_cands: Vec<(u16, u8, u8)> = Vec::new();
+        let layer_words = b_stride * Q4_TOP_K;
+        let active_words = rows * Q4_TOP_K;
+
+        for li in 0..Q4_LAYERS {
+            let mut counts = [0u16; Q4_NUM_EXPERTS];
+            let mut touched: [u8; 128] = [0; 128];
+            let mut n_touched = 0usize;
+            let slice = &window_top8_all[li * layer_words..li * layer_words + active_words];
+            for &e in slice {
+                if bevy_valid_expert_id_ir(e >= 0, e as u64) {
+                    let eu = e as usize;
+                    if counts[eu] == 0 && n_touched < touched.len() {
+                        touched[n_touched] = eu as u8;
+                        n_touched += 1;
+                    }
+                    counts[eu] = counts[eu].saturating_add(1);
+                }
+            }
+            for &eu_u8 in &touched[..n_touched] {
+                let eu = eu_u8 as usize;
+                let cnt = counts[eu];
+                let new_f = q4_promo_hit_freq_1664_ir(self.freq[li][eu] as u64, cnt as u64) as u16;
+                self.freq[li][eu] = new_f;
+                let sl = self.slot_of[li][eu];
+                if sl >= 0 {
+                    let su = sl as usize;
+                    self.pinned_stamp[su] = epoch;
+                    self.slot_hits[su] = self.slot_hits[su].saturating_add(1).min(3);
+                    win_hits += 1;
+                } else {
+                    win_misses += 1;
+                    if allow_new_batch
+                        && self.in_flight_promos.is_empty()
+                        && !self
+                            .in_flight_promos
+                            .iter()
+                            .any(|&(pl, pe, _)| pl == li as u8 && pe == eu_u8)
+                    {
+                        missing_cands.push((new_f, li as u8, eu_u8));
+                    }
+                }
+            }
+        }
+
+        if !allow_new_batch || !self.in_flight_promos.is_empty() || missing_cands.is_empty() {
+            return (win_hits, win_misses);
+        }
+
+        missing_cands
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let cap = self.cap_slots;
+        let probe_span = cap.min(64);
+        for &(cand_freq, nl, ne) in missing_cands
+            .iter()
+            .take(Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT)
+        {
+            if let Some(s_free) = self.free_slots.pop() {
+                let su = s_free as usize;
+                self.owner_of[su] = (Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT, 0);
+                self.pinned_stamp[su] = epoch;
+                self.in_flight_promos.push((nl, ne, s_free));
+                out_batch.push((nl, ne, s_free));
+                continue;
+            }
+            let mut best_slot: Option<(usize, u16)> = None;
+            let mut eligible_checked = 0usize;
+            for _ in 0..cap {
+                let s = self.clock_hand;
+                self.clock_hand += 1;
+                if self.clock_hand >= cap {
+                    self.clock_hand = 0;
+                }
+                if self.pinned_stamp[s] == epoch {
+                    continue;
+                }
+                let (ol, oe) = self.owner_of[s];
+                if (ol as usize) >= Q4_LAYERS {
+                    continue;
+                }
+                let vf = self.freq[ol as usize][oe as usize];
+                if best_slot.is_none_or(|(_, bvf)| vf < bvf) {
+                    best_slot = Some((s, vf));
+                    if vf == 0 {
+                        break;
+                    }
+                }
+                eligible_checked += 1;
+                if eligible_checked >= probe_span {
+                    break;
+                }
+            }
+            let Some((su, victim_freq)) = best_slot else {
+                break;
+            };
+            if !q4_promo_beats_victim_1664_ir(cand_freq as u64, victim_freq as u64) {
+                break;
+            }
+            let (old_l, old_e) = self.owner_of[su];
+            if (old_l as usize) < Q4_LAYERS {
+                self.slot_of[old_l as usize][old_e as usize] = -1;
+                lut_all[old_l as usize * Q4_NUM_EXPERTS + old_e as usize] = -1;
+                self.layer_lut_dirty[old_l as usize] = true;
+            }
+            self.owner_of[su] = (Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT, 0);
+            self.pinned_stamp[su] = epoch;
+            self.in_flight_promos.push((nl, ne, su as u16));
+            out_batch.push((nl, ne, su as u16));
+        }
+        (win_hits, win_misses)
     }
 
     #[cfg(test)]

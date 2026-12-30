@@ -10929,6 +10929,78 @@ pub const fn q4_df2_ultra_high_ema_decline_suffix_1663_ir(adaptive_greedy: bool,
     (adaptive_greedy && (((4u64) <= (df2_wins)) && (((5000u64) <= (df2_ema_milli)) && (((match_len) < (32u64)) && ((copy_streak) < (2u64))))))
 }
 
+/// SSOT #1664A: admits 40-layer HostPinned + unified hot-expert VRAM pool on 16 GB NVFP4 C=1 while preserving 72/32 GB full-resident, non-NVFP4, multiseq, and env_mode=0 opt-out.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_16gb_unified_pool_admit_1664_ir(is_nvfp4: bool, target_resident: u64, env_mode: u64, planned_slots: u64, free_vram_mib: u64, host_avail_mib: u64) -> bool {
+    (is_nvfp4 && (((target_resident) < (40u64)) && (((env_mode) == (2u64)) || (((env_mode) == (1u64)) && (((planned_slots) == (1u64)) && (((4096u64) <= (free_vram_mib)) && ((22528u64) <= (host_avail_mib))))))))
+}
+
+/// SSOT #1664A: order-invariant MiB headroom reserved for lazy verify buffers + CUDA Graphs when allocating UnifiedExpertPool.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_unified_pool_headroom_mib_1664_ir(has_drafter: bool, has_verify_snap: bool, has_logits_c4: bool, has_verify_pf_scratch: bool) -> u64 {
+    (448u64).saturating_add(((if (has_drafter && (!(has_verify_snap))) { 608u64 } else { 0u64 })).saturating_add(((if (has_drafter && (!(has_logits_c4))) { 256u64 } else { 0u64 })).saturating_add((if (has_drafter && (!(has_verify_pf_scratch))) { 80u64 } else { 0u64 }))))
+}
+
+/// SSOT #1664A: gates zero-sync device-LUT dual-tier NVFP4 MoE execution for slot 0 FP32-exact B in 1..=16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_dual_lut_step_eligible_1664_ir(has_dual_pool: bool, use_mxf4_decode: bool, active_slot: u64, loop_active: bool, b: u64) -> bool {
+    (has_dual_pool && ((!(use_mxf4_decode)) && (((active_slot) == (0u64)) && ((!(loop_active)) && (((1u64) <= (b)) && ((b) <= (16u64)))))))
+}
+
+/// SSOT #1664A: permits full 40-layer CUDA Graph capture/replay when spilled_layers == 0 or zero-sync dual-LUT pool is active for B in 1..=16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_dual_lut_graph_allowed_1664_ir(active_slot: u64, spilled_layers: u64, dual_lut_active: bool, graph_failed: bool, b: u64) -> bool {
+    (((active_slot) == (0u64)) && ((!(graph_failed)) && (((1u64) <= (b)) && (((spilled_layers) == (0u64)) || (dual_lut_active && ((b) <= (16u64)))))))
+}
+
+/// SSOT #1664A: lifts the legacy K<=3 spilled draft cap when zero-sync dual-LUT 40-layer CUDA Graphs are active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_eff_spilled_layers_for_spec_1664_ir(spilled_layers: u64, dual_lut_active: bool) -> u64 {
+    (if dual_lut_active { 0u64 } else { spilled_layers })
+}
+
+/// SSOT #1664A: computes the exact accepted verify prefix row count [0, n_valid) so rejected speculative drafts never update LFU counts or evict hot experts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_accepted_verify_rows_1664_ir(is_tree: bool, acc: u64, b: u64) -> u64 {
+    ({ let bc: u64 = ({ let _a = b; let _b = 256u64; if _a <= _b { _a } else { _b } }); (if ((bc) == (0u64)) { 0u64 } else { (if is_tree { 1u64 } else { (if ((acc) < (bc)) { (acc).saturating_add(1u64) } else { bc }) }) }) })
+}
+
+/// SSOT #1664A: fixed-point ~0.85x (218/256) per-window expert routing frequency decay.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_promo_decay_freq_1664_ir(freq: u64) -> u64 {
+    (((({ let _a = freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })).saturating_mul(218u64)) >> 8u32)
+}
+
+/// SSOT #1664A: saturating u16 frequency update adding +256 per accepted token hit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_promo_hit_freq_1664_ir(freq: u64, hits: u64) -> u64 {
+    ({ let _a = 65535u64; let _b = (({ let _a = freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })).saturating_add((({ let _a = hits; let _b = 256u64; if _a <= _b { _a } else { _b } })).saturating_mul(256u64)); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1664A: hysteresis-guarded hot-expert promotion predicate (cand_freq >= victim_freq + 128) preventing eviction ping-pong.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_promo_beats_victim_1664_ir(cand_freq: u64, victim_freq: u64) -> bool {
+    (((({ let _a = victim_freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })).saturating_add(128u64)) <= (({ let _a = cand_freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

@@ -399,6 +399,9 @@ static constexpr int kQ4Df2DmtpT1Idx1663           = 273;
 static constexpr int kQ4Df2DmtpProbIdx1663         = 274;
 static constexpr int kQ4Df2DmtpTauIdx1663          = 275;
 static_assert(64 + kQ4Df2DmtpModeIdx1663 * 4 == 1152 && 64 + (kQ4Df2DmtpTauIdx1663 + 1) * 4 <= 2048, "#1663 Qwen4 linear dMTP disjoint pinned_out SSOT");
+static constexpr int kQ4DualLutMaxB1664            = 16;
+static constexpr int kQ4DualLutLayerStrideB1664    = 512;
+static_assert(kQ4DualLutLayerStrideB1664 == kQ4DualLutMaxB1664 * 8 * 4 && (kQ4DualLutLayerStrideB1664 % 128) == 0, "#1664A Qwen4 dual-LUT window stride SSOT");
 
 // Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT
 static constexpr int kQsaDecQ8MinBlocks1567        = 16384;

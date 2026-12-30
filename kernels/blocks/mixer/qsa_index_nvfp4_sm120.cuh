@@ -373,6 +373,33 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_swiglu(
     q4_moe_nvfp4_up_swiglu_impl<false>(gate_up_u8, gate_up_sc, gate_up_sc2, x_f32, pair, top8_ids[pair], mid_out);
 }
 
+// N1b. Issue `#1664` (Phase A): Zero-Sync Dual-Tier Device-LUT NVFP4 MoE Up + Gate + SwiGLU (`0 B` SMEM, `0-ULP` Exact).
+// Resolves `sl = slot_lut[orig_e]` in CTA-uniform registers: `sl >= 0` reads GDDR7 VRAM pool slot `sl`;
+// `sl < 0` reads coalesced `256 B` warp `HostPinned` (`DEVICEMAP`) expert `orig_e` (`0` CPU syncs, CUDA-Graph-safe).
+extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_dual_1664(
+    const uint8_t* __restrict__ vram_gu_u8,  // [cap_slots, 1024, 1024]
+    const uint8_t* __restrict__ vram_gu_sc,  // [cap_slots, 1024, 128] E4M3
+    const float* __restrict__ vram_gu_sc2,   // [cap_slots, 2]
+    const uint8_t* __restrict__ host_gu_u8,  // [256, 1024, 1024] DEVICEMAP
+    const uint8_t* __restrict__ host_gu_sc,  // [256, 1024, 128] DEVICEMAP
+    const float* __restrict__ host_gu_sc2,   // [256, 2] DEVICEMAP
+    const int* __restrict__ slot_lut,        // [256]
+    const float* x_f32,                      // [B, 2048]
+    const int* top8_ids,                     // [B * 8]
+    float* __restrict__ mid_out) {           // [B * 8, 512]
+    q4_pdl_wait();
+    const int pair = static_cast<int>(blockIdx.y);
+    const int orig_e = top8_ids[pair];
+    const int safe_orig = orig_e & 255;
+    const int sl = ((orig_e & ~255) == 0) ? slot_lut[safe_orig] : -1;
+    const bool hit = (sl >= 0);
+    const int eff_e = hit ? sl : safe_orig;
+    const uint8_t* gu_u8 = hit ? vram_gu_u8 : host_gu_u8;
+    const uint8_t* gu_sc = hit ? vram_gu_sc : host_gu_sc;
+    const float* gu_sc2 = hit ? vram_gu_sc2 : host_gu_sc2;
+    q4_moe_nvfp4_up_swiglu_impl<false>(gu_u8, gu_sc, gu_sc2, x_f32, pair, eff_e, mid_out);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_up_early(
     const uint8_t* __restrict__ gate_up_u8,  // [256, 1024, 1024]
     const uint8_t* __restrict__ gate_up_sc,  // [256, 1024, 128] E4M3
@@ -488,6 +515,105 @@ extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_reduce(
     const float* sh_gate,                    // [B]
     float* __restrict__ branch_out) {
     q4_moe_nvfp4_down_reduce_impl<false>(down_u8, down_sc, down_sc2, mid_in, top8_ids, top8_w, sh_out, sh_gate, branch_out);
+}
+
+// N2b. Issue `#1664` (Phase A): Zero-Sync Dual-Tier Device-LUT NVFP4 MoE Down + Weighted Reduce + Shared (`0 B` SMEM, `0-ULP` Exact).
+extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_dual_1664(
+    const uint8_t* __restrict__ vram_dn_u8,  // [cap_slots, 2048, 256]
+    const uint8_t* __restrict__ vram_dn_sc,  // [cap_slots, 2048, 32] E4M3
+    const float* __restrict__ vram_dn_sc2,   // [cap_slots]
+    const uint8_t* __restrict__ host_dn_u8,  // [256, 2048, 256] DEVICEMAP
+    const uint8_t* __restrict__ host_dn_sc,  // [256, 2048, 32] DEVICEMAP
+    const float* __restrict__ host_dn_sc2,   // [256] DEVICEMAP
+    const int* __restrict__ slot_lut,        // [256]
+    const float* mid_in,                     // [B * 8, 512]
+    const int* top8_ids,                     // [B * 8]
+    const float* top8_w,                     // [B * 8]
+    const float* sh_out,                     // [B, 2048]
+    const float* sh_gate,                    // [B]
+    float* __restrict__ branch_out) {        // [B, 2048]
+    const int tok = static_cast<int>(blockIdx.y);
+    mid_in += static_cast<size_t>(tok) * (kQ4TopK * kQ4MoeFf);
+    top8_ids += tok * kQ4TopK;
+    top8_w += tok * kQ4TopK;
+    sh_out += static_cast<size_t>(tok) * kQ4D;
+    sh_gate += tok;
+    branch_out += static_cast<size_t>(tok) * kQ4D;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = static_cast<int>(blockIdx.x) * 16 + warp * 4;
+    if (r0 >= kQ4D) return;
+
+    const int orig0 = top8_ids[0];
+    const int sorig0 = orig0 & 255;
+    const int sl0 = ((orig0 & ~255) == 0) ? slot_lut[sorig0] : -1;
+    const bool hit0 = (sl0 >= 0);
+    const int exp0 = hit0 ? sl0 : sorig0;
+    const uint8_t* d0_u8 = hit0 ? vram_dn_u8 : host_dn_u8;
+    const uint8_t* d0_sc = hit0 ? vram_dn_sc : host_dn_sc;
+    const float* d0_sc2 = hit0 ? vram_dn_sc2 : host_dn_sc2;
+    float w_cur = top8_w[0] * d0_sc2[exp0];
+    const size_t eb0 = static_cast<size_t>(exp0) * kQ4D + r0;
+    uint2 dv0 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(d0_u8 + (eb0 + 0) * (kQ4MoeFf / 2)) + lane);
+    uint2 dv1 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(d0_u8 + (eb0 + 1) * (kQ4MoeFf / 2)) + lane);
+    uint2 dv2 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(d0_u8 + (eb0 + 2) * (kQ4MoeFf / 2)) + lane);
+    uint2 dv3 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(d0_u8 + (eb0 + 3) * (kQ4MoeFf / 2)) + lane);
+    uint8_t sd0_b = q4_ld_u8(d0_sc + (eb0 + 0) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+    uint8_t sd1_b = q4_ld_u8(d0_sc + (eb0 + 1) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+    uint8_t sd2_b = q4_ld_u8(d0_sc + (eb0 + 2) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+    uint8_t sd3_b = q4_ld_u8(d0_sc + (eb0 + 3) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+
+    q4_pdl_wait();
+
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < kQ4TopK; ++k) {
+        const float4* m4 = reinterpret_cast<const float4*>(mid_in + k * kQ4MoeFf) + lane * 4;
+        const float4 m0 = m4[0], m1 = m4[1], m2 = m4[2], m3 = m4[3];
+        const uint2 c_dv0 = dv0, c_dv1 = dv1, c_dv2 = dv2, c_dv3 = dv3;
+        const float sd0 = fp8_e4m3_hw_f32(sd0_b);
+        const float sd1 = fp8_e4m3_hw_f32(sd1_b);
+        const float sd2 = fp8_e4m3_hw_f32(sd2_b);
+        const float sd3 = fp8_e4m3_hw_f32(sd3_b);
+        const float w_k = w_cur;
+        if (k + 1 < kQ4TopK) {
+            const int norig = top8_ids[k + 1];
+            const int nsorig = norig & 255;
+            const int nsl = ((norig & ~255) == 0) ? slot_lut[nsorig] : -1;
+            const bool nhit = (nsl >= 0);
+            const int nexp = nhit ? nsl : nsorig;
+            const uint8_t* nd_u8 = nhit ? vram_dn_u8 : host_dn_u8;
+            const uint8_t* nd_sc = nhit ? vram_dn_sc : host_dn_sc;
+            const float* nd_sc2 = nhit ? vram_dn_sc2 : host_dn_sc2;
+            w_cur = top8_w[k + 1] * nd_sc2[nexp];
+            const size_t neb = static_cast<size_t>(nexp) * kQ4D + r0;
+            dv0 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(nd_u8 + (neb + 0) * (kQ4MoeFf / 2)) + lane);
+            dv1 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(nd_u8 + (neb + 1) * (kQ4MoeFf / 2)) + lane);
+            dv2 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(nd_u8 + (neb + 2) * (kQ4MoeFf / 2)) + lane);
+            dv3 = q4_ld_cg_u2(reinterpret_cast<const uint2*>(nd_u8 + (neb + 3) * (kQ4MoeFf / 2)) + lane);
+            sd0_b = q4_ld_u8(nd_sc + (neb + 0) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+            sd1_b = q4_ld_u8(nd_sc + (neb + 1) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+            sd2_b = q4_ld_u8(nd_sc + (neb + 2) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+            sd3_b = q4_ld_u8(nd_sc + (neb + 3) * (kQ4MoeFf / 16), static_cast<size_t>(lane));
+        }
+        const float d0 = warp_sum(dot16_nvfp4_u2_f32(c_dv0, m0, m1, m2, m3) * sd0);
+        const float d1 = warp_sum(dot16_nvfp4_u2_f32(c_dv1, m0, m1, m2, m3) * sd1);
+        const float d2 = warp_sum(dot16_nvfp4_u2_f32(c_dv2, m0, m1, m2, m3) * sd2);
+        const float d3 = warp_sum(dot16_nvfp4_u2_f32(c_dv3, m0, m1, m2, m3) * sd3);
+        if (lane == 0) {
+            t0 = fmaf(w_k, d0, t0);
+            t1 = fmaf(w_k, d1, t1);
+            t2 = fmaf(w_k, d2, t2);
+            t3 = fmaf(w_k, d3, t3);
+        }
+    }
+    q4_pdl_trigger();
+    if (lane == 0) {
+        const float sg = sigmoid_f32(sh_gate[0]);
+        const float4 sv = *reinterpret_cast<const float4*>(sh_out + r0);
+        *reinterpret_cast<float4*>(branch_out + r0) = make_float4(
+            fmaf(sg, sv.x, t0), fmaf(sg, sv.y, t1), fmaf(sg, sv.z, t2), fmaf(sg, sv.w, t3));
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(128, 5) q4_moe_down_only(
