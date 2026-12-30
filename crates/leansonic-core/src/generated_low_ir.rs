@@ -11217,6 +11217,22 @@ pub const fn nc_wide_suffix_defer_post_mtp_sync_1678_ir(can_defer: bool, accepte
     (can_defer && ((3u64) < (accepted_drafts)))
 }
 
+/// SSOT #1679: returns ceil(sb / 16) C=16 WY chunks for nc_gdp_wy_prep_c16 (grid.y <= 65,535).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_gdp_wy_prep_num_chunks_1679_ir(sb: u64) -> u64 {
+    (match ((sb).saturating_add(15u64)).checked_div(16u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1679: validates 2-CTA/SM 8-warp (256-thread, 4-split) GDP WY macro-prefill launch geometry.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_gdp_wy_launch_valid_1679_ir(sb: u64, blk: u64, splits: u64) -> bool {
+    (((1u64) <= (sb)) && (((sb) <= (16384u64)) && (((blk) == (256u64)) && ((splits) == (4u64)))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

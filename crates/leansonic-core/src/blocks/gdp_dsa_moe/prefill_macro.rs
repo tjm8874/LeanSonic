@@ -1208,12 +1208,14 @@ impl NemoChonkGpuEngine {
         let need_alloc = match self.macro_prefill.as_ref() {
             None => true,
             Some(sc) => {
+                let grow_cap = if self.is_offloaded() {
+                    NC_MACRO_SUB_B * 2
+                } else {
+                    crate::generated_spec::NC_MACRO_B_XL_1387_SSOT
+                };
                 nc_cursor_has_more_1387_ir(sc.max_ctx_alloc as u64, self.max_ctx as u64)
                     || (nc_cursor_has_more_1387_ir(sc.b_macro as u64, (self.pos + total) as u64)
-                        && nc_cursor_has_more_1387_ir(
-                            sc.b_macro as u64,
-                            (NC_MACRO_SUB_B * 2) as u64,
-                        ))
+                        && nc_cursor_has_more_1387_ir(sc.b_macro as u64, grow_cap as u64))
             }
         };
         if need_alloc {
@@ -1578,7 +1580,19 @@ impl NemoChonkGpuEngine {
                                 if nc_macro_wy_gdp_eligible_1387_ir(use_wy_gdp, sb as u64) {
                                     // Stage 4C Chunked WY TF32 Tensor Core GDP r=3 (C=16, 32 steps vs 512!)
                                     // Reuses `sc.wave_mid_bf16` (32 MiB, idle during Mixer) for `W/U/T/G` (`<= 29.3 MiB`).
-                                    let n_chunks = (sb as u32).div_ceil(16);
+                                    let n_chunks =
+                                        nc_gdp_wy_prep_num_chunks_1679_ir(sb as u64) as u32;
+                                    let wy_blk =
+                                        crate::generated_spec::NC_GDP_WY_BLOCK_THREADS_1679_SSOT
+                                            as u32;
+                                    let wy_splits =
+                                        crate::generated_spec::NC_GDP_WY_SCAN_SPLITS_1679_SSOT
+                                            as u32;
+                                    debug_assert!(nc_gdp_wy_launch_valid_1679_ir(
+                                        sb as u64,
+                                        wy_blk as u64,
+                                        wy_splits as u64,
+                                    ));
                                     {
                                         let mut p_co = sc.gdp_conv_sub.ptr;
                                         let mut p_ri = sc.gdp_in_sub.ptr;
@@ -1593,7 +1607,7 @@ impl NemoChonkGpuEngine {
                                         self.launch_raw(
                                             self.fns.gdp_wy_prep_c16,
                                             (NC_GDP_HEADS as u32, n_chunks, 1),
-                                            (128, 1, 1),
+                                            (wy_blk, 1, 1),
                                             &mut args,
                                             stream,
                                         )?;
@@ -1613,8 +1627,8 @@ impl NemoChonkGpuEngine {
                                         ];
                                         self.launch_raw(
                                             self.fns.gdp_wy_scan_c16,
-                                            (NC_GDP_HEADS as u32, 4, 1),
-                                            (128, 1, 1),
+                                            (NC_GDP_HEADS as u32, wy_splits, 1),
+                                            (wy_blk, 1, 1),
                                             &mut args,
                                             stream,
                                         )?;
