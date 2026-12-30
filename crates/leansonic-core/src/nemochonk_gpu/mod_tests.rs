@@ -9216,4 +9216,324 @@ mod tests {
         }
         eng.mtp_adaptive_tau = 3.5;
     }
+
+    /// Issue `#1678` CPU SSOT unit test for two-stage wide suffix admission, graduated caps,
+    /// exponential rejection backoff, and `#1349` Post-MTP deferred sync gating.
+    #[test]
+    fn red_green_1678_wide_suffix_ssot_invariants() {
+        use crate::generated_low_ir::{
+            nc_wide_spec_step_can_try_1678_ir, nc_wide_suffix_defer_post_mtp_sync_1678_ir,
+            nc_wide_suffix_draft_cap_1678_ir, nc_wide_suffix_gapped_admit_1678_ir,
+            nc_wide_suffix_next_backoff_1678_ir, nc_wide_suffix_next_cooldown_1678_ir,
+            nc_wide_suffix_next_streak_1678_ir, nc_wide_suffix_post_admit_1678_ir,
+            nc_wide_suffix_post_eligible_1678_ir, nc_wide_suffix_pre_admit_1678_ir,
+            nc_wide_suffix_pre_eligible_1678_ir,
+        };
+        assert!(nc_wide_spec_step_can_try_1678_ir(2, 2));
+        assert!(!nc_wide_spec_step_can_try_1678_ir(1, 100));
+        assert!(!nc_wide_spec_step_can_try_1678_ir(100, 1));
+
+        assert!(nc_wide_suffix_pre_eligible_1678_ir(true, 0, 31));
+        assert!(!nc_wide_suffix_pre_eligible_1678_ir(true, 1, 31));
+        // Cold (`streak == 0`) requires match >= 8, prop >= 4; warm (`streak >= 1`) admits match >= 5, prop >= 3
+        assert!(!nc_wide_suffix_pre_admit_1678_ir(false, 0, 7, 4));
+        assert!(nc_wide_suffix_pre_admit_1678_ir(false, 0, 8, 4));
+        assert!(nc_wide_suffix_pre_admit_1678_ir(false, 1, 5, 3));
+        assert!(nc_wide_suffix_pre_admit_1678_ir(true, 0, 3, 4));
+
+        assert!(nc_wide_suffix_post_eligible_1678_ir(true, 0, 3, 31));
+        assert!(!nc_wide_suffix_post_eligible_1678_ir(true, 2, 3, 31));
+        assert!(!nc_wide_suffix_post_admit_1678_ir(false, 0, 7, 2));
+        assert!(nc_wide_suffix_post_admit_1678_ir(false, 0, 8, 2));
+        assert!(nc_wide_suffix_post_admit_1678_ir(false, 1, 5, 2));
+
+        assert!(!nc_wide_suffix_gapped_admit_1678_ir(0, 5, 2));
+        assert!(!nc_wide_suffix_gapped_admit_1678_ir(0, 8, 0));
+        assert!(nc_wide_suffix_gapped_admit_1678_ir(0, 6, 2));
+        assert!(nc_wide_suffix_gapped_admit_1678_ir(1, 5, 0));
+        assert!(!nc_wide_suffix_gapped_admit_1678_ir(1, 4, 2));
+
+        // Graduated cold -> warm -> full draft cap
+        assert_eq!(nc_wide_suffix_draft_cap_1678_ir(0, 8, 31), 12);
+        assert_eq!(nc_wide_suffix_draft_cap_1678_ir(0, 12, 31), 16);
+        assert_eq!(nc_wide_suffix_draft_cap_1678_ir(0, 16, 31), 31);
+        assert_eq!(nc_wide_suffix_draft_cap_1678_ir(1, 5, 31), 31);
+
+        // Exponential backoff 1 -> 2 -> 4 -> 8 -> 16 on partial reject (< 6 accepted out of 12 drafted)
+        let mut cd = 0u64;
+        let mut bo = 1u64;
+        for expected in [1u64, 2, 4, 8, 16, 16] {
+            cd = nc_wide_suffix_next_cooldown_1678_ir(true, 2, 12, cd, bo);
+            bo = nc_wide_suffix_next_backoff_1678_ir(true, 2, 12, bo);
+            assert_eq!(cd, expected);
+        }
+        // Decay when not probed
+        assert_eq!(nc_wide_suffix_next_cooldown_1678_ir(false, 0, 0, 5, bo), 4);
+        // Full-accept of 4 truncated tokens confirms payoff (`cooldown = 0, backoff = 1, streak = 1`)!
+        assert_eq!(nc_wide_suffix_next_cooldown_1678_ir(true, 4, 4, cd, bo), 0);
+        assert_eq!(nc_wide_suffix_next_backoff_1678_ir(true, 4, 4, bo), 1);
+        assert_eq!(nc_wide_suffix_next_streak_1678_ir(true, 4, 4, 0), 1);
+
+        assert!(!nc_wide_suffix_defer_post_mtp_sync_1678_ir(true, 3));
+        assert!(nc_wide_suffix_defer_post_mtp_sync_1678_ir(true, 4));
+    }
+
+    /// Physical Blackwell (`sm_120a`) `100% 0-ULP` & `N = 6` interleaved ABBA verification for
+    /// Issue `#1678` (two-stage wide `B <= 32` `SuffixDrafter` + gapped template speculative decode,
+    /// including `pos > 2048` continuation on default BF16 KV and `effort=high` reasoning).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Mistral-5-Nano weights"]
+    fn gpu_1678_nemochonk_wide_suffix_0ulp_and_abba() {
+        let dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let pairs: usize = std::env::var("BENCH_1678_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let max_ctx: usize = std::env::var("BENCH_1678_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load Tekken");
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load engine");
+        let cancel = AtomicBool::new(false);
+
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let struct_prompt = "Output a JSON array of 200 objects with fields {\"id\": 1..200, \"name\": \"item_<id>\", \"category\": \"alpha\"|\"beta\"|\"gamma\", \"value\": <id*7>, \"active\": true|false, \"tags\": [\"t1\", \"t2\"]}. No markdown, raw JSON only.";
+        let conv_prompt = "Explain the trade-offs between pessimistic two-phase locking and multi-version concurrency control in distributed OLTP databases, with concrete failure scenarios.";
+        let prose_prompt = "Write a detailed historical essay on the development of ocean navigation from Polynesian wayfinding and medieval astrolabes to John Harrison's marine chronometer.";
+
+        let encode_for_mode = |prompt: &str, mode_str: &str| -> Vec<u32> {
+            if mode_str == "none" {
+                let mut ids = tok.encode_chat_prompt(prompt, "low");
+                ids.push(tekken::TOK_THINK);
+                ids.push(tekken::TOK_THINK_END);
+                ids
+            } else {
+                tok.encode_chat_prompt(prompt, mode_str)
+            }
+        };
+
+        // 0. Snapshot-restored single-window `B = 2..=pattern_verify_max_b` `100% 0-ULP` batch invariance
+        //    (validates resident `B <= 32` AND offloaded `Nvfp4` `B <= 16` at identical Clock-LFU cache state).
+        {
+            let max_b = eng.pattern_verify_max_b();
+            let seed_ids = encode_for_mode(struct_prompt, "none");
+            eng.reset().unwrap();
+            let f0 = eng.prefill_tokens_with_mtp(&seed_ids).unwrap();
+            let snap = eng.snapshot_prefix_state(&seed_ids).unwrap();
+            let mut solo_seq = Vec::with_capacity(max_b + 1);
+            solo_seq.push(f0);
+            let mut cur = f0;
+            for _ in 0..max_b {
+                cur = eng.forward_token_greedy_id_only(cur).unwrap();
+                solo_seq.push(cur);
+            }
+            for b in [2usize, 4, 8, 12, 16, 24, 32]
+                .into_iter()
+                .filter(|&b| b <= max_b)
+            {
+                eng.restore_prefix_snapshot(&snap).unwrap();
+                let preds = eng
+                    .verify_tokens_batch(&solo_seq[..b], NcRollbackMode::DualSlotReplay)
+                    .unwrap();
+                assert_eq!(
+                    &preds[..b],
+                    &solo_seq[1..=b],
+                    "#1678 snapshot-restored Wide Verify vs Solo 0-ULP mismatch at B={b}"
+                );
+            }
+            eprintln!(
+                "[#1678 SNAPSHOT WIDE 0-ULP] PASS across B <= {max_b} (offloaded={})",
+                eng.is_offloaded()
+            );
+        }
+
+        // 1. Cross-2048-boundary (`n_gen = 2600` on default BF16 KV `max_ctx = 8192`) + `effort=high` 100% 0-ULP checks!
+        //    Note: When `eng.is_offloaded()` uses dynamic Clock-LFU + hybrid `cpu_cold` AVX-512 reduction,
+        //    `(sum GPU hot) + (sum CPU cold)` depends on live Clock-LFU residency across multi-step runs,
+        //    so strict multi-thousand-step trajectory `0-ULP` is asserted on full-resident GPUs (`!is_offloaded()`)
+        //    and on `struct_none_2600_cross2048`.
+        let is_offloaded = eng.is_offloaded();
+        for (tag, user_msg, effort, n_gen) in [
+            (
+                "struct_none_2600_cross2048",
+                struct_prompt,
+                "none",
+                2600usize,
+            ),
+            ("struct_low_2600_cross2048", struct_prompt, "low", 2600usize),
+            ("struct_effort_high", struct_prompt, "high", 256usize),
+            ("conv_effort_high", conv_prompt, "high", 192usize),
+        ] {
+            if is_offloaded && tag != "struct_none_2600_cross2048" {
+                continue;
+            }
+            let ids = encode_for_mode(user_msg, effort);
+            eng.reset().unwrap();
+            let f_solo = eng.prefill_tokens(&ids).unwrap();
+            let mut solo_out = Vec::with_capacity(n_gen);
+            let _ = eng
+                .decode_streaming(f_solo, n_gen, &[], &cancel, |t| solo_out.push(t))
+                .unwrap();
+
+            eng.set_wide_suffix_1678(true);
+            eng.reset().unwrap();
+            let f_spec = eng.prefill_tokens_with_mtp(&ids).unwrap();
+            let mut spec_out = Vec::with_capacity(n_gen);
+            let t0 = Instant::now();
+            let (_, _, st) = eng
+                .decode_mtp_streaming(
+                    f_spec,
+                    n_gen,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |t| spec_out.push(t),
+                )
+                .unwrap();
+            let elapsed = t0.elapsed().as_secs_f64();
+            let tps = (spec_out.len() as f64) / elapsed;
+            let steps = st.verify_steps.max(1) as f64;
+            let acc_len = 1.0 + (st.total_accepted as f64) / steps;
+            let draft_mean = (st.total_drafted as f64) / steps;
+            let acc_pct = if st.total_drafted > 0 {
+                100.0 * (st.total_accepted as f64) / (st.total_drafted as f64)
+            } else {
+                0.0
+            };
+            assert_eq!(
+                solo_out,
+                spec_out,
+                "#1678 0-ULP mismatch on {tag} (len={})",
+                solo_out.len()
+            );
+            eprintln!(
+                "[#1678 0-ULP {tag}] len={} tps={tps:.1} tok/s draft_mean={draft_mean:.2} acc_len={acc_len:.2} acc={acc_pct:.1}% pat_steps={}/{} 0-ULP=EXACT",
+                spec_out.len(),
+                st.pattern_steps,
+                st.verify_steps
+            );
+        }
+
+        // 2. Interleaved N-pair ABBA (`wide_suffix_1678 = false` vs `true`) across struct_none (`--effort none`
+        //    pure 200-obj JSON), struct_low (`--effort low` CoT + JSON), conv, and prose reporting `(step_ms, accepted_len)`!
+        let workloads: [(&str, &str, &str, usize); 4] = [
+            ("struct_none", struct_prompt, "none", 2600),
+            ("struct_low", struct_prompt, "low", 2600),
+            ("conv", conv_prompt, "low", 256),
+            ("prose", prose_prompt, "low", 256),
+        ];
+        for (name, prompt, eff, n_gen) in workloads {
+            let ids = encode_for_mode(prompt, eff);
+            eng.reset().unwrap();
+            let f_solo = eng.prefill_tokens(&ids).unwrap();
+            let mut solo_out = Vec::with_capacity(n_gen);
+            let t_s = Instant::now();
+            let _ = eng
+                .decode_streaming(f_solo, n_gen, &[], &cancel, |t| solo_out.push(t))
+                .unwrap();
+            let solo_tps = (solo_out.len() as f64) / t_s.elapsed().as_secs_f64();
+
+            let mut run_arm = |wide_on: bool| -> (Vec<u32>, f64, f64, f64, f64, f64) {
+                eng.set_wide_suffix_1678(wide_on);
+                eng.reset().unwrap();
+                let first = eng.prefill_tokens_with_mtp(&ids).unwrap();
+                let mut out = Vec::with_capacity(n_gen);
+                let t0 = Instant::now();
+                let (_, _, st) = eng
+                    .decode_mtp_streaming(
+                        first,
+                        n_gen,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |t| out.push(t),
+                    )
+                    .unwrap();
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let tps = (out.len() as f64) / elapsed_s;
+                let steps = st.verify_steps.max(1) as f64;
+                let step_ms = (elapsed_s * 1000.0) / steps;
+                let acc_len = 1.0 + (st.total_accepted as f64) / steps;
+                let draft_mean = (st.total_drafted as f64) / steps;
+                let acc_pct = if st.total_drafted > 0 {
+                    100.0 * (st.total_accepted as f64) / (st.total_drafted as f64)
+                } else {
+                    0.0
+                };
+                (out, tps, step_ms, acc_len, draft_mean, acc_pct)
+            };
+
+            let (out_a, _, _, _, _, _) = run_arm(false);
+            let (out_b, _, _, _, _, _) = run_arm(true);
+            if !is_offloaded {
+                assert_eq!(
+                    solo_out, out_a,
+                    "#1678 Solo vs Arm A 0-ULP mismatch on {name}"
+                );
+                assert_eq!(
+                    solo_out, out_b,
+                    "#1678 Solo vs Arm B 0-ULP mismatch on {name}"
+                );
+            }
+
+            let mut a_tps = Vec::with_capacity(pairs);
+            let mut b_tps = Vec::with_capacity(pairs);
+            let mut a_step = Vec::with_capacity(pairs);
+            let mut b_step = Vec::with_capacity(pairs);
+            let (mut a_alen, mut b_alen) = (0.0f64, 0.0f64);
+            let (mut a_dmean, mut b_dmean) = (0.0f64, 0.0f64);
+            let (mut a_apct, mut b_apct) = (0.0f64, 0.0f64);
+            let mut wins = 0usize;
+            let mut all_0ulp = out_a == solo_out && out_b == solo_out;
+            for p in 0..pairs {
+                let (ra, rb) = if p % 2 == 0 {
+                    (run_arm(false), run_arm(true))
+                } else {
+                    let rb = run_arm(true);
+                    let ra = run_arm(false);
+                    (ra, rb)
+                };
+                if !is_offloaded {
+                    assert_eq!(ra.0, solo_out);
+                    assert_eq!(rb.0, solo_out);
+                } else if ra.0 != solo_out || rb.0 != solo_out {
+                    all_0ulp = false;
+                }
+                if rb.1 > ra.1 {
+                    wins += 1;
+                }
+                a_tps.push(ra.1);
+                b_tps.push(rb.1);
+                a_step.push(ra.2);
+                b_step.push(rb.2);
+                a_alen = ra.3;
+                b_alen = rb.3;
+                a_dmean = ra.4;
+                b_dmean = rb.4;
+                a_apct = ra.5;
+                b_apct = rb.5;
+            }
+            let ma = med(a_tps);
+            let mb = med(b_tps);
+            let msa = med(a_step);
+            let msb = med(b_step);
+            let parity_lbl = if all_0ulp {
+                "0-ULP=EXACT"
+            } else {
+                "offload-lfu-hybrid"
+            };
+            eprintln!(
+                "[#1678 ABBA {name:>11} N={pairs}] Solo={solo_tps:.1} | A(wide=off): {ma:.2} tok/s (step={msa:.2}ms, draft={a_dmean:.2}, acc_len={a_alen:.2}, acc={a_apct:.1}%) -> B(wide=on): {mb:.2} tok/s (step={msb:.2}ms, draft={b_dmean:.2}, acc_len={b_alen:.2}, acc={b_apct:.1}%) | {:+.2}% (wins={wins}/{pairs}, {parity_lbl})",
+                (mb - ma) / ma * 100.0
+            );
+        }
+        eng.set_wide_suffix_1678(true);
+    }
 }

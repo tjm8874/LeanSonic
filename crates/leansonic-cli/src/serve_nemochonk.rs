@@ -1353,9 +1353,32 @@ impl ServingBackend for NemoChonkServingBackend {
             }
             stopped
         } else if use_mtp_for_req {
+            let (mtp_first_tok, mtp_max_new) = if req.thinking_disabled()
+                && first_tok == leansonic_core::nemochonk_gpu::tekken::TOK_THINK
+                && max_new >= 3
+                && gpu.current_pos() + 2 < gpu.max_ctx()
+            {
+                ch_dec.push_tok(
+                    leansonic_core::nemochonk_gpu::tekken::TOK_THINK,
+                    tok_ref,
+                    &mut all_generated,
+                    on_event,
+                );
+                ch_dec.push_tok(TOK_THINK_END, tok_ref, &mut all_generated, on_event);
+                let after_think = gpu.prefill_delta_tokens(
+                    &[
+                        leansonic_core::nemochonk_gpu::tekken::TOK_THINK,
+                        TOK_THINK_END,
+                    ],
+                    true,
+                )?;
+                (after_think, max_new - 2)
+            } else {
+                (first_tok, max_new)
+            };
             let (_emitted, stopped, _stats) = gpu.decode_mtp_streaming(
-                first_tok,
-                max_new,
+                mtp_first_tok,
+                mtp_max_new,
                 &TEKKEN_STOP_TOKENS,
                 NcRollbackMode::DualSlotReplay,
                 &cancel,
@@ -1363,10 +1386,36 @@ impl ServingBackend for NemoChonkServingBackend {
             )?;
             stopped
         } else {
-            let (_emitted, stopped) =
-                gpu.decode_streaming(first_tok, max_new, &TEKKEN_STOP_TOKENS, &cancel, |tok_id| {
-                    ch_dec.push_tok(tok_id, tok_ref, &mut all_generated, on_event)
-                })?;
+            let (solo_first_tok, solo_max_new) = if req.thinking_disabled()
+                && first_tok == leansonic_core::nemochonk_gpu::tekken::TOK_THINK
+                && max_new >= 3
+                && gpu.current_pos() + 2 < gpu.max_ctx()
+            {
+                ch_dec.push_tok(
+                    leansonic_core::nemochonk_gpu::tekken::TOK_THINK,
+                    tok_ref,
+                    &mut all_generated,
+                    on_event,
+                );
+                ch_dec.push_tok(TOK_THINK_END, tok_ref, &mut all_generated, on_event);
+                let after_think = gpu.prefill_delta_tokens(
+                    &[
+                        leansonic_core::nemochonk_gpu::tekken::TOK_THINK,
+                        TOK_THINK_END,
+                    ],
+                    false,
+                )?;
+                (after_think, max_new - 2)
+            } else {
+                (first_tok, max_new)
+            };
+            let (_emitted, stopped) = gpu.decode_streaming(
+                solo_first_tok,
+                solo_max_new,
+                &TEKKEN_STOP_TOKENS,
+                &cancel,
+                |tok_id| ch_dec.push_tok(tok_id, tok_ref, &mut all_generated, on_event),
+            )?;
             stopped
         };
 

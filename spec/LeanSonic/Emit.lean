@@ -55,6 +55,7 @@ import LeanSonic.Proofs.Qwen4HotExpertPool1664A
 import LeanSonic.Proofs.Qwen4HybridPrefill1664B
 import LeanSonic.Proofs.Dory2IncrementalStream1681
 import LeanSonic.Proofs.NemoChonkDenseDefault1677
+import LeanSonic.Proofs.NemoChonkWideSuffix1678
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -907,6 +908,9 @@ private def emitRustSpecPart2 : List String :=
     , "pub const DORY2_BENCH_DEFAULT_GAMMA_1681_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2IncrementalStream1681.dory2BenchDefaultGamma1681 ++ ";"
     , "pub const NC_RESIDENT_FP8HEAD_MIN_VRAM_BYTES_1677_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkDenseDefault1677.ncResidentFp8HeadMinVramBytes1677 ++ ";"
     , "pub const NC_MTP_ADAPTIVE_TAU_DEFAULT_MILLI_1677_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkDenseDefault1677.ncMtpAdaptiveTauDefaultMilli1677 ++ ";"
+    , "pub const NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixPreMinMatch1678 ++ ";"
+    , "pub const NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixPostMinMatch1678 ++ ";"
+    , "pub const NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWideSuffix1678.ncWideSuffixLazyScratchMinFreeBytes1678 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -3930,6 +3934,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4HybridPrefill1664B.qwen4HybridPrefill1664BFns ++
         LeanSonic.Proofs.Dory2IncrementalStream1681.dory2IncrementalStream1681Fns ++
         LeanSonic.Proofs.NemoChonkDenseDefault1677.nemoChonkDenseDefault1677Fns ++
+        LeanSonic.Proofs.NemoChonkWideSuffix1678.nemoChonkWideSuffix1678Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
