@@ -212,16 +212,199 @@ pub enum TruncatedDistScanMode {
     Auto,
 }
 
-/// Issue `#1653`: Excluded-mass `u128` exact-bound recheck mode on `top_k = 0, 0.5 <= top_p < 1`.
+/// Issue `#1653` & `#1658`: Pre-sort exponent-histogram & excluded-mass `u128` bound mode on
+/// `top_k = 0, 0.5 <= top_p < 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TruncatedDistToppBoundMode {
-    /// Disabled (Arm A / Arm B): fallback directly to full-vocab `force_all = 1`.
+    /// Disabled (`#1653` Arm B / `#1658` Arm A): full candidate sort, fallback directly to `force_all = 1`.
     Off,
-    /// Enabled (Arm C): verify exact `u128` excluded-mass bound before `force_all = 1`.
+    /// Opt-in (`#1653` Arm C): full candidate sort + exact `u128` excluded-mass bound before `force_all = 1`.
     ExactU128,
-    /// Production default: Arm B only (`Off`), strictly honoring `#1653` Keep-or-Revert (`C/B = 0.9946 > 0.99` on Main `T=1, p=0.95`).
+    /// Explicit (`#1658` Arm B): 30-bucket exact `u128` exponent histogram + prefix-only sort before full sort.
+    ExpHist1658,
+    /// Production default: `#1658` 30-bucket exact `u128` exponent histogram (`ExpHist1658`) on eligible AVX2 Pass-1 rows.
     #[default]
     Auto,
+}
+
+/// Issue `#1658` (Arm B): 30-bucket exact `u128` exponent histogram + prefix-only partition sort
+/// for Qwen3.8 `top_k = 0, 0.5 <= top_p < 1, V = 248,320, force_all = 0`.
+///
+/// Backed by Lean 4 proofs in `spec/LeanSonic/Proofs/Qwen38TopPExpHist1658.lean`:
+/// - `topp_exp_hist_exact_int_repr_1658` & `bucket_sum_shift_distributes_1658`: every `f64` weight
+///   `w ∈ [2^-29, 1.0]` scales without rounding to `w * 2^81 = M << (29 - j)` (`600 B` stack state:
+///   `[u128; 30]` + `[u32; 30]`, zero heap allocations).
+/// - `topp_exp_hist_u128_no_overflow_1658`: `(S + U) * P < 2^123 < 2^128` and `m_sums[j] < 2^71`.
+/// - `topp_exp_hist_bucket_strict_order_1658`, `topp_exp_hist_b29_cannot_certify_1658`, &
+///   `topp_exp_hist_step5_early_abort_sound_1658`: bucket `j1 < j2 ==> w(j1) > w(j2)`, and
+///   pre-partition aborts (`b >= 29`, `m > n / 2`, `P * U >= 2^(106 - b)`) incur zero swaps.
+/// - `topp_exp_hist_minimality_connects_to_1013_1658`: certified `r` (`w_{r-1} > 2^-28` and
+///   `F * D >= (S + U) * P`) equals the unique `#1013` full-vocabulary `nucleusKeepCount` in exact
+///   `2^-1074` units with identical top-`r` `(w desc, id asc)` prefix.
+/// - `cand_strict_order_perm_recover_1658`: on post-partition fallback (`return false`), no
+///   candidate was dropped (`swap` is an in-place permutation), so `sort_and_truncate_cands_1564`
+///   recovers the bit-identical Arm-A order.
+#[allow(clippy::too_many_arguments)]
+pub fn try_topp_exp_hist_truncate_1658(
+    cands: &mut Vec<(u32, f64)>,
+    top_k: usize,
+    top_p_f32: f32,
+    top_p_f64: f64,
+    top_p_bits: u64,
+    vocab_len: usize,
+    force_all: u64,
+    dropped_finite: u64,
+    w_excl_bound_bits: u64,
+    min_cands: usize,
+) -> bool {
+    let n = cands.len();
+    if !crate::generated_low_ir::sampling_topp_exp_hist_eligible_1658_ir(
+        top_k as u64,
+        top_p_bits,
+        vocab_len as u64,
+        force_all,
+        n as u64,
+        dropped_finite,
+        min_cands as u64,
+    ) || !crate::generated_low_ir::sampling_topp_exp_hist_excl_bound_ok_1658_ir(
+        w_excl_bound_bits,
+    ) {
+        return false;
+    }
+
+    let denom = crate::generated_spec::TOPP_EXACT_DENOM_1653_SSOT;
+    let p_f64 = top_p_f32 as f64;
+    let p_scaled = p_f64 * (denom as f64);
+    let p_num = p_scaled as u128;
+    if !crate::generated_low_ir::sampling_topp_exact_p_num_valid_1653_ir(p_num as u64)
+        || !crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(
+            (p_num as f64) != p_scaled || p_f64.to_bits() != top_p_f64.to_bits(),
+        ))
+    {
+        return false;
+    }
+
+    let buckets = crate::generated_spec::TOPP_EXP_HIST_BUCKETS_1658_SSOT;
+    let max_bucket = crate::generated_spec::TOPP_EXP_HIST_MAX_BUCKET_1658_SSOT;
+    let mant_mask = crate::generated_spec::TOPP_EXP_HIST_F64_MANT_MASK_1658_SSOT;
+    let hidden_bit = crate::generated_spec::TOPP_EXP_HIST_F64_HIDDEN_BIT_1658_SSOT;
+    let excl_shift = crate::generated_spec::TOPP_EXP_HIST_EXCL_SHIFT_1658_SSOT;
+    let denom_shift = crate::generated_spec::TOPP_EXP_HIST_DENOM_SHIFT_1658_SSOT;
+    let early_base_shift = crate::generated_spec::TOPP_EXP_HIST_EARLY_BASE_SHIFT_1658_SSOT;
+
+    // 600-byte fixed stack histogram: 30 * 16 B (`u128`) + 30 * 4 B (`u32`).
+    let mut m_sums = [0u128; crate::generated_spec::TOPP_EXP_HIST_BUCKETS_1658_SSOT];
+    let mut counts = [0u32; crate::generated_spec::TOPP_EXP_HIST_BUCKETS_1658_SSOT];
+
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, n as u64) {
+        let bits = cands[i].1.to_bits();
+        if !crate::generated_low_ir::sampling_topp_exp_hist_weight_in_range_1658_ir(bits) {
+            return false;
+        }
+        let j = crate::generated_low_ir::sampling_topp_exp_hist_bucket_idx_1658_ir(bits) as usize;
+        let mant = hidden_bit | (bits & mant_mask);
+        m_sums[j] += mant as u128;
+        counts[j] += 1;
+        i += 1;
+    }
+
+    let mut s_total = 0u128;
+    let mut bj = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(bj as u64, buckets as u64) {
+        let shifted = m_sums[bj] << ((max_bucket - bj) as u32);
+        m_sums[bj] = shifted;
+        s_total += shifted;
+        bj += 1;
+    }
+
+    let sp = s_total * p_num;
+    let mut cum_s = 0u128;
+    let mut m_cnt = 0usize;
+    let mut b_idx = buckets;
+    let mut cj = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(cj as u64, buckets as u64) {
+        cum_s += m_sums[cj];
+        m_cnt += counts[cj] as usize;
+        if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+            (cum_s << denom_shift) >= sp,
+        )) {
+            b_idx = cj;
+            break;
+        }
+        cj += 1;
+    }
+
+    if crate::generated_low_ir::sampling_topp_exp_hist_partition_abort_1658_ir(
+        b_idx as u64,
+        m_cnt as u64,
+        n as u64,
+    ) {
+        return false;
+    }
+
+    let u_excl = (dropped_finite as u128) << excl_shift;
+    let early_shift = (early_base_shift - b_idx) as u32;
+    if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+        (p_num * u_excl) >= (1u128 << early_shift),
+    )) {
+        return false;
+    }
+
+    let min_bucket_bits =
+        crate::generated_low_ir::sampling_topp_exp_hist_min_bucket_bits_1658_ir(b_idx as u64);
+    let mut write_pos = 0usize;
+    let mut pi = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(pi as u64, n as u64) {
+        if crate::generated_low_ir::sampling_topp_exp_hist_in_prefix_1658_ir(
+            cands[pi].1.to_bits(),
+            min_bucket_bits,
+        ) {
+            cands.swap(write_pos, pi);
+            write_pos += 1;
+        }
+        pi += 1;
+    }
+    if !crate::generated_low_ir::tree_child_token_matches_1021_ir(write_pos as u64, m_cnt as u64) {
+        return false;
+    }
+
+    let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    cands[..m_cnt].sort_unstable_by(cmp);
+
+    let mut f_sum = 0u128;
+    let mut r = 0usize;
+    let mut ri = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(ri as u64, m_cnt as u64) {
+        let bits = cands[ri].1.to_bits();
+        let j = crate::generated_low_ir::sampling_topp_exp_hist_bucket_idx_1658_ir(bits) as usize;
+        let mant = hidden_bit | (bits & mant_mask);
+        f_sum += (mant as u128) << ((max_bucket - j) as u32);
+        if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+            (f_sum << denom_shift) >= sp,
+        )) {
+            r = ri + 1;
+            break;
+        }
+        ri += 1;
+    }
+    if crate::generated_low_ir::curvek_is_zero_r2_ir(r as u64) {
+        return false;
+    }
+    if !crate::generated_low_ir::sampling_topp_exp_hist_tail_strict_gt_1658_ir(
+        cands[r - 1].1.to_bits(),
+    ) {
+        return false;
+    }
+    let total_target = (s_total + u_excl) * p_num;
+    if !crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+        (f_sum << denom_shift) >= total_target,
+    )) {
+        return false;
+    }
+
+    cands.truncate(r);
+    true
 }
 
 /// Issue `#1653` (Arm C): Exact `u128` excluded-mass upper-bound check before `force_all = 1`.
@@ -1081,6 +1264,40 @@ pub fn truncated_distribution_with_all_modes(
             return vec![(0, 1.0)];
         }
 
+        // Issue `#1658`: 30-bucket exact `u128` exponent histogram + prefix-only partition sort
+        // strictly gated to AVX2 Pass-1 success, `Auto` sort mode, `Auto`/`ExpHist1658` bound mode,
+        // `V = 248,320`, `force_all == 0`, `top_k == 0`, `0.5 <= top_p < 1.0`, and `n >= 4,096`.
+        let use_exp_hist_1658 = topp_bound_mode == TruncatedDistToppBoundMode::Auto
+            || topp_bound_mode == TruncatedDistToppBoundMode::ExpHist1658;
+        let try_hist_1658 =
+            sort_mode == TruncatedDistSortMode::Auto && used_avx2_prefilter && use_exp_hist_1658;
+        if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(try_hist_1658)) {
+            let excl_cut_f64 = if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+                avx2_ceil_h_f32.is_some(),
+            )) {
+                avx2_ceil_h_f32.unwrap_or(0.0) as f64
+            } else {
+                cutoff_f64
+            };
+            let w_excl_bound_bits = (((excl_cut_f64 - max_l_f64) * inv_t).exp()).to_bits();
+            if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(
+                try_topp_exp_hist_truncate_1658(
+                    &mut cands,
+                    cfg.top_k,
+                    cfg.top_p,
+                    top_p,
+                    top_p_bits,
+                    logits.len(),
+                    force_all,
+                    dropped_finite,
+                    w_excl_bound_bits,
+                    crate::generated_spec::TOPP_EXP_HIST_MIN_CANDS_1658_SSOT,
+                ),
+            )) {
+                break;
+            }
+        }
+
         // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
         // Issue `#1564`: preserve original `pre_topk_len = n` prior to any `top_k` truncation.
         let pre_topk_len = sort_and_truncate_cands_1564(
@@ -1267,6 +1484,12 @@ pub fn truncated_distribution_with_all_modes(
         }
         sum_kept_acc + sum_kept_comp
     };
+    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+        sum_kept.to_bits(),
+        f64::MAX.to_bits(),
+    ) {
+        return vec![(cands[0].0, 1.0)];
+    }
     let inv_sum = 1.0 / sum_kept;
     let mut k = 0usize;
     while crate::generated_low_ir::sampling_index_continue_995_ir(k as u64, cands.len() as u64) {
