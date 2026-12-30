@@ -2739,10 +2739,14 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_swiglu_quant_nvfp4_51
 //   `16` warps/CTA (`2` weight warps of `32` x `8` token warps of `32` = `256` tokens/tile), `STACK: 0`, `0-ULP`!
 // Grid: `(persistent_ctas, 1)`, Block: `512`.
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm64(
-    const uint4* __restrict__ gate_up_u128,   // [256, 1024, 64]
-    const uint32_t* __restrict__ gate_up_sc4, // [256, 1024, 32]
-    const float* __restrict__ gate_up_sc2,    // [256, 2]
+template <bool DualTier>
+__device__ __forceinline__ void q4_pf_moe_nvfp4_up_w4a4_bm64_body(
+    const uint4* __restrict__ gate_up_u128,   // [N_pool, 1024, 64]
+    const uint32_t* __restrict__ gate_up_sc4, // [N_pool, 1024, 32]
+    const float* __restrict__ gate_up_sc2,    // [N_pool, 2]
+    const uint4* __restrict__ alt_gu_u128,    // Optional [N_cold, 1024, 64] (#1664B stager)
+    const uint32_t* __restrict__ alt_gu_sc4,  // Optional [N_cold, 1024, 32]
+    const float* __restrict__ alt_gu_sc2,     // Optional [N_cold, 2]
     const uint4* x_codes_u128,                // [B, 128] (2-term) or [B, 64] (1-term)
     const void* x_sc_ptr,                     // [B, 32] uint2 (2-term) or uint32_t (1-term)
     const float* x_gs,                        // [B]
@@ -2751,7 +2755,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
     const int* exp_slot_idx,                  // [B * 8]
     uint16_t* mid_bf16,                       // [B, 8, 512] BF16
     int32_t is_2term,
-    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> pool slot (>=0) or -(stage+1) (<0)
     using namespace q4_mxf4;
     (void)exp_slot_idx;
     q4_pdl_wait();
@@ -2804,7 +2808,12 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
             (q_mode == 2) ? exp_offsets[8193 + u_idx]
           : ((q_mode == 1) ? exp_offsets[4097 + u_idx] : exp_offsets[258 + u_idx]));
         const int exp = static_cast<int>(pk >> 16);
-        const int w_exp = (slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const int raw_sl = (slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const bool use_alt = DualTier && (raw_sl < 0);
+        const int w_exp = use_alt ? (-raw_sl - 1) : raw_sl;
+        const uint4* cur_gu_u128 = use_alt ? alt_gu_u128 : gate_up_u128;
+        const uint32_t* cur_gu_sc4 = use_alt ? alt_gu_sc4 : gate_up_sc4;
+        const float* cur_gu_sc2 = use_alt ? alt_gu_sc2 : gate_up_sc2;
         const int beg = exp_offsets[exp];
         const int end = exp_offsets[exp + 1];
 
@@ -2857,7 +2866,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                 const int x_swz4 = xq4 ^ ((xr0 >> 1) & 3);
 
                 auto issue_1t_k128 = [&](int st, int ks128) __attribute__((always_inline)) {
-                    q4_cp_async_16B(&u.p1.sm_w[st][w_r4][w_swz4], gate_up_u128 + static_cast<size_t>(w_row_glob4) * 64u + ks128 * 4 + w_q4);
+                    q4_cp_async_16B(&u.p1.sm_w[st][w_r4][w_swz4], cur_gu_u128 + static_cast<size_t>(w_row_glob4) * 64u + ks128 * 4 + w_q4);
                     const int tok_a0 = s_tok[xr0];
                     const int tok_a1 = s_tok[xr1];
                     cp_async16_cg_pred(
@@ -2871,7 +2880,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                     if (tid < 128) {
                         cp_async8_ca_pred(
                             &u.p1.sm_wsc[st][tid],
-                            reinterpret_cast<const uint2*>(gate_up_sc4) + static_cast<size_t>(wsc_row_glob1) * 16u + ks128,
+                            reinterpret_cast<const uint2*>(cur_gu_sc4) + static_cast<size_t>(wsc_row_glob1) * 16u + ks128,
                             true);
                     } else if (tid >= 256) {
                         const int xr_sc = tid - 256;
@@ -2987,8 +2996,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                 __syncthreads();
 
                 if (cnt_wt > 0) {
-                    const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
-                    const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
+                    const float g_sc2 = cur_gu_sc2[w_exp * 2 + 0];
+                    const float u_sc2 = cur_gu_sc2[w_exp * 2 + 1];
                     #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
                         #pragma unroll
@@ -3076,14 +3085,14 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
 
                 auto issue_2t = [&](int st, int ks64) __attribute__((always_inline)) {
                     if (tid < 256) {
-                        q4_cp_async_16B(&u.p.sm_w[st][w_loc][w_swz], gate_up_u128 + w_row_glob * 64u + ks64 * 2 + wq2);
+                        q4_cp_async_16B(&u.p.sm_w[st][w_loc][w_swz], cur_gu_u128 + w_row_glob * 64u + ks64 * 2 + wq2);
                     }
                     cp_async16_cg_pred(
                         &u.p.sm_x2[st][xr2][x_swz2],
                         x_codes_u128 + static_cast<size_t>(tok_a2 >= 0 ? tok_a2 : 0) * 128u + ks64 * 4 + xq4,
                         tok_a2 >= 0);
                     if (wsc_loc >= 0) {
-                        cp_async4_ca(&u.p.sm_wsc[st][wsc_loc], gate_up_sc4 + wsc_row_glob * 32u + ks64);
+                        cp_async4_ca(&u.p.sm_wsc[st][wsc_loc], cur_gu_sc4 + wsc_row_glob * 32u + ks64);
                     } else if (xr_sc >= 0) {
                         cp_async8_ca_pred(
                             &u.p.sm_xsc2[st][xr_sc],
@@ -3162,8 +3171,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                 __syncthreads();
 
                 if (cnt_wt > 0) {
-                    const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
-                    const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
+                    const float g_sc2 = cur_gu_sc2[w_exp * 2 + 0];
+                    const float u_sc2 = cur_gu_sc2[w_exp * 2 + 1];
                     #pragma unroll
                     for (int sr = 0; sr < 2; ++sr) {
                         #pragma unroll
@@ -3211,6 +3220,47 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
     q4_pdl_trigger();
 }
 
+extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm64(
+    const uint4* __restrict__ gate_up_u128,
+    const uint32_t* __restrict__ gate_up_sc4,
+    const float* __restrict__ gate_up_sc2,
+    const uint4* x_codes_u128,
+    const void* x_sc_ptr,
+    const float* x_gs,
+    const int* exp_offsets,
+    const int* exp_tok_idx,
+    const int* exp_slot_idx,
+    uint16_t* mid_bf16,
+    int32_t is_2term,
+    const int* __restrict__ slot_lut) {
+    q4_pf_moe_nvfp4_up_w4a4_bm64_body<false>(
+        gate_up_u128, gate_up_sc4, gate_up_sc2, nullptr, nullptr, nullptr,
+        x_codes_u128, x_sc_ptr, x_gs, exp_offsets, exp_tok_idx, exp_slot_idx,
+        mid_bf16, is_2term, slot_lut);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm64_dual_1664b(
+    const uint4* __restrict__ gate_up_u128,
+    const uint32_t* __restrict__ gate_up_sc4,
+    const float* __restrict__ gate_up_sc2,
+    const uint4* x_codes_u128,
+    const void* x_sc_ptr,
+    const float* x_gs,
+    const int* exp_offsets,
+    const int* exp_tok_idx,
+    const int* exp_slot_idx,
+    uint16_t* mid_bf16,
+    int32_t is_2term,
+    const int* __restrict__ slot_lut,
+    const uint4* __restrict__ alt_gu_u128,
+    const uint32_t* __restrict__ alt_gu_sc4,
+    const float* __restrict__ alt_gu_sc2) {
+    q4_pf_moe_nvfp4_up_w4a4_bm64_body<true>(
+        gate_up_u128, gate_up_sc4, gate_up_sc2, alt_gu_u128, alt_gu_sc4, alt_gu_sc2,
+        x_codes_u128, x_sc_ptr, x_gs, exp_offsets, exp_tok_idx, exp_slot_idx,
+        mid_bf16, is_2term, slot_lut);
+}
+
 // ----------------------------------------------------------------------------
 // P530-2c. Persistent Stationary-Weight `2 CTAs/SM` (`Block = 256`, `16 warps/SM`) `BM_tok = 64, BN = 128`
 // (`u512` = `<= 8` tiles/job, `16` N-tiles instead of `32`!) 2-Term / 1-Term `W4A4 NVFP4`
@@ -3221,10 +3271,14 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
 // - SMEM: `46,592 B` (`45.50 KiB <= 48 KiB` -> `2 CTAs/SM = 16 warps/SM`, `STACK: 0`, `0-ULP`!).
 // Grid: `(persistent_ctas, 1)`, Block: `256`.
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_bm64(
-    const uint4* __restrict__ down_u128,      // [256, 2048, 16]
-    const uint32_t* __restrict__ down_sc4,    // [256, 2048, 8]
-    const float* __restrict__ down_sc2,       // [256]
+template <bool DualTier>
+__device__ __forceinline__ void q4_pf_moe_nvfp4_down_w4a4_bm64_body(
+    const uint4* __restrict__ down_u128,      // [N_pool, 2048, 16]
+    const uint32_t* __restrict__ down_sc4,    // [N_pool, 2048, 8]
+    const float* __restrict__ down_sc2,       // [N_pool]
+    const uint4* __restrict__ alt_dn_u128,    // Optional [N_cold, 2048, 16] (#1664B stager)
+    const uint32_t* __restrict__ alt_dn_sc4,  // Optional [N_cold, 2048, 8]
+    const float* __restrict__ alt_dn_sc2,     // Optional [N_cold]
     const uint4* mid_codes_u128,              // [B * 8, 32] (2-term) or [B * 8, 16] (1-term)
     const void* mid_sc_ptr,                   // [B * 8, 8] uint2 (2-term) or uint32_t (1-term)
     const float* mid_gs,                      // [B * 8]
@@ -3235,7 +3289,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
     float* branch_out,                        // [B, 8, 2048] packed E4M3 (when branch_sc_f16 != nullptr) or BF16
     int32_t is_2term,
     uint16_t* branch_sc_f16,                  // Optional [B * 8, 64] FP16 block-32 scales!
-    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> pool slot (>=0) or -(stage+1) (<0)
     using namespace q4_mxf4;
     q4_pdl_wait();
     const int total_pairs = exp_offsets[256];
@@ -3292,7 +3346,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
             (q_mode == 2) ? exp_offsets[8193 + u_idx]
           : ((q_mode == 1) ? exp_offsets[4097 + u_idx] : exp_offsets[258 + u_idx]));
         const int exp = static_cast<int>(pk >> 16);
-        const int w_exp = (slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const int raw_sl = (slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const bool use_alt = DualTier && (raw_sl < 0);
+        const int w_exp = use_alt ? (-raw_sl - 1) : raw_sl;
+        const uint4* cur_dn_u128 = use_alt ? alt_dn_u128 : down_u128;
+        const uint32_t* cur_dn_sc4 = use_alt ? alt_dn_sc4 : down_sc4;
+        const float* cur_dn_sc2 = use_alt ? alt_dn_sc2 : down_sc2;
         const int mt_beg = static_cast<int>(pk & 0xFFFFu);
         const int beg = exp_offsets[exp];
         const int end = exp_offsets[exp + 1];
@@ -3305,13 +3364,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
         const size_t w_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + w_loc);
         #pragma unroll
         for (int ks64 = 0; ks64 < 8; ++ks64) {
-            q4_cp_async_16B(&sm_w_all[ks64][w_loc][w_swz], down_u128 + w_row_glob * 16u + ks64 * 2 + wq2);
+            q4_cp_async_16B(&sm_w_all[ks64][w_loc][w_swz], cur_dn_u128 + w_row_glob * 16u + ks64 * 2 + wq2);
         }
         const size_t wsc_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + sc_r);
         #pragma unroll
         for (int g4 = 0; g4 < 4; ++g4) {
             const int ks = g4 * 2 + sc_k0;
-            cp_async4_ca(&sm_wsc_all[ks][sc_r], down_sc4 + wsc_row_glob * 8u + ks);
+            cp_async4_ca(&sm_wsc_all[ks][sc_r], cur_dn_sc4 + wsc_row_glob * 8u + ks);
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         asm volatile("cp.async.commit_group;\ncp.async.wait_all;\n" ::: "memory");
@@ -3332,7 +3391,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
             const int ks = g4 * 2 + sc_k0;
             sm_wsc_all[ks][sc_r] = sanitize_ue4m3x4(sm_wsc_all[ks][sc_r]);
         }
-        const float d_sc2 = down_sc2[w_exp];
+        const float d_sc2 = cur_dn_sc2[w_exp];
         __syncthreads();
 
         for (int mt = mt_beg; mt < mt_end; ++mt) {
@@ -3657,6 +3716,51 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
         }
     }
     q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_bm64(
+    const uint4* __restrict__ down_u128,
+    const uint32_t* __restrict__ down_sc4,
+    const float* __restrict__ down_sc2,
+    const uint4* mid_codes_u128,
+    const void* mid_sc_ptr,
+    const float* mid_gs,
+    const float* top8_w,
+    const int* exp_offsets,
+    const int* exp_tok_idx,
+    const int* exp_slot_idx,
+    float* branch_out,
+    int32_t is_2term,
+    uint16_t* branch_sc_f16,
+    const int* __restrict__ slot_lut) {
+    q4_pf_moe_nvfp4_down_w4a4_bm64_body<false>(
+        down_u128, down_sc4, down_sc2, nullptr, nullptr, nullptr,
+        mid_codes_u128, mid_sc_ptr, mid_gs, top8_w, exp_offsets, exp_tok_idx, exp_slot_idx,
+        branch_out, is_2term, branch_sc_f16, slot_lut);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_bm64_dual_1664b(
+    const uint4* __restrict__ down_u128,
+    const uint32_t* __restrict__ down_sc4,
+    const float* __restrict__ down_sc2,
+    const uint4* mid_codes_u128,
+    const void* mid_sc_ptr,
+    const float* mid_gs,
+    const float* top8_w,
+    const int* exp_offsets,
+    const int* exp_tok_idx,
+    const int* exp_slot_idx,
+    float* branch_out,
+    int32_t is_2term,
+    uint16_t* branch_sc_f16,
+    const int* __restrict__ slot_lut,
+    const uint4* __restrict__ alt_dn_u128,
+    const uint32_t* __restrict__ alt_dn_sc4,
+    const float* __restrict__ alt_dn_sc2) {
+    q4_pf_moe_nvfp4_down_w4a4_bm64_body<true>(
+        down_u128, down_sc4, down_sc2, alt_dn_u128, alt_dn_sc4, alt_dn_sc2,
+        mid_codes_u128, mid_sc_ptr, mid_gs, top8_w, exp_offsets, exp_tok_idx, exp_slot_idx,
+        branch_out, is_2term, branch_sc_f16, slot_lut);
 }
 
 // ----------------------------------------------------------------------------

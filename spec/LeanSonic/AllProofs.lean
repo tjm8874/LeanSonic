@@ -138,6 +138,7 @@ import LeanSonic.Proofs.MuseGlimmer16GbResidency1661
 import LeanSonic.Proofs.MuseGlimmerHybridSuffix1662
 import LeanSonic.Proofs.Qwen4LinearDmtp1663
 import LeanSonic.Proofs.Qwen4HotExpertPool1664A
+import LeanSonic.Proofs.Qwen4HybridPrefill1664B
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.QsaInt8ExactSelect1567

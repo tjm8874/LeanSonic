@@ -444,9 +444,6 @@ impl Qwen4GpuEngine {
             self.spilled_layers as u64,
             self.is_dual_lut_capable_1664(),
         );
-        if self.bevy_cache.borrow().is_some() {
-            self.release_bevy_cache_and_graphs_1664()?;
-        }
         df2.curvek =
             crate::spec_curvek::CurveKController::for_qwen4_dflash2(n_seqs, eff_spilled_df2 > 0);
         df2.curvek.probe_interval = 4;
@@ -471,6 +468,7 @@ impl Qwen4GpuEngine {
             vs.clear_graphs();
         }
         self.dflash2 = Some(df2);
+        self.retain_or_release_bevy_cache_on_drafter_load_1664b()?;
         // Issue `#742` Track 3 (Tessera `#2889`): Eagerly pre-allocate High-`M` suffix verify
         // scratch & snapshot buckets (`M = 16..161` bounded by `min(suffix_max + 1, chunk_cap, max_ctx, 256)`)
         // when ample free VRAM is available, eliminating first-jump `cuMemAlloc` stalls (`0-ULP`).

@@ -52,6 +52,7 @@ import LeanSonic.Proofs.MuseGlimmerSsotV370
 import LeanSonic.Proofs.MuseGlimmerHybridSuffix1662
 import LeanSonic.Proofs.Qwen4LinearDmtp1663
 import LeanSonic.Proofs.Qwen4HotExpertPool1664A
+import LeanSonic.Proofs.Qwen4HybridPrefill1664B
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -893,6 +894,10 @@ private def emitRustSpecPart2 : List String :=
     , "pub const Q4_SLOT_FREE_OWNER_1664_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4SlotFreeOwner1664 ++ ";"
     , "pub const Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT: u16 = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4PromoPrewarmInitFreq1664 ++ ";"
     , "pub const Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HotExpertPool1664A.q4PromoMaxSwapsPerWindow1664 ++ ";"
+    , "pub const Q4_VMM_SLOT_ALIGN_1664B_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HybridPrefill1664B.q4VmmSlotAlign1664B ++ ";"
+    , "pub const Q4_PF_DEFAULT_STAGE_RESERVE_BYTES_1664B_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HybridPrefill1664B.q4PfDefaultStageReserveBytes1664B ++ ";"
+    , "pub const Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HybridPrefill1664B.q4Pf16KBasePoolSlots1664B ++ ";"
+    , "pub const Q4_PF_DUAL_LUT_BYTES_1664B_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4HybridPrefill1664B.q4PfDualLutBytes1664B ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -3913,6 +3918,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.museGlimmerHybridSuffix1662Fns ++
         LeanSonic.Proofs.Qwen4LinearDmtp1663.qwen4LinearDmtp1663Fns ++
         LeanSonic.Proofs.Qwen4HotExpertPool1664A.qwen4HotExpertPool1664AFns ++
+        LeanSonic.Proofs.Qwen4HybridPrefill1664B.qwen4HybridPrefill1664BFns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

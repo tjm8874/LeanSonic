@@ -156,7 +156,11 @@ impl Qwen4GpuEngine {
                     && (pf.max_b < 2048
                         || (nvfp4_compact_16gb
                             && self.spilled_layers == Q4_LAYERS
-                            && eff_free_pf >= (4usize << 30)
+                            && (eff_free_pf >= (4usize << 30)
+                                || (self.hot_env.pf_pool_coop
+                                    && self.bevy_cache.borrow().as_ref().is_some_and(|bc| {
+                                        bc.unified.as_ref().is_some_and(|u| u.is_vmm_backed())
+                                    })))
                             && pf.max_b < 16_384)))
                 || target_32g_b.is_some_and(|tb| tb > pf.max_b)
         });
@@ -165,17 +169,32 @@ impl Qwen4GpuEngine {
             self.invalidate_pf_scratch_graphs_1660();
             self.pf_scratch = None;
         }
-        if self.pf_scratch.is_none() {
-            // On spilled 16 GB GPUs with a large prefill (`>= 128` tok), temporarily release any
-            // decode `BevyRunaheadCache` so `pf_scratch` + `Q4SpilledPrefillStager` get full VRAM.
-            if crate::generated_low_ir::q4_pf_release_bevy_cache_1442_ir(
-                self.spilled_layers as u64,
-                tokens.len() as u64,
+        let mut dual_pf_coop = if want_spilled_stage {
+            self.prepare_dual_pool_for_prefill_1664b(
+                tokens.len(),
+                &spilled_nvfp4_layers,
                 ragged.is_some(),
-            ) {
+                self.loop_active(),
+            )?
+        } else {
+            None
+        };
+        if self.pf_scratch.is_none() {
+            // On spilled 16 GB GPUs without VMM pool cooperation (`#1664B`), temporarily release
+            // decode `BevyRunaheadCache` so `pf_scratch` + `Q4SpilledPrefillStager` get full VRAM.
+            if dual_pf_coop.is_none()
+                && crate::generated_low_ir::q4_pf_release_bevy_cache_1442_ir(
+                    self.spilled_layers as u64,
+                    tokens.len() as u64,
+                    ragged.is_some(),
+                )
+            {
                 self.release_bevy_cache_and_graphs_1664()?;
             }
-            let reserve_for_stage = if want_spilled_stage {
+            let reserve_for_stage = if let Some((ref plan, _)) = dual_pf_coop {
+                (plan.max_cold_per_layer.max(1) * crate::bevy_cache::Q4_NVFP4_EXPERT_BYTES)
+                    + (48 << 20)
+            } else if want_spilled_stage {
                 Q4_PF_STAGE_MIN_FREE_BYTES
             } else {
                 0
@@ -205,10 +224,34 @@ impl Qwen4GpuEngine {
                     None,
                     None,
                 )?,
-                (Err(e), None) => return Err(e),
+                (Err(e), None) => {
+                    if dual_pf_coop.take().is_some() {
+                        self.release_bevy_cache_and_graphs_1664()?;
+                        Q4PrefillScratch::alloc_with_cap_override(
+                            &self.ctx,
+                            compact_16gb,
+                            nvfp4_compact_16gb,
+                            self.use_wy_fp8_prefill,
+                            if want_spilled_stage {
+                                Q4_PF_STAGE_MIN_FREE_BYTES
+                            } else {
+                                0
+                            },
+                            req_b_opt,
+                            None,
+                        )?
+                    } else {
+                        return Err(e);
+                    }
+                }
             });
         }
-        let mut spilled_stager = if want_spilled_stage {
+        let mut spilled_stager = if let Some((plan, pool_ptrs)) = dual_pf_coop {
+            match Q4SpilledPrefillStager::try_alloc_dual_1664b(&self.ctx, plan, pool_ptrs)? {
+                Some(st) => Some(st),
+                None => Q4SpilledPrefillStager::try_alloc(&self.ctx)?,
+            }
+        } else if want_spilled_stage {
             Q4SpilledPrefillStager::try_alloc(&self.ctx)?
         } else {
             None
@@ -1314,8 +1357,8 @@ impl Qwen4GpuEngine {
                         (spilled_stager.as_mut(), spilled_nvfp4_layers.first())
                     {
                         let slot0 = global_spilled_seq & 1;
-                        st.enqueue_gu(&self.layers[first_sp].moe, slot0)?;
-                        st.enqueue_dn(&self.layers[first_sp].moe, slot0)?;
+                        st.enqueue_gu(first_sp, &self.layers[first_sp].moe, slot0)?;
+                        st.enqueue_dn(first_sp, &self.layers[first_sp].moe, slot0)?;
                     }
                 }
                 if loop_on && p >= 1 && l == crate::loop_adapter::q4::Q4_LOOP_CORE_START {
@@ -2384,20 +2427,11 @@ impl Qwen4GpuEngine {
                             } else {
                                 None
                             };
+                            let dual_stager_ptrs = match (spilled_stager.as_ref(), staged_slot) {
+                                (Some(st), Some(_)) => st.dual_layer_ptrs(l),
+                                _ => None,
+                            };
                             {
-                                let (mut gu, mut gusc, mut gusc2) = if let (Some(st), Some(_)) =
-                                    (spilled_stager.as_ref(), staged_slot)
-                                {
-                                    (st.gu.ptr, st.gu_sc.ptr, st.gu_sc2.ptr)
-                                } else if let Some(u) = u_lut {
-                                    (u.gu, u.gusc, u.gusc2)
-                                } else {
-                                    (
-                                        gate_up.dev_ptr(),
-                                        gate_up_sc.dev_ptr(),
-                                        gate_up_sc2.dev_ptr(),
-                                    )
-                                };
                                 let mut xc = x_codes;
                                 let mut xs = x_sc;
                                 let mut xg = x_gs;
@@ -2405,40 +2439,90 @@ impl Qwen4GpuEngine {
                                 let mut et = pf_exp_tok_idx;
                                 let mut es = pf_exp_slot_idx;
                                 let mut mb = pf_moe_mid;
-                                let mut lut = u_lut.map_or(0, |u| u.lut);
-                                let mut args: [*mut c_void; 12] = [
-                                    (&mut gu as *mut CUdeviceptr).cast(),
-                                    (&mut gusc as *mut CUdeviceptr).cast(),
-                                    (&mut gusc2 as *mut CUdeviceptr).cast(),
-                                    (&mut xc as *mut CUdeviceptr).cast(),
-                                    (&mut xs as *mut CUdeviceptr).cast(),
-                                    (&mut xg as *mut CUdeviceptr).cast(),
-                                    (&mut eo as *mut CUdeviceptr).cast(),
-                                    (&mut et as *mut CUdeviceptr).cast(),
-                                    (&mut es as *mut CUdeviceptr).cast(),
-                                    (&mut mb as *mut CUdeviceptr).cast(),
-                                    (&mut is_2t_up_i32 as *mut i32).cast(),
-                                    (&mut lut as *mut CUdeviceptr).cast(),
-                                ];
-                                if let Some(u) = u_lut {
-                                    u.wait_gu(&self.ctx)?;
+                                if let (Some(st), Some((pool_p, mut lut_p))) =
+                                    (spilled_stager.as_ref(), dual_stager_ptrs)
+                                {
+                                    let mut gu = pool_p.gu;
+                                    let mut gusc = pool_p.gusc;
+                                    let mut gusc2 = pool_p.gusc2;
+                                    let mut alt_gu = st.gu.ptr;
+                                    let mut alt_gusc = st.gu_sc.ptr;
+                                    let mut alt_gusc2 = st.gu_sc2.ptr;
+                                    let mut args: [*mut c_void; 15] = [
+                                        (&mut gu as *mut CUdeviceptr).cast(),
+                                        (&mut gusc as *mut CUdeviceptr).cast(),
+                                        (&mut gusc2 as *mut CUdeviceptr).cast(),
+                                        (&mut xc as *mut CUdeviceptr).cast(),
+                                        (&mut xs as *mut CUdeviceptr).cast(),
+                                        (&mut xg as *mut CUdeviceptr).cast(),
+                                        (&mut eo as *mut CUdeviceptr).cast(),
+                                        (&mut et as *mut CUdeviceptr).cast(),
+                                        (&mut es as *mut CUdeviceptr).cast(),
+                                        (&mut mb as *mut CUdeviceptr).cast(),
+                                        (&mut is_2t_up_i32 as *mut i32).cast(),
+                                        (&mut lut_p as *mut CUdeviceptr).cast(),
+                                        (&mut alt_gu as *mut CUdeviceptr).cast(),
+                                        (&mut alt_gusc as *mut CUdeviceptr).cast(),
+                                        (&mut alt_gusc2 as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl_dyn(
+                                        self.fns.pf_moe_nvfp4_up_w4a4_bm64_dual_1664b,
+                                        up_p_ctas,
+                                        1,
+                                        512,
+                                        55_296,
+                                        false,
+                                        &mut args,
+                                    )?;
+                                } else {
+                                    let (mut gu, mut gusc, mut gusc2) = if let (Some(st), Some(_)) =
+                                        (spilled_stager.as_ref(), staged_slot)
+                                    {
+                                        (st.gu.ptr, st.gu_sc.ptr, st.gu_sc2.ptr)
+                                    } else if let Some(u) = u_lut {
+                                        (u.gu, u.gusc, u.gusc2)
+                                    } else {
+                                        (
+                                            gate_up.dev_ptr(),
+                                            gate_up_sc.dev_ptr(),
+                                            gate_up_sc2.dev_ptr(),
+                                        )
+                                    };
+                                    let mut lut = u_lut.map_or(0, |u| u.lut);
+                                    let mut args: [*mut c_void; 12] = [
+                                        (&mut gu as *mut CUdeviceptr).cast(),
+                                        (&mut gusc as *mut CUdeviceptr).cast(),
+                                        (&mut gusc2 as *mut CUdeviceptr).cast(),
+                                        (&mut xc as *mut CUdeviceptr).cast(),
+                                        (&mut xs as *mut CUdeviceptr).cast(),
+                                        (&mut xg as *mut CUdeviceptr).cast(),
+                                        (&mut eo as *mut CUdeviceptr).cast(),
+                                        (&mut et as *mut CUdeviceptr).cast(),
+                                        (&mut es as *mut CUdeviceptr).cast(),
+                                        (&mut mb as *mut CUdeviceptr).cast(),
+                                        (&mut is_2t_up_i32 as *mut i32).cast(),
+                                        (&mut lut as *mut CUdeviceptr).cast(),
+                                    ];
+                                    if let Some(u) = u_lut {
+                                        u.wait_gu(&self.ctx)?;
+                                    }
+                                    self.launch_pdl_dyn(
+                                        self.fns.pf_moe_nvfp4_up_w4a4_bm64,
+                                        up_p_ctas,
+                                        1,
+                                        512,
+                                        55_296,
+                                        false,
+                                        &mut args,
+                                    )?;
                                 }
-                                self.launch_pdl_dyn(
-                                    self.fns.pf_moe_nvfp4_up_w4a4_bm64,
-                                    up_p_ctas,
-                                    1,
-                                    512,
-                                    55_296,
-                                    false,
-                                    &mut args,
-                                )?;
                             }
                             if let (Some(st), Some((sp_idx, cur_slot))) =
                                 (spilled_stager.as_mut(), staged_slot)
                             {
                                 st.record_gu_free(cur_slot)?;
                                 if let Some(&nxt_l) = spilled_nvfp4_layers.get(sp_idx + 1) {
-                                    st.enqueue_gu(&self.layers[nxt_l].moe, cur_slot ^ 1)?;
+                                    st.enqueue_gu(nxt_l, &self.layers[nxt_l].moe, cur_slot ^ 1)?;
                                 }
                             }
                             {
@@ -2475,15 +2559,6 @@ impl Qwen4GpuEngine {
                                 u.wait_dn(&self.ctx)?;
                             }
                             {
-                                let (mut dn, mut dnsc, mut dnsc2) = if let (Some(st), Some(_)) =
-                                    (spilled_stager.as_ref(), staged_slot)
-                                {
-                                    (st.dn.ptr, st.dn_sc.ptr, st.dn_sc2.ptr)
-                                } else if let Some(u) = u_lut {
-                                    (u.dn, u.dnsc, u.dnsc2)
-                                } else {
-                                    (down.dev_ptr(), down_sc.dev_ptr(), down_sc2.dev_ptr())
-                                };
                                 let mut mc = mid_codes;
                                 let mut ms = mid_sc;
                                 let mut mg = mid_gs;
@@ -2500,37 +2575,83 @@ impl Qwen4GpuEngine {
                                     0x100,
                                 );
                                 prev_md_flags = flags;
-                                let mut lut = u_lut.map_or(0, |u| u.lut);
-                                let mut args: [*mut c_void; 14] = [
-                                    (&mut dn as *mut CUdeviceptr).cast(),
-                                    (&mut dnsc as *mut CUdeviceptr).cast(),
-                                    (&mut dnsc2 as *mut CUdeviceptr).cast(),
-                                    (&mut mc as *mut CUdeviceptr).cast(),
-                                    (&mut ms as *mut CUdeviceptr).cast(),
-                                    (&mut mg as *mut CUdeviceptr).cast(),
-                                    (&mut tw as *mut CUdeviceptr).cast(),
-                                    (&mut eo as *mut CUdeviceptr).cast(),
-                                    (&mut et as *mut CUdeviceptr).cast(),
-                                    (&mut es as *mut CUdeviceptr).cast(),
-                                    (&mut bo as *mut CUdeviceptr).cast(),
-                                    (&mut is_2t_dn_i32 as *mut i32).cast(),
-                                    (&mut bsc as *mut CUdeviceptr).cast(),
-                                    (&mut lut as *mut CUdeviceptr).cast(),
-                                ];
-                                self.launch_pdl(
-                                    self.fns.pf_moe_nvfp4_down_w4a4_bm64,
-                                    dn_p_ctas,
-                                    1,
-                                    256,
-                                    &mut args,
-                                )?;
+                                if let (Some(st), Some((pool_p, mut lut_p))) =
+                                    (spilled_stager.as_ref(), dual_stager_ptrs)
+                                {
+                                    let mut dn = pool_p.dn;
+                                    let mut dnsc = pool_p.dnsc;
+                                    let mut dnsc2 = pool_p.dnsc2;
+                                    let mut alt_dn = st.dn.ptr;
+                                    let mut alt_dnsc = st.dn_sc.ptr;
+                                    let mut alt_dnsc2 = st.dn_sc2.ptr;
+                                    let mut args: [*mut c_void; 17] = [
+                                        (&mut dn as *mut CUdeviceptr).cast(),
+                                        (&mut dnsc as *mut CUdeviceptr).cast(),
+                                        (&mut dnsc2 as *mut CUdeviceptr).cast(),
+                                        (&mut mc as *mut CUdeviceptr).cast(),
+                                        (&mut ms as *mut CUdeviceptr).cast(),
+                                        (&mut mg as *mut CUdeviceptr).cast(),
+                                        (&mut tw as *mut CUdeviceptr).cast(),
+                                        (&mut eo as *mut CUdeviceptr).cast(),
+                                        (&mut et as *mut CUdeviceptr).cast(),
+                                        (&mut es as *mut CUdeviceptr).cast(),
+                                        (&mut bo as *mut CUdeviceptr).cast(),
+                                        (&mut is_2t_dn_i32 as *mut i32).cast(),
+                                        (&mut bsc as *mut CUdeviceptr).cast(),
+                                        (&mut lut_p as *mut CUdeviceptr).cast(),
+                                        (&mut alt_dn as *mut CUdeviceptr).cast(),
+                                        (&mut alt_dnsc as *mut CUdeviceptr).cast(),
+                                        (&mut alt_dnsc2 as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.pf_moe_nvfp4_down_w4a4_bm64_dual_1664b,
+                                        dn_p_ctas,
+                                        1,
+                                        256,
+                                        &mut args,
+                                    )?;
+                                } else {
+                                    let (mut dn, mut dnsc, mut dnsc2) = if let (Some(st), Some(_)) =
+                                        (spilled_stager.as_ref(), staged_slot)
+                                    {
+                                        (st.dn.ptr, st.dn_sc.ptr, st.dn_sc2.ptr)
+                                    } else if let Some(u) = u_lut {
+                                        (u.dn, u.dnsc, u.dnsc2)
+                                    } else {
+                                        (down.dev_ptr(), down_sc.dev_ptr(), down_sc2.dev_ptr())
+                                    };
+                                    let mut lut = u_lut.map_or(0, |u| u.lut);
+                                    let mut args: [*mut c_void; 14] = [
+                                        (&mut dn as *mut CUdeviceptr).cast(),
+                                        (&mut dnsc as *mut CUdeviceptr).cast(),
+                                        (&mut dnsc2 as *mut CUdeviceptr).cast(),
+                                        (&mut mc as *mut CUdeviceptr).cast(),
+                                        (&mut ms as *mut CUdeviceptr).cast(),
+                                        (&mut mg as *mut CUdeviceptr).cast(),
+                                        (&mut tw as *mut CUdeviceptr).cast(),
+                                        (&mut eo as *mut CUdeviceptr).cast(),
+                                        (&mut et as *mut CUdeviceptr).cast(),
+                                        (&mut es as *mut CUdeviceptr).cast(),
+                                        (&mut bo as *mut CUdeviceptr).cast(),
+                                        (&mut is_2t_dn_i32 as *mut i32).cast(),
+                                        (&mut bsc as *mut CUdeviceptr).cast(),
+                                        (&mut lut as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.pf_moe_nvfp4_down_w4a4_bm64,
+                                        dn_p_ctas,
+                                        1,
+                                        256,
+                                        &mut args,
+                                    )?;
+                                }
                             }
                             if let (Some(st), Some((sp_idx, cur_slot))) =
                                 (spilled_stager.as_mut(), staged_slot)
                             {
                                 st.record_dn_free(cur_slot)?;
                                 if let Some(&nxt_l) = spilled_nvfp4_layers.get(sp_idx + 1) {
-                                    st.enqueue_dn(&self.layers[nxt_l].moe, cur_slot ^ 1)?;
+                                    st.enqueue_dn(nxt_l, &self.layers[nxt_l].moe, cur_slot ^ 1)?;
                                 }
                                 global_spilled_seq += 1;
                             }

@@ -311,6 +311,8 @@ pub(crate) struct Q4Kernels {
     pub(crate) pf_quant_nvfp4_1term: VerifiedCuFunction,
     pub(crate) pf_moe_nvfp4_up_w4a4_bm64: VerifiedCuFunction,
     pub(crate) pf_moe_nvfp4_down_w4a4_bm64: VerifiedCuFunction,
+    pub(crate) pf_moe_nvfp4_up_w4a4_bm64_dual_1664b: VerifiedCuFunction,
+    pub(crate) pf_moe_nvfp4_down_w4a4_bm64_dual_1664b: VerifiedCuFunction,
     pub(crate) pf_qsa_flash_attn_2q_sparse: VerifiedCuFunction,
     pub(crate) pf_qsa_flash_attn_2q_sparse_i8: VerifiedCuFunction,
     pub(crate) pf_qsa_flash_attn_2q_sparse_fp4: VerifiedCuFunction,
@@ -661,6 +663,20 @@ impl Q4Kernels {
             },
             pf_moe_nvfp4_down_w4a4_bm64: {
                 let f = load("q4_pf_moe_nvfp4_down_w4a4_bm64")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
+                }
+                f
+            },
+            pf_moe_nvfp4_up_w4a4_bm64_dual_1664b: {
+                let f = load("q4_pf_moe_nvfp4_up_w4a4_bm64_dual_1664b")?;
+                unsafe {
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 55_296);
+                }
+                f
+            },
+            pf_moe_nvfp4_down_w4a4_bm64_dual_1664b: {
+                let f = load("q4_pf_moe_nvfp4_down_w4a4_bm64_dual_1664b")?;
                 unsafe {
                     let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
