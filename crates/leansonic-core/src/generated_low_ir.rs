@@ -10841,6 +10841,46 @@ pub const fn mg_16gb_chunk_reserve_bytes_1661_ir(force_16gb_recipe: u64, want_df
     (if ((force_16gb_recipe) == (0u64)) { 3221225472u64 } else { (if ((want_dflash2) == (0u64)) { 268435456u64 } else { 2306867200u64 }) })
 }
 
+/// SSOT #1662: routes solo verify 2 <= B <= 32 through exact 2-term b16 + splitk2 kernels (0-ULP == B=16, +0 B VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_solo_verify_b16_exact_1662_ir(batched_slots: bool, is_verify: bool, b: u64, chunk_cap: u64) -> bool {
+    ((!(batched_slots)) && (is_verify && (((2u64) <= (b)) && (((b) <= (32u64)) && (((b).saturating_mul(2u64)) <= (chunk_cap))))))
+}
+
+/// SSOT #1662: admits post-DFlash-2 hybrid suffix extension to B=32 iff bucket==3, prev_accepted>=14, cooldown==0, and KV headroom>=32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_hybrid_suffix_ext_eligible_1662_ir(enabled: bool, base_bucket_idx: u64, prev_accepted: u64, cooldown: u64, rem_new: u64, rem_ctx: u64, rem_full_ctx: u64) -> bool {
+    (enabled && (((base_bucket_idx) == (3u64)) && (((14u64) <= (prev_accepted)) && (((cooldown) == (0u64)) && (((18u64) <= (rem_new)) && (((32u64) <= (rem_ctx)) && ((32u64) <= (rem_full_ctx))))))))
+}
+
+/// SSOT #1662: updates hybrid suffix probe cooldown (0 on accepted >= 16, clamped backoff on reject, -1 decay otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_hybrid_next_cooldown_1662_ir(did_probe: bool, accepted: u64, cur_cooldown: u64, cur_backoff: u64) -> u64 {
+    ({ let b_clamped: u64 = ({ let _a = ({ let _a = cur_backoff; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 8u64; if _a <= _b { _a } else { _b } }); (if did_probe { (if ((16u64) <= (accepted)) { 0u64 } else { b_clamped }) } else { (cur_cooldown).saturating_sub(1u64) }) })
+}
+
+/// SSOT #1662: updates exponential rejection backoff (1 -> 2 -> 4 -> 8 on accepted < 16, reset to 1 on accepted >= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_hybrid_next_backoff_1662_ir(did_probe: bool, accepted: u64, cur_backoff: u64) -> u64 {
+    ({ let b_clamped: u64 = ({ let _a = ({ let _a = cur_backoff; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 8u64; if _a <= _b { _a } else { _b } }); (if did_probe { (if ((16u64) <= (accepted)) { 1u64 } else { ({ let _a = (b_clamped).saturating_mul(2u64); let _b = 8u64; if _a <= _b { _a } else { _b } }) }) } else { b_clamped }) })
+}
+
+/// SSOT #1662: slices accepted DFlash-2 context tap commits into <= 16-row fused kv5l chunks for 0-ULP assistant KV parity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_tap_commit_chunk_1662_ir(rem_committed: u64) -> u64 {
+    ({ let _a = rem_committed; let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

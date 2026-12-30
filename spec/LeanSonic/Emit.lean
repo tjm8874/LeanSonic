@@ -49,6 +49,7 @@ import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
+import LeanSonic.Proofs.MuseGlimmerHybridSuffix1662
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -869,6 +870,14 @@ private def emitRustSpecPart2 : List String :=
     , "pub const MG_BARE_HEADER_MAX_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgBareHeaderMaxBytes1261 ++ ";"
     , "pub const MG_WIDE_VERIFY_MAX_B_1311_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgWideVerifyMaxB1311 ++ ";"
     , "pub const MG_WIDE_VERIFY_BUCKETS_1311_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgWideVerifyBuckets1311 ++ ";"
+    , "pub const MG_HYBRID_VERIFY_B_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridVerifyB1662 ++ ";"
+    , "pub const MG_HYBRID_VERIFY_BUCKET_IDX_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridVerifyBucketIdx1662 ++ ";"
+    , "pub const MG_HYBRID_BASE_DF2_B_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridBaseDf2B1662 ++ ";"
+    , "pub const MG_HYBRID_EXT_TOKENS_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridExtTokens1662 ++ ";"
+    , "pub const MG_HYBRID_MIN_PAYOFF_ACC_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridMinPayoffAcc1662 ++ ";"
+    , "pub const MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridDirectMinMatch1662 ++ ";"
+    , "pub const MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridGappedMinMatch1662 ++ ";"
+    , "pub const MG_HYBRID_SEARCH_WINDOW_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridSearchWindow1662 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -3878,6 +3887,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38TopPExpHist1658.qwen38TopPExpHist1658Fns ++
         LeanSonic.Proofs.Qwen4SpilledMultiseqVerify1660.qwen4SpilledMultiseqVerify1660Fns ++
         LeanSonic.Proofs.MuseGlimmer16GbResidency1661.museGlimmer16GbResidency1661Fns ++
+        LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.museGlimmerHybridSuffix1662Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
