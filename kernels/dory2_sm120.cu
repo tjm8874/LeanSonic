@@ -480,6 +480,151 @@ extern "C" __global__ void dory2_q8_dp4a_gemm_b8_f32(
     );
 }
 
+// Issue `#1682`: 18 KiB SMEM `x_i8`/`x_scale` tile-staged `0-ULP` Q8_0 DP4A (`1 <= B <= 16`).
+// Stages `32` Q8 blocks (`1,024` K-elements = 1 warp stride) cooperatively across all 8 warps into
+// conflict-free `sm_x0[16][32]` + `sm_x1[16][32]` + `sm_xs[16][32]` (`18,432 B <= 20,821 B` ->
+// `3 CTAs/SM` under the `64 KiB` SMEM cliff, preserving the full `64 KiB` L1 cache!), cutting
+// global `x` LSU traffic `16×`, eliminating `192 KiB > 64 KiB` L1 thrashing on `K = 12,288`, and
+// preserving the exact `blk = lane, lane+32, ...` accumulation order (`100% 0-ULP`!).
+__device__ __forceinline__ void dory2_q8_dp4a_row_small_b16_smem_impl(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ out_gate,
+    float* __restrict__ out,
+    int B,
+    int N,
+    int row,
+    int K,
+    int accum_mode,
+    bool valid_row
+) {
+    constexpr int MAX_B = leansonic::verified::kDory2MaxSeqSlots1682;
+    __shared__ int4 sm_x0[MAX_B][32];
+    __shared__ int4 sm_x1[MAX_B][32];
+    __shared__ float sm_xs[MAX_B][32];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int n_blks = K >> 5;
+    if (B <= 0 || n_blks <= 0) return;
+
+    const int4* w_row = valid_row ? reinterpret_cast<const int4*>(w_i8 + (size_t)row * K) : nullptr;
+    const uint16_t* ws_row = valid_row ? (w_scale_f16 + (size_t)row * n_blks) : nullptr;
+
+    float sum[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) sum[b] = 0.0f;
+
+    int n_int4 = n_blks << 1;
+    int idx64 = tid & 63;
+    int sub_row = tid >> 6;
+    int dst_blk = idx64 >> 1;
+    int is_hi = idx64 & 1;
+
+    for (int blk0 = 0; blk0 < n_blks; blk0 += 32) {
+        int blk = blk0 + lane;
+        int4 w0 = make_int4(0, 0, 0, 0);
+        int4 w1 = make_int4(0, 0, 0, 0);
+        float ws = 0.0f;
+        if (valid_row && blk < n_blks) {
+            w0 = __ldcs(&w_row[blk * 2]);
+            w1 = __ldcs(&w_row[blk * 2 + 1]);
+            ws = dory2_fp16_to_f32(__ldcs(&ws_row[blk]));
+        }
+        int g_int4 = (blk0 << 1) + idx64;
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            int b = pass * 4 + sub_row;
+            int4 v = make_int4(0, 0, 0, 0);
+            if (b < B && g_int4 < n_int4) {
+                const int4* x_vec = reinterpret_cast<const int4*>(x_i8 + (size_t)b * K);
+                v = x_vec[g_int4];
+            }
+            if (is_hi) {
+                sm_x1[b][dst_blk] = v;
+            } else {
+                sm_x0[b][dst_blk] = v;
+            }
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int b = pass * 8 + warp;
+            sm_xs[b][lane] = (b < B && blk < n_blks) ? x_scale[(size_t)b * n_blks + blk] : 0.0f;
+        }
+        __syncthreads();
+
+        if (valid_row && blk < n_blks) {
+            #pragma unroll
+            for (int b = 0; b < MAX_B; ++b) {
+                if (b < B) {
+                    int4 x0 = sm_x0[b][lane];
+                    int4 x1 = sm_x1[b][lane];
+                    int acc = 0;
+                    acc = __dp4a(w0.x, x0.x, acc);
+                    acc = __dp4a(w0.y, x0.y, acc);
+                    acc = __dp4a(w0.z, x0.z, acc);
+                    acc = __dp4a(w0.w, x0.w, acc);
+                    acc = __dp4a(w1.x, x1.x, acc);
+                    acc = __dp4a(w1.y, x1.y, acc);
+                    acc = __dp4a(w1.z, x1.z, acc);
+                    acc = __dp4a(w1.w, x1.w, acc);
+                    sum[b] += (float)acc * (ws * sm_xs[b][lane]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_row) {
+        float g_val = (accum_mode >= 2) ? out_gate[row] : 1.0f;
+        #pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < B) {
+                float s = sum[b];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+                }
+                if (lane == 0) {
+                    size_t idx = (size_t)b * N + row;
+                    if (accum_mode == 0) {
+                        out[idx] = s;
+                    } else if (accum_mode == 1) {
+                        out[idx] += s;
+                    } else if (accum_mode == 2) {
+                        out[idx] += g_val * s;
+                    } else {
+                        out[idx] = g_val * s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Issue `#1682`: 16× weight-shared `0-ULP` Q8_0 DP4A GEMM (`9 <= B <= 16`) for `C <= 16` batched decode.
+extern "C" __global__ void __launch_bounds__(256, 3) dory2_q8_dp4a_gemm_b16_1682_f32(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ out_gate,
+    float* __restrict__ out,
+    int B,
+    int N,
+    int K,
+    int accum_mode
+) {
+    int warp = threadIdx.x >> 5;
+    int row = blockIdx.x * 8 + warp;
+    dory2_q8_dp4a_row_small_b16_smem_impl(
+        w_i8, w_scale_f16, x_i8, x_scale, out_gate, out, B, N, row, K, accum_mode, row < N
+    );
+}
+
 // Issue `#1508`: Union-masked batched Q8_0 DP4A LM-head projection (`2 <= B <= 7`).
 // Each warp computes the OR-union of `allow_masks[b][row >> 5]` across all rows `b = 0..B-1`
 // BEFORE touching Q8 weights (`w_i8`, `w_scale_f16`). If the union bit for `row` is 0, the entire
@@ -561,6 +706,47 @@ extern "C" __global__ void dory2_q8_dp4a_gdp6_b8_f32(
     dory2_q8_dp4a_row_small_b_impl<8>(wi8, ws, x_i8, x_scale, nullptr, out, B, N, row, K, 0);
 }
 
+// Issue `#1682`: Fused 6-projection `0-ULP` Q8_0 DP4A GDP (`9 <= B <= 16`).
+extern "C" __global__ void __launch_bounds__(256, 3) dory2_q8_dp4a_gdp6_b16_1682_f32(
+    const int8_t* __restrict__ wv_i8, const uint16_t* __restrict__ wv_s, float* __restrict__ out_v,
+    const int8_t* __restrict__ wk_i8, const uint16_t* __restrict__ wk_s, float* __restrict__ out_k,
+    const int8_t* __restrict__ wq_i8, const uint16_t* __restrict__ wq_s, float* __restrict__ out_q,
+    const int8_t* __restrict__ wz_i8, const uint16_t* __restrict__ wz_s, float* __restrict__ out_z,
+    const int8_t* __restrict__ wa_i8, const uint16_t* __restrict__ wa_s, float* __restrict__ out_a,
+    const int8_t* __restrict__ wb_i8, const uint16_t* __restrict__ wb_s, float* __restrict__ out_b,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    int B,
+    int K
+) {
+    int bx = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    const int8_t* wi8 = nullptr;
+    const uint16_t* ws = nullptr;
+    float* out = nullptr;
+    int row = 0;
+    int N = 0;
+    bool valid_row = true;
+    if (bx < 1152) {
+        wi8 = wv_i8; ws = wv_s; out = out_v; row = bx * 8 + warp; N = 9216;
+    } else if (bx < 1344) {
+        wi8 = wk_i8; ws = wk_s; out = out_k; row = (bx - 1152) * 8 + warp; N = 1536;
+    } else if (bx < 1408) {
+        wi8 = wq_i8; ws = wq_s; out = out_q; row = (bx - 1344) * 8 + warp; N = 512;
+    } else if (bx < 1792) {
+        wi8 = wz_i8; ws = wz_s; out = out_z; row = (bx - 1408) * 8 + warp; N = 3072;
+    } else if (bx < 1804) {
+        wi8 = wa_i8; ws = wa_s; out = out_a; row = (bx - 1792) * 8 + warp; N = 96;
+    } else if (bx < 1840) {
+        wi8 = wb_i8; ws = wb_s; out = out_b; row = (bx - 1804) * 8 + warp; N = 288;
+    } else {
+        valid_row = false;
+    }
+    dory2_q8_dp4a_row_small_b16_smem_impl(
+        wi8, ws, x_i8, x_scale, nullptr, out, B, N, row, K, 0, valid_row && (row < N)
+    );
+}
+
 extern "C" __global__ void dory2_q8_dp4a_gqa3_b1_f32(
     const int8_t* __restrict__ wq_i8, const uint16_t* __restrict__ wq_s, float* __restrict__ out_q,
     const int8_t* __restrict__ wk_i8, const uint16_t* __restrict__ wk_s, float* __restrict__ out_k,
@@ -613,6 +799,38 @@ extern "C" __global__ void dory2_q8_dp4a_gqa3_b8_f32(
         return;
     }
     dory2_q8_dp4a_row_small_b_impl<8>(wi8, ws, x_i8, x_scale, nullptr, out, B, N, row, K, 0);
+}
+
+// Issue `#1682`: Fused 3-projection `0-ULP` Q8_0 DP4A GQA (`9 <= B <= 16`).
+extern "C" __global__ void __launch_bounds__(256, 3) dory2_q8_dp4a_gqa3_b16_1682_f32(
+    const int8_t* __restrict__ wq_i8, const uint16_t* __restrict__ wq_s, float* __restrict__ out_q,
+    const int8_t* __restrict__ wk_i8, const uint16_t* __restrict__ wk_s, float* __restrict__ out_k,
+    const int8_t* __restrict__ wv_i8, const uint16_t* __restrict__ wv_s, float* __restrict__ out_v,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    int B,
+    int K
+) {
+    int bx = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    const int8_t* wi8 = nullptr;
+    const uint16_t* ws = nullptr;
+    float* out = nullptr;
+    int row = 0;
+    int N = 0;
+    bool valid_row = true;
+    if (bx < 384) {
+        wi8 = wq_i8; ws = wq_s; out = out_q; row = bx * 8 + warp; N = 3072;
+    } else if (bx < 512) {
+        wi8 = wk_i8; ws = wk_s; out = out_k; row = (bx - 384) * 8 + warp; N = 1024;
+    } else if (bx < 640) {
+        wi8 = wv_i8; ws = wv_s; out = out_v; row = (bx - 512) * 8 + warp; N = 1024;
+    } else {
+        valid_row = false;
+    }
+    dory2_q8_dp4a_row_small_b16_smem_impl(
+        wi8, ws, x_i8, x_scale, nullptr, out, B, N, row, K, 0, valid_row && (row < N)
+    );
 }
 
 // ============================================================================
@@ -1262,6 +1480,170 @@ extern "C" __global__ void dory2_bf16_state_update_exit_f32(
         float eta = dory2_sigmoid(sum) * state_alpha_sp[row];
         float s_tilde = s + eta * (r - s);
         state_s[idx] = s + exit_gate[row] * (s_tilde - s);
+    }
+}
+
+// Issue `#1682`: 16× weight-shared `0-ULP` BF16 Linear (`1 <= B <= 16`).
+// Loads `uint4 wv` ONCE per warp and accumulates `sum[16]` across `b < B`, eliminating `16×`
+// `__ldcs` DRAM re-reads while matching `dory2_bf16_linear_f32` (`B = 1`) bit-for-bit!
+extern "C" __global__ void dory2_bf16_linear_b16_1682_f32(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ bias,
+    const float* __restrict__ x,
+    const float* __restrict__ out_gate,
+    float* __restrict__ out,
+    int B,
+    int N,
+    int K,
+    int accum_mode
+) {
+    constexpr int MAX_B = leansonic::verified::kDory2MaxSeqSlots1682;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= N || B <= 0) return;
+
+    const uint16_t* w_row = w_bf16 + (size_t)row * K;
+    float sum[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) sum[b] = 0.0f;
+
+    if ((K & 7) == 0) {
+        int k8_end = K >> 3;
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
+        for (int k8 = lane; k8 < k8_end; k8 += 32) {
+            uint4 wv = __ldcs(&w4[k8]);
+            float wf0 = dory2_bf16_to_f32((uint16_t)(wv.x & 0xFFFFu));
+            float wf1 = dory2_bf16_to_f32((uint16_t)(wv.x >> 16));
+            float wf2 = dory2_bf16_to_f32((uint16_t)(wv.y & 0xFFFFu));
+            float wf3 = dory2_bf16_to_f32((uint16_t)(wv.y >> 16));
+            float wf4 = dory2_bf16_to_f32((uint16_t)(wv.z & 0xFFFFu));
+            float wf5 = dory2_bf16_to_f32((uint16_t)(wv.z >> 16));
+            float wf6 = dory2_bf16_to_f32((uint16_t)(wv.w & 0xFFFFu));
+            float wf7 = dory2_bf16_to_f32((uint16_t)(wv.w >> 16));
+            #pragma unroll
+            for (int b = 0; b < MAX_B; ++b) {
+                if (b < B) {
+                    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)b * K);
+                    float4 xa = x4[k8 * 2];
+                    float4 xb = x4[k8 * 2 + 1];
+                    sum[b] += wf0 * xa.x;
+                    sum[b] += wf1 * xa.y;
+                    sum[b] += wf2 * xa.z;
+                    sum[b] += wf3 * xa.w;
+                    sum[b] += wf4 * xb.x;
+                    sum[b] += wf5 * xb.y;
+                    sum[b] += wf6 * xb.z;
+                    sum[b] += wf7 * xb.w;
+                }
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            float wf = dory2_bf16_to_f32(w_row[k]);
+            #pragma unroll
+            for (int b = 0; b < MAX_B; ++b) {
+                if (b < B) {
+                    sum[b] += wf * x[(size_t)b * K + k];
+                }
+            }
+        }
+    }
+    float b_val = (bias != nullptr) ? bias[row] : 0.0f;
+    float g_val = (accum_mode >= 2) ? out_gate[row] : 1.0f;
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        if (b < B) {
+            float s = sum[b];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+            }
+            if (lane == 0) {
+                if (bias != nullptr) s += b_val;
+                size_t idx = (size_t)b * N + row;
+                if (accum_mode == 0) out[idx] = s;
+                else if (accum_mode == 1) out[idx] += s;
+                else if (accum_mode == 2) out[idx] += g_val * s;
+                else out[idx] = g_val * s;
+            }
+        }
+    }
+}
+
+// Issue `#1682`: 16× weight-shared `0-ULP` fused `state_update_w * x_in + b_upd` + `state_update_exit` (`1 <= B <= 16`).
+extern "C" __global__ void dory2_bf16_state_update_exit_b16_1682_f32(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ bias,
+    const float* __restrict__ x_in,
+    float* __restrict__ state_s,
+    const float* __restrict__ r_out,
+    const float* __restrict__ state_alpha_sp,
+    const float* __restrict__ exit_gate,
+    int B,
+    int D
+) {
+    constexpr int MAX_B = leansonic::verified::kDory2MaxSeqSlots1682;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= D || B <= 0) return;
+
+    const uint16_t* w_row = w_bf16 + (size_t)row * D;
+    float sum[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) sum[b] = 0.0f;
+
+    int k8_end = D >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
+    for (int k8 = lane; k8 < k8_end; k8 += 32) {
+        uint4 wv = __ldcs(&w4[k8]);
+        float wf0 = dory2_bf16_to_f32((uint16_t)(wv.x & 0xFFFFu));
+        float wf1 = dory2_bf16_to_f32((uint16_t)(wv.x >> 16));
+        float wf2 = dory2_bf16_to_f32((uint16_t)(wv.y & 0xFFFFu));
+        float wf3 = dory2_bf16_to_f32((uint16_t)(wv.y >> 16));
+        float wf4 = dory2_bf16_to_f32((uint16_t)(wv.z & 0xFFFFu));
+        float wf5 = dory2_bf16_to_f32((uint16_t)(wv.z >> 16));
+        float wf6 = dory2_bf16_to_f32((uint16_t)(wv.w & 0xFFFFu));
+        float wf7 = dory2_bf16_to_f32((uint16_t)(wv.w >> 16));
+        #pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < B) {
+                const float4* x4 = reinterpret_cast<const float4*>(x_in + (size_t)b * D);
+                float4 xa = x4[k8 * 2];
+                float4 xb = x4[k8 * 2 + 1];
+                sum[b] += wf0 * xa.x;
+                sum[b] += wf1 * xa.y;
+                sum[b] += wf2 * xa.z;
+                sum[b] += wf3 * xa.w;
+                sum[b] += wf4 * xb.x;
+                sum[b] += wf5 * xb.y;
+                sum[b] += wf6 * xb.z;
+                sum[b] += wf7 * xb.w;
+            }
+        }
+    }
+    float b_val = (bias != nullptr) ? bias[row] : 0.0f;
+    float alpha_val = state_alpha_sp[row];
+    float egate_val = exit_gate[row];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        if (b < B) {
+            float u = sum[b];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                u += __shfl_xor_sync(0xFFFFFFFFu, u, off);
+            }
+            if (lane == 0) {
+                if (bias != nullptr) u += b_val;
+                size_t idx = (size_t)b * D + row;
+                float s = state_s[idx];
+                float r = r_out[idx];
+                float eta = dory2_sigmoid(u) * alpha_val;
+                float s_tilde = s + eta * (r - s);
+                state_s[idx] = s + egate_val * (s_tilde - s);
+            }
+        }
     }
 }
 
@@ -2012,6 +2394,274 @@ extern "C" __global__ void dory2_gdp_rect_3h_192cta_f32(
             }
         }
         __syncwarp();
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        head_base[(k_off + k) * 32] = s[k];
+    }
+}
+
+// ============================================================================
+// 7b. Issue `#1682`: Multi-Slot (`C = 1..16`) Per-Slot Conv1d + 3-Householder GDP
+//     Uses Lean-verified bijective pointer table `seq_slot * 56 + gdp_slot` (`0` cross-slot alias,
+//     `100% 0-ULP` bit-exact with `B = 1` Solo decode).
+// ============================================================================
+
+extern "C" __global__ void dory2_conv1d_silu_multislot_1682_f32(
+    float* __restrict__ v_buf,              // [B, 9216]
+    float* __restrict__ k_buf,              // [B, 1536]
+    float* __restrict__ q_buf,              // [B, 512]
+    const float* __restrict__ conv_w,       // [11264, 4]
+    const uint64_t* __restrict__ conv_ptrs, // [max_slots, 56]
+    const int32_t* __restrict__ d_slot_ids, // [B]
+    int gdp_slot,
+    int B
+) {
+    constexpr int V_CH = leansonic::verified::kDory2GdpVCh1465;
+    constexpr int K_CH = leansonic::verified::kDory2GdpKCh1465;
+    constexpr int Q_CH = leansonic::verified::kDory2GdpQCh1465;
+    constexpr int TOTAL_CH = leansonic::verified::kDory2GdpTotalCh1465;
+    constexpr int GDP_SLOTS = leansonic::verified::kDory2TargetGdpSlots1682;
+
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y;
+    if (c >= TOTAL_CH || r >= B) return;
+
+    int seq_slot = d_slot_ids[r];
+    float* conv_state = reinterpret_cast<float*>(
+        conv_ptrs[(size_t)seq_slot * GDP_SLOTS + (size_t)gdp_slot]
+    );
+
+    float w0 = conv_w[c * 4 + 0];
+    float w1 = conv_w[c * 4 + 1];
+    float w2 = conv_w[c * 4 + 2];
+    float w3 = conv_w[c * 4 + 3];
+
+    float s0 = conv_state[0 * TOTAL_CH + c];
+    float s1 = conv_state[1 * TOTAL_CH + c];
+    float s2 = conv_state[2 * TOTAL_CH + c];
+
+    float x;
+    if (c < V_CH) {
+        x = v_buf[(size_t)r * V_CH + c];
+    } else if (c < V_CH + K_CH) {
+        x = k_buf[(size_t)r * K_CH + (c - V_CH)];
+    } else {
+        x = q_buf[(size_t)r * Q_CH + (c - V_CH - K_CH)];
+    }
+    float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+    float sy = dory2_silu(y);
+    if (c < V_CH) {
+        v_buf[(size_t)r * V_CH + c] = sy;
+    } else if (c < V_CH + K_CH) {
+        k_buf[(size_t)r * K_CH + (c - V_CH)] = sy;
+    } else {
+        q_buf[(size_t)r * Q_CH + (c - V_CH - K_CH)] = sy;
+    }
+    conv_state[0 * TOTAL_CH + c] = s1;
+    conv_state[1 * TOTAL_CH + c] = s2;
+    conv_state[2 * TOTAL_CH + c] = x;
+}
+
+extern "C" __global__ void dory2_gdp_rect_3h_multislot_1682_f32(
+    const float* __restrict__ q_buf,        // [B, 8, 64]
+    const float* __restrict__ k_buf,        // [B, 3, 8, 64]
+    const float* __restrict__ v_buf,        // [B, 3, 96, 32]
+    const float* __restrict__ a_buf,        // [B, 96]
+    const float* __restrict__ b_buf,        // [B, 3, 96]
+    const float* __restrict__ ssm_a,        // [96]
+    const float* __restrict__ ssm_dt_bias,  // [96]
+    const uint64_t* __restrict__ gdp_ptrs,  // [max_slots, 56]
+    const int32_t* __restrict__ d_slot_ids, // [B]
+    float* __restrict__ out_buf,            // [B, 96, 32]
+    int gdp_slot,
+    int B
+) {
+    constexpr int GDP_SLOTS = leansonic::verified::kDory2TargetGdpSlots1682;
+    constexpr float L2_EPS = leansonic::verified::kDory2L2Eps1465;
+    constexpr float Q_SCALE = leansonic::verified::kDory2QScale1465;
+
+    int hv = blockIdx.x; // 0..95
+    int r = blockIdx.y;  // 0..B-1
+    int hk = hv / 12;    // 0..7
+    int d = threadIdx.x; // 0..31
+    if (hv >= 96 || r >= B) return;
+
+    __shared__ float sm_k[64];
+
+    int seq_slot = d_slot_ids[r];
+    float* state_s = reinterpret_cast<float*>(
+        gdp_ptrs[(size_t)seq_slot * GDP_SLOTS + (size_t)gdp_slot]
+    );
+    float* head_base = state_s + (size_t)hv * 64 * 32 + d;
+    float s[64];
+    #pragma unroll
+    for (int k = 0; k < 64; ++k) {
+        s[k] = head_base[k * 32];
+    }
+
+    float g = ssm_a[hv] * dory2_softplus(a_buf[(size_t)r * 96 + hv] + ssm_dt_bias[hv]);
+    float decay = __expf(g);
+    #pragma unroll
+    for (int k = 0; k < 64; ++k) {
+        s[k] *= decay;
+    }
+
+    for (int step = 0; step < 3; ++step) {
+        const float* k_ptr = k_buf + (((size_t)r * 3 + step) * 8 + hk) * 64;
+        float k0 = k_ptr[d];
+        float k1 = k_ptr[d + 32];
+        float ks2 = k0 * k0 + k1 * k1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ks2 += __shfl_xor_sync(0xFFFFFFFFu, ks2, off);
+        }
+        float k_inv = rsqrtf(ks2 + L2_EPS);
+        sm_k[d]      = k0 * k_inv;
+        sm_k[d + 32] = k1 * k_inv;
+        __syncwarp();
+
+        float sk = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 64; ++k) {
+            sk = fmaf(sm_k[k], s[k], sk);
+        }
+        float beta = dory2_sigmoid(b_buf[((size_t)r * 3 + step) * 96 + hv]);
+        float v_val = v_buf[(((size_t)r * 3 + step) * 96 + hv) * 32 + d];
+        float err = beta * (v_val - sk);
+        #pragma unroll
+        for (int k = 0; k < 64; ++k) {
+            s[k] = fmaf(sm_k[k], err, s[k]);
+        }
+        __syncwarp();
+    }
+
+    const float* q_ptr = q_buf + ((size_t)r * 8 + hk) * 64;
+    float q0 = q_ptr[d];
+    float q1 = q_ptr[d + 32];
+    float qs2 = q0 * q0 + q1 * q1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qs2 += __shfl_xor_sync(0xFFFFFFFFu, qs2, off);
+    }
+    float q_inv = rsqrtf(qs2 + L2_EPS) * Q_SCALE;
+    sm_k[d]      = q0 * q_inv;
+    sm_k[d + 32] = q1 * q_inv;
+    __syncwarp();
+
+    float o = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 64; ++k) {
+        o = fmaf(sm_k[k], s[k], o);
+    }
+    out_buf[((size_t)r * 96 + hv) * 32 + d] = o;
+
+    #pragma unroll
+    for (int k = 0; k < 64; ++k) {
+        head_base[k * 32] = s[k];
+    }
+}
+
+extern "C" __global__ void dory2_gdp_rect_3h_192cta_multislot_1682_f32(
+    const float* __restrict__ q_buf,
+    const float* __restrict__ k_buf,
+    const float* __restrict__ v_buf,
+    const float* __restrict__ a_buf,
+    const float* __restrict__ b_buf,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt_bias,
+    const uint64_t* __restrict__ gdp_ptrs,
+    const int32_t* __restrict__ d_slot_ids,
+    float* __restrict__ out_buf,
+    int gdp_slot,
+    int B
+) {
+    constexpr int GDP_SLOTS = leansonic::verified::kDory2TargetGdpSlots1682;
+    constexpr float L2_EPS = leansonic::verified::kDory2L2Eps1465;
+    constexpr float Q_SCALE = leansonic::verified::kDory2QScale1465;
+
+    int hv = blockIdx.x >> 1;      // 0..95
+    int d_half = blockIdx.x & 1;   // 0..1
+    int r = blockIdx.y;            // 0..B-1
+    int hk = hv / 12;              // 0..7
+    int tid = threadIdx.x;         // 0..31
+    int d_local = tid & 15;        // 0..15
+    int k_half = tid >> 4;         // 0..1
+    int d = d_half * 16 + d_local;
+    int k_off = k_half * 32;
+    if (hv >= 96 || r >= B) return;
+
+    __shared__ float sm_k[64];
+
+    int seq_slot = d_slot_ids[r];
+    float* state_s = reinterpret_cast<float*>(
+        gdp_ptrs[(size_t)seq_slot * GDP_SLOTS + (size_t)gdp_slot]
+    );
+    float* head_base = state_s + (size_t)hv * 64 * 32 + d;
+    float s[32];
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        s[k] = head_base[(k_off + k) * 32];
+    }
+
+    float g = ssm_a[hv] * dory2_softplus(a_buf[(size_t)r * 96 + hv] + ssm_dt_bias[hv]);
+    float decay = __expf(g);
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) s[k] *= decay;
+
+    for (int step = 0; step < 3; ++step) {
+        const float* k_ptr = k_buf + (((size_t)r * 3 + step) * 8 + hk) * 64;
+        float k0 = k_ptr[tid];
+        float k1 = k_ptr[tid + 32];
+        float ks2 = k0 * k0 + k1 * k1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ks2 += __shfl_xor_sync(0xFFFFFFFFu, ks2, off);
+        }
+        float k_inv = rsqrtf(ks2 + L2_EPS);
+        sm_k[tid]      = k0 * k_inv;
+        sm_k[tid + 32] = k1 * k_inv;
+        __syncwarp();
+
+        float sk = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            sk = fmaf(sm_k[k_off + k], s[k], sk);
+        }
+        sk += __shfl_xor_sync(0xFFFFFFFFu, sk, 16);
+
+        float beta = dory2_sigmoid(b_buf[((size_t)r * 3 + step) * 96 + hv]);
+        float v_val = v_buf[(((size_t)r * 3 + step) * 96 + hv) * 32 + d];
+        float err = beta * (v_val - sk);
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            s[k] = fmaf(sm_k[k_off + k], err, s[k]);
+        }
+        __syncwarp();
+    }
+
+    const float* q_ptr = q_buf + ((size_t)r * 8 + hk) * 64;
+    float q0 = q_ptr[tid];
+    float q1 = q_ptr[tid + 32];
+    float qs2 = q0 * q0 + q1 * q1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qs2 += __shfl_xor_sync(0xFFFFFFFFu, qs2, off);
+    }
+    float q_inv = rsqrtf(qs2 + L2_EPS) * Q_SCALE;
+    sm_k[tid]      = q0 * q_inv;
+    sm_k[tid + 32] = q1 * q_inv;
+    __syncwarp();
+
+    float o = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        o = fmaf(sm_k[k_off + k], s[k], o);
+    }
+    o += __shfl_xor_sync(0xFFFFFFFFu, o, 16);
+    if (k_half == 0) {
+        out_buf[((size_t)r * 96 + hv) * 32 + d] = o;
     }
 
     #pragma unroll
@@ -3165,6 +3815,192 @@ extern "C" __global__ void __launch_bounds__(128, 4) dory2_nope_gqa3_splitkv_u4_
         for (int qg = 0; qg < 3; ++qg) {
             const int h = kvh * 3 + qg;
             const size_t slot = ((size_t)t * 24 + h) * splits + sp;
+            part_o[slot * 128 + tid] = acc[qg];
+            if (tid == 0) {
+                part_ml[slot * 2 + 0] = m_i[qg];
+                part_ml[slot * 2 + 1] = l_i[qg];
+            }
+        }
+    }
+}
+
+// Issue `#1682`: Multi-Slot (`C = 1..16`) BF16 KV Write & GQA-3 `uint4` Dynamic Split-KV
+// (`seq_slot * 15 + attn_slot` pointer table; each row `t` computes its exact own `row_splits`
+// from `d_slot_pos[t]` so mixed prompt lengths stay `100% 0-ULP` bit-exact with `B = 1` Solo!).
+extern "C" __global__ void dory2_kv_write_multislot_1682_bf16(
+    const float* __restrict__ k_in,         // [B, 1024]
+    const float* __restrict__ v_in,         // [B, 1024]
+    const uint64_t* __restrict__ k_ptrs,    // [max_slots, 15]
+    const uint64_t* __restrict__ v_ptrs,    // [max_slots, 15]
+    const int32_t* __restrict__ d_slot_ids, // [B]
+    const int32_t* __restrict__ d_slot_pos, // [B]
+    int attn_slot,
+    int B
+) {
+    constexpr int ATTN_SLOTS = leansonic::verified::kDory2TargetAttnSlots1682;
+    int r = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= B || c >= 1024) return;
+    int seq_slot = d_slot_ids[r];
+    int pos = d_slot_pos[r];
+    size_t tbl_idx = (size_t)seq_slot * ATTN_SLOTS + (size_t)attn_slot;
+    uint16_t* k_cache = reinterpret_cast<uint16_t*>(k_ptrs[tbl_idx]);
+    uint16_t* v_cache = reinterpret_cast<uint16_t*>(v_ptrs[tbl_idx]);
+    size_t dst = (size_t)pos * 1024 + c;
+    size_t src = (size_t)r * 1024 + c;
+    k_cache[dst] = dory2_f32_to_bf16(k_in[src]);
+    v_cache[dst] = dory2_f32_to_bf16(v_in[src]);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) dory2_nope_gqa3_splitkv_u4_multislot_1682_f32(
+    const float* __restrict__ q_in,         // [B, 24, 128]
+    const uint64_t* __restrict__ k_ptrs,    // [max_slots, 15]
+    const uint64_t* __restrict__ v_ptrs,    // [max_slots, 15]
+    float* __restrict__ part_o,             // [B, 24, max_splits, 128]
+    float* __restrict__ part_ml,            // [B, 24, max_splits, 2]
+    float* __restrict__ direct_out,         // [B, 24, 128] (used when max_splits == 1)
+    const int32_t* __restrict__ d_slot_ids, // [B]
+    const int32_t* __restrict__ d_slot_pos, // [B]
+    int attn_slot,
+    int max_splits,
+    int B
+) {
+    constexpr int ATTN_SLOTS = leansonic::verified::kDory2TargetAttnSlots1682;
+    const int kvh = blockIdx.x; // 0..7
+    const int sp = blockIdx.y;  // 0..max_splits-1
+    const int t = blockIdx.z;   // 0..B-1
+    const int tid = threadIdx.x; // 0..127
+    if (kvh >= 8 || sp >= max_splits || t >= B) return;
+
+    const int seq_slot = d_slot_ids[t];
+    const int pos = d_slot_pos[t];
+    const int seq_len = pos + 1;
+    int row_shift = (pos < 512) ? 0 : ((pos < 2048) ? 3 : ((pos < 8192) ? 4 : 5));
+    int row_splits = 1 << row_shift;
+    if (row_splits > max_splits) {
+        row_splits = max_splits;
+        row_shift = (max_splits <= 1) ? 0 : ((max_splits <= 8) ? 3 : ((max_splits <= 16) ? 4 : 5));
+    }
+
+    int chunk_size = seq_len;
+    if (row_shift > 0) {
+        int raw = (seq_len + (1 << row_shift) - 1) >> row_shift;
+        chunk_size = ((raw + 63) >> 6) << 6;
+        if (chunk_size < 64) chunk_size = 64;
+    }
+    const int lo = sp * chunk_size;
+    int hi = (sp + 1 == row_splits) ? seq_len : (lo + chunk_size);
+    if (hi > seq_len) hi = seq_len;
+
+    if (sp >= row_splits || lo >= seq_len) {
+        if (max_splits > 1 && tid < 3) {
+            const int h = kvh * 3 + tid;
+            const size_t slot = ((size_t)t * 24 + h) * max_splits + sp;
+            part_ml[slot * 2 + 0] = -1e30f;
+            part_ml[slot * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t tbl_idx = (size_t)seq_slot * ATTN_SLOTS + (size_t)attn_slot;
+    const uint16_t* __restrict__ k_cache = reinterpret_cast<const uint16_t*>(k_ptrs[tbl_idx]);
+    const uint16_t* __restrict__ v_cache = reinterpret_cast<const uint16_t*>(v_ptrs[tbl_idx]);
+
+    constexpr float SCALE = leansonic::verified::kDory2AttnScale1465;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane >> 4;
+    const int vec = lane & 15;
+    const int k_slot = warp * 2 + sub;
+
+    float q[3][8];
+    #pragma unroll
+    for (int qg = 0; qg < 3; ++qg) {
+        const float* q_ptr = q_in + ((size_t)t * 24 + (kvh * 3 + qg)) * 128 + vec * 8;
+        float4 qv0 = *reinterpret_cast<const float4*>(q_ptr);
+        float4 qv1 = *reinterpret_cast<const float4*>(q_ptr + 4);
+        q[qg][0] = qv0.x * SCALE; q[qg][1] = qv0.y * SCALE;
+        q[qg][2] = qv0.z * SCALE; q[qg][3] = qv0.w * SCALE;
+        q[qg][4] = qv1.x * SCALE; q[qg][5] = qv1.y * SCALE;
+        q[qg][6] = qv1.z * SCALE; q[qg][7] = qv1.w * SCALE;
+    }
+
+    __shared__ uint16_t sm_v[8][128];
+    __shared__ float sm_scores[3][8];
+
+    float m_i[3] = {-1e30f, -1e30f, -1e30f};
+    float l_i[3] = {0.0f, 0.0f, 0.0f};
+    float acc[3] = {0.0f, 0.0f, 0.0f};
+
+    for (int base = lo; base < hi; base += 8) {
+        const int pw = base + k_slot;
+        if (pw < hi) {
+            const size_t kv_off = ((size_t)pw * 8 + kvh) * 128 + vec * 8;
+            const uint4 kv = *reinterpret_cast<const uint4*>(k_cache + kv_off);
+            const uint4 vv = *reinterpret_cast<const uint4*>(v_cache + kv_off);
+            *reinterpret_cast<uint4*>(&sm_v[k_slot][vec * 8]) = vv;
+
+            const float kf0 = dory2_bf16_to_f32((uint16_t)(kv.x & 0xFFFFu));
+            const float kf1 = dory2_bf16_to_f32((uint16_t)(kv.x >> 16));
+            const float kf2 = dory2_bf16_to_f32((uint16_t)(kv.y & 0xFFFFu));
+            const float kf3 = dory2_bf16_to_f32((uint16_t)(kv.y >> 16));
+            const float kf4 = dory2_bf16_to_f32((uint16_t)(kv.z & 0xFFFFu));
+            const float kf5 = dory2_bf16_to_f32((uint16_t)(kv.z >> 16));
+            const float kf6 = dory2_bf16_to_f32((uint16_t)(kv.w & 0xFFFFu));
+            const float kf7 = dory2_bf16_to_f32((uint16_t)(kv.w >> 16));
+
+            float s0 = fmaf(q[0][0], kf0, fmaf(q[0][1], kf1, fmaf(q[0][2], kf2, fmaf(q[0][3], kf3,
+                       fmaf(q[0][4], kf4, fmaf(q[0][5], kf5, fmaf(q[0][6], kf6, q[0][7] * kf7)))))));
+            float s1 = fmaf(q[1][0], kf0, fmaf(q[1][1], kf1, fmaf(q[1][2], kf2, fmaf(q[1][3], kf3,
+                       fmaf(q[1][4], kf4, fmaf(q[1][5], kf5, fmaf(q[1][6], kf6, q[1][7] * kf7)))))));
+            float s2 = fmaf(q[2][0], kf0, fmaf(q[2][1], kf1, fmaf(q[2][2], kf2, fmaf(q[2][3], kf3,
+                       fmaf(q[2][4], kf4, fmaf(q[2][5], kf5, fmaf(q[2][6], kf6, q[2][7] * kf7)))))));
+
+            const uint32_t hw_mask = sub ? 0xFFFF0000u : 0x0000FFFFu;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                s0 += __shfl_xor_sync(hw_mask, s0, off, 16);
+                s1 += __shfl_xor_sync(hw_mask, s1, off, 16);
+                s2 += __shfl_xor_sync(hw_mask, s2, off, 16);
+            }
+            if (vec == 0) {
+                sm_scores[0][k_slot] = s0;
+                sm_scores[1][k_slot] = s1;
+                sm_scores[2][k_slot] = s2;
+            }
+        }
+        __syncthreads();
+
+        const int rem = hi - base;
+        const int cnt = (rem < 8) ? rem : 8;
+        for (int w = 0; w < cnt; ++w) {
+            const float v_val = dory2_bf16_to_f32(sm_v[w][tid]);
+            #pragma unroll
+            for (int qg = 0; qg < 3; ++qg) {
+                const float score = sm_scores[qg][w];
+                const float m_new = fmaxf(m_i[qg], score);
+                const float alpha = __expf(m_i[qg] - m_new);
+                const float wt = __expf(score - m_new);
+                l_i[qg] = l_i[qg] * alpha + wt;
+                acc[qg] = acc[qg] * alpha + wt * v_val;
+                m_i[qg] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (max_splits == 1) {
+        #pragma unroll
+        for (int qg = 0; qg < 3; ++qg) {
+            const int h = kvh * 3 + qg;
+            direct_out[((size_t)t * 24 + h) * 128 + tid] =
+                (l_i[qg] > 0.0f) ? (acc[qg] / l_i[qg]) : 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (int qg = 0; qg < 3; ++qg) {
+            const int h = kvh * 3 + qg;
+            const size_t slot = ((size_t)t * 24 + h) * max_splits + sp;
             part_o[slot * 128 + tid] = acc[qg];
             if (tid == 0) {
                 part_ml[slot * 2 + 0] = m_i[qg];

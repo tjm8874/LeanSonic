@@ -53,6 +53,7 @@ use crate::generated_spec::{
 pub mod batch_c;
 pub mod cublaslt_bf16;
 pub(crate) mod kernels;
+pub mod multislot;
 pub mod prefix_cache;
 
 use cublaslt_bf16::CublasLtBf16;
@@ -259,6 +260,7 @@ pub struct LoopGdpGqaEngine {
     suffix_verify_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8, bool), CapturedGraphExec>,
     catchup_graphs: HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     rollback_graphs: HashMap<(usize, usize, bool), CapturedGraphExec>,
+    pub(crate) multislot_pool: Option<multislot::Dory2MultiSlotPool>,
 }
 
 // SAFETY: `LoopGdpGqaEngine` owns CUDA device handles (`CUmodule`, `CUfunction`, `DeviceBuf`)
@@ -1023,6 +1025,7 @@ impl LoopGdpGqaEngine {
             suffix_verify_graphs: HashMap::new(),
             catchup_graphs: HashMap::new(),
             rollback_graphs: HashMap::new(),
+            multislot_pool: None,
             ctx,
             fns,
             tokenizer,
