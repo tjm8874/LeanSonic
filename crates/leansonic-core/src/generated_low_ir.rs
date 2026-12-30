@@ -11001,6 +11001,46 @@ pub const fn q4_promo_beats_victim_1664_ir(cand_freq: u64, victim_freq: u64) -> 
     (((({ let _a = victim_freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })).saturating_add(128u64)) <= (({ let _a = cand_freq; let _b = 65535u64; if _a <= _b { _a } else { _b } })))
 }
 
+/// SSOT #1664B: clamps slot capacity to `<= 10,240` and aligns down to an exact 32-slot (`54 MiB` = `27 * 2 MiB` VMM granule) boundary with 0 B VMM rounding waste.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_vmm_align32_slots_1664b_ir(raw_slots: u64) -> u64 {
+    (((({ let _a = raw_slots; let _b = 10240u64; if _a <= _b { _a } else { _b } })) >> 5u32)).saturating_mul(32u64)
+}
+
+/// SSOT #1664B: computes uniform Band-0 prefill-retained experts/layer placed in slots `[0, 40 * base_per_l)` so VMM tail trim preserves resident experts across all 40 layers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_two_band_base_per_layer_1664b_ir(total_cap_slots: u64, pf_base_cap_slots: u64) -> u64 {
+    ({ let _a = ({ let _a = (match (total_cap_slots).checked_div(40u64) { Some(v) => v, None => 0u64 }); let _b = (match (pf_base_cap_slots).checked_div(40u64) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }); let _b = 256u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1664B: admits VMM-retained unified-pool + partial cold-expert PCIe stager prefill on 16 GB NVFP4 C=1 while preserving 72/32 GB resident, multiseq, ragged, loop, and env=0 opt-out.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_pool_coop_eligible_1664b_ir(spilled_layers: u64, has_unified_pool: bool, is_vmm_backed: bool, tokens_len: u64, is_ragged: bool, loop_on: bool, env_enabled: bool) -> bool {
+    (env_enabled && (has_unified_pool && (is_vmm_backed && (((spilled_layers) == (40u64)) && (((64u64) <= (tokens_len)) && ((!(is_ragged)) && (!(loop_on))))))))
+}
+
+/// SSOT #1664B: computes physical VRAM bytes retained in VMM UnifiedExpertPool during prefill (`pool_mapped_bytes` for `<= 512` tok; leaves `>= 4 GiB + stage_reserve + 128 MiB` for `1`-chunk `16K`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_target_retain_bytes_1664b_ir(pool_mapped_bytes: u64, eff_free_bytes: u64, req_tokens: u64, stage_reserve_bytes: u64) -> u64 {
+    (if (((req_tokens) <= (512u64)) && (((stage_reserve_bytes).saturating_add(167772160u64)) <= (eff_free_bytes))) { pool_mapped_bytes } else { ({ let _a = pool_mapped_bytes; let _b = ((pool_mapped_bytes).saturating_add(eff_free_bytes)).saturating_sub((if ((5504u64) < (req_tokens)) { (4294967296u64).saturating_add((stage_reserve_bytes).saturating_add(134217728u64)) } else { ((req_tokens).saturating_mul(225280u64)).saturating_add((285212672u64).saturating_add(stage_reserve_bytes)) })); if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1664B: Roofline host-CPU cold-expert share solver; evaluates to 0 whenever per-expert host SIMD latency >= PCIe H2D latency (including all 16K prefill batches on AVX2/AVX-512).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_cpu_expert_share_1664b_ir(batch_tokens: u64, cpu_gflops: u64, pcie_gbps: u64) -> u64 {
+    (if (((cpu_gflops) == (0u64)) || ((pcie_gbps) == (0u64))) { 0u64 } else { (if (((1770u64).saturating_mul(cpu_gflops)) <= (((({ let _a = 1u64; let _b = ((batch_tokens) >> 5u32); if _a >= _b { _a } else { _b } })).saturating_mul(6291u64)).saturating_mul(pcie_gbps))) { 0u64 } else { ({ let _a = 64u64; let _b = (match ((256u64).saturating_mul((1770u64).saturating_mul(cpu_gflops))).checked_div(({ let _a = 1u64; let _b = ((1770u64).saturating_mul(cpu_gflops)).saturating_add(((({ let _a = 1u64; let _b = ((batch_tokens) >> 5u32); if _a >= _b { _a } else { _b } })).saturating_mul(6291u64)).saturating_mul(pcie_gbps)); if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }) })
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

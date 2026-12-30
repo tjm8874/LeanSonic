@@ -141,6 +141,7 @@ pub(crate) fn load_hc(
 pub(crate) struct Q4HotEnv {
     pub pf_hc_bf16: bool,
     pub pf_stage: bool,
+    pub pf_pool_coop: bool,
     pub pf_chunk_32g: bool,
     pub pf_w4a4_up_1term: bool,
     pub pf_gdn_bf16: bool,
@@ -159,6 +160,7 @@ impl Q4HotEnv {
         Self {
             pf_hc_bf16: std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0"),
             pf_stage: std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() != Some("0"),
+            pf_pool_coop: std::env::var("LEANSONIC_Q4_PF_POOL_COOP").ok().as_deref() != Some("0"),
             pf_chunk_32g: std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0"),
             pf_w4a4_up_1term: std::env::var("LEANSONIC_Q4_PF_W4A4_UP_1TERM")
                 .ok()
@@ -2453,6 +2455,19 @@ impl Qwen4GpuEngine {
             && !ev_sh_fork.is_null()
             && !ev_sh_join.is_null()
             && std::env::var("LEANSONIC_Q4_SH_OVERLAP").ok().as_deref() != Some("0");
+        let hot_env = Q4HotEnv::from_env();
+        let init_bevy_cache =
+            if unified_nvfp4_opt && hot_env.pf_pool_coop && ctx.vmm_granule_bytes().is_some() {
+                super::bevy_scheduler::BevyExpertCache::alloc_for_engine_with_headroom_and_cap(
+                    &ctx,
+                    &layers,
+                    spilled_layers,
+                    5_056,
+                    Some(crate::generated_spec::Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT),
+                )?
+            } else {
+                None
+            };
         Ok(Self {
             d_hc: dec_arena.take(id_d_hc),
             d_hc_norm: dec_arena.take(id_d_hc_norm),
@@ -2566,7 +2581,7 @@ impl Qwen4GpuEngine {
             qsa_q8_enabled_1567: true,
             qsa_q8_delta_scale_1567: 1.0,
             decode_qsa_q8_active_1567: false,
-            hot_env: Q4HotEnv::from_env(),
+            hot_env,
             verify_sparse_active: false,
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
@@ -2634,7 +2649,7 @@ impl Qwen4GpuEngine {
             weaver_rb_free_hits: 0,
             weaver_rb_total: 0,
             bevy_enabled: true,
-            bevy_cache: std::cell::RefCell::new(None),
+            bevy_cache: std::cell::RefCell::new(init_bevy_cache),
             moe_calib_capture: std::cell::RefCell::new(None),
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,

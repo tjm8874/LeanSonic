@@ -138,6 +138,26 @@ impl Qwen4GpuEngine {
         let src = crate::qwen4_dflash2::q4_df2_kernel_src_nvrtc();
         self.load_dflash2_with_cuda(explicit_path, &src)
     }
+
+    #[doc(hidden)]
+    pub fn set_pf_pool_coop_1664b(&mut self, enable: bool) {
+        self.hot_env.pf_pool_coop = enable;
+    }
+
+    #[doc(hidden)]
+    pub fn bevy_unified_cap_slots_1664b(&self) -> Option<usize> {
+        self.bevy_cache
+            .borrow()
+            .as_ref()
+            .and_then(|bc| bc.unified.as_ref())
+            .map(|u| u.table.cap_slots)
+    }
+
+    #[doc(hidden)]
+    pub fn ensure_full_decode_pool_1664b(&mut self) -> Result<Option<usize>, String> {
+        let _ = self.ensure_dual_lut_step_1664(1)?;
+        Ok(self.bevy_unified_cap_slots_1664b())
+    }
 }
 
 #[cfg(test)]

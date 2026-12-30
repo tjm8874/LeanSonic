@@ -27,6 +27,7 @@ use crate::generated_low_ir::{
     bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_prewarm_contig_ok_ir,
     bevy_top8_slice_valid_ir, bevy_valid_expert_id_ir, bevy_wave_fits_ir,
     q4_promo_beats_victim_1664_ir, q4_promo_decay_freq_1664_ir, q4_promo_hit_freq_1664_ir,
+    q4_vmm_align32_slots_1664b_ir,
 };
 use crate::generated_spec::{
     BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
@@ -35,8 +36,10 @@ use crate::generated_spec::{
     Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT, Q4_NUM_EXPERTS_SSOT, Q4_NVFP4_DNSC2_STRIDE_SSOT,
     Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT, Q4_NVFP4_EXPERT_BYTES_SSOT,
     Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT, Q4_NVFP4_GU_STRIDE_SSOT,
-    Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT, Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT,
-    Q4_SLOT_FREE_OWNER_1664_SSOT, Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT,
+    Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT, Q4_PF_DEFAULT_STAGE_RESERVE_BYTES_1664B_SSOT,
+    Q4_PF_DUAL_LUT_BYTES_1664B_SSOT, Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT,
+    Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT, Q4_SLOT_FREE_OWNER_1664_SSOT,
+    Q4_SLOT_IN_FLIGHT_OWNER_1664_SSOT, Q4_VMM_SLOT_ALIGN_1664B_SSOT,
 };
 
 const Q4_LAYERS: usize = crate::generated_spec::Q4_LAYERS_1336_SSOT;
@@ -747,9 +750,177 @@ impl UnifiedSlotTable {
             self.assign_layer_wave_into(li, top8_ids, lut_all, true, &mut scratch)?;
         Ok((scratch.to_dma, scratch.remapped, hits, misses))
     }
+
+    /// Issue `#1664` Phase B: unmaps tail slots `[keep_cap .. self.cap_slots)` before VMM physical
+    /// trim, clearing all references in `slot_of` and `lut_all` (`0` dangling slot indices) while
+    /// preserving every Band-0 resident expert (`< keep_cap`) in place.
+    pub fn shrink_to_cap_1664b(&mut self, keep_cap: usize, lut_all: &mut [i32]) -> usize {
+        self.rollback_inflight_promotions_1664();
+        let keep = keep_cap.clamp(Q4_LAYERS * Q4_TOP_K, self.cap_slots);
+        if keep >= self.cap_slots {
+            return 0;
+        }
+        let old_cap = self.cap_slots;
+        for su in keep..old_cap {
+            let (ol, oe) = self.owner_of[su];
+            let (li, eu) = (ol as usize, oe as usize);
+            if li < Q4_LAYERS && eu < Q4_NUM_EXPERTS && self.slot_of[li][eu] == su as i32 {
+                self.slot_of[li][eu] = -1;
+                if let Some(cell) = lut_all.get_mut(li * Q4_NUM_EXPERTS + eu) {
+                    *cell = -1;
+                }
+                self.layer_lut_dirty[li] = true;
+            }
+        }
+        self.owner_of.truncate(keep);
+        self.slot_hits.truncate(keep);
+        self.pinned_stamp.truncate(keep);
+        self.free_slots.retain(|&s| (s as usize) < keep);
+        if self.clock_hand >= keep {
+            self.clock_hand %= keep;
+        }
+        self.cap_slots = keep;
+        old_cap - keep
+    }
+
+    /// Issue `#1664` Phase B: extends slot metadata from `self.cap_slots` to `new_cap` after VMM
+    /// physical re-map, pushing newly exposed empty slots onto `free_slots`.
+    pub fn grow_to_cap_1664b(&mut self, new_cap: usize) -> usize {
+        let target = new_cap.clamp(self.cap_slots, Q4_LAYERS * Q4_NUM_EXPERTS);
+        if target <= self.cap_slots {
+            return 0;
+        }
+        let old_cap = self.cap_slots;
+        self.owner_of
+            .resize(target, (Q4_SLOT_FREE_OWNER_1664_SSOT, 0));
+        self.slot_hits.resize(target, 0);
+        self.pinned_stamp.resize(target, 0);
+        for su in (old_cap..target).rev() {
+            self.free_slots.push(su as u16);
+        }
+        self.cap_slots = target;
+        target - old_cap
+    }
+
+    /// Selects up to `want_add` currently non-resident experts in layer `li` ordered by
+    /// descending learned `freq[li][eu]` (tie-broken by ascending `eu`), then sorted ascending by
+    /// `eu` for coalesced H2D DMA (`#1664B`: preserves learned hot experts across `16K` prefill
+    /// VMM shrink/grow while remaining 100% contiguous on cold pools).
+    pub fn select_band1_restore_experts_1664b(&self, li: usize, want_add: usize) -> Vec<usize> {
+        if li >= Q4_LAYERS || want_add == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<(u16, usize)> = (0..Q4_NUM_EXPERTS)
+            .filter(|&eu| self.slot_of[li][eu] < 0)
+            .map(|eu| (self.freq[li][eu], eu))
+            .collect();
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        cands.truncate(want_add);
+        cands.sort_unstable_by_key(|&(_, eu)| eu);
+        cands.into_iter().map(|(_, eu)| eu).collect()
+    }
 }
 
-/// Unified 40-layer per-expert VRAM cache pool with O(1) clock-LFU eviction (`#1191`).
+/// Coalesced contiguous cold-expert H2D DMA run for one layer during `#1664B` Dual-Tier Prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColdDmaRun1664B {
+    pub host_start: u16,
+    pub stage_start: u16,
+    pub count: u16,
+}
+
+/// Borrowed raw device pointers to `UnifiedExpertPool`'s 6 planes (`#1664B` VMM-invariant VA).
+#[derive(Clone, Copy, Debug)]
+pub struct DualPoolDevicePtrs1664B {
+    pub gu: CUdeviceptr,
+    pub gusc: CUdeviceptr,
+    pub gusc2: CUdeviceptr,
+    pub dn: CUdeviceptr,
+    pub dnsc: CUdeviceptr,
+    pub dnsc2: CUdeviceptr,
+}
+
+/// Precomputed 40-layer Dual-Tier Prefill routing & coalesced cold-DMA plan (`#1664B`).
+#[derive(Clone, Debug)]
+pub struct DualPfPlan1664B {
+    pub lut_all: Vec<i32>,
+    pub cold_runs: Vec<Vec<ColdDmaRun1664B>>,
+    pub cold_counts: [u16; Q4_LAYERS],
+    pub max_cold_per_layer: usize,
+    pub total_resident_experts: usize,
+    pub total_cold_experts: usize,
+}
+
+/// Pure partition planner for `#1664B` Dual-Tier Prefill:
+/// - Resident experts (`slot_of[l][e] >= 0`) keep `lut >= 0` (`UnifiedExpertPool` GDDR7 slot);
+/// - Cold experts (`slot_of[l][e] < 0`) receive `lut = -(stage_idx as i32) - 1 < 0` and coalesce
+///   into minimal contiguous `[host_start .. host_start + count)` H2D DMA spans.
+pub fn build_dual_pf_plan_1664b(
+    slot_of: &[[i32; Q4_NUM_EXPERTS]],
+    layers_to_plan: &[usize],
+) -> DualPfPlan1664B {
+    let mut lut_all = vec![0i32; Q4_LAYERS * Q4_NUM_EXPERTS];
+    let mut cold_runs = vec![Vec::<ColdDmaRun1664B>::new(); Q4_LAYERS];
+    let mut cold_counts = [0u16; Q4_LAYERS];
+    let mut active_mask = [false; Q4_LAYERS];
+    for &li in layers_to_plan {
+        if li < Q4_LAYERS {
+            active_mask[li] = true;
+        }
+    }
+    let mut max_cold_per_layer = 0usize;
+    let mut total_resident_experts = 0usize;
+    let mut total_cold_experts = 0usize;
+    for li in 0..Q4_LAYERS {
+        if !active_mask[li] || li >= slot_of.len() {
+            for eu in 0..Q4_NUM_EXPERTS {
+                lut_all[li * Q4_NUM_EXPERTS + eu] = eu as i32;
+            }
+            continue;
+        }
+        let mut stage_idx = 0u16;
+        let runs = &mut cold_runs[li];
+        for eu in 0..Q4_NUM_EXPERTS {
+            let sl = slot_of[li][eu];
+            if sl >= 0 {
+                lut_all[li * Q4_NUM_EXPERTS + eu] = sl;
+                total_resident_experts += 1;
+            } else {
+                let st = stage_idx;
+                stage_idx += 1;
+                lut_all[li * Q4_NUM_EXPERTS + eu] = -(st as i32) - 1;
+                total_cold_experts += 1;
+                if let Some(last) = runs.last_mut() {
+                    if last.host_start + last.count == eu as u16
+                        && last.stage_start + last.count == st
+                    {
+                        last.count += 1;
+                        continue;
+                    }
+                }
+                runs.push(ColdDmaRun1664B {
+                    host_start: eu as u16,
+                    stage_start: st,
+                    count: 1,
+                });
+            }
+        }
+        cold_counts[li] = stage_idx;
+        if (stage_idx as usize) > max_cold_per_layer {
+            max_cold_per_layer = stage_idx as usize;
+        }
+    }
+    DualPfPlan1664B {
+        lut_all,
+        cold_runs,
+        cold_counts,
+        max_cold_per_layer,
+        total_resident_experts,
+        total_cold_experts,
+    }
+}
+
+/// Unified 40-layer per-expert VRAM cache pool with O(1) clock-LFU eviction (`#1191`, `#1664`).
 /// Avoids hoarding dead cold experts in fixed whole-layer VRAM assignments on 16 GB GPUs while
 /// keeping `100% 0-ULP` parity via `d_slot_lut` (for `b >= 2` grouped MXFP4 / prefill) and
 /// `d_remapped_ids` (for `b == 1` solo and FP32-exact MoE paths).
@@ -761,6 +932,7 @@ pub struct UnifiedExpertPool {
     pub down_sc: DeviceBuf,
     pub down_sc2: DeviceBuf,
     pub table: UnifiedSlotTable,
+    pub decode_grow_key_1664b: Option<(bool, bool)>,
 }
 
 impl UnifiedExpertPool {
@@ -775,7 +947,161 @@ impl UnifiedExpertPool {
             down_sc: DeviceBuf::alloc_zeroed(ctx, cap * Q4_NVFP4_DNSC_STRIDE)?,
             down_sc2: DeviceBuf::alloc_zeroed(ctx, cap * Q4_NVFP4_DNSC2_STRIDE)?,
             table,
+            decode_grow_key_1664b: None,
         })
+    }
+
+    /// Issue `#1664` Phase B: reserves `10,240`-slot fixed virtual addresses via Blackwell CUDA VMM
+    /// (`0 B` upfront physical VRAM) and maps an exact `32`-slot-aligned initial physical capacity
+    /// (`0 B` `2 MiB` granule rounding waste), enabling `< 0.5 ms` in-place elastic shrink/grow
+    /// between `16K` prefill and decode without invalidating `CUdeviceptr` or 40-layer CUDA Graphs.
+    pub fn alloc_vmm_elastic_1664b(
+        ctx: &Arc<CudaContextHandle>,
+        cap_slots: usize,
+    ) -> Result<Self, String> {
+        let min_cap = Q4_LAYERS * Q4_TOP_K;
+        let max_cap = Q4_LAYERS * Q4_NUM_EXPERTS;
+        let aligned = (q4_vmm_align32_slots_1664b_ir(cap_slots as u64) as usize)
+            .max(min_cap)
+            .min(max_cap);
+        if ctx.vmm_granule_bytes().is_none() {
+            return Self::alloc(ctx, aligned);
+        }
+        let mut gate_up = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_cap * Q4_NVFP4_GU_STRIDE)?;
+        let mut gate_up_sc =
+            DeviceBuf::alloc_vmm_cow_reserved(ctx, max_cap * Q4_NVFP4_GUSC_STRIDE)?;
+        let gate_up_sc2 = DeviceBuf::alloc_zeroed(ctx, max_cap * Q4_NVFP4_GUSC2_STRIDE)?;
+        let mut down = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_cap * Q4_NVFP4_DN_STRIDE)?;
+        let mut down_sc = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_cap * Q4_NVFP4_DNSC_STRIDE)?;
+        let down_sc2 = DeviceBuf::alloc_zeroed(ctx, max_cap * Q4_NVFP4_DNSC2_STRIDE)?;
+        gate_up.vmm_ensure_mapped_rw_bytes_uninit(aligned * Q4_NVFP4_GU_STRIDE)?;
+        gate_up_sc.vmm_ensure_mapped_rw_bytes_uninit(aligned * Q4_NVFP4_GUSC_STRIDE)?;
+        down.vmm_ensure_mapped_rw_bytes_uninit(aligned * Q4_NVFP4_DN_STRIDE)?;
+        down_sc.vmm_ensure_mapped_rw_bytes_uninit(aligned * Q4_NVFP4_DNSC_STRIDE)?;
+        Ok(Self {
+            gate_up,
+            gate_up_sc,
+            gate_up_sc2,
+            down,
+            down_sc,
+            down_sc2,
+            table: UnifiedSlotTable::new(aligned),
+            decode_grow_key_1664b: None,
+        })
+    }
+
+    #[inline]
+    pub fn is_vmm_backed(&self) -> bool {
+        self.gate_up.is_vmm_cow()
+            && self.gate_up_sc.is_vmm_cow()
+            && self.down.is_vmm_cow()
+            && self.down_sc.is_vmm_cow()
+    }
+
+    #[inline]
+    pub fn mapped_vram_bytes(&self) -> usize {
+        self.gate_up.physical_vram_bytes()
+            + self.gate_up_sc.physical_vram_bytes()
+            + self.gate_up_sc2.physical_vram_bytes()
+            + self.down.physical_vram_bytes()
+            + self.down_sc.physical_vram_bytes()
+            + self.down_sc2.physical_vram_bytes()
+    }
+
+    #[inline]
+    pub fn device_ptrs_1664b(&self) -> DualPoolDevicePtrs1664B {
+        DualPoolDevicePtrs1664B {
+            gu: self.gate_up.ptr,
+            gusc: self.gate_up_sc.ptr,
+            gusc2: self.gate_up_sc2.ptr,
+            dn: self.down.ptr,
+            dnsc: self.down_sc.ptr,
+            dnsc2: self.down_sc2.ptr,
+        }
+    }
+
+    /// Physically unmaps tail VMM granules beyond `keep_slots` (`32`-aligned) back to the OS (`#1664B`).
+    /// Caller MUST synchronize `compute_stream` and `h2d_stream` before invoking.
+    pub fn shrink_slots_vmm_1664b(
+        &mut self,
+        keep_slots: usize,
+        lut_all: &mut [i32],
+    ) -> Result<usize, String> {
+        if !self.is_vmm_backed() {
+            return Ok(0);
+        }
+        let min_cap = Q4_LAYERS * Q4_TOP_K;
+        let keep = (q4_vmm_align32_slots_1664b_ir(keep_slots as u64) as usize)
+            .max(min_cap)
+            .min(self.table.cap_slots);
+        if keep >= self.table.cap_slots {
+            return Ok(0);
+        }
+        self.table.shrink_to_cap_1664b(keep, lut_all);
+        self.decode_grow_key_1664b = None;
+        let mut freed = 0usize;
+        freed += self.gate_up.vmm_trim_to_bytes(keep * Q4_NVFP4_GU_STRIDE)?;
+        freed += self
+            .gate_up_sc
+            .vmm_trim_to_bytes(keep * Q4_NVFP4_GUSC_STRIDE)?;
+        freed += self.down.vmm_trim_to_bytes(keep * Q4_NVFP4_DN_STRIDE)?;
+        freed += self
+            .down_sc
+            .vmm_trim_to_bytes(keep * Q4_NVFP4_DNSC_STRIDE)?;
+        let _ = Q4_VMM_SLOT_ALIGN_1664B_SSOT;
+        let _ = (
+            Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT,
+            Q4_PF_DEFAULT_STAGE_RESERVE_BYTES_1664B_SSOT,
+            Q4_PF_DUAL_LUT_BYTES_1664B_SSOT,
+        );
+        Ok(freed)
+    }
+
+    /// Physically maps additional VMM granules up to `target_slots` (`32`-aligned) in place (`#1664B`),
+    /// rolling back cleanly on OOM without invalidating `CUdeviceptr`.
+    pub fn grow_slots_vmm_1664b(&mut self, target_slots: usize) -> Result<usize, String> {
+        if !self.is_vmm_backed() {
+            return Ok(0);
+        }
+        let old = self.table.cap_slots;
+        let target = (q4_vmm_align32_slots_1664b_ir(target_slots as u64) as usize)
+            .clamp(old, Q4_LAYERS * Q4_NUM_EXPERTS);
+        if target <= old {
+            return Ok(0);
+        }
+        let res = self
+            .gate_up
+            .vmm_ensure_mapped_rw_bytes_uninit(target * Q4_NVFP4_GU_STRIDE)
+            .and_then(|a| {
+                self.gate_up_sc
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * Q4_NVFP4_GUSC_STRIDE)
+                    .map(|b| a + b)
+            })
+            .and_then(|a| {
+                self.down
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * Q4_NVFP4_DN_STRIDE)
+                    .map(|b| a + b)
+            })
+            .and_then(|a| {
+                self.down_sc
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * Q4_NVFP4_DNSC_STRIDE)
+                    .map(|b| a + b)
+            });
+        match res {
+            Ok(added) => {
+                self.table.grow_to_cap_1664b(target);
+                Ok(added)
+            }
+            Err(e) => {
+                let _ = self.gate_up.vmm_trim_to_bytes(old * Q4_NVFP4_GU_STRIDE);
+                let _ = self
+                    .gate_up_sc
+                    .vmm_trim_to_bytes(old * Q4_NVFP4_GUSC_STRIDE);
+                let _ = self.down.vmm_trim_to_bytes(old * Q4_NVFP4_DN_STRIDE);
+                let _ = self.down_sc.vmm_trim_to_bytes(old * Q4_NVFP4_DNSC_STRIDE);
+                Err(e)
+            }
+        }
     }
 }
 

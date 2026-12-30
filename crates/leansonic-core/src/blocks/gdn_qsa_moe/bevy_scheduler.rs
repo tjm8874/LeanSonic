@@ -9,6 +9,8 @@ use crate::cuda_ffi::{
 use crate::generated_low_ir::{
     bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_prewarm_contig_ok_ir,
     bevy_top8_slice_valid_ir, bevy_valid_expert_id_ir, bevy_wave_fits_ir,
+    q4_pf_pool_coop_eligible_1664b_ir, q4_pf_target_retain_bytes_1664b_ir,
+    q4_two_band_base_per_layer_1664b_ir, q4_vmm_align32_slots_1664b_ir,
 };
 use crate::generated_spec::{
     BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
@@ -17,6 +19,7 @@ use crate::generated_spec::{
     Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT, Q4_NUM_EXPERTS_SSOT, Q4_NVFP4_DNSC2_STRIDE_SSOT,
     Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT, Q4_NVFP4_EXPERT_BYTES_SSOT,
     Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT, Q4_NVFP4_GU_STRIDE_SSOT,
+    Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT, Q4_PF_DEFAULT_STAGE_RESERVE_BYTES_1664B_SSOT,
     Q4_PROMO_MAX_SWAPS_PER_WINDOW_1664_SSOT, Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT,
 };
 use std::sync::Arc;
@@ -75,6 +78,22 @@ impl BevyExpertCache {
         layers: &[Q4LayerGpu],
         spilled_layers: usize,
         unified_headroom_mib: usize,
+    ) -> Result<Option<Self>, String> {
+        Self::alloc_for_engine_with_headroom_and_cap(
+            ctx,
+            layers,
+            spilled_layers,
+            unified_headroom_mib,
+            None,
+        )
+    }
+
+    pub(super) fn alloc_for_engine_with_headroom_and_cap(
+        ctx: &Arc<CudaContextHandle>,
+        layers: &[Q4LayerGpu],
+        spilled_layers: usize,
+        unified_headroom_mib: usize,
+        cap_override: Option<usize>,
     ) -> Result<Option<Self>, String> {
         if crate::generated_low_ir::basin_cold_eq_u64_1633_ir(spilled_layers as u64, 0) {
             return Ok(None);
@@ -143,9 +162,16 @@ impl BevyExpertCache {
         let mut d_window_top8_ids: Option<DeviceBuf> = None;
         let mut h_window_top8_ids: Option<PinnedHostBuf> = None;
         let mode_desc = if unified_opt {
-            // Reserve order-invariant headroom for lazy verify buffers + CUDA Graphs (`#1664`).
-            let cap = unified_raw_cap.min(Q4_LAYERS * Q4_NUM_EXPERTS);
-            unified = Some(UnifiedExpertPool::alloc(ctx, cap)?);
+            // Reserve order-invariant headroom for lazy verify buffers + CUDA Graphs (`#1664`)
+            // and align capacity to an exact 32-slot (`54 MiB` = `27 * 2 MiB` VMM granule) boundary (`#1664B`).
+            let raw_cap = cap_override
+                .map_or(unified_raw_cap, |c| unified_raw_cap.min(c))
+                .min(Q4_LAYERS * Q4_NUM_EXPERTS);
+            let cap = (q4_vmm_align32_slots_1664b_ir(raw_cap as u64) as usize)
+                .max(min_unified_cap)
+                .min(Q4_LAYERS * Q4_NUM_EXPERTS);
+            unified = Some(UnifiedExpertPool::alloc_vmm_elastic_1664b(ctx, cap)?);
+            let cap = unified.as_ref().unwrap().table.cap_slots;
             let h_lut = PinnedHostBuf::alloc_zeroed(ctx, Q4_LAYERS * Q4_NUM_EXPERTS * 4)?;
             unsafe {
                 let lut_s = core::slice::from_raw_parts_mut(
@@ -175,14 +201,21 @@ impl BevyExpertCache {
                 ctx,
                 Q4_DUAL_LUT_WINDOW_BUF_BYTES_1664_SSOT,
             )?);
-            // Optional uniform prompt-agnostic pre-warm (set `LEANSONIC_NVFP4_UNIFIED_PREWARM=0` to skip).
+            // Two-Band Uniform Prewarm (`#1664B`): Band 0 places `base_per_l` experts contiguously
+            // across all 40 layers in slots `[0, 40 * base_per_l)` before Band 1, so VMM tail trim
+            // during `16K` prefill preserves resident experts uniformly across all 40 layers!
             let do_prewarm = std::env::var("LEANSONIC_NVFP4_UNIFIED_PREWARM")
                 .ok()
                 .as_deref()
                 != Some("0");
             let mut prewarm_desc = "cold";
             if do_prewarm {
-                let per_l = (cap / Q4_LAYERS).min(Q4_NUM_EXPERTS);
+                let total_per_l = (cap / Q4_LAYERS).min(Q4_NUM_EXPERTS);
+                let base_per_l = q4_two_band_base_per_layer_1664b_ir(
+                    cap as u64,
+                    Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT as u64,
+                ) as usize;
+                let ext_per_l = total_per_l.saturating_sub(base_per_l);
                 let pool = unified.as_mut().unwrap();
                 let h_lut_all = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -192,198 +225,177 @@ impl BevyExpertCache {
                 };
                 let mut h2d_calls: u64 = 0;
                 let t_pw = Instant::now();
-                for (li, layer) in layers.iter().enumerate() {
-                    let (gu, gusc, gusc2, dn, dnsc, dnsc2) = match &layer.moe {
-                        MoeWeightsGpu::Nvfp4 {
-                            gate_up: TierBuf::HostPinned(gu),
-                            gate_up_sc: TierBuf::HostPinned(gusc),
-                            gate_up_sc2: TierBuf::HostPinned(gusc2),
-                            down: TierBuf::HostPinned(dn),
-                            down_sc: TierBuf::HostPinned(dnsc),
-                            down_sc2: TierBuf::HostPinned(dnsc2),
-                        } => (gu, gusc, gusc2, dn, dnsc, dnsc2),
-                        _ => continue,
-                    };
-                    let mut assigned = 0usize;
-                    for eu in 0..per_l {
-                        let Some(su_u16) = pool.table.free_slots.pop() else {
-                            break;
-                        };
-                        let su = su_u16 as usize;
-                        pool.table.owner_of[su] = (li as u8, eu as u8);
-                        pool.table.slot_of[li][eu] = su as i32;
-                        pool.table.freq[li][eu] = Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT;
-                        h_lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
-                        assigned += 1;
+                for (e_start, e_cnt) in [(0usize, base_per_l), (base_per_l, ext_per_l)] {
+                    if e_cnt == 0 {
+                        continue;
                     }
-                    let contig_spans =
-                        prewarm_layer_contig_range(&pool.table.slot_of[li], assigned, cap, per_l)
-                            .and_then(|start| {
-                                Some((
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_GU_STRIDE,
-                                        gu.byte_len,
-                                        pool.gate_up.byte_len,
-                                    )?,
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_GUSC_STRIDE,
-                                        gusc.byte_len,
-                                        pool.gate_up_sc.byte_len,
-                                    )?,
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_GUSC2_STRIDE,
-                                        gusc2.byte_len,
-                                        pool.gate_up_sc2.byte_len,
-                                    )?,
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_DN_STRIDE,
-                                        dn.byte_len,
-                                        pool.down.byte_len,
-                                    )?,
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_DNSC_STRIDE,
-                                        dnsc.byte_len,
-                                        pool.down_sc.byte_len,
-                                    )?,
-                                    prewarm_tensor_span_bytes(
-                                        start,
-                                        assigned,
-                                        Q4_NVFP4_DNSC2_STRIDE,
-                                        dnsc2.byte_len,
-                                        pool.down_sc2.byte_len,
-                                    )?,
-                                ))
-                            });
-                    if let Some((s_gu, s_gusc, s_gusc2, s_dn, s_dnsc, s_dnsc2)) = contig_spans {
-                        unsafe {
-                            let s = ctx.h2d_stream;
-                            let h2d = ctx.api.cuMemcpyHtoDAsync_v2;
-                            check_cu(
-                                (h2d)(
-                                    pool.gate_up.ptr + s_gu.0 as u64,
-                                    gu.host_ptr.cast(),
-                                    s_gu.1,
-                                    s,
-                                ),
-                                "prewarm_gu",
-                            )?;
-                            check_cu(
-                                (h2d)(
-                                    pool.gate_up_sc.ptr + s_gusc.0 as u64,
-                                    gusc.host_ptr.cast(),
-                                    s_gusc.1,
-                                    s,
-                                ),
-                                "prewarm_gusc",
-                            )?;
-                            check_cu(
-                                (h2d)(
-                                    pool.gate_up_sc2.ptr + s_gusc2.0 as u64,
-                                    gusc2.host_ptr.cast(),
-                                    s_gusc2.1,
-                                    s,
-                                ),
-                                "prewarm_gusc2",
-                            )?;
-                            check_cu(
-                                (h2d)(pool.down.ptr + s_dn.0 as u64, dn.host_ptr.cast(), s_dn.1, s),
-                                "prewarm_dn",
-                            )?;
-                            check_cu(
-                                (h2d)(
-                                    pool.down_sc.ptr + s_dnsc.0 as u64,
-                                    dnsc.host_ptr.cast(),
-                                    s_dnsc.1,
-                                    s,
-                                ),
-                                "prewarm_dnsc",
-                            )?;
-                            check_cu(
-                                (h2d)(
-                                    pool.down_sc2.ptr + s_dnsc2.0 as u64,
-                                    dnsc2.host_ptr.cast(),
-                                    s_dnsc2.1,
-                                    s,
-                                ),
-                                "prewarm_dnsc2",
-                            )?;
+                    for (li, layer) in layers.iter().enumerate() {
+                        let (gu, gusc, gusc2, dn, dnsc, dnsc2) = match &layer.moe {
+                            MoeWeightsGpu::Nvfp4 {
+                                gate_up: TierBuf::HostPinned(gu),
+                                gate_up_sc: TierBuf::HostPinned(gusc),
+                                gate_up_sc2: TierBuf::HostPinned(gusc2),
+                                down: TierBuf::HostPinned(dn),
+                                down_sc: TierBuf::HostPinned(dnsc),
+                                down_sc2: TierBuf::HostPinned(dnsc2),
+                            } => (gu, gusc, gusc2, dn, dnsc, dnsc2),
+                            _ => continue,
+                        };
+                        let mut first_slot: Option<usize> = None;
+                        let mut is_contig = true;
+                        let mut assigned = 0usize;
+                        for off in 0..e_cnt {
+                            let eu = e_start + off;
+                            let Some(su_u16) = pool.table.free_slots.pop() else {
+                                break;
+                            };
+                            let su = su_u16 as usize;
+                            if let Some(s0) = first_slot {
+                                if su != s0 + off {
+                                    is_contig = false;
+                                }
+                            } else {
+                                first_slot = Some(su);
+                            }
+                            pool.table.owner_of[su] = (li as u8, eu as u8);
+                            pool.table.slot_of[li][eu] = su as i32;
+                            pool.table.freq[li][eu] = Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT;
+                            h_lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
+                            assigned += 1;
                         }
-                        h2d_calls += 6;
-                    } else {
-                        for eu in 0..assigned {
-                            let su = pool.table.slot_of[li][eu] as usize;
+                        if assigned == 0 {
+                            continue;
+                        }
+                        if let Some(s0) = first_slot.filter(|_| is_contig) {
                             unsafe {
                                 let s = ctx.h2d_stream;
                                 let h2d = ctx.api.cuMemcpyHtoDAsync_v2;
                                 check_cu(
                                     (h2d)(
-                                        pool.gate_up.ptr + (su * Q4_NVFP4_GU_STRIDE) as u64,
-                                        gu.host_ptr.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
-                                        Q4_NVFP4_GU_STRIDE,
+                                        pool.gate_up.ptr + (s0 * Q4_NVFP4_GU_STRIDE) as u64,
+                                        gu.host_ptr.add(e_start * Q4_NVFP4_GU_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_GU_STRIDE,
                                         s,
                                     ),
                                     "prewarm_gu",
                                 )?;
                                 check_cu(
                                     (h2d)(
-                                        pool.gate_up_sc.ptr + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
-                                        gusc.host_ptr.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
-                                        Q4_NVFP4_GUSC_STRIDE,
+                                        pool.gate_up_sc.ptr + (s0 * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                        gusc.host_ptr.add(e_start * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_GUSC_STRIDE,
                                         s,
                                     ),
                                     "prewarm_gusc",
                                 )?;
                                 check_cu(
                                     (h2d)(
-                                        pool.gate_up_sc2.ptr + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
-                                        gusc2.host_ptr.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
-                                        Q4_NVFP4_GUSC2_STRIDE,
+                                        pool.gate_up_sc2.ptr + (s0 * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                        gusc2.host_ptr.add(e_start * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_GUSC2_STRIDE,
                                         s,
                                     ),
                                     "prewarm_gusc2",
                                 )?;
                                 check_cu(
                                     (h2d)(
-                                        pool.down.ptr + (su * Q4_NVFP4_DN_STRIDE) as u64,
-                                        dn.host_ptr.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
-                                        Q4_NVFP4_DN_STRIDE,
+                                        pool.down.ptr + (s0 * Q4_NVFP4_DN_STRIDE) as u64,
+                                        dn.host_ptr.add(e_start * Q4_NVFP4_DN_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_DN_STRIDE,
                                         s,
                                     ),
                                     "prewarm_dn",
                                 )?;
                                 check_cu(
                                     (h2d)(
-                                        pool.down_sc.ptr + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
-                                        dnsc.host_ptr.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
-                                        Q4_NVFP4_DNSC_STRIDE,
+                                        pool.down_sc.ptr + (s0 * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                        dnsc.host_ptr.add(e_start * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_DNSC_STRIDE,
                                         s,
                                     ),
                                     "prewarm_dnsc",
                                 )?;
                                 check_cu(
                                     (h2d)(
-                                        pool.down_sc2.ptr + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
-                                        dnsc2.host_ptr.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
-                                        Q4_NVFP4_DNSC2_STRIDE,
+                                        pool.down_sc2.ptr + (s0 * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                        dnsc2.host_ptr.add(e_start * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                        assigned * Q4_NVFP4_DNSC2_STRIDE,
                                         s,
                                     ),
                                     "prewarm_dnsc2",
                                 )?;
                             }
                             h2d_calls += 6;
+                        } else {
+                            for off in 0..assigned {
+                                let eu = e_start + off;
+                                let su = pool.table.slot_of[li][eu] as usize;
+                                unsafe {
+                                    let s = ctx.h2d_stream;
+                                    let h2d = ctx.api.cuMemcpyHtoDAsync_v2;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.gate_up.ptr + (su * Q4_NVFP4_GU_STRIDE) as u64,
+                                            gu.host_ptr.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                            Q4_NVFP4_GU_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_gu",
+                                    )?;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.gate_up_sc.ptr
+                                                + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                            gusc.host_ptr.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                            Q4_NVFP4_GUSC_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_gusc",
+                                    )?;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.gate_up_sc2.ptr
+                                                + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                            gusc2.host_ptr.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                            Q4_NVFP4_GUSC2_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_gusc2",
+                                    )?;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.down.ptr + (su * Q4_NVFP4_DN_STRIDE) as u64,
+                                            dn.host_ptr.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                            Q4_NVFP4_DN_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_dn",
+                                    )?;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.down_sc.ptr + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                            dnsc.host_ptr.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                            Q4_NVFP4_DNSC_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_dnsc",
+                                    )?;
+                                    check_cu(
+                                        (h2d)(
+                                            pool.down_sc2.ptr + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                            dnsc2.host_ptr.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                            Q4_NVFP4_DNSC2_STRIDE,
+                                            s,
+                                        ),
+                                        "prewarm_dnsc2",
+                                    )?;
+                                }
+                                h2d_calls += 6;
+                            }
                         }
                     }
                 }
+                let _ = (prewarm_layer_contig_range, prewarm_tensor_span_bytes);
                 unsafe {
                     check_cu(
                         (ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -402,10 +414,10 @@ impl BevyExpertCache {
                 }
                 pool.table.layer_lut_dirty = [false; Q4_LAYERS];
                 eprintln!(
-                    "[BevyRunaheadCache] Pre-warmed uniform {per_l}/layer ({h2d_calls} H2D calls) in {:.2}s",
+                    "[BevyRunaheadCache] Pre-warmed 2-band ({base_per_l}+{ext_per_l})/layer ({h2d_calls} H2D calls) in {:.2}s",
                     t_pw.elapsed().as_secs_f64()
                 );
-                prewarm_desc = "prewarmed";
+                prewarm_desc = "prewarmed-2band";
             }
             let total_mib = (cap * Q4_NVFP4_EXPERT_BYTES) as f64 / (1024.0 * 1024.0);
             format!(
@@ -539,6 +551,82 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
+    /// Issue `#1664` Phase B: when `load_dflash2` runs after `Qwen4GpuEngine::load_from_dir`,
+    /// preserves the VMM-backed Band-0 `UnifiedExpertPool` in place (shrinking VMM tail slots
+    /// only if `eff_free < headroom_mib`) instead of dropping `8.21 GiB` of prewarmed experts.
+    pub(crate) fn retain_or_release_bevy_cache_on_drafter_load_1664b(
+        &mut self,
+    ) -> Result<(), String> {
+        let (has_any, is_vmm) = {
+            let bc_ref = self.bevy_cache.borrow();
+            match bc_ref.as_ref() {
+                None => (false, false),
+                Some(bc) => (true, bc.unified.as_ref().is_some_and(|u| u.is_vmm_backed())),
+            }
+        };
+        if !has_any {
+            return Ok(());
+        }
+        if !is_vmm {
+            return self.release_bevy_cache_and_graphs_1664();
+        }
+        self.ctx.sync_compute()?;
+        self.flush_dual_lut_promotions_blocking_1664()?;
+        let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
+        let eff_free = self.effective_free_vram_bytes_1664b()?;
+        let need_full_release = {
+            let mut bc_guard = self.bevy_cache.borrow_mut();
+            let Some(bc) = bc_guard.as_mut() else {
+                return Ok(());
+            };
+            let (Some(pool), Some(h_lut_buf), Some(d_lut_buf)) = (
+                bc.unified.as_mut(),
+                bc.h_slot_lut.as_ref(),
+                bc.d_slot_lut.as_ref(),
+            ) else {
+                return Ok(());
+            };
+            let total_avail = (pool.mapped_vram_bytes() + eff_free)
+                .saturating_sub(headroom_mib.saturating_mul(1024 * 1024));
+            let target_slots =
+                q4_vmm_align32_slots_1664b_ir((total_avail / Q4_NVFP4_EXPERT_BYTES) as u64)
+                    as usize;
+            let min_slots = Q4_LAYERS * Q4_TOP_K;
+            if !crate::generated_low_ir::bevy_unified_cap_ok_1633_ir(
+                target_slots as u64,
+                min_slots as u64,
+            ) {
+                true
+            } else {
+                if target_slots < pool.table.cap_slots {
+                    let lut_all = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            h_lut_buf.host_ptr as *mut i32,
+                            Q4_LAYERS * Q4_NUM_EXPERTS,
+                        )
+                    };
+                    pool.shrink_slots_vmm_1664b(target_slots, lut_all)?;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoD_v2)(
+                                d_lut_buf.ptr,
+                                h_lut_buf.host_ptr.cast(),
+                                Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                            ),
+                            "drafter_shrink_vmm_slot_lut_1664b",
+                        )?;
+                    }
+                    pool.table.layer_lut_dirty = [false; Q4_LAYERS];
+                }
+                false
+            }
+        };
+        if need_full_release {
+            self.release_bevy_cache_and_graphs_1664()?;
+        }
+        Ok(())
+    }
+
     /// Blocking quiesce of any in-flight background `h2d_stream` promotions before entering
     /// non-dual-LUT unified callers (`prepare_unified_pf_slots`, `run_unified_nvfp4_moe_bevy`).
     pub(crate) fn flush_dual_lut_promotions_blocking_1664(&self) -> Result<(), String> {
@@ -606,8 +694,9 @@ impl Qwen4GpuEngine {
         Ok(())
     }
 
-    /// Ensures the `#1664` zero-sync dual-tier pool is allocated BEFORE CUDA Graph capture/replay
-    /// and retires any completed background `h2d_stream` promotions without blocking `compute_stream`.
+    /// Ensures the `#1664` zero-sync dual-tier pool is allocated (or VMM-grown back to full decode
+    /// capacity after a `16K` prefill, `#1664B`) BEFORE CUDA Graph capture/replay, and retires any
+    /// completed background `h2d_stream` promotions without blocking `compute_stream`.
     pub(crate) fn ensure_dual_lut_step_1664(&self, b: usize) -> Result<bool, String> {
         if self.spilled_layers == Q4_LAYERS
             && self.bevy_enabled
@@ -621,6 +710,8 @@ impl Qwen4GpuEngine {
                 headroom_mib,
             )?;
             *self.bevy_cache.borrow_mut() = allocated;
+        } else if self.spilled_layers == Q4_LAYERS && self.bevy_enabled {
+            self.maybe_grow_vmm_pool_for_decode_1664b()?;
         }
         let has_dual_pool = self.bevy_cache.borrow().as_ref().is_some_and(|bc| {
             bc.unified.is_some() && bc.d_slot_lut.is_some() && bc.d_window_top8_ids.is_some()
@@ -636,6 +727,386 @@ impl Qwen4GpuEngine {
             self.retire_and_upload_dual_lut_1664(false)?;
         }
         Ok(ok)
+    }
+
+    fn effective_free_vram_bytes_1664b(&self) -> Result<usize, String> {
+        let (free_hw, total_hw) = self.ctx.mem_info()?;
+        Ok(
+            if let Ok(mib_str) = std::env::var("LEANSONIC_VRAM_BUDGET_MIB") {
+                if let Ok(mib) = mib_str.trim().parse::<usize>() {
+                    let budget_b = mib.saturating_mul(1024 * 1024);
+                    let used_b = total_hw.saturating_sub(free_hw);
+                    budget_b.saturating_sub(used_b).min(free_hw)
+                } else {
+                    free_hw
+                }
+            } else {
+                free_hw
+            },
+        )
+    }
+
+    /// Issue `#1664` Phase B: when transitioning from load-time Band 0 (`4,864` slots) or post-`16K`
+    /// prefill back into Decode / Speculative Verify, maps VMM Band 1 up to full decode capacity
+    /// (`6,720–7,136` slots) in place (`0` `CUdeviceptr` or CUDA Graph invalidation) and bulk-H2Ds
+    /// Band 1 so Decode immediately starts at `97%+` hit rate.
+    fn maybe_grow_vmm_pool_for_decode_1664b(&self) -> Result<(), String> {
+        let cur_grow_key = (self.verify_snap.is_some(), self.d_logits_c4.is_some());
+        {
+            let bc_ref = self.bevy_cache.borrow();
+            let Some(bc) = bc_ref.as_ref() else {
+                return Ok(());
+            };
+            let Some(pool) = bc.unified.as_ref() else {
+                return Ok(());
+            };
+            if !pool.is_vmm_backed() || pool.decode_grow_key_1664b == Some(cur_grow_key) {
+                return Ok(());
+            }
+        }
+        let headroom_mib = self.compute_unified_pool_headroom_mib_1664();
+        let eff_free = self.effective_free_vram_bytes_1664b()?;
+        let need_grow = {
+            let mut bc_guard = self.bevy_cache.borrow_mut();
+            let Some(bc) = bc_guard.as_mut() else {
+                return Ok(());
+            };
+            let Some(pool) = bc.unified.as_mut() else {
+                return Ok(());
+            };
+            if !pool.is_vmm_backed() {
+                return Ok(());
+            }
+            let total_avail = (pool.mapped_vram_bytes() + eff_free)
+                .saturating_sub(headroom_mib.saturating_mul(1024 * 1024));
+            let target_cap =
+                q4_vmm_align32_slots_1664b_ir((total_avail / Q4_NVFP4_EXPERT_BYTES) as u64)
+                    as usize;
+            if target_cap >= pool.table.cap_slots + 64 {
+                Some(target_cap)
+            } else {
+                pool.decode_grow_key_1664b = Some(cur_grow_key);
+                None
+            }
+        };
+        let Some(target_cap) = need_grow else {
+            return Ok(());
+        };
+        self.ctx.sync_compute()?;
+        self.flush_dual_lut_promotions_blocking_1664()?;
+        let mut bc_guard = self.bevy_cache.borrow_mut();
+        let Some(bc) = bc_guard.as_mut() else {
+            return Ok(());
+        };
+        let (Some(pool), Some(h_lut_buf), Some(d_lut_buf)) = (
+            bc.unified.as_mut(),
+            bc.h_slot_lut.as_ref(),
+            bc.d_slot_lut.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        if pool.grow_slots_vmm_1664b(target_cap).is_err() {
+            return Ok(());
+        }
+        pool.decode_grow_key_1664b = Some(cur_grow_key);
+        let do_prewarm = std::env::var("LEANSONIC_NVFP4_UNIFIED_PREWARM")
+            .ok()
+            .as_deref()
+            != Some("0");
+        if do_prewarm && !pool.table.free_slots.is_empty() {
+            let new_cap = pool.table.cap_slots;
+            let target_per_l = (new_cap / Q4_LAYERS).min(Q4_NUM_EXPERTS);
+            let h_lut_all = unsafe {
+                core::slice::from_raw_parts_mut(
+                    h_lut_buf.host_ptr as *mut i32,
+                    Q4_LAYERS * Q4_NUM_EXPERTS,
+                )
+            };
+            let mut uploaded_any = false;
+            for (li, layer) in self.layers.iter().enumerate() {
+                let (gu, gusc, gusc2, dn, dnsc, dnsc2) = match &layer.moe {
+                    MoeWeightsGpu::Nvfp4 {
+                        gate_up: TierBuf::HostPinned(gu),
+                        gate_up_sc: TierBuf::HostPinned(gusc),
+                        gate_up_sc2: TierBuf::HostPinned(gusc2),
+                        down: TierBuf::HostPinned(dn),
+                        down_sc: TierBuf::HostPinned(dnsc),
+                        down_sc2: TierBuf::HostPinned(dnsc2),
+                    } => (gu, gusc, gusc2, dn, dnsc, dnsc2),
+                    _ => continue,
+                };
+                let cur_res = pool.table.slot_of[li].iter().filter(|&&s| s >= 0).count();
+                let want_add = target_per_l.saturating_sub(cur_res);
+                if want_add == 0 {
+                    continue;
+                }
+                let chosen = pool.table.select_band1_restore_experts_1664b(li, want_add);
+                let mut added: Vec<(usize, usize)> = Vec::with_capacity(chosen.len());
+                for eu in chosen {
+                    let Some(su_u16) = pool.table.free_slots.pop() else {
+                        break;
+                    };
+                    let su = su_u16 as usize;
+                    pool.table.owner_of[su] = (li as u8, eu as u8);
+                    pool.table.slot_of[li][eu] = su as i32;
+                    if pool.table.freq[li][eu] == 0 {
+                        pool.table.freq[li][eu] = Q4_PROMO_PREWARM_INIT_FREQ_1664_SSOT;
+                    }
+                    h_lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
+                    added.push((eu, su));
+                }
+                if added.is_empty() {
+                    continue;
+                }
+                uploaded_any = true;
+                let (e0, s0) = added[0];
+                let all_contig = added
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(eu, su))| eu == e0 + i && su == s0 + i);
+                unsafe {
+                    let s = self.ctx.h2d_stream;
+                    let h2d = self.ctx.api.cuMemcpyHtoDAsync_v2;
+                    if all_contig {
+                        let n = added.len();
+                        check_cu(
+                            (h2d)(
+                                pool.gate_up.ptr + (s0 * Q4_NVFP4_GU_STRIDE) as u64,
+                                gu.host_ptr.add(e0 * Q4_NVFP4_GU_STRIDE).cast(),
+                                n * Q4_NVFP4_GU_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_gu",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                pool.gate_up_sc.ptr + (s0 * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                gusc.host_ptr.add(e0 * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                n * Q4_NVFP4_GUSC_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_gusc",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                pool.gate_up_sc2.ptr + (s0 * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                gusc2.host_ptr.add(e0 * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                n * Q4_NVFP4_GUSC2_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_gusc2",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                pool.down.ptr + (s0 * Q4_NVFP4_DN_STRIDE) as u64,
+                                dn.host_ptr.add(e0 * Q4_NVFP4_DN_STRIDE).cast(),
+                                n * Q4_NVFP4_DN_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_dn",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                pool.down_sc.ptr + (s0 * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                dnsc.host_ptr.add(e0 * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                n * Q4_NVFP4_DNSC_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_dnsc",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                pool.down_sc2.ptr + (s0 * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                dnsc2.host_ptr.add(e0 * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                n * Q4_NVFP4_DNSC2_STRIDE,
+                                s,
+                            ),
+                            "grow_band1_dnsc2",
+                        )?;
+                    } else {
+                        for &(eu, su) in &added {
+                            check_cu(
+                                (h2d)(
+                                    pool.gate_up.ptr + (su * Q4_NVFP4_GU_STRIDE) as u64,
+                                    gu.host_ptr.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                    Q4_NVFP4_GU_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_gu_1",
+                            )?;
+                            check_cu(
+                                (h2d)(
+                                    pool.gate_up_sc.ptr + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                    gusc.host_ptr.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                    Q4_NVFP4_GUSC_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_gusc_1",
+                            )?;
+                            check_cu(
+                                (h2d)(
+                                    pool.gate_up_sc2.ptr + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                    gusc2.host_ptr.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                    Q4_NVFP4_GUSC2_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_gusc2_1",
+                            )?;
+                            check_cu(
+                                (h2d)(
+                                    pool.down.ptr + (su * Q4_NVFP4_DN_STRIDE) as u64,
+                                    dn.host_ptr.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                    Q4_NVFP4_DN_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_dn_1",
+                            )?;
+                            check_cu(
+                                (h2d)(
+                                    pool.down_sc.ptr + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                    dnsc.host_ptr.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                    Q4_NVFP4_DNSC_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_dnsc_1",
+                            )?;
+                            check_cu(
+                                (h2d)(
+                                    pool.down_sc2.ptr + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                    dnsc2.host_ptr.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                    Q4_NVFP4_DNSC2_STRIDE,
+                                    s,
+                                ),
+                                "grow_band1_dnsc2_1",
+                            )?;
+                        }
+                    }
+                }
+            }
+            if uploaded_any {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            d_lut_buf.ptr,
+                            h_lut_buf.host_ptr.cast(),
+                            Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                            self.ctx.h2d_stream,
+                        ),
+                        "grow_band1_slot_lut",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamSynchronize)(self.ctx.h2d_stream),
+                        "grow_band1_sync",
+                    )?;
+                }
+                pool.table.layer_lut_dirty = [false; Q4_LAYERS];
+            }
+        }
+        Ok(())
+    }
+
+    /// Issue `#1664` Phase B: prepares VMM-retained `UnifiedExpertPool` + Dual-Tier cold-expert
+    /// partition plan before large prefill (`>= 64` tokens), shrinking VMM tail slots in `< 0.5 ms`
+    /// only when needed so `1`-chunk `16K` prefill retains `~4,864` resident GDDR7 experts (`~48%`)
+    /// instead of dropping the entire pool and streaming `100%` (`16.88 GiB`) over PCIe.
+    pub(crate) fn prepare_dual_pool_for_prefill_1664b(
+        &mut self,
+        req_tokens: usize,
+        spilled_nvfp4_layers: &[usize],
+        is_ragged: bool,
+        loop_on: bool,
+    ) -> Result<Option<(DualPfPlan1664B, DualPoolDevicePtrs1664B)>, String> {
+        let env_on = self.hot_env.pf_pool_coop && self.hot_env.pf_stage;
+        if env_on
+            && self.spilled_layers == Q4_LAYERS
+            && self.bevy_enabled
+            && !is_ragged
+            && !loop_on
+            && req_tokens >= 64
+            && self.bevy_cache.borrow().is_none()
+            && self.ctx.vmm_granule_bytes().is_some()
+        {
+            let (headroom_mib, cap_opt) = if req_tokens > 5504 {
+                (4_672, Some(Q4_PF_16K_BASE_POOL_SLOTS_1664B_SSOT))
+            } else {
+                (self.compute_unified_pool_headroom_mib_1664(), None)
+            };
+            *self.bevy_cache.borrow_mut() =
+                BevyExpertCache::alloc_for_engine_with_headroom_and_cap(
+                    &self.ctx,
+                    &self.layers,
+                    self.spilled_layers,
+                    headroom_mib,
+                    cap_opt,
+                )?;
+        }
+        let (has_unified, is_vmm) = {
+            let bc_ref = self.bevy_cache.borrow();
+            match bc_ref.as_ref().and_then(|bc| bc.unified.as_ref()) {
+                Some(pool) => (true, pool.is_vmm_backed()),
+                None => (false, false),
+            }
+        };
+        if !q4_pf_pool_coop_eligible_1664b_ir(
+            self.spilled_layers as u64,
+            has_unified,
+            is_vmm,
+            req_tokens as u64,
+            is_ragged,
+            loop_on,
+            env_on,
+        ) {
+            return Ok(None);
+        }
+        self.ctx.sync_compute()?;
+        self.flush_dual_lut_promotions_blocking_1664()?;
+        let eff_free = self.effective_free_vram_bytes_1664b()?;
+        let mut bc_guard = self.bevy_cache.borrow_mut();
+        let Some(bc) = bc_guard.as_mut() else {
+            return Ok(None);
+        };
+        let (Some(pool), Some(h_lut_buf), Some(d_lut_buf)) = (
+            bc.unified.as_mut(),
+            bc.h_slot_lut.as_ref(),
+            bc.d_slot_lut.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let pool_mapped = pool.mapped_vram_bytes();
+        let retain_bytes = q4_pf_target_retain_bytes_1664b_ir(
+            pool_mapped as u64,
+            eff_free as u64,
+            req_tokens as u64,
+            Q4_PF_DEFAULT_STAGE_RESERVE_BYTES_1664B_SSOT as u64,
+        ) as usize;
+        let retain_slots =
+            q4_vmm_align32_slots_1664b_ir((retain_bytes / Q4_NVFP4_EXPERT_BYTES) as u64) as usize;
+        if retain_slots < Q4_LAYERS * Q4_TOP_K {
+            return Ok(None);
+        }
+        if retain_slots < pool.table.cap_slots {
+            let lut_all = unsafe {
+                core::slice::from_raw_parts_mut(
+                    h_lut_buf.host_ptr as *mut i32,
+                    Q4_LAYERS * Q4_NUM_EXPERTS,
+                )
+            };
+            pool.shrink_slots_vmm_1664b(retain_slots, lut_all)?;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                        d_lut_buf.ptr,
+                        h_lut_buf.host_ptr.cast(),
+                        Q4_LAYERS * Q4_NUM_EXPERTS * 4,
+                    ),
+                    "shrink_vmm_slot_lut_1664b",
+                )?;
+            }
+            pool.table.layer_lut_dirty = [false; Q4_LAYERS];
+        }
+        let plan = build_dual_pf_plan_1664b(&pool.table.slot_of, spilled_nvfp4_layers);
+        let ptrs = pool.device_ptrs_1664b();
+        Ok(Some((plan, ptrs)))
     }
 
     #[inline]
