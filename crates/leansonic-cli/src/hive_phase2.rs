@@ -1341,11 +1341,10 @@ pub fn cmd_watch(args: &[String]) -> Result<(), String> {
         let cooldown_elapsed = last_trial_done
             .map(|t| t.elapsed().as_secs() >= cooldown_secs)
             .unwrap_or(true);
-        let gpu_snaps = query_live_gpu_snapshots().ok();
-        let telemetry_ok = if dry_run && gpu_snaps.is_none() {
+        let telemetry_ok = if dry_run {
             true
         } else {
-            gpu_snaps.as_ref().is_some_and(|snaps| {
+            query_live_gpu_snapshots().ok().is_some_and(|snaps| {
                 snaps.iter().any(|g| {
                     allow_gpus.contains(&g.index)
                         && g.to_idle_telemetry(true, 6000, ledger.policy.min_idle_secs)

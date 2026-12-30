@@ -20,15 +20,19 @@ use leansonic_core::generated_low_ir::{
     dory2_cold_long_short_out_skip_draft_1491_ir, dory2_gamma_clamp_1465_ir,
     dory2_max1_host_answer_eligible_1485_ir, dory2_serve_max_new_clamp_1465_ir,
     dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
-    dory2_serve_prompt_fits_ctx_1465_ir, dory2_tool_none_spec_eligible_1473_ir,
+    dory2_serve_prompt_fits_ctx_1465_ir, dory2_stream_latch_tool_xml_1681_ir,
+    dory2_stream_safe_vis_limit_1681_ir, dory2_tool_none_spec_eligible_1473_ir,
     dory2_tool_none_spec_worth_draft_1473_ir, dory2_valid_num_loops_1423_ir,
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
-use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
+use leansonic_core::generated_spec::{
+    DORY2_TOOL_OPEN_TAG_BYTES_1681_SSOT, DORY2_TOOL_TAG_HOLDBACK_BYTES_1681_SSOT,
+    DORY2_VOCAB_1423_SSOT,
+};
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::serving::channel_dialects::Dory2Dialect;
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiToolDef, OpenAiUsage, ServingBackend,
     ServingTurnPipeline, StreamDelta, ToolChoice, ToolChoiceEnforcer, TurnStepDecision,
 };
 
@@ -43,6 +47,7 @@ struct Dory2ServeState {
 
 pub struct Dory2ServingBackend {
     state: Mutex<Dory2ServeState>,
+    vocab_bytes: Arc<Vec<Vec<u8>>>,
     grammar_vocab: Arc<SharedGrammarVocab>,
     device_name: String,
     max_ctx: usize,
@@ -66,11 +71,12 @@ impl Dory2ServingBackend {
         gpu.set_draft_loops(draft_loops)?;
 
         let vocab_size = gpu.tokenizer().vocab_size().min(DORY2_VOCAB_1423_SSOT);
-        let mut vocab_bytes = Vec::with_capacity(vocab_size);
+        let mut raw_vocab_bytes = Vec::with_capacity(vocab_size);
         for id in 0..vocab_size {
-            vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
+            raw_vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
         }
-        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let vocab_bytes = Arc::new(raw_vocab_bytes.clone());
+        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(raw_vocab_bytes));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
         let gamma = dory2_gamma_clamp_1465_ir(
@@ -86,6 +92,7 @@ impl Dory2ServingBackend {
                 last_salt: (default_num_loops, kv_mode, 0),
                 prefix_cache: Dory2PrefixCache::new(4),
             }),
+            vocab_bytes,
             grammar_vocab,
             device_name,
             max_ctx,
@@ -360,6 +367,7 @@ impl ServingBackend for Dory2ServingBackend {
 
         let mut reasoning_ids: Vec<u32> = Vec::new();
         let mut visible_ids: Vec<u32> = Vec::new();
+        let mut streamer = Dory2ChannelStreamer1681::new(&self.vocab_bytes, tools_active);
 
         // Issue `#1485`: When `max_tokens == 1` hits an exact same-engine `FullState` snapshot
         // (with `first_logits` present whenever `need_first_logits` is true and no salt switch),
@@ -413,13 +421,15 @@ impl ServingBackend for Dory2ServingBackend {
         let (all_generated, hit_stop, cached_tokens) = if let Some(first_tok_host) = max1_host_sel {
             let mut gen = Vec::with_capacity(1);
             let mut stopped = false;
-            let (dec, keep_tok) = dory2_observe_committed_token_1605(
+            let (dec, keep_tok) = dory2_observe_and_stream_token_1681(
                 &mut turn_pipe,
                 first_tok_host,
                 &mut in_think,
                 &mut reasoning_ids,
                 &mut visible_ids,
                 grammar.as_mut(),
+                &mut streamer,
+                on_event,
             );
             match dec {
                 TurnStepDecision::StopEos => stopped = true,
@@ -463,13 +473,15 @@ impl ServingBackend for Dory2ServingBackend {
                 };
                 let mut stopped = false;
                 while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
-                    let (dec, keep_tok) = dory2_observe_committed_token_1605(
+                    let (dec, keep_tok) = dory2_observe_and_stream_token_1681(
                         &mut turn_pipe,
                         cur,
                         &mut in_think,
                         &mut reasoning_ids,
                         &mut visible_ids,
                         Some(cg),
+                        &mut streamer,
+                        on_event,
                     );
                     match dec {
                         TurnStepDecision::StopEos => {
@@ -485,13 +497,15 @@ impl ServingBackend for Dory2ServingBackend {
                                 }
                                 let _ = guard.gpu.forward_token(cur)?;
                             }
-                            let close_dec = dory2_observe_committed_token_1605(
+                            let close_dec = dory2_observe_and_stream_token_1681(
                                 &mut turn_pipe,
                                 DORY2_TOK_THINK_END,
                                 &mut in_think,
                                 &mut reasoning_ids,
                                 &mut visible_ids,
                                 None,
+                                &mut streamer,
+                                on_event,
                             )
                             .0;
                             gen.push(DORY2_TOK_THINK_END);
@@ -549,13 +563,15 @@ impl ServingBackend for Dory2ServingBackend {
                             {
                                 let last_idx = emitted.len() - 1;
                                 for &tok in &emitted[..last_idx] {
-                                    let (b_dec, b_keep) = dory2_observe_committed_token_1605(
+                                    let (b_dec, b_keep) = dory2_observe_and_stream_token_1681(
                                         &mut turn_pipe,
                                         tok,
                                         &mut in_think,
                                         &mut reasoning_ids,
                                         &mut visible_ids,
                                         Some(cg),
+                                        &mut streamer,
+                                        on_event,
                                     );
                                     if b_dec == TurnStepDecision::StopEos {
                                         stopped = true;
@@ -633,13 +649,15 @@ impl ServingBackend for Dory2ServingBackend {
                         && pre_gen.len() < max_new
                         && !turn_pipe.is_cancelled()
                     {
-                        let (dec, keep_tok) = dory2_observe_committed_token_1605(
+                        let (dec, keep_tok) = dory2_observe_and_stream_token_1681(
                             &mut turn_pipe,
                             cur_tok,
                             &mut in_think,
                             &mut reasoning_ids,
                             &mut visible_ids,
                             None,
+                            &mut streamer,
+                            on_event,
                         );
                         match dec {
                             TurnStepDecision::StopEos => {
@@ -655,13 +673,15 @@ impl ServingBackend for Dory2ServingBackend {
                                     }
                                     let _ = guard.gpu.forward_token(cur_tok)?;
                                 }
-                                let close_dec = dory2_observe_committed_token_1605(
+                                let close_dec = dory2_observe_and_stream_token_1681(
                                     &mut turn_pipe,
                                     DORY2_TOK_THINK_END,
                                     &mut in_think,
                                     &mut reasoning_ids,
                                     &mut visible_ids,
                                     None,
+                                    &mut streamer,
+                                    on_event,
                                 )
                                 .0;
                                 pre_gen.push(DORY2_TOK_THINK_END);
@@ -725,13 +745,15 @@ impl ServingBackend for Dory2ServingBackend {
                         )? {
                             let n_em = emitted.len();
                             for &tok in &emitted[..n_em - 1] {
-                                let (b_dec, b_keep) = dory2_observe_committed_token_1605(
+                                let (b_dec, b_keep) = dory2_observe_and_stream_token_1681(
                                     &mut turn_pipe,
                                     tok,
                                     &mut in_think,
                                     &mut reasoning_ids,
                                     &mut visible_ids,
                                     None,
+                                    &mut streamer,
+                                    on_event,
                                 );
                                 if b_dec == TurnStepDecision::StopEos {
                                     stopped_early = true;
@@ -782,25 +804,29 @@ impl ServingBackend for Dory2ServingBackend {
                             None
                         };
                         if rem_budget_opt == Some(0) {
-                            let (dec, _keep) = dory2_observe_committed_token_1605(
+                            let (dec, _keep) = dory2_observe_and_stream_token_1681(
                                 &mut turn_pipe,
                                 cur_tok,
                                 &mut in_think,
                                 &mut reasoning_ids,
                                 &mut visible_ids,
                                 None,
+                                &mut streamer,
+                                on_event,
                             );
                             if dec == TurnStepDecision::StopEos {
                                 stopped_final = true;
                                 break;
                             }
-                            let close_dec = dory2_observe_committed_token_1605(
+                            let close_dec = dory2_observe_and_stream_token_1681(
                                 &mut turn_pipe,
                                 DORY2_TOK_THINK_END,
                                 &mut in_think,
                                 &mut reasoning_ids,
                                 &mut visible_ids,
                                 None,
+                                &mut streamer,
+                                on_event,
                             )
                             .0;
                             pre_gen.push(DORY2_TOK_THINK_END);
@@ -834,13 +860,15 @@ impl ServingBackend for Dory2ServingBackend {
                                 use_spec,
                                 forbidden_tok,
                                 |tok| {
-                                    let (dec, _keep) = dory2_observe_committed_token_1605(
+                                    let (dec, _keep) = dory2_observe_and_stream_token_1681(
                                         &mut turn_pipe,
                                         tok,
                                         &mut in_think,
                                         &mut reasoning_ids,
                                         &mut visible_ids,
                                         None,
+                                        &mut streamer,
+                                        on_event,
                                     );
                                     if dec == TurnStepDecision::ForceCloseThinking {
                                         force_close_pending = true;
@@ -863,13 +891,15 @@ impl ServingBackend for Dory2ServingBackend {
                             let _ = guard
                                 .gpu
                                 .forward_token_with_draft_sync_1605(last_tok, use_spec, None)?;
-                            let close_dec = dory2_observe_committed_token_1605(
+                            let close_dec = dory2_observe_and_stream_token_1681(
                                 &mut turn_pipe,
                                 DORY2_TOK_THINK_END,
                                 &mut in_think,
                                 &mut reasoning_ids,
                                 &mut visible_ids,
                                 None,
+                                &mut streamer,
+                                on_event,
                             )
                             .0;
                             pre_gen.push(DORY2_TOK_THINK_END);
@@ -904,25 +934,9 @@ impl ServingBackend for Dory2ServingBackend {
             (all_generated, hit_stop, cached_tokens)
         };
 
-        let reasoning_content = guard
-            .gpu
-            .tokenizer()
-            .decode(&reasoning_ids)
-            .trim()
-            .to_string();
-        let raw_visible = guard.gpu.tokenizer().decode(&visible_ids);
-        let (visible_text, tool_calls_json) = if tools_active {
-            parse_dory2_xml_tool_calls_for_tools(&raw_visible, &req.tools)
-        } else {
-            (raw_visible.trim().to_string(), Vec::new())
-        };
-
-        if !reasoning_content.is_empty() {
-            on_event(StreamDelta::Reasoning(&reasoning_content));
-        }
-        if !visible_text.is_empty() {
-            on_event(StreamDelta::Visible(&visible_text));
-        }
+        drop(guard);
+        let (reasoning_content, visible_text, tool_calls_json) =
+            streamer.finalize(&req.tools, cancel.load(Ordering::Relaxed), on_event);
 
         let finish_reason = if !tool_calls_json.is_empty() {
             FinishReason::ToolCalls
@@ -949,6 +963,271 @@ impl ServingBackend for Dory2ServingBackend {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+/// Issue `#1681`: Incremental UTF-8 channel delta streamer for `Dory2ServingBackend`,
+/// backed by Lean 4 `LowRustIR` `dory2_stream_latch_tool_xml_1681_ir` and
+/// `dory2_stream_safe_vis_limit_1681_ir`:
+/// - Flushes complete UTF-8 codepoints immediately per committed token when `!tools_active`
+///   (`0 B` holdback, solving the `200×` end-of-turn SSE buffering TTFT defect).
+/// - When `tools_active`, holds back at most `<= 10 B` (`"<tool_call>".len() - 1`) on trailing
+///   prefixes of `"<tool_call>"` and latches at `open_tag_pos` once `DORY2_TOK_TOOL_CALL` or
+///   `"<tool_call>"` appears so `0` raw XML bytes ever leak to `StreamDelta::Visible`.
+pub(crate) struct Dory2ChannelStreamer1681<'a> {
+    vocab_bytes: &'a [Vec<u8>],
+    tools_active: bool,
+    reasoning_bytes: Vec<u8>,
+    think_cursor: usize,
+    think_started: bool,
+    visible_bytes: Vec<u8>,
+    vis_cursor: usize,
+    vis_started: bool,
+    streamed_vis_text: String,
+    latched_tool_xml: bool,
+    open_tag_pos: usize,
+}
+
+impl<'a> Dory2ChannelStreamer1681<'a> {
+    const TOOL_OPEN_TAG: &'static [u8] = b"<tool_call>";
+
+    pub(crate) fn new(vocab_bytes: &'a [Vec<u8>], tools_active: bool) -> Self {
+        debug_assert_eq!(
+            Self::TOOL_OPEN_TAG.len(),
+            DORY2_TOOL_OPEN_TAG_BYTES_1681_SSOT
+        );
+        Self {
+            vocab_bytes,
+            tools_active,
+            reasoning_bytes: Vec::new(),
+            think_cursor: 0,
+            think_started: false,
+            visible_bytes: Vec::new(),
+            vis_cursor: 0,
+            vis_started: false,
+            streamed_vis_text: String::new(),
+            latched_tool_xml: false,
+            open_tag_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn token_bytes(&self, tok: u32) -> &'a [u8] {
+        self.vocab_bytes
+            .get(tok as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn is_ascii_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\n' | b'\r' | b'\t')
+    }
+
+    pub(crate) fn on_reasoning_token(
+        &mut self,
+        tok: u32,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) {
+        self.reasoning_bytes
+            .extend_from_slice(self.token_bytes(tok));
+        if !self.think_started {
+            while self.think_cursor < self.reasoning_bytes.len()
+                && Self::is_ascii_ws(self.reasoning_bytes[self.think_cursor])
+            {
+                self.think_cursor += 1;
+            }
+            if self.think_cursor < self.reasoning_bytes.len() {
+                self.think_started = true;
+            }
+        }
+        if self.think_cursor < self.reasoning_bytes.len() {
+            let mut chunk_buf = Vec::new();
+            if let Ok(consumed) =
+                crate::write_utf8_prefix(&mut chunk_buf, &self.reasoning_bytes[self.think_cursor..])
+            {
+                if consumed > 0 {
+                    self.think_cursor += consumed;
+                    if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                        on_event(StreamDelta::Reasoning(s));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_visible_token(&mut self, tok: u32, on_event: &mut dyn FnMut(StreamDelta<'_>)) {
+        let saw_tool_tok = tok == DORY2_TOK_TOOL_CALL;
+        if self.tools_active && !self.latched_tool_xml && saw_tool_tok {
+            self.open_tag_pos = self.visible_bytes.len();
+        }
+        self.visible_bytes.extend_from_slice(self.token_bytes(tok));
+        if !self.vis_started {
+            let ws_bound = if self.tools_active && (self.latched_tool_xml || saw_tool_tok) {
+                self.open_tag_pos.min(self.visible_bytes.len())
+            } else {
+                self.visible_bytes.len()
+            };
+            while self.vis_cursor < ws_bound
+                && Self::is_ascii_ws(self.visible_bytes[self.vis_cursor])
+            {
+                self.vis_cursor += 1;
+            }
+            if self.vis_cursor < ws_bound {
+                self.vis_started = true;
+            }
+        }
+
+        let mut found_open_tag = false;
+        let mut tail_lt_holdback = 0usize;
+        if self.tools_active && !self.latched_tool_xml {
+            let scan_start = self
+                .vis_cursor
+                .saturating_sub(DORY2_TOOL_TAG_HOLDBACK_BYTES_1681_SSOT);
+            if self.visible_bytes.len().saturating_sub(scan_start)
+                >= DORY2_TOOL_OPEN_TAG_BYTES_1681_SSOT
+            {
+                if let Some(rel) = self.visible_bytes[scan_start..]
+                    .windows(DORY2_TOOL_OPEN_TAG_BYTES_1681_SSOT)
+                    .position(|w| w == Self::TOOL_OPEN_TAG)
+                {
+                    found_open_tag = true;
+                    self.open_tag_pos = (scan_start + rel).max(self.vis_cursor);
+                }
+            }
+            if !found_open_tag && !saw_tool_tok {
+                let avail = self.visible_bytes.len().saturating_sub(self.vis_cursor);
+                let max_hb = avail.min(DORY2_TOOL_TAG_HOLDBACK_BYTES_1681_SSOT);
+                for hb in (1..=max_hb).rev() {
+                    let tail = &self.visible_bytes[self.visible_bytes.len() - hb..];
+                    if Self::TOOL_OPEN_TAG.starts_with(tail) {
+                        tail_lt_holdback = hb;
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.latched_tool_xml = dory2_stream_latch_tool_xml_1681_ir(
+            self.tools_active,
+            self.latched_tool_xml,
+            saw_tool_tok,
+            found_open_tag,
+        );
+        let safe_limit = dory2_stream_safe_vis_limit_1681_ir(
+            self.tools_active,
+            self.latched_tool_xml,
+            self.visible_bytes.len() as u64,
+            self.vis_cursor as u64,
+            self.open_tag_pos as u64,
+            tail_lt_holdback as u64,
+        ) as usize;
+
+        if self.vis_cursor < safe_limit {
+            let mut chunk_buf = Vec::new();
+            if let Ok(consumed) = crate::write_utf8_prefix(
+                &mut chunk_buf,
+                &self.visible_bytes[self.vis_cursor..safe_limit],
+            ) {
+                if consumed > 0 {
+                    self.vis_cursor += consumed;
+                    if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                        self.streamed_vis_text.push_str(s);
+                        on_event(StreamDelta::Visible(s));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finalize(
+        self,
+        tools: &[OpenAiToolDef],
+        cancelled: bool,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> (String, String, Vec<String>) {
+        if !cancelled && self.think_cursor < self.reasoning_bytes.len() {
+            let tail = String::from_utf8_lossy(&self.reasoning_bytes[self.think_cursor..]);
+            let tail_t = if self.think_started {
+                tail.trim_end()
+            } else {
+                tail.trim()
+            };
+            if !tail_t.is_empty() {
+                on_event(StreamDelta::Reasoning(tail_t));
+            }
+        }
+        let reasoning_content = String::from_utf8_lossy(&self.reasoning_bytes)
+            .trim()
+            .to_string();
+        let raw_visible = String::from_utf8_lossy(&self.visible_bytes);
+        let (visible_text, tool_calls_json) = if self.tools_active {
+            parse_dory2_xml_tool_calls_for_tools(&raw_visible, tools)
+        } else {
+            (raw_visible.trim().to_string(), Vec::new())
+        };
+
+        if !cancelled {
+            if !self.tools_active {
+                if self.vis_cursor < self.visible_bytes.len() {
+                    let tail = String::from_utf8_lossy(&self.visible_bytes[self.vis_cursor..]);
+                    let tail_t = if self.vis_started {
+                        tail.trim_end()
+                    } else {
+                        tail.trim()
+                    };
+                    if !tail_t.is_empty() {
+                        on_event(StreamDelta::Visible(tail_t));
+                    }
+                }
+            } else {
+                let emitted_trimmed = self.streamed_vis_text.trim_end();
+                if visible_text.len() > emitted_trimmed.len()
+                    && visible_text.starts_with(emitted_trimmed)
+                {
+                    let rem_vis = &visible_text[emitted_trimmed.len()..];
+                    if !rem_vis.is_empty() {
+                        on_event(StreamDelta::Visible(rem_vis));
+                    }
+                } else if emitted_trimmed.is_empty() && !visible_text.is_empty() {
+                    on_event(StreamDelta::Visible(&visible_text));
+                }
+            }
+        }
+
+        (reasoning_content, visible_text, tool_calls_json)
+    }
+}
+
+/// Issue `#1681`: Observes a committed Dory2 token via `dory2_observe_committed_token_1605` and
+/// immediately emits any newly completed UTF-8 reasoning/visible delta to `on_event`.
+#[allow(clippy::too_many_arguments)]
+fn dory2_observe_and_stream_token_1681(
+    turn_pipe: &mut ServingTurnPipeline<Dory2Dialect>,
+    tok: u32,
+    in_think: &mut bool,
+    reasoning_ids: &mut Vec<u32>,
+    visible_ids: &mut Vec<u32>,
+    grammar: Option<&mut CompiledGrammar>,
+    streamer: &mut Dory2ChannelStreamer1681<'_>,
+    on_event: &mut dyn FnMut(StreamDelta<'_>),
+) -> (TurnStepDecision, bool) {
+    let prev_r = reasoning_ids.len();
+    let prev_v = visible_ids.len();
+    let res = dory2_observe_committed_token_1605(
+        turn_pipe,
+        tok,
+        in_think,
+        reasoning_ids,
+        visible_ids,
+        grammar,
+    );
+    if reasoning_ids.len() > prev_r {
+        streamer.on_reasoning_token(tok, on_event);
+    }
+    if visible_ids.len() > prev_v {
+        streamer.on_visible_token(tok, on_event);
+    }
+    res
 }
 
 /// Issue `#1605`: Unified Lean-governed per-token observation & thinking-budget enforcement
@@ -1336,5 +1615,212 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Issue `#1681` Real Red→Green regression test:
+    /// 1. Proves token-by-token incremental `StreamDelta::Reasoning` and `StreamDelta::Visible`
+    ///    emission BEFORE turn completion (`!tools_active` -> `0` end-of-turn buffering, including
+    ///    split multi-byte UTF-8 codepoints and leading-whitespace trim parity).
+    /// 2. Proves fail-closed `<tool_call>` XML holdback when `tools_active == true`:
+    ///    - Prose preamble streams live prior to `<tool_call>`.
+    ///    - Both special-token `DORY2_TOK_TOOL_CALL` and split character prefixes (`"<tool"`,
+    ///      `"_call>"`) hold back `0` raw XML bytes from `StreamDelta::Visible` while extracting
+    ///      `tool_calls_json` identically to non-streaming.
+    ///    - Undeclared tool names (`#1483`) fail closed into `visible_text` and flush cleanly at
+    ///      `finalize` so streaming and non-streaming visible outputs match 100%.
+    #[test]
+    fn red_green_1681_dory2_incremental_stream_and_tool_holdback() {
+        let mut vocab = vec![Vec::new(); 256];
+        vocab[DORY2_TOK_TOOL_CALL as usize] = b"<tool_call>".to_vec();
+        vocab[100] = b"\n".to_vec();
+        vocab[101] = b"Plan".to_vec();
+        vocab[102] = b" step".to_vec();
+        vocab[103] = b"\n\n".to_vec();
+        vocab[104] = b"Hello".to_vec();
+        vocab[105] = b", ".to_vec();
+        // Split 3-byte UTF-8 '語' (`E8 AA 9E`) across two tokens to test UTF-8 boundary holdback
+        vocab[106] = vec![0xE8, 0xAA];
+        vocab[107] = vec![0x9E, b'!'];
+        vocab[108] = b"<tool".to_vec();
+        vocab[109] =
+            b"_call><function=get_time><parameter=tz>UTC</parameter></function></tool_call>"
+                .to_vec();
+        vocab[110] =
+            b"<function=ghost_fn><parameter=x>1</parameter></function></tool_call>".to_vec();
+        vocab[111] = b"x < 5".to_vec();
+
+        // Case A: `!tools_active` -> immediate token-by-token streaming BEFORE finalize!
+        let mut st = Dory2ChannelStreamer1681::new(&vocab, false);
+        let mut events: Vec<(bool, String)> = Vec::new();
+        st.on_reasoning_token(100, &mut |ev| {
+            if let StreamDelta::Reasoning(s) = ev {
+                events.push((false, s.to_string()));
+            }
+        });
+        assert!(
+            events.is_empty(),
+            "leading whitespace must not emit empty/ws first reasoning chunk"
+        );
+        st.on_reasoning_token(101, &mut |ev| {
+            if let StreamDelta::Reasoning(s) = ev {
+                events.push((false, s.to_string()));
+            }
+        });
+        assert_eq!(
+            events.len(),
+            1,
+            "#1681 Red->Green: first reasoning token MUST emit live before finalize"
+        );
+        assert_eq!(events[0], (false, "Plan".to_string()));
+        st.on_reasoning_token(102, &mut |ev| {
+            if let StreamDelta::Reasoning(s) = ev {
+                events.push((false, s.to_string()));
+            }
+        });
+        assert_eq!(events.len(), 2);
+
+        st.on_visible_token(103, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                events.push((true, s.to_string()));
+            }
+        });
+        st.on_visible_token(104, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                events.push((true, s.to_string()));
+            }
+        });
+        // Critical Red->Green assertion: visible delta emitted mid-turn (before 105..107 & finalize)!
+        assert_eq!(
+            events.last(),
+            Some(&(true, "Hello".to_string())),
+            "#1681 Red->Green: visible delta MUST stream live on token 104 before turn end"
+        );
+        st.on_visible_token(105, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                events.push((true, s.to_string()));
+            }
+        });
+        let before_partial_utf8 = events.len();
+        st.on_visible_token(106, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                events.push((true, s.to_string()));
+            }
+        });
+        assert_eq!(
+            events.len(),
+            before_partial_utf8,
+            "incomplete 2/3-byte UTF-8 sequence must wait cleanly for continuation byte"
+        );
+        st.on_visible_token(107, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                events.push((true, s.to_string()));
+            }
+        });
+        let (r_out, v_out, tc_out) = st.finalize(&[], false, &mut |ev| match ev {
+            StreamDelta::Reasoning(s) => events.push((false, s.to_string())),
+            StreamDelta::Visible(s) => events.push((true, s.to_string())),
+            _ => {}
+        });
+        assert!(tc_out.is_empty());
+        assert_eq!(r_out, "Plan step");
+        assert_eq!(v_out, "Hello, 語!");
+        let streamed_r: String = events
+            .iter()
+            .filter(|(is_v, _)| !*is_v)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        let streamed_v: String = events
+            .iter()
+            .filter(|(is_v, _)| *is_v)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(streamed_r, r_out);
+        assert_eq!(streamed_v, v_out);
+
+        // Case B: `tools_active == true` with prose preamble + split `<tool` + `_call>...`
+        let tools = vec![OpenAiToolDef {
+            name: "get_time".to_string(),
+            description: "get current time".to_string(),
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}}}"
+                .to_string(),
+        }];
+        let mut st_tool = Dory2ChannelStreamer1681::new(&vocab, true);
+        let mut vis_chunks: Vec<String> = Vec::new();
+        st_tool.on_visible_token(104, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            vis_chunks,
+            vec!["Hello".to_string()],
+            "non-tag preamble must stream live even when tools_active == true"
+        );
+        // Non-tag `<` comparison (`x < 5`) must NOT stay stuck because `< 5` is not a prefix of `<tool_call>`
+        st_tool.on_visible_token(105, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        st_tool.on_visible_token(111, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        assert_eq!(vis_chunks.concat(), "Hello, x < 5");
+        // Split `<tool` prefix must hold back `5 <= 10` bytes, then latch on `_call>...` with 0 XML leaked!
+        let pre_xml_len = vis_chunks.len();
+        st_tool.on_visible_token(108, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        st_tool.on_visible_token(109, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        assert_eq!(
+            vis_chunks.len(),
+            pre_xml_len,
+            "zero raw `<tool_call>` XML bytes may leak into StreamDelta::Visible"
+        );
+        let (_, v_tool, tc_tool) = st_tool.finalize(&tools, false, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                vis_chunks.push(s.to_string());
+            }
+        });
+        assert_eq!(v_tool, "Hello, x < 5");
+        assert_eq!(vis_chunks.concat(), v_tool);
+        assert_eq!(tc_tool.len(), 1);
+        assert!(tc_tool[0].contains("\"get_time\""));
+
+        // Case C: `tools_active == true` with undeclared tool (`ghost_fn`) -> fail-closed visible flush at finalize!
+        let mut st_reject = Dory2ChannelStreamer1681::new(&vocab, true);
+        let mut rej_chunks: Vec<String> = Vec::new();
+        st_reject.on_visible_token(DORY2_TOK_TOOL_CALL, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                rej_chunks.push(s.to_string());
+            }
+        });
+        st_reject.on_visible_token(110, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                rej_chunks.push(s.to_string());
+            }
+        });
+        assert!(
+            rej_chunks.is_empty(),
+            "held back until closing tag & allowlist check"
+        );
+        let (_, v_rej, tc_rej) = st_reject.finalize(&tools, false, &mut |ev| {
+            if let StreamDelta::Visible(s) = ev {
+                rej_chunks.push(s.to_string());
+            }
+        });
+        assert!(
+            tc_rej.is_empty(),
+            "#1483 undeclared tool must not emit tool_calls"
+        );
+        assert_eq!(rej_chunks.concat(), v_rej);
     }
 }

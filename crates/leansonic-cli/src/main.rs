@@ -234,6 +234,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     let mut seed = 42u64;
     let mut allow_synthetic = false;
     let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
+    let mut dory2_num_loops: usize =
+        leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_LOOPS_1681_SSOT;
+    let mut dory2_draft_loops: usize =
+        leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_DRAFT_LOOPS_1681_SSOT;
+    let mut dory2_kv_mode = leansonic_core::dory2_gpu::Dory2KvMode::PerLoop;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -314,6 +319,27 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("missing value after --spec")?;
                 (spec_opt, spec_auto) = parse_spec_flag(raw)?;
             }
+            "--num-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --num-loops")?;
+                dory2_num_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --num-loops: {raw}"))?;
+            }
+            "--draft-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --draft-loops")?;
+                dory2_draft_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --draft-loops: {raw}"))?;
+            }
+            "--recurrent-kv-mode" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --recurrent-kv-mode")?;
+                dory2_kv_mode = parse_dory2_kv_mode_flag(raw)?;
+            }
             "--drafter" => {
                 i += 1;
                 drafter_path = Some(
@@ -381,6 +407,166 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     // Real Blackwell GPU execution when `--weights <dir>` is supplied!
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        if is_dory2_weights_path(dir) {
+            let enable_thinking = !is_qwen_thinking_disabled_effort(&effort);
+            let init_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16384)
+                .max(max_tokens + 1024);
+            let mut gpu = leansonic_core::dory2_gpu::Dory2GpuEngine::load_from_path(dir, init_ctx)?;
+            gpu.set_num_loops(dory2_num_loops)?;
+            gpu.set_kv_mode(dory2_kv_mode);
+            gpu.set_draft_loops(dory2_draft_loops)?;
+            let formatted = gpu.tokenizer().format_chat_turns(
+                &[leansonic_core::serving::ChatTurnRef {
+                    role: "user",
+                    content: &prompt_text,
+                    reasoning_content: "",
+                    tool_calls: &[],
+                }],
+                &[],
+                None,
+                enable_thinking,
+            );
+            let prompt_ids = gpu.tokenizer().encode(&formatted);
+            if prompt_ids.len() + max_tokens >= gpu.max_ctx() {
+                return Err(format!(
+                    "prompt_tokens ({}) + max_tokens ({max_tokens}) exceeds LEANSONIC_CTX ({})",
+                    prompt_ids.len(),
+                    gpu.max_ctx()
+                ));
+            }
+            let spec_gamma = leansonic_core::generated_low_ir::dory2_bench_spec_gamma_1681_ir(
+                spec_auto,
+                spec_opt.is_some(),
+                spec_opt
+                    .unwrap_or(leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_GAMMA_1681_SSOT)
+                    as u64,
+                dory2_num_loops as u64,
+                dory2_draft_loops as u64,
+            ) as usize;
+            let use_spec = spec_gamma > 0;
+            let vocab_size = gpu
+                .tokenizer()
+                .vocab_size()
+                .min(leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT);
+            let mut vocab_bytes = Vec::with_capacity(vocab_size);
+            for id in 0..vocab_size {
+                vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
+            }
+            let t_pf = Instant::now();
+            let first_tok = gpu.prefill_tokens(&prompt_ids, use_spec)?;
+            let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            let t_dec = Instant::now();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut in_think = enable_thinking;
+            let mut reasoning_ids = Vec::new();
+            let mut visible_ids = Vec::new();
+            let mut streamer = serve_dory2::Dory2ChannelStreamer1681::new(&vocab_bytes, false);
+            let mut printed_think_open = false;
+            let (gen, hit_stop, _stats) = gpu.decode_loop_draft_streaming_with_options_1473(
+                first_tok,
+                max_tokens,
+                spec_gamma.max(1),
+                &leansonic_core::dory2_gpu::DORY2_STOP_TOKENS,
+                &cancel,
+                use_spec,
+                None,
+                |tok_id| {
+                    if tok_id == leansonic_core::dory2_gpu::DORY2_TOK_THINK {
+                        in_think = true;
+                        return;
+                    }
+                    if tok_id == leansonic_core::dory2_gpu::DORY2_TOK_THINK_END {
+                        if in_think && !emit_json && show_thinking && printed_think_open {
+                            print!("\n</think>\n\n");
+                            let _ = io::stdout().flush();
+                        }
+                        in_think = false;
+                        return;
+                    }
+                    if in_think {
+                        reasoning_ids.push(tok_id);
+                        streamer.on_reasoning_token(tok_id, &mut |ev| {
+                            if !emit_json && show_thinking {
+                                if let leansonic_core::serving::StreamDelta::Reasoning(s) = ev {
+                                    if !printed_think_open {
+                                        println!("<think>");
+                                        printed_think_open = true;
+                                    }
+                                    print!("{s}");
+                                    let _ = io::stdout().flush();
+                                }
+                            }
+                        });
+                    } else {
+                        visible_ids.push(tok_id);
+                        streamer.on_visible_token(tok_id, &mut |ev| {
+                            if !emit_json {
+                                if let leansonic_core::serving::StreamDelta::Visible(s) = ev {
+                                    print!("{s}");
+                                    let _ = io::stdout().flush();
+                                }
+                            }
+                        });
+                    }
+                },
+            )?;
+            let (r_txt, v_txt, _) = streamer.finalize(&[], false, &mut |ev| match ev {
+                leansonic_core::serving::StreamDelta::Reasoning(s)
+                    if !emit_json && show_thinking =>
+                {
+                    if !printed_think_open {
+                        println!("<think>");
+                        printed_think_open = true;
+                    }
+                    print!("{s}");
+                    let _ = io::stdout().flush();
+                }
+                leansonic_core::serving::StreamDelta::Visible(s) if !emit_json => {
+                    print!("{s}");
+                    let _ = io::stdout().flush();
+                }
+                _ => {}
+            });
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let emitted = gen.len();
+            let dec_toks = emitted.saturating_sub(1);
+            let dec_tps = if dec_s > 0.0 && dec_toks > 0 {
+                dec_toks as f64 / dec_s
+            } else {
+                0.0
+            };
+            if emit_json {
+                let finish = if hit_stop { "stop" } else { "length" };
+                println!(
+                    "{{\"model\":\"nvidia-nemotron-labs-dory2.0-4b\",\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_tok_s\":{:.1},\"finish_reason\":\"{}\",\"reasoning_content\":{:?},\"content\":{:?}}}",
+                    prompt_ids.len(),
+                    emitted,
+                    prefill_ms,
+                    dec_tps,
+                    finish,
+                    r_txt,
+                    v_txt,
+                );
+            } else {
+                println!();
+                eprintln!(
+                    "[dory2] K={} spec={} prompt={} tok prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.2}s, stop={})",
+                    dory2_num_loops,
+                    if use_spec { "loop_draft" } else { "0" },
+                    prompt_ids.len(),
+                    prefill_ms,
+                    (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                    dec_tps,
+                    emitted,
+                    dec_s,
+                    hit_stop,
+                );
+            }
+            return Ok(());
+        }
         if !dir.is_dir() {
             return Err(format!(
                 "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
@@ -1273,16 +1459,42 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--spec <K>` (`0..=8`, MTP depth) or `--spec auto` (Qwen3.8: per-cycle choice between a
-/// suffix draft of up to 8 tokens and confidence-gated MTP at depth `1..=8`, #297/#306/v1.9.2).
+/// `--spec <K>` (`0..=8`, MTP depth), `--spec loop_draft` (Dory2.0-4B `gamma = 4`), or `--spec auto`.
 fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String> {
     if raw == "auto" {
         // MTP depth cap for `auto`: the whole `W = 8` verify window (#306).
         return Ok((Some(8), true));
     }
+    if raw.eq_ignore_ascii_case("loop_draft") {
+        return Ok((
+            Some(leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_GAMMA_1681_SSOT),
+            false,
+        ));
+    }
     raw.parse::<usize>()
         .map(|k| (Some(k), false))
-        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=8 or `auto`)"))
+        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=8, `loop_draft`, or `auto`)"))
+}
+
+pub(crate) fn is_dory2_weights_path(dir: &Path) -> bool {
+    leansonic_core::dory2_gpu::is_dory2_gguf(dir)
+        || (dir.is_dir()
+            && (dir
+                .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf")
+                .is_file()
+                || dir
+                    .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf")
+                    .is_file()))
+}
+
+fn parse_dory2_kv_mode_flag(raw: &str) -> Result<leansonic_core::dory2_gpu::Dory2KvMode, String> {
+    match raw {
+        "per_loop" => Ok(leansonic_core::dory2_gpu::Dory2KvMode::PerLoop),
+        "last_loop" => Ok(leansonic_core::dory2_gpu::Dory2KvMode::LastLoop),
+        other => Err(format!(
+            "invalid --recurrent-kv-mode: {other} (expected per_loop or last_loop)"
+        )),
+    }
 }
 
 fn parse_bench_tokens(spec: &str) -> Result<Vec<u32>, String> {
@@ -1327,6 +1539,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut temp = 0.0f32;
     let mut top_p = 1.0f32;
     let mut seed = 42u64;
+    let mut dory2_num_loops: usize =
+        leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_LOOPS_1681_SSOT;
+    let mut dory2_draft_loops: usize =
+        leansonic_core::generated_spec::DORY2_BENCH_DEFAULT_DRAFT_LOOPS_1681_SSOT;
+    let mut dory2_kv_mode = leansonic_core::dory2_gpu::Dory2KvMode::PerLoop;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1511,6 +1728,27 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "--cpu-governor" => {
                 env::set_var("LEANSONIC_CPU_GOVERNOR", "1");
             }
+            "--num-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --num-loops")?;
+                dory2_num_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --num-loops: {raw}"))?;
+            }
+            "--draft-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --draft-loops")?;
+                dory2_draft_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --draft-loops: {raw}"))?;
+            }
+            "--recurrent-kv-mode" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --recurrent-kv-mode")?;
+                dory2_kv_mode = parse_dory2_kv_mode_flag(raw)?;
+            }
             other => return Err(format!("unrecognized `bench` flag `{other}`")),
         }
         i += 1;
@@ -1519,14 +1757,154 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let dir = weights_dir.ok_or("missing --weights <model_dir>")?;
     let dir_path = Path::new(&dir);
-    let is_qwen = is_qwen38_weights_dir(dir_path, "");
-    let is_qwen4 = is_qwen4_35b_dir(dir_path);
-    let is_muse_glimmer = is_muse_glimmer_dir(dir_path);
-    let is_nemochonk = is_nemochonk_dir(dir_path);
-    if spec_auto && !is_qwen && !is_qwen4 && !is_muse_glimmer {
-        return Err("--spec auto is Qwen3.8/Qwen4-only (use --spec <K> for Inkling)".to_string());
+    let is_dory2 = is_dory2_weights_path(dir_path);
+    let is_qwen = !is_dory2 && is_qwen38_weights_dir(dir_path, "");
+    let is_qwen4 = !is_dory2 && is_qwen4_35b_dir(dir_path);
+    let is_muse_glimmer = !is_dory2 && is_muse_glimmer_dir(dir_path);
+    let is_nemochonk = !is_dory2 && is_nemochonk_dir(dir_path);
+    if spec_auto && !is_qwen && !is_qwen4 && !is_muse_glimmer && !is_dory2 {
+        return Err(
+            "--spec auto is Qwen3.8/Qwen4/Muse-Glimmer/Dory2-only (use --spec <K> for Inkling)"
+                .to_string(),
+        );
     }
     let tspec = tokens_spec.ok_or("missing --tokens <csv|@file|synth:N|chat:@file.txt>")?;
+    if is_dory2 {
+        let chat_spec = tspec
+            .strip_prefix("chat_high:")
+            .map(|s| (s, true))
+            .or_else(|| tspec.strip_prefix("chat:").map(|s| (s, false)));
+        let pre_ids = if chat_spec.is_none() {
+            Some(parse_bench_tokens(&tspec)?)
+        } else {
+            None
+        };
+        let max_ctx = env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16384)
+            .max(pre_ids.as_ref().map_or(4096, Vec::len) + n_gen + 64);
+        let mut gpu = leansonic_core::dory2_gpu::Dory2GpuEngine::load_from_path(dir_path, max_ctx)?;
+        gpu.set_num_loops(dory2_num_loops)?;
+        gpu.set_kv_mode(dory2_kv_mode);
+        gpu.set_draft_loops(dory2_draft_loops)?;
+        gpu.set_use_cuda_graphs(use_graph);
+        let prompt_ids = match pre_ids {
+            Some(ids) => ids,
+            None => {
+                let (chat_body, enable_thinking) = chat_spec.unwrap();
+                let text = match chat_body.strip_prefix('@') {
+                    Some(path) => {
+                        std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?
+                    }
+                    None => chat_body.to_string(),
+                };
+                let formatted = gpu.tokenizer().format_chat_turns(
+                    &[leansonic_core::serving::ChatTurnRef {
+                        role: "user",
+                        content: text.trim_end(),
+                        reasoning_content: "",
+                        tool_calls: &[],
+                    }],
+                    &[],
+                    None,
+                    enable_thinking,
+                );
+                let ids = gpu.tokenizer().encode(&formatted);
+                if ids.len() + n_gen >= gpu.max_ctx() {
+                    return Err(format!(
+                        "chat prompt_tokens ({}) + gen ({n_gen}) exceeds LEANSONIC_CTX ({})",
+                        ids.len(),
+                        gpu.max_ctx()
+                    ));
+                }
+                ids
+            }
+        };
+        let spec_gamma = leansonic_core::generated_low_ir::dory2_bench_spec_gamma_1681_ir(
+            spec_auto,
+            spec_opt.is_some(),
+            spec_opt.unwrap_or(0) as u64,
+            dory2_num_loops as u64,
+            dory2_draft_loops as u64,
+        ) as usize;
+        let use_spec = spec_gamma > 0;
+        let stop_slice: &[u32] = if stop_eos {
+            &leansonic_core::dory2_gpu::DORY2_STOP_TOKENS
+        } else {
+            &[]
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut last_out = Vec::new();
+        for r in 0..repeat {
+            gpu.reset()?;
+            let t0 = Instant::now();
+            let first = gpu.prefill_tokens(&prompt_ids, use_spec)?;
+            let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let (gen, _hit_stop, st) = if n_gen <= 1 {
+                (
+                    vec![first],
+                    false,
+                    leansonic_core::dory2_gpu::Dory2SpecStats::default(),
+                )
+            } else {
+                gpu.decode_loop_draft_streaming_with_options_1473(
+                    first,
+                    n_gen,
+                    spec_gamma.max(1),
+                    stop_slice,
+                    &cancel,
+                    use_spec,
+                    None,
+                    |_| {},
+                )?
+            };
+            let decode_s = t1.elapsed().as_secs_f64();
+            let decode_toks = gen.len().saturating_sub(1);
+            let decode_tps = if decode_s > 0.0 && decode_toks > 0 {
+                decode_toks as f64 / decode_s
+            } else {
+                0.0
+            };
+            let extra = if use_spec && st.verify_rounds > 0 {
+                let rounds = st.verify_rounds as f64;
+                let step_ms = (decode_s * 1000.0) / rounds;
+                let accepted_len = (decode_toks as f64) / rounds;
+                let accept_pct = if st.total_drafted > 0 {
+                    (st.total_accepted as f64 * 100.0) / (st.total_drafted as f64)
+                } else {
+                    0.0
+                };
+                format!(
+                    " step_ms={step_ms:.2} accepted_len={accepted_len:.2} accept={accept_pct:.1}% rounds={} suffix_rounds={}",
+                    st.verify_rounds, st.suffix_rounds
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "[dory2] rep={}/{} K={} spec={} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s, {:.2} ms/tok){extra}",
+                r + 1,
+                repeat,
+                dory2_num_loops,
+                if use_spec {
+                    format!("loop_draft(g={spec_gamma})")
+                } else {
+                    "0".to_string()
+                },
+                prefill_ms,
+                (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                decode_tps,
+                decode_toks,
+                decode_s,
+                (decode_s * 1000.0) / (decode_toks.max(1) as f64),
+            );
+            last_out = gen;
+        }
+        println!("out_ids={:?}", last_out);
+        return Ok(());
+    }
     let prompt_ids = if let Some(chat) = tspec
         .strip_prefix("chat_high:")
         .map(|s| (s, "high"))
@@ -2854,15 +3232,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 let raw = args
                     .get(i)
                     .ok_or("missing value after --recurrent-kv-mode")?;
-                dory2_kv_mode = match raw.as_str() {
-                    "per_loop" => leansonic_core::dory2_gpu::Dory2KvMode::PerLoop,
-                    "last_loop" => leansonic_core::dory2_gpu::Dory2KvMode::LastLoop,
-                    other => {
-                        return Err(format!(
-                            "invalid --recurrent-kv-mode: {other} (expected per_loop or last_loop)"
-                        ))
-                    }
-                };
+                dory2_kv_mode = parse_dory2_kv_mode_flag(raw)?;
             }
             "--drafter" => {
                 i += 1;
@@ -3014,14 +3384,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
-        let is_dory2_path = leansonic_core::dory2_gpu::is_dory2_gguf(dir)
-            || (dir.is_dir()
-                && (dir
-                    .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf")
-                    .is_file()
-                    || dir
-                        .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf")
-                        .is_file()));
+        let is_dory2_path = is_dory2_weights_path(dir);
         if is_dory2_path {
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
