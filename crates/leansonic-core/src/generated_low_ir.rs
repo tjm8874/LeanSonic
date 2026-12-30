@@ -11233,6 +11233,54 @@ pub const fn nc_gdp_wy_launch_valid_1679_ir(sb: u64, blk: u64, splits: u64) -> b
     (((1u64) <= (sb)) && (((sb) <= (16384u64)) && (((blk) == (256u64)) && ((splits) == (4u64)))))
 }
 
+/// SSOT #1682: clamps `LEANSONIC_SEQS` into `[1, 16]` for `Dory2GpuEngine` / `Dory2ServingBackend`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_clamp_seqs_1682_ir(seqs: u64) -> u64 {
+    ({ let _a = 1u64; let _b = ({ let _a = seqs; let _b = 16u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1682: bijective flat pointer-table index `seq_slot * 56 + gdp_slot` for per-slot target GDP/Conv state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_gdp_flat_idx_1682_ir(seq_slot: u64, gdp_slot: u64) -> u64 {
+    ((seq_slot).saturating_mul(56u64)).saturating_add(gdp_slot)
+}
+
+/// SSOT #1682: bijective flat pointer-table index `seq_slot * 15 + attn_slot` for per-slot target BF16 K/V caches.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_attn_flat_idx_1682_ir(seq_slot: u64, attn_slot: u64) -> u64 {
+    ((seq_slot).saturating_mul(15u64)).saturating_add(attn_slot)
+}
+
+/// SSOT #1682: computes `64`-token-aligned per-slot `max_ctx` within `free_vram_bytes` (reserving `1 GiB` safety headroom + extra GDP/Conv slot banks).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_ctx_cap_1682_ir(requested_ctx: u64, seqs: u64, free_vram_bytes: u64) -> u64 {
+    (if ((seqs) <= (1u64)) { requested_ctx } else { ({ let _a = requested_ctx; let _b = ({ let _a = 512u64; let _b = ((match ((match ((free_vram_bytes).saturating_sub((1073741824u64).saturating_add(((seqs).saturating_sub(1u64)).saturating_mul(51609600u64)))).checked_div(((seqs).saturating_sub(1u64)).saturating_mul(61440u64)) { Some(v) => v, None => 0u64 })).checked_div(64u64) { Some(v) => v, None => 0u64 })).saturating_mul(64u64); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1682: checks whether two active Dory2 sequence slots share a valid `(num_loops, kv_mode)` cohort for batched decode.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_batch_compatible_1682_ir(loops_a: u64, loops_b: u64, kv_mode_a: u64, kv_mode_b: u64) -> bool {
+    (((1u64) <= (loops_a)) && (((loops_a) <= (4u64)) && (((loops_a) == (loops_b)) && ((kv_mode_a) == (kv_mode_b)))))
+}
+
+/// SSOT #1682: defers a second `> 512`-token prefill until active slots advance one batched decode step (`false` when idle or short prompt).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_multislot_defer_long_prefill_1682_ir(admitted_long: bool, active_nonempty: bool, prompt_len: u64) -> bool {
+    (admitted_long && (active_nonempty && ((512u64) < (prompt_len))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

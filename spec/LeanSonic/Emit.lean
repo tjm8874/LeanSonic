@@ -57,6 +57,7 @@ import LeanSonic.Proofs.Dory2IncrementalStream1681
 import LeanSonic.Proofs.NemoChonkDenseDefault1677
 import LeanSonic.Proofs.NemoChonkWideSuffix1678
 import LeanSonic.Proofs.NemoChonkMacroWy1679
+import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -916,6 +917,12 @@ private def emitRustSpecPart2 : List String :=
     , "pub const NC_GDP_WY_SCAN_SPLITS_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSplits1679 ++ ";"
     , "pub const NC_GDP_WY_PREP_SMEM_BYTES_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyPrepSmemBytes1679 ++ ";"
     , "pub const NC_GDP_WY_SCAN_SMEM_BYTES_1679_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSmemBytes1679 ++ ";"
+    , "pub const DORY2_MAX_SEQ_SLOTS_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MaxSeqSlots1682 ++ ";"
+    , "pub const DORY2_TARGET_GDP_SLOTS_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2TargetGdpSlots1682 ++ ";"
+    , "pub const DORY2_TARGET_ATTN_SLOTS_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2TargetAttnSlots1682 ++ ";"
+    , "pub const DORY2_MULTISLOT_DEFAULT_CTX_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotDefaultCtx1682 ++ ";"
+    , "pub const DORY2_MULTISLOT_MIN_CTX_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotMinCtx1682 ++ ";"
+    , "pub const DORY2_MULTISLOT_LONG_PROMPT_TOK_1682_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotLongPromptTok1682 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -2997,6 +3004,12 @@ def emitCudaHeader : String :=
     , "static constexpr int kNcGdpWyScanSmemBytes1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSmemBytes1679 ++ ";"
     , "static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, \"#1679 GDP WY <= 31,744 B 2-CTA/SM cliff\");"
     , ""
+    , "// Issue `#1682`: Dory2.0-4B Multi-Slot (`C = 2..16`) Batched Decode SSOT"
+    , "static constexpr int kDory2MaxSeqSlots1682         = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MaxSeqSlots1682 ++ ";"
+    , "static constexpr int kDory2TargetGdpSlots1682      = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2TargetGdpSlots1682 ++ ";"
+    , "static constexpr int kDory2TargetAttnSlots1682     = " ++ toString LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2TargetAttnSlots1682 ++ ";"
+    , "static_assert(kDory2MaxSeqSlots1682 == 16 && kDory2TargetGdpSlots1682 == 56 && kDory2TargetAttnSlots1682 == 15, \"#1682 Dory2 Multi-Slot SSOT\");"
+    , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
     , "static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), \"GDN slot pool no-clobber\");"
@@ -3958,6 +3971,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkDenseDefault1677.nemoChonkDenseDefault1677Fns ++
         LeanSonic.Proofs.NemoChonkWideSuffix1678.nemoChonkWideSuffix1678Fns ++
         LeanSonic.Proofs.NemoChonkMacroWy1679.nemoChonkMacroWy1679Fns ++
+        LeanSonic.Proofs.Dory2MultiSlotServing1682.dory2MultiSlotServing1682Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

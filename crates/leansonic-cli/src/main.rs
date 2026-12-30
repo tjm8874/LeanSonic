@@ -3386,11 +3386,26 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         let dir = Path::new(&dir_str);
         let is_dory2_path = is_dory2_weights_path(dir);
         if is_dory2_path {
+            let seqs = leansonic_core::generated_low_ir::dory2_multislot_clamp_seqs_1682_ir(
+                env::var("LEANSONIC_SEQS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1),
+            ) as usize;
+            let default_ctx = if seqs > 1 {
+                leansonic_core::generated_spec::DORY2_MULTISLOT_DEFAULT_CTX_1682_SSOT
+            } else {
+                32768
+            };
             let max_ctx = env::var("LEANSONIC_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(32768);
-            let gpu = leansonic_core::dory2_gpu::Dory2GpuEngine::load_from_path(dir, max_ctx)?;
+                .unwrap_or(default_ctx);
+            let mut gpu = leansonic_core::dory2_gpu::Dory2GpuEngine::load_from_path(dir, max_ctx)?;
+            if seqs > 1 {
+                gpu.init_slots(seqs)?;
+            }
+            let effective_ctx = gpu.max_ctx();
             let want_spec = spec_auto || spec_opt != Some(0);
             let backend: Arc<dyn ServingBackend> = Arc::new(serve_dory2::Dory2ServingBackend::new(
                 gpu,
@@ -3399,7 +3414,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 dory2_draft_loops,
                 want_spec,
             )?);
-            let salt_cap = max_ctx.saturating_mul(16);
+            let salt_cap = effective_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
                 &host,
                 port,

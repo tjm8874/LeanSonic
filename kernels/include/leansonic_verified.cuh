@@ -441,6 +441,12 @@ static constexpr int kNcGdpWyPrepSmemBytes1679     = 27840;
 static constexpr int kNcGdpWyScanSmemBytes1679     = 31744;
 static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, "#1679 GDP WY <= 31,744 B 2-CTA/SM cliff");
 
+// Issue `#1682`: Dory2.0-4B Multi-Slot (`C = 2..16`) Batched Decode SSOT
+static constexpr int kDory2MaxSeqSlots1682         = 16;
+static constexpr int kDory2TargetGdpSlots1682      = 56;
+static constexpr int kDory2TargetAttnSlots1682     = 15;
+static_assert(kDory2MaxSeqSlots1682 == 16 && kDory2TargetGdpSlots1682 == 56 && kDory2TargetAttnSlots1682 == 15, "#1682 Dory2 Multi-Slot SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

@@ -185,4 +185,5 @@ import LeanSonic.Proofs.SelfSsotAudit24_1520
 import LeanSonic.Proofs.SelfSsotAudit25_1544
 import LeanSonic.Proofs.LowRustIrCodeGenSound1488
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
+import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Export.PlanFfi

@@ -7,18 +7,22 @@
 //! - Built-in `loop_draft` self-speculative decoding (`0 B` extra weights, `0-ULP` Input-14 sharing).
 //! - `<think>...</think>` reasoning separation + `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing + `response_format` JSON grammar.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use leansonic_core::dory2_gpu::{
     argmax_excluding_tok_1473, masked_argmax_dory2_cpu_1454, parse_dory2_xml_tool_calls_for_tools,
-    Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS, DORY2_TOK_IM_END,
-    DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
+    Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, Dory2Tokenizer, DORY2_STOP_TOKENS,
+    DORY2_TOK_IM_END, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
     dory2_cold_long_short_out_skip_draft_1491_ir, dory2_gamma_clamp_1465_ir,
-    dory2_max1_host_answer_eligible_1485_ir, dory2_serve_max_new_clamp_1465_ir,
+    dory2_max1_host_answer_eligible_1485_ir, dory2_multislot_batch_compatible_1682_ir,
+    dory2_multislot_defer_long_prefill_1682_ir, dory2_serve_max_new_clamp_1465_ir,
     dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
     dory2_serve_prompt_fits_ctx_1465_ir, dory2_stream_latch_tool_xml_1681_ir,
     dory2_stream_safe_vis_limit_1681_ir, dory2_tool_none_spec_eligible_1473_ir,
@@ -45,8 +49,460 @@ struct Dory2ServeState {
     prefix_cache: Dory2PrefixCache,
 }
 
+enum Dory2BatchEvent1682 {
+    ReasoningToken(u32),
+    VisibleToken(u32),
+    Done { token_ids: Vec<u32>, hit_stop: bool },
+    Error(String),
+}
+
+struct Dory2BatchJob1682 {
+    prompt_ids: Vec<u32>,
+    max_new: usize,
+    num_loops: usize,
+    in_think: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<CompiledGrammar>,
+    turn_pipe: ServingTurnPipeline<Dory2Dialect>,
+    events: Sender<Dory2BatchEvent1682>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Dory2ActiveSlot1682 {
+    slot: usize,
+    cur_tok: u32,
+    pending_forced_tok: Option<u32>,
+    generated: Vec<u32>,
+    max_new: usize,
+    num_loops: usize,
+    in_think: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<CompiledGrammar>,
+    turn_pipe: ServingTurnPipeline<Dory2Dialect>,
+    events: Sender<Dory2BatchEvent1682>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum Dory2EngineMode1682 {
+    Single(Box<Mutex<Dory2ServeState>>),
+    Batched {
+        tx: Mutex<Sender<Dory2BatchJob1682>>,
+        max_slots: usize,
+    },
+}
+
+fn dory2_kv_mode_tag_1682(mode: Dory2KvMode) -> u64 {
+    match mode {
+        Dory2KvMode::PerLoop => 0,
+        Dory2KvMode::LastLoop => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_dory2_slot_token_1682(
+    raw_tok: u32,
+    logits_opt: Option<Vec<f32>>,
+    engine: &Dory2GpuEngine,
+    row_idx: usize,
+    in_think: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<&mut CompiledGrammar>,
+    turn_pipe: &mut ServingTurnPipeline<Dory2Dialect>,
+) -> Result<u32, String> {
+    let forbidden_tok = if suppress_tool_call_tok {
+        Some(DORY2_TOK_TOOL_CALL)
+    } else {
+        None
+    };
+    if turn_pipe.is_tool_forcing_active() {
+        let mut logits = match logits_opt {
+            Some(v) => v,
+            None => engine.read_logits_row(row_idx)?,
+        };
+        return Ok(turn_pipe
+            .select_forced_token_from_logits(&mut logits, DORY2_TOK_IM_END as usize)
+            .unwrap_or(raw_tok));
+    }
+    if let Some(bs) = turn_pipe
+        .tool_enforcer_ref()
+        .and_then(|enf| enf.step_allow_bitset(DORY2_VOCAB_1423_SSOT))
+    {
+        let mut logits = match logits_opt {
+            Some(v) => v,
+            None => engine.read_logits_row(row_idx)?,
+        };
+        if suppress_tool_call_tok {
+            leansonic_core::serving::mask_logits_for_tool_choice_none(
+                &mut logits,
+                Some(&ToolChoice::None),
+                &[DORY2_TOK_TOOL_CALL as usize],
+            );
+        }
+        return Ok(masked_argmax_dory2(&logits, &bs));
+    }
+    if let Some(cg) = grammar {
+        if !in_think {
+            let mut logits = match logits_opt {
+                Some(v) => v,
+                None => engine.read_logits_row(row_idx)?,
+            };
+            if suppress_tool_call_tok {
+                leansonic_core::serving::mask_logits_for_tool_choice_none(
+                    &mut logits,
+                    Some(&ToolChoice::None),
+                    &[DORY2_TOK_TOOL_CALL as usize],
+                );
+            }
+            return Ok(masked_argmax_dory2(&logits, cg.allow_bitset()));
+        }
+    }
+    if suppress_tool_call_tok && raw_tok == DORY2_TOK_TOOL_CALL {
+        let logits = match logits_opt {
+            Some(v) => v,
+            None => engine.read_logits_row(row_idx)?,
+        };
+        return Ok(argmax_excluding_tok_1473(
+            &logits,
+            forbidden_tok,
+            DORY2_TOK_IM_END,
+        ));
+    }
+    Ok(raw_tok)
+}
+
+/// Applies `dory2_observe_committed_token_1605` to a single slot token inside the multi-slot
+/// scheduler (`#1682`), streaming incremental `ReasoningToken` / `VisibleToken` events to the
+/// HTTP worker and scheduling `pending_forced_tok = Some(DORY2_TOK_THINK_END)` when thinking
+/// budget closes without requiring any out-of-band solo forward pass.
+/// Returns `(finished, hit_stop)`.
+fn commit_dory2_active_slot_token_1682(
+    slot_st: &mut Dory2ActiveSlot1682,
+    tok: u32,
+) -> (bool, bool) {
+    let mut r_tmp = Vec::new();
+    let mut v_tmp = Vec::new();
+    let (dec, keep_tok) = dory2_observe_committed_token_1605(
+        &mut slot_st.turn_pipe,
+        tok,
+        &mut slot_st.in_think,
+        &mut r_tmp,
+        &mut v_tmp,
+        slot_st.grammar.as_mut(),
+    );
+    let mut send_ok = true;
+    for &rt in &r_tmp {
+        send_ok = send_ok
+            && slot_st
+                .events
+                .send(Dory2BatchEvent1682::ReasoningToken(rt))
+                .is_ok();
+    }
+    for &vt in &v_tmp {
+        send_ok = send_ok
+            && slot_st
+                .events
+                .send(Dory2BatchEvent1682::VisibleToken(vt))
+                .is_ok();
+    }
+    match dec {
+        TurnStepDecision::StopEos => (true, true),
+        TurnStepDecision::Cancelled => (true, false),
+        TurnStepDecision::StopLength => {
+            if keep_tok {
+                slot_st.generated.push(tok);
+                slot_st.cur_tok = tok;
+            }
+            (true, false)
+        }
+        TurnStepDecision::ForceCloseThinking => {
+            if keep_tok {
+                slot_st.generated.push(tok);
+                slot_st.cur_tok = tok;
+                if !send_ok || slot_st.generated.len() >= slot_st.max_new {
+                    return (true, false);
+                }
+                // Feed `tok` in the next normal batched decode step, then emit `</think>`!
+                slot_st.pending_forced_tok = Some(DORY2_TOK_THINK_END);
+                (false, false)
+            } else {
+                // `reasoning_budget_tokens == Some(0)`: emit `</think>` immediately at step 0!
+                let mut r2 = Vec::new();
+                let mut v2 = Vec::new();
+                let (close_dec, _) = dory2_observe_committed_token_1605(
+                    &mut slot_st.turn_pipe,
+                    DORY2_TOK_THINK_END,
+                    &mut slot_st.in_think,
+                    &mut r2,
+                    &mut v2,
+                    None,
+                );
+                slot_st.generated.push(DORY2_TOK_THINK_END);
+                slot_st.cur_tok = DORY2_TOK_THINK_END;
+                let done = !send_ok
+                    || slot_st.generated.len() >= slot_st.max_new
+                    || matches!(
+                        close_dec,
+                        TurnStepDecision::StopLength | TurnStepDecision::Cancelled
+                    );
+                (done, false)
+            }
+        }
+        TurnStepDecision::Continue => {
+            if keep_tok {
+                slot_st.generated.push(tok);
+                slot_st.cur_tok = tok;
+            }
+            let done = !send_ok || slot_st.generated.len() >= slot_st.max_new;
+            (done, false)
+        }
+    }
+}
+
+fn spawn_dory2_batch_scheduler_1682(
+    mut engine: Dory2GpuEngine,
+    kv_mode: Dory2KvMode,
+) -> Sender<Dory2BatchJob1682> {
+    let (tx, rx): (Sender<Dory2BatchJob1682>, Receiver<Dory2BatchJob1682>) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = engine.bind_cuda_ctx();
+        let max_slots = engine.max_slots();
+        let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+        let mut active: Vec<Dory2ActiveSlot1682> = Vec::with_capacity(max_slots);
+        let mut pending: VecDeque<Dory2BatchJob1682> = VecDeque::new();
+        let kv_tag = dory2_kv_mode_tag_1682(kv_mode);
+
+        loop {
+            if active.is_empty() && pending.is_empty() {
+                match rx.recv() {
+                    Ok(job) => pending.push_back(job),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(job) = rx.try_recv() {
+                pending.push_back(job);
+            }
+            if active.is_empty() && pending.len() < max_slots {
+                if let Ok(job) = rx.recv_timeout(Duration::from_millis(1)) {
+                    pending.push_back(job);
+                    while let Ok(j) = rx.try_recv() {
+                        pending.push_back(j);
+                    }
+                }
+            }
+
+            let mut admitted_long = false;
+            while !pending.is_empty() && !free_slots.is_empty() {
+                let next_len = pending[0].prompt_ids.len();
+                if dory2_multislot_defer_long_prefill_1682_ir(
+                    admitted_long,
+                    !active.is_empty(),
+                    next_len as u64,
+                ) {
+                    // Check if a short prompt behind it can enter immediately without starving long!
+                    if let Some(short_pos) = pending.iter().position(|j| {
+                        !dory2_multislot_defer_long_prefill_1682_ir(
+                            admitted_long,
+                            !active.is_empty(),
+                            j.prompt_ids.len() as u64,
+                        )
+                    }) {
+                        let job = pending.remove(short_pos).unwrap();
+                        pending.push_front(job);
+                    } else {
+                        break;
+                    }
+                }
+                let mut job = pending.pop_front().unwrap();
+                if job.cancel.load(Ordering::Relaxed) || job.max_new == 0 {
+                    let _ = job.events.send(Dory2BatchEvent1682::Done {
+                        token_ids: Vec::new(),
+                        hit_stop: false,
+                    });
+                    continue;
+                }
+                let is_long = job.prompt_ids.len()
+                    > leansonic_core::generated_spec::DORY2_MULTISLOT_LONG_PROMPT_TOK_1682_SSOT;
+                let slot = free_slots.pop().unwrap();
+                let need_logits = job.turn_pipe.is_tool_forcing_active()
+                    || job.turn_pipe.tool_enforcer_ref().is_some()
+                    || (job.grammar.is_some() && !job.in_think)
+                    || job.suppress_tool_call_tok;
+                match engine.prefill_slot(
+                    slot,
+                    &job.prompt_ids,
+                    job.num_loops,
+                    kv_mode,
+                    need_logits,
+                ) {
+                    Ok((raw_first, logits_opt)) => {
+                        let first_res = select_dory2_slot_token_1682(
+                            raw_first,
+                            logits_opt,
+                            &engine,
+                            0,
+                            job.in_think,
+                            job.suppress_tool_call_tok,
+                            job.grammar.as_mut(),
+                            &mut job.turn_pipe,
+                        );
+                        match first_res {
+                            Ok(first_tok) => {
+                                let mut slot_st = Dory2ActiveSlot1682 {
+                                    slot,
+                                    cur_tok: first_tok,
+                                    pending_forced_tok: None,
+                                    generated: Vec::with_capacity(job.max_new.min(1024)),
+                                    max_new: job.max_new,
+                                    num_loops: job.num_loops,
+                                    in_think: job.in_think,
+                                    suppress_tool_call_tok: job.suppress_tool_call_tok,
+                                    grammar: job.grammar,
+                                    turn_pipe: job.turn_pipe,
+                                    events: job.events,
+                                    cancel: job.cancel,
+                                };
+                                let (done, hit_stop) =
+                                    commit_dory2_active_slot_token_1682(&mut slot_st, first_tok);
+                                if done {
+                                    let _ = slot_st.events.send(Dory2BatchEvent1682::Done {
+                                        token_ids: slot_st.generated,
+                                        hit_stop,
+                                    });
+                                    free_slots.push(slot);
+                                } else {
+                                    active.push(slot_st);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = job.events.send(Dory2BatchEvent1682::Error(e));
+                                free_slots.push(slot);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = job.events.send(Dory2BatchEvent1682::Error(e));
+                        free_slots.push(slot);
+                    }
+                }
+                if is_long {
+                    admitted_long = true;
+                }
+            }
+
+            // Retire cancelled active slots before GPU launch.
+            let mut idx = 0;
+            while idx < active.len() {
+                if active[idx].cancel.load(Ordering::Relaxed) {
+                    let done = active.remove(idx);
+                    free_slots.push(done.slot);
+                    let _ = done.events.send(Dory2BatchEvent1682::Done {
+                        token_ids: done.generated,
+                        hit_stop: false,
+                    });
+                } else {
+                    idx += 1;
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+
+            // Step each compatible `num_loops ∈ 1..=4` cohort present in `active` (`1` single
+            // `B = active.len()` pass whenever all requests share `default_num_loops`).
+            let mut cohort_error: Option<String> = None;
+            for lk in 1..=4usize {
+                let mut cohort_indices = Vec::with_capacity(active.len());
+                let mut b_slots = Vec::with_capacity(active.len());
+                let mut b_toks = Vec::with_capacity(active.len());
+                for (i, a) in active.iter().enumerate() {
+                    if dory2_multislot_batch_compatible_1682_ir(
+                        lk as u64,
+                        a.num_loops as u64,
+                        kv_tag,
+                        kv_tag,
+                    ) {
+                        cohort_indices.push(i);
+                        b_slots.push(a.slot);
+                        b_toks.push(a.cur_tok);
+                    }
+                }
+                if b_slots.is_empty() {
+                    continue;
+                }
+                match engine.decode_batch_slots(&b_slots, &b_toks, lk, kv_mode) {
+                    Ok(raw_next_toks) => {
+                        let mut finished_indices: Vec<(usize, bool)> = Vec::new();
+                        for (row_idx, &act_idx) in cohort_indices.iter().enumerate() {
+                            let forced_opt = active[act_idx].pending_forced_tok.take();
+                            let next_tok = if let Some(ftok) = forced_opt {
+                                ftok
+                            } else {
+                                let a = &mut active[act_idx];
+                                match select_dory2_slot_token_1682(
+                                    raw_next_toks[row_idx],
+                                    None,
+                                    &engine,
+                                    row_idx,
+                                    a.in_think,
+                                    a.suppress_tool_call_tok,
+                                    a.grammar.as_mut(),
+                                    &mut a.turn_pipe,
+                                ) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        cohort_error = Some(e);
+                                        break;
+                                    }
+                                }
+                            };
+                            let (done, hit_stop) =
+                                commit_dory2_active_slot_token_1682(&mut active[act_idx], next_tok);
+                            if done {
+                                finished_indices.push((act_idx, hit_stop));
+                            }
+                        }
+                        if cohort_error.is_some() {
+                            break;
+                        }
+                        for (act_idx, hit_stop) in finished_indices.into_iter().rev() {
+                            let done = active.remove(act_idx);
+                            free_slots.push(done.slot);
+                            let _ = done.events.send(Dory2BatchEvent1682::Done {
+                                token_ids: done.generated,
+                                hit_stop,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        cohort_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = cohort_error {
+                for done in active.drain(..) {
+                    free_slots.push(done.slot);
+                    let _ = done.events.send(Dory2BatchEvent1682::Error(err.clone()));
+                }
+            }
+
+            match rx.recv_timeout(Duration::from_micros(0)) {
+                Ok(job) => pending.push_back(job),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if active.is_empty() && pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
 pub struct Dory2ServingBackend {
-    state: Mutex<Dory2ServeState>,
+    mode: Dory2EngineMode1682,
+    tokenizer: Arc<Dory2Tokenizer>,
     vocab_bytes: Arc<Vec<Vec<u8>>>,
     grammar_vocab: Arc<SharedGrammarVocab>,
     device_name: String,
@@ -70,28 +526,40 @@ impl Dory2ServingBackend {
         gpu.set_kv_mode(kv_mode);
         gpu.set_draft_loops(draft_loops)?;
 
-        let vocab_size = gpu.tokenizer().vocab_size().min(DORY2_VOCAB_1423_SSOT);
+        let tokenizer = Arc::new(gpu.tokenizer().clone());
+        let vocab_size = tokenizer.vocab_size().min(DORY2_VOCAB_1423_SSOT);
         let mut raw_vocab_bytes = Vec::with_capacity(vocab_size);
         for id in 0..vocab_size {
-            raw_vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
+            raw_vocab_bytes.push(tokenizer.decode_token_bytes(id as u32).to_vec());
         }
         let vocab_bytes = Arc::new(raw_vocab_bytes.clone());
         let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(raw_vocab_bytes));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
+        let max_slots = gpu.max_slots();
         let gamma = dory2_gamma_clamp_1465_ir(
             std::env::var("LEANSONIC_DORY2_GAMMA")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4u64),
         ) as usize;
-
-        Ok(Self {
-            state: Mutex::new(Dory2ServeState {
+        let mode = if max_slots > 1 {
+            let tx = spawn_dory2_batch_scheduler_1682(gpu, kv_mode);
+            Dory2EngineMode1682::Batched {
+                tx: Mutex::new(tx),
+                max_slots,
+            }
+        } else {
+            Dory2EngineMode1682::Single(Box::new(Mutex::new(Dory2ServeState {
                 gpu,
                 last_salt: (default_num_loops, kv_mode, 0),
                 prefix_cache: Dory2PrefixCache::new(4),
-            }),
+            })))
+        };
+
+        Ok(Self {
+            mode,
+            tokenizer,
             vocab_bytes,
             grammar_vocab,
             device_name,
@@ -111,10 +579,16 @@ fn masked_argmax_dory2(logits: &[f32], allow: &leansonic_core::grammar::AllowBit
 
 impl ServingBackend for Dory2ServingBackend {
     fn backend_label(&self) -> String {
-        format!(
-            "blackwell-gpu:{} (dory2.0-4b-q8, K={}, kv={:?}, loop_draft={})",
-            self.device_name, self.default_num_loops, self.kv_mode, self.spec_enabled
-        )
+        match &self.mode {
+            Dory2EngineMode1682::Single(_) => format!(
+                "blackwell-gpu:{} (dory2.0-4b-q8, K={}, kv={:?}, loop_draft={})",
+                self.device_name, self.default_num_loops, self.kv_mode, self.spec_enabled
+            ),
+            Dory2EngineMode1682::Batched { max_slots, .. } => format!(
+                "blackwell-gpu:{} (dory2.0-4b-q8, C={max_slots}, K={}, kv={:?})",
+                self.device_name, self.default_num_loops, self.kv_mode
+            ),
+        }
     }
 
     fn model_ids(&self) -> Vec<String> {
@@ -170,8 +644,157 @@ impl ServingBackend for Dory2ServingBackend {
                 Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
             );
 
-        let mut guard = self
-            .state
+        if let Dory2EngineMode1682::Batched { ref tx, .. } = self.mode {
+            let formatted_prompt = {
+                let structured = req.structured_turns();
+                if structured.is_empty() {
+                    self.tokenizer.format_chat_turns(
+                        &[leansonic_core::serving::ChatTurnRef {
+                            role: "user",
+                            content: &req.prompt,
+                            reasoning_content: "",
+                            tool_calls: &[],
+                        }],
+                        &req.tools,
+                        req.tool_choice.as_ref(),
+                        enable_thinking,
+                    )
+                } else {
+                    self.tokenizer.format_chat_turns(
+                        &structured,
+                        &req.tools,
+                        req.tool_choice.as_ref(),
+                        enable_thinking,
+                    )
+                }
+            };
+            let prompt_ids = self.tokenizer.encode(&formatted_prompt);
+            let prompt_len = prompt_ids.len();
+            if !dory2_serve_prompt_fits_ctx_1465_ir(prompt_len as u64, self.max_ctx as u64) {
+                return Err(format!(
+                    "prompt length {prompt_len} exceeds Dory2 max_ctx {}",
+                    self.max_ctx
+                ));
+            }
+            let max_new = dory2_serve_max_new_clamp_1465_ir(
+                req.max_tokens as u64,
+                prompt_len as u64,
+                self.max_ctx as u64,
+            ) as usize;
+            let grammar = req.response_format.as_ref().and_then(|rf| {
+                CompiledGrammar::from_response_format_shared(
+                    rf,
+                    &self.grammar_vocab,
+                    DORY2_STOP_TOKENS.to_vec(),
+                    256,
+                )
+            });
+            let in_think = enable_thinking;
+            let tool_enforcer_opt = if forced_tool_choice {
+                let forced_prefix = match req.tool_choice.as_ref() {
+                    Some(ToolChoice::NamedFunction(name)) => {
+                        let mut p = vec![DORY2_TOK_TOOL_CALL as usize];
+                        p.extend(
+                            self.tokenizer
+                                .encode(&format!("<function={name}>"))
+                                .into_iter()
+                                .map(|t| t as usize),
+                        );
+                        p
+                    }
+                    _ => Vec::new(),
+                };
+                Some(
+                    ToolChoiceEnforcer::new(
+                        req.tool_choice.clone(),
+                        vec![DORY2_TOK_TOOL_CALL as usize],
+                        in_think,
+                        Some(DORY2_TOK_THINK_END as usize),
+                        forced_prefix,
+                    )
+                    .with_thinking_guard(!enable_thinking, vec![DORY2_TOK_THINK as usize]),
+                )
+            } else {
+                None
+            };
+            let turn_pipe = ServingTurnPipeline::with_optional_controls(
+                Dory2Dialect::new(in_think, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+                req.reasoning_budget_tokens,
+                tool_enforcer_opt,
+                !enable_thinking,
+                max_new,
+                Some(Arc::clone(&cancel)),
+            );
+            let (ev_tx, ev_rx) = mpsc::channel();
+            {
+                let sender = tx
+                    .lock()
+                    .map_err(|_| "Dory2ServingBackend batch_tx poisoned".to_string())?;
+                sender
+                    .send(Dory2BatchJob1682 {
+                        prompt_ids,
+                        max_new,
+                        num_loops: req_loops,
+                        in_think,
+                        suppress_tool_call_tok,
+                        grammar,
+                        turn_pipe,
+                        events: ev_tx,
+                        cancel: Arc::clone(&cancel),
+                    })
+                    .map_err(|_| "Dory2 batch scheduler disconnected".to_string())?;
+            }
+            let mut streamer = Dory2ChannelStreamer1681::new(&self.vocab_bytes, tools_active);
+            let mut final_tokens = Vec::new();
+            let mut hit_stop = false;
+            while let Ok(ev) = ev_rx.recv() {
+                match ev {
+                    Dory2BatchEvent1682::ReasoningToken(tok) => {
+                        streamer.on_reasoning_token(tok, on_event);
+                    }
+                    Dory2BatchEvent1682::VisibleToken(tok) => {
+                        streamer.on_visible_token(tok, on_event);
+                    }
+                    Dory2BatchEvent1682::Done {
+                        token_ids,
+                        hit_stop: hs,
+                    } => {
+                        final_tokens = token_ids;
+                        hit_stop = hs;
+                        break;
+                    }
+                    Dory2BatchEvent1682::Error(e) => return Err(e),
+                }
+            }
+            let (reasoning_content, visible_text, tool_calls_json) =
+                streamer.finalize(&req.tools, cancel.load(Ordering::Relaxed), on_event);
+            let finish_reason = if !tool_calls_json.is_empty() {
+                FinishReason::ToolCalls
+            } else if hit_stop {
+                FinishReason::Stop
+            } else {
+                FinishReason::Length
+            };
+            let usage = OpenAiUsage::with_cached_tokens(prompt_len, final_tokens.len(), 0);
+            return Ok(GenerationOutput {
+                model: "nvidia-nemotron-labs-dory2.0-4b".to_string(),
+                text: visible_text,
+                reasoning_content,
+                tool_calls_json,
+                token_ids: final_tokens.into_iter().map(|t| t as usize).collect(),
+                step_logit_bits: Vec::new(),
+                prefill_chunks_executed: dory2_serve_prefill_chunks_1465_ir(prompt_len as u64, 0)
+                    as usize,
+                finish_reason,
+                usage,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let Dory2EngineMode1682::Single(ref single_mtx) = self.mode else {
+            unreachable!();
+        };
+        let mut guard = single_mtx
             .lock()
             .map_err(|_| "Dory2ServingBackend mutex poisoned".to_string())?;
         guard.gpu.bind_cuda_ctx()?;
@@ -1822,5 +2445,93 @@ mod tests {
             "#1483 undeclared tool must not emit tool_calls"
         );
         assert_eq!(rej_chunks.concat(), v_rej);
+    }
+
+    #[test]
+    fn test_dory2_multislot_commit_token_budget_and_streaming_1682() {
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. `reasoning_budget_tokens == Some(0)` forces immediate `</think>` with 0 reasoning tokens.
+        let (tx0, rx0) = mpsc::channel();
+        let mut slot0 = Dory2ActiveSlot1682 {
+            slot: 0,
+            cur_tok: 100,
+            pending_forced_tok: None,
+            generated: Vec::new(),
+            max_new: 8,
+            num_loops: 4,
+            in_think: true,
+            suppress_tool_call_tok: false,
+            grammar: None,
+            turn_pipe: ServingTurnPipeline::with_optional_controls(
+                Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+                Some(0),
+                None,
+                false,
+                8,
+                Some(Arc::clone(&cancel)),
+            ),
+            events: tx0,
+            cancel: Arc::clone(&cancel),
+        };
+        let (done0, stop0) = commit_dory2_active_slot_token_1682(&mut slot0, 100);
+        assert!(!done0 && !stop0);
+        assert!(!slot0.in_think);
+        assert_eq!(slot0.generated, vec![DORY2_TOK_THINK_END]);
+        assert_eq!(slot0.cur_tok, DORY2_TOK_THINK_END);
+        assert!(
+            rx0.try_recv().is_err(),
+            "0 reasoning tokens must be emitted"
+        );
+
+        // 2. `reasoning_budget_tokens == Some(2)` emits 2 reasoning tokens and schedules
+        // `pending_forced_tok = Some(DORY2_TOK_THINK_END)` without any out-of-band forward pass.
+        let (tx2, rx2) = mpsc::channel();
+        let mut slot2 = Dory2ActiveSlot1682 {
+            slot: 2,
+            cur_tok: 201,
+            pending_forced_tok: None,
+            generated: Vec::new(),
+            max_new: 8,
+            num_loops: 4,
+            in_think: true,
+            suppress_tool_call_tok: false,
+            grammar: None,
+            turn_pipe: ServingTurnPipeline::with_optional_controls(
+                Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
+                Some(2),
+                None,
+                false,
+                8,
+                Some(Arc::clone(&cancel)),
+            ),
+            events: tx2,
+            cancel: Arc::clone(&cancel),
+        };
+        let (d1, _) = commit_dory2_active_slot_token_1682(&mut slot2, 201);
+        assert!(!d1 && slot2.pending_forced_tok.is_none());
+        let (d2, _) = commit_dory2_active_slot_token_1682(&mut slot2, 202);
+        assert!(!d2);
+        assert_eq!(slot2.pending_forced_tok, Some(DORY2_TOK_THINK_END));
+        assert!(!slot2.in_think);
+        let forced = slot2.pending_forced_tok.take().unwrap();
+        let (d3, _) = commit_dory2_active_slot_token_1682(&mut slot2, forced);
+        assert!(!d3);
+        let (d4, _) = commit_dory2_active_slot_token_1682(&mut slot2, 303);
+        assert!(!d4);
+        let (d5, hs5) = commit_dory2_active_slot_token_1682(&mut slot2, DORY2_TOK_IM_END);
+        assert!(d5 && hs5);
+
+        let mut r_toks = Vec::new();
+        let mut v_toks = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            match ev {
+                Dory2BatchEvent1682::ReasoningToken(t) => r_toks.push(t),
+                Dory2BatchEvent1682::VisibleToken(t) => v_toks.push(t),
+                _ => {}
+            }
+        }
+        assert_eq!(r_toks, vec![201, 202]);
+        assert_eq!(v_toks, vec![303]);
     }
 }
