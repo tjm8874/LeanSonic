@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13113,
-  "module_count": 235,
+  "theorem_count": 13169,
+  "module_count": 236,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -638,6 +638,8 @@
     "DORY2_BENCH_DEFAULT_LOOPS_1681_SSOT",
     "DORY2_BENCH_DEFAULT_DRAFT_LOOPS_1681_SSOT",
     "DORY2_BENCH_DEFAULT_GAMMA_1681_SSOT",
+    "NC_RESIDENT_FP8HEAD_MIN_VRAM_BYTES_1677_SSOT",
+    "NC_MTP_ADAPTIVE_TAU_DEFAULT_MILLI_1677_SSOT",
     "NC_DIM_SSOT",
     "NC_NUM_BLOCKS_SSOT",
     "NC_GDP_LAYERS_SSOT",

@@ -11065,6 +11065,70 @@ pub const fn dory2_bench_spec_gamma_1681_ir(spec_auto: bool, has_spec_opt: bool,
     (if (((1u64) <= (draft_loops)) && (((draft_loops) < (num_loops)) && ((num_loops) <= (4u64)))) { (if spec_auto { 4u64 } else { (if ((!(has_spec_opt)) || ((spec_val) == (0u64))) { 0u64 } else { ({ let _a = spec_val; let _b = 7u64; if _a <= _b { _a } else { _b } }) }) }) } else { 0u64 })
 }
 
+/// SSOT #1677: resolves default NcDenseQuantMode when LEANSONIC_NC_DENSE_QUANT is unset (`3` = Nvfp4TrunkFp8Head on >= 56 GiB full-resident GPUs, `2` = Nvfp4 on < 56 GiB offloaded GPUs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_default_mode_1677_ir(total_vram_bytes: u64) -> u64 {
+    (if ((60129542144u64) <= (total_vram_bytes)) { 3u64 } else { 2u64 })
+}
+
+/// SSOT #1677: allocates 108.56 MiB dequant_bf16_scratch iff mode_code == 1 (Mxfp8), saving 108.56 MiB VRAM and forcing direct NVFP4 GEMV batching under Nvfp4TrunkFp8Head.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_needs_dequant_scratch_1677_ir(mode_code: u64) -> bool {
+    ((mode_code) == (1u64))
+}
+
+/// SSOT #1677: overflow-safe exact byte-fit guard (`0 < m && 0 < k && m * k * 2 <= scr_bytes`) blocking 1.50 GiB LM-head OOB writes into 108.56 MiB dequant_bf16_scratch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dequant_scratch_fits_1677_ir(scr_bytes: u64, m: u64, k: u64) -> bool {
+    (((0u64) < (m)) && (((0u64) < (k)) && (((k) <= (9223372036854775807u64)) && ((m) <= ((match (scr_bytes).checked_div((k).saturating_mul(2u64)) { Some(v) => v, None => 0u64 }))))))
+}
+
+/// SSOT #1677: computes `<= 4`-row GEMV sub-batch width (`min(b - row_off, 4)`) for scratch-free NVFP4/MXFP8 linear batching.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_linear_gemv_chunk_rows_1677_ir(row_off: u64, b: u64) -> u64 {
+    ({ let _a = (b).saturating_sub(row_off); let _b = 4u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1677: enables chunked `0-ULP` CertHead greedy target verification across all `1 <= b <= 32` speculative verify windows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_wide_verify_eligible_1677_ir(enabled: bool, b: u64) -> bool {
+    (enabled && (((1u64) <= (b)) && ((b) <= (32u64))))
+}
+
+/// SSOT #1677: computes `<= 16`-row (`NC_CH_MAX_M`) CertHead greedy sub-batch width (`min(b - row_off, 16)`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_verify_chunk_rows_1677_ir(row_off: u64, b: u64) -> u64 {
+    ({ let _a = (b).saturating_sub(row_off); let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1677: returns default adaptive MTP draft confidence threshold in milli-nats (`4500` on 16 GB offloaded tier, `3500` on >= 24 GiB offloaded and full-resident tiers).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_default_mtp_adaptive_tau_milli_1677_ir(is_16gb_tier: bool, is_offloaded: bool) -> u64 {
+    (if (is_16gb_tier && is_offloaded) { 4500u64 } else { 3500u64 })
+}
+
+/// SSOT #1677: routes BF16 linear batches (`idx_wk`, `w_gate_down`) to cuBLASLt TC GEMM iff `b > 32`, preserving `0-ULP` SIMT FMA batch invariance against `B = 1` solo across all `1 <= B <= 32` speculative verify windows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_bf16_batch_use_lt_wide_1677_ir(b: u64) -> bool {
+    ((32u64) < (b))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

@@ -41,22 +41,25 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     nc_16gb_tier_active_1303_ir, nc_batch_ctx_valid_1387_ir, nc_batch_use_gemv_1387_ir,
-    nc_batch_use_verify_dedup_1387_ir, nc_bf16_batch_use_lt_1387_ir, nc_bf16_gemv_m1_fast_1387_ir,
-    nc_block_has_next_1387_ir, nc_cert_head_single_token_eligible_1398_ir,
-    nc_cert_head_uses_dev_pos_1398_ir, nc_cert_head_verify_eligible_1387_ir,
+    nc_batch_use_verify_dedup_1387_ir, nc_bf16_batch_use_lt_wide_1677_ir,
+    nc_bf16_gemv_m1_fast_1387_ir, nc_block_has_next_1387_ir,
+    nc_cert_head_single_token_eligible_1398_ir, nc_cert_head_uses_dev_pos_1398_ir,
+    nc_cert_head_verify_chunk_rows_1677_ir, nc_cert_head_wide_verify_eligible_1677_ir,
     nc_cursor_has_more_1387_ir, nc_decode_graph_eligible_1387_ir, nc_decode_pos_valid_1387_ir,
-    nc_dsa_kv_store_single_1387_ir, nc_dsa_mqa_needs_reduce_1387_ir,
-    nc_dsa_mqa_use_prefetch_u4_1331_ir, nc_dsa_par_topk_eligible_1404_ir,
-    nc_dsa_par_topk_n_chunks_1404_ir, nc_dsa_pass1_single_16x4_eligible_1416_ir,
-    nc_dsa_pass1_single_16x4_grid_x_1416_ir, nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
-    nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
-    nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
+    nc_default_mtp_adaptive_tau_milli_1677_ir, nc_dense_quant_needs_dequant_scratch_1677_ir,
+    nc_dequant_scratch_fits_1677_ir, nc_dsa_kv_store_single_1387_ir,
+    nc_dsa_mqa_needs_reduce_1387_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
+    nc_dsa_par_topk_eligible_1404_ir, nc_dsa_par_topk_n_chunks_1404_ir,
+    nc_dsa_pass1_single_16x4_eligible_1416_ir, nc_dsa_pass1_single_16x4_grid_x_1416_ir,
+    nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir, nc_dsa_verify_idx_share_eligible_1292_ir,
+    nc_dsa_verify_idx_share_grid_x_1292_ir, nc_dsa_verify_mqa_batch_eligible_1339_ir,
+    nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
     nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dsa_verify_pass2_batch_eligible_1364_ir,
     nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
     nc_elastic_resize_needed_1387_ir, nc_fast_prefill_chunk_eligible_1387_ir,
-    nc_gemv_warps_per_cta_1387_ir, nc_logits_valid_after_single_step_1398_ir,
-    nc_model_layer_counts_valid_1387_ir, nc_mtp_bridge_kv_ready_1387_ir,
-    nc_mtp_can_speculate_1285_ir, nc_mtp_chain_copy_bytes_1421_ir,
+    nc_gemv_warps_per_cta_1387_ir, nc_linear_gemv_chunk_rows_1677_ir,
+    nc_logits_valid_after_single_step_1398_ir, nc_model_layer_counts_valid_1387_ir,
+    nc_mtp_bridge_kv_ready_1387_ir, nc_mtp_can_speculate_1285_ir, nc_mtp_chain_copy_bytes_1421_ir,
     nc_mtp_chain_effective_depth_1421_ir, nc_mtp_chain_eligible_1421_ir,
     nc_mtp_chain_tok_id_valid_1421_ir, nc_mtp_depth_idx_valid_1387_ir, nc_mtp_needs_flush_1349_ir,
     nc_mtp_should_defer_sync_1349_ir, nc_mtp_skip_logits_1387_ir,
@@ -80,14 +83,14 @@ use crate::generated_spec::{
     NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
     NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_KV_BYTES_PER_TOK_BF16_1387_SSOT,
     NC_KV_BYTES_PER_TOK_INT8_1387_SSOT, NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
-    NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT, NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT,
-    NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT, NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT,
-    NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT,
-    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
-    NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT, NC_OUT_PROJ_NONE_1398_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
-    NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT, NC_VERIFY_IDX_HIST_BINS_1292_SSOT,
-    NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
+    NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT, NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT,
+    NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT, NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT,
+    NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT, NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT,
+    NC_OUT_PROJ_FULL_LOGITS_1398_SSOT, NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+    NC_OUT_PROJ_NONE_1398_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
+    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT,
+    NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
 use crate::safetensors::ShardedSafeTensors;
@@ -1370,7 +1373,7 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_HOST_EMBED").as_deref(),
                 Ok("0") | Ok("false")
             ));
-        let dense_quant = NcDenseQuantMode::from_env(is_16gb_tier);
+        let dense_quant = NcDenseQuantMode::from_env(total_vram_init as u64);
 
         // Load root weights
         let (tok_embd, tok_embd_vram) = NcTokEmbedStorage::from_host_bytes(
@@ -1979,14 +1982,12 @@ impl NemoChonkGpuEngine {
             None
         };
 
-        let dequant_bf16_scratch = if matches!(
-            dense_quant,
-            NcDenseQuantMode::Mxfp8 | NcDenseQuantMode::Nvfp4TrunkFp8Head
-        ) {
-            Some(DeviceBuf::alloc_uninit(&ctx, NC_GDP_IN_ROWS * NC_DIM * 2)?)
-        } else {
-            None
-        };
+        let dequant_bf16_scratch =
+            if nc_dense_quant_needs_dequant_scratch_1677_ir(dense_quant.mode_code()) {
+                Some(DeviceBuf::alloc_uninit(&ctx, NC_GDP_IN_ROWS * NC_DIM * 2)?)
+            } else {
+                None
+            };
         let out_margin_dev = DeviceBuf::alloc_zeroed(&ctx, 4)?;
         let mtp = if load_mtp {
             NcMtpLayerGpu::try_load(
@@ -2193,13 +2194,9 @@ impl NemoChonkGpuEngine {
                 .clamp(1, NC_MTP_DEPTH),
             mtp_adaptive_tau: {
                 let is_offloaded = offload_rt.is_some();
-                let default_tau: f32 = if is_16gb_tier && is_offloaded {
-                    (NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT as f32) / 1000.0
-                } else if is_offloaded {
-                    3.5
-                } else {
-                    0.0
-                };
+                let default_tau: f32 =
+                    (nc_default_mtp_adaptive_tau_milli_1677_ir(is_16gb_tier, is_offloaded) as f32)
+                        / 1000.0;
                 std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())
@@ -4767,9 +4764,9 @@ impl NemoChonkGpuEngine {
         accumulate: bool,
         stream: CUstream,
     ) -> Result<(), String> {
-        // Use cuBLASLt BF16 Tensor Cores for wide prefill (`b >= 8`); for `b <= 4` speculative
-        // verify use `nc_bf16_gemv` so accumulation order is 100% 0-ULP bit-identical to B=1 solo!
-        if nc_bf16_batch_use_lt_1387_ir(b.max(0) as u64) {
+        // Use cuBLASLt BF16 Tensor Cores for wide prefill (`b > 32`); for `1 <= b <= 32` speculative
+        // verify (`#1677`) use `nc_bf16_gemv` so accumulation order is 100% 0-ULP bit-identical to B=1 solo!
+        if nc_bf16_batch_use_lt_wide_1677_ir(b.max(0) as u64) {
             if let (Some(ref lt), Some(ref ws)) = (&self.cublaslt, &self.lt_ws) {
                 return lt.gemm_bf16(
                     w_ptr,
@@ -5800,38 +5797,64 @@ impl NemoChonkGpuEngine {
             ),
             NcLinearPtr::Mxfp8 { data, scale } => {
                 if let Some(ref scr) = self.dequant_bf16_scratch {
-                    let mut p_d = data;
-                    let mut p_s = scale;
-                    let mut p_o = scr.ptr;
-                    let mut pm = m;
-                    let mut pk = k;
-                    let mut args: [*mut c_void; 5] = [
-                        (&mut p_d as *mut CUdeviceptr).cast(),
-                        (&mut p_s as *mut CUdeviceptr).cast(),
-                        (&mut p_o as *mut CUdeviceptr).cast(),
-                        (&mut pm as *mut i32).cast(),
-                        (&mut pk as *mut i32).cast(),
-                    ];
-                    let pairs = ((m as u64) * (k as u64)) / 2;
-                    self.launch(
-                        self.fns.dequant_mxfp8_to_bf16,
-                        (pairs.div_ceil(256) as u32, 1, 1),
-                        (256, 1, 1),
-                        &mut args,
-                        stream,
-                    )?;
-                    return self.launch_bf16_linear_batch(
-                        scr.ptr,
-                        x_ptr,
-                        out_f32_ptr,
+                    if nc_dequant_scratch_fits_1677_ir(
+                        scr.byte_len as u64,
+                        m.max(0) as u64,
+                        k.max(0) as u64,
+                    ) {
+                        let mut p_d = data;
+                        let mut p_s = scale;
+                        let mut p_o = scr.ptr;
+                        let mut pm = m;
+                        let mut pk = k;
+                        let mut args: [*mut c_void; 5] = [
+                            (&mut p_d as *mut CUdeviceptr).cast(),
+                            (&mut p_s as *mut CUdeviceptr).cast(),
+                            (&mut p_o as *mut CUdeviceptr).cast(),
+                            (&mut pm as *mut i32).cast(),
+                            (&mut pk as *mut i32).cast(),
+                        ];
+                        let pairs = ((m as u64) * (k as u64)) / 2;
+                        self.launch(
+                            self.fns.dequant_mxfp8_to_bf16,
+                            (pairs.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                        return self.launch_bf16_linear_batch(
+                            scr.ptr,
+                            x_ptr,
+                            out_f32_ptr,
+                            m,
+                            k,
+                            b,
+                            accumulate,
+                            stream,
+                        );
+                    }
+                }
+                // Issue #1677: When `dequant_bf16_scratch` is omitted (`Nvfp4TrunkFp8Head`) or
+                // `[m, k]` exceeds scratch (`output_weight` 1.50 GiB > 108.56 MiB), slice safely
+                // into `<= 4`-row `mxfp8_gemv_batch_wshare` sub-batches (`0` OOB, `+0 B` VRAM).
+                let mut off = 0i32;
+                let mode = if accumulate { 1 } else { 0 };
+                while nc_cursor_has_more_1387_ir(off.max(0) as u64, b.max(0) as u64) {
+                    let take = nc_linear_gemv_chunk_rows_1677_ir(off.max(0) as u64, b.max(0) as u64)
+                        as i32;
+                    self.launch_linear_gemv(
+                        w,
+                        x_ptr + (off as u64) * (k as u64) * 2,
+                        out_f32_ptr + (off as u64) * (m as u64) * 4,
                         m,
                         k,
-                        b,
-                        accumulate,
+                        take,
+                        mode,
                         stream,
-                    );
+                    )?;
+                    off += take;
                 }
-                Err("dequant_bf16_scratch missing for MXFP8 prefill".into())
+                Ok(())
             }
             NcLinearPtr::Nvfp4 {
                 data,
@@ -5839,41 +5862,47 @@ impl NemoChonkGpuEngine {
                 scale2,
             } => {
                 if let Some(ref scr) = self.dequant_bf16_scratch {
-                    let mut p_d = data;
-                    let mut p_s = scale;
-                    let mut p_s2 = scale2;
-                    let mut p_o = scr.ptr;
-                    let mut pm = m;
-                    let mut pk = k;
-                    let mut args: [*mut c_void; 6] = [
-                        (&mut p_d as *mut CUdeviceptr).cast(),
-                        (&mut p_s as *mut CUdeviceptr).cast(),
-                        (&mut p_s2 as *mut CUdeviceptr).cast(),
-                        (&mut p_o as *mut CUdeviceptr).cast(),
-                        (&mut pm as *mut i32).cast(),
-                        (&mut pk as *mut i32).cast(),
-                    ];
-                    let pairs = ((m as u64) * (k as u64)) / 2;
-                    self.launch(
-                        self.fns.dequant_nvfp4_to_bf16,
-                        (pairs.div_ceil(256) as u32, 1, 1),
-                        (256, 1, 1),
-                        &mut args,
-                        stream,
-                    )?;
-                    return self.launch_bf16_linear_batch(
-                        scr.ptr,
-                        x_ptr,
-                        out_f32_ptr,
-                        m,
-                        k,
-                        b,
-                        accumulate,
-                        stream,
-                    );
+                    if nc_dequant_scratch_fits_1677_ir(
+                        scr.byte_len as u64,
+                        m.max(0) as u64,
+                        k.max(0) as u64,
+                    ) {
+                        let mut p_d = data;
+                        let mut p_s = scale;
+                        let mut p_s2 = scale2;
+                        let mut p_o = scr.ptr;
+                        let mut pm = m;
+                        let mut pk = k;
+                        let mut args: [*mut c_void; 6] = [
+                            (&mut p_d as *mut CUdeviceptr).cast(),
+                            (&mut p_s as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_o as *mut CUdeviceptr).cast(),
+                            (&mut pm as *mut i32).cast(),
+                            (&mut pk as *mut i32).cast(),
+                        ];
+                        let pairs = ((m as u64) * (k as u64)) / 2;
+                        self.launch(
+                            self.fns.dequant_nvfp4_to_bf16,
+                            (pairs.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                        return self.launch_bf16_linear_batch(
+                            scr.ptr,
+                            x_ptr,
+                            out_f32_ptr,
+                            m,
+                            k,
+                            b,
+                            accumulate,
+                            stream,
+                        );
+                    }
                 }
                 // Slice into `<= 4`-row fast NVFP4 GEMV batches when `dequant_bf16_scratch` is omitted
-                // (frees +108.6 MiB VRAM for `b_macro = 16384` single-pass 16K prefill on 32 GB GPUs!).
+                // (frees +108.56 MiB VRAM for `b_macro = 16384` single-pass 16K prefill on 32 GB GPUs!).
                 // Issue #1344: When `M=262144, K=3072, mode=0, B>=8` and `nvfp4_lmhead_8r_mode > 0`,
                 // process full 8-row tiles via 24 KiB K-split kernel and handle remainder `0..7` below.
                 let mut off = 0i32;
@@ -5913,7 +5942,8 @@ impl NemoChonkGpuEngine {
                     }
                 }
                 while nc_cursor_has_more_1387_ir(off.max(0) as u64, b.max(0) as u64) {
-                    let take = (b - off).min(4);
+                    let take = nc_linear_gemv_chunk_rows_1677_ir(off.max(0) as u64, b.max(0) as u64)
+                        as i32;
                     self.launch_linear_gemv(
                         w,
                         x_ptr + (off as u64) * (k as u64) * 2,
@@ -9317,9 +9347,23 @@ impl NemoChonkGpuEngine {
             if verify_mode.is_some() {
                 let ckpt = self.verify_ckpt.as_ref().unwrap();
                 let out_ptr = ckpt.out_toks_b.ptr;
-                if nc_cert_head_verify_eligible_1387_ir(self.cert_head_enabled, b as u64) {
+                if nc_cert_head_wide_verify_eligible_1677_ir(self.cert_head_enabled, b as u64) {
                     if let Some(ref ch) = self.cert_head {
-                        ch.enqueue_greedy(self.x_buf.ptr, out_ptr, 0, b, 0, stream)?;
+                        let mut row_off = 0usize;
+                        while nc_cursor_has_more_1387_ir(row_off as u64, b as u64) {
+                            let chunk_b =
+                                nc_cert_head_verify_chunk_rows_1677_ir(row_off as u64, b as u64)
+                                    as usize;
+                            ch.enqueue_greedy(
+                                self.x_buf.ptr + (row_off * NC_DIM * 2) as u64,
+                                out_ptr + (row_off * 4) as u64,
+                                0,
+                                chunk_b,
+                                0,
+                                stream,
+                            )?;
+                            row_off += chunk_b;
+                        }
                         return Ok(());
                     }
                 }

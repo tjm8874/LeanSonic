@@ -8830,4 +8830,390 @@ mod tests {
             (mb - ma) / ma * 100.0
         );
     }
+
+    /// Issue `#1677`: Physical Blackwell verification for `Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`):
+    /// 1. Default tiering (`>= 56 GiB` -> `Nvfp4TrunkFp8Head` + `CertHead` active; `< 56 GiB` -> `Nvfp4`),
+    ///    `dequant_bf16_scratch == None` (`-108.56 MiB` VRAM), and `mtp_adaptive_tau == 3.5`.
+    /// 2. Wide `B = 2..=32` `0-ULP` parity across chunked `<= 16`-row `CertHead`, `<= 4`-row `MXFP8`
+    ///    `launch_linear_batch` (`[262144, 3072]` `1.50 GiB` OOB-safe fallback), and 1-by-1 Solo decode.
+    /// 3. 100-chunk (`2,500` teacher-forced positions × `262,144` vocab) KLD & PPL evaluation comparing
+    ///    `Nvfp4TrunkFp8Head` and `Nvfp4` against `Bf16` FP32 logits (`NC_1677_MODE=kld100`).
+    /// 4. `N = 6` interleaved `ABBA` on `tau = 0.0` vs `tau = 3.5` across `conv / struct / prose`
+    ///    with separated `(step_ms, accepted_len)` telemetry & `100% 0-ULP` (`Solo 1 == Spec 1`).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU and NemoChonk weights (#1677)"]
+    fn gpu_1677_nemochonk_fp8head_default_100chunk_kld_0ulp_and_abba() {
+        use crate::dense_quant_nvfp4::NcDenseQuantMode;
+        let model_dir = std::env::var("NC_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1677_MODE").unwrap_or_else(|_| "default_and_wide".to_string());
+        let pairs: usize = std::env::var("NC_1677_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+
+        let kl_and_nll =
+            |p_logits: &[f32], q_logits: &[f32], target_id: usize| -> (f64, f64, f64, bool) {
+                let mut max_p = f32::NEG_INFINITY;
+                let mut arg_p = 0usize;
+                for (i, &v) in p_logits.iter().enumerate() {
+                    if v > max_p {
+                        max_p = v;
+                        arg_p = i;
+                    }
+                }
+                let mut max_q = f32::NEG_INFINITY;
+                let mut arg_q = 0usize;
+                for (i, &v) in q_logits.iter().enumerate() {
+                    if v > max_q {
+                        max_q = v;
+                        arg_q = i;
+                    }
+                }
+                let mp = max_p as f64;
+                let mq = max_q as f64;
+                let sum_p: f64 = p_logits.iter().map(|&x| (x as f64 - mp).exp()).sum();
+                let sum_q: f64 = q_logits.iter().map(|&x| (x as f64 - mq).exp()).sum();
+                let lse_p = mp + sum_p.ln();
+                let lse_q = mq + sum_q.ln();
+                let mut kl = 0.0f64;
+                for (&lp, &lq) in p_logits.iter().zip(q_logits.iter()) {
+                    let log_p = lp as f64 - lse_p;
+                    let log_q = lq as f64 - lse_q;
+                    let p = log_p.exp();
+                    if p > 1e-15 {
+                        kl += p * (log_p - log_q);
+                    }
+                }
+                let nll_p = lse_p - (p_logits[target_id] as f64);
+                let nll_q = lse_q - (q_logits[target_id] as f64);
+                (kl.max(0.0), nll_p, nll_q, arg_p == arg_q)
+            };
+
+        if mode == "kld100" {
+            let bases: &[&str] = &[
+                "NVIDIA Blackwell sm_120 Tensor Cores execute block-scaled NVFP4 matrix multiplications with UE4M3 group scales and per-row FP32 global scales while maintaining low KL divergence across long contexts.",
+                "Lean 4 formal verification eliminates shared-memory carveout cliffs, out-of-bounds scratch buffer writes, and speculative rollback drift before any CUDA kernel reaches production inference.",
+                "ブラックウェル世代のGPU推論エンジンでは、高エントロピーな自然文生成時に投機的デコードの信頼度閾値を適切に制御することで、無駄な検証バッチを抑制し単一ストリーム速度を最大化できる。",
+                "形式手法と統計的ABBAベンチマークを組み合わせることで、量子化やカーネル融合による数値精度とスループットの両立を機械的に保証する自律最適化パイプラインが実現する。",
+                "pub fn verify_chunk_bounds(row_off: usize, b: usize) -> usize { assert!(row_off < b && b <= 32); (b - row_off).min(16) }\nfn accumulate_kl(p: &[f32], q: &[f32]) -> f64 { p.iter().zip(q).map(|(a, b)| (a - b) as f64).sum() }",
+                "SELECT slot_id, model_name, prefill_tok_s, decode_tok_s, p95_itl_ms FROM benchmark_runs WHERE arch = 'sm_120a' AND exact_0ulp = TRUE ORDER BY decode_tok_s DESC LIMIT 16;",
+                "{\"id\": 1677, \"model\": \"Mistral-5-Nano-95B-A7B\", \"dense_quant\": \"nvfp4_fp8head\", \"cert_head\": true, \"mtp_adaptive_tau\": 3.5, \"metrics\": {\"prefill_16k\": 12862.5, \"solo_1\": 244.1, \"spec_1_struct\": 302.0}}",
+                "def forward_gated_delta_rule(q, k, v, beta, decay):\n    state = torch.zeros((q.shape[0], k.shape[-1], v.shape[-1]), dtype=torch.float32)\n    outputs = []\n    for t in range(q.shape[1]):\n        state = state * decay[:, t, None, None] + torch.einsum('bhk,bhv->bhkv', k[:, t], v[:, t])\n        outputs.append(torch.einsum('bhk,bhkv->bhv', q[:, t], state))\n    return torch.stack(outputs, dim=1)",
+            ];
+            let steps_per_chunk = 25usize;
+            let need_len = steps_per_chunk + 1;
+            let mut chunks: Vec<Vec<u32>> = Vec::with_capacity(100);
+            for idx in 0..100usize {
+                let text = format!(
+                    "[Chunk #{idx:03} / Domain {}] {} Variant={} Seed={}. {}",
+                    idx % 4,
+                    bases[idx % bases.len()],
+                    idx * 17 + 3,
+                    1677 + idx * 31,
+                    bases[(idx + 3) % bases.len()]
+                );
+                let mut ids = vec![1u32];
+                ids.extend(tok.encode_ordinary(&text));
+                while ids.len() < need_len {
+                    ids.extend(tok.encode_ordinary(
+                        " Additional deterministic context tokens for 100-chunk KLD evaluation.",
+                    ));
+                }
+                ids.truncate(need_len);
+                chunks.push(ids);
+            }
+
+            // Pass 1: Collect BF16 reference FP32 logits across all 100 chunks (2,500 positions)
+            std::env::set_var("LEANSONIC_NC_DENSE_QUANT", "bf16");
+            let mut eng_bf16 = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), 2048)
+                .expect("load BF16 reference");
+            assert_eq!(eng_bf16.dense_quant, NcDenseQuantMode::Bf16);
+            let mut bf16_logits: Vec<Vec<f32>> = Vec::with_capacity(100 * steps_per_chunk);
+            for ch in &chunks {
+                eng_bf16.reset().unwrap();
+                let _ = eng_bf16.prefill_tokens(&ch[..1]).unwrap();
+                bf16_logits.push(eng_bf16.read_logits().unwrap());
+                for &tok_id in ch.iter().take(steps_per_chunk).skip(1) {
+                    let _ = eng_bf16.forward_token(tok_id, true).unwrap();
+                    bf16_logits.push(eng_bf16.read_logits().unwrap());
+                }
+            }
+            drop(eng_bf16);
+
+            for &(cfg_env, label) in &[
+                ("", "nvfp4_fp8head (default)"),
+                ("nvfp4", "nvfp4 (fp4_head)"),
+            ] {
+                if cfg_env.is_empty() {
+                    std::env::remove_var("LEANSONIC_NC_DENSE_QUANT");
+                } else {
+                    std::env::set_var("LEANSONIC_NC_DENSE_QUANT", cfg_env);
+                }
+                let mut eng_cand = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), 2048)
+                    .expect("load candidate");
+                let mut kls: Vec<f64> = Vec::with_capacity(100 * steps_per_chunk);
+                let mut nll_ref_sum = 0.0f64;
+                let mut nll_cand_sum = 0.0f64;
+                let mut top1_matches = 0usize;
+                let mut row = 0usize;
+                for ch in &chunks {
+                    eng_cand.reset().unwrap();
+                    let _ = eng_cand.prefill_tokens(&ch[..1]).unwrap();
+                    let q0 = eng_cand.read_logits().unwrap();
+                    let (kl0, nr0, nc0, m0) = kl_and_nll(&bf16_logits[row], &q0, ch[1] as usize);
+                    kls.push(kl0);
+                    nll_ref_sum += nr0;
+                    nll_cand_sum += nc0;
+                    if m0 {
+                        top1_matches += 1;
+                    }
+                    row += 1;
+                    for s in 1..steps_per_chunk {
+                        let _ = eng_cand.forward_token(ch[s], true).unwrap();
+                        let qs = eng_cand.read_logits().unwrap();
+                        let (kls_v, nrs, ncs, ms) =
+                            kl_and_nll(&bf16_logits[row], &qs, ch[s + 1] as usize);
+                        kls.push(kls_v);
+                        nll_ref_sum += nrs;
+                        nll_cand_sum += ncs;
+                        if ms {
+                            top1_matches += 1;
+                        }
+                        row += 1;
+                    }
+                }
+                let n = kls.len();
+                let mean_kl = kls.iter().sum::<f64>() / (n as f64);
+                kls.sort_by(|a, b| a.total_cmp(b));
+                let med_kl = 0.5 * (kls[(n - 1) / 2] + kls[n / 2]);
+                let p99_kl = kls[((n as f64 * 0.99).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(n - 1)];
+                let max_kl = kls[n - 1];
+                let ref_ppl = (nll_ref_sum / (n as f64)).exp();
+                let cand_ppl = (nll_cand_sum / (n as f64)).exp();
+                let top1_pct = 100.0 * (top1_matches as f64) / (n as f64);
+                eprintln!(
+                    "[#1677 100-CHUNK KLD] mode={label} dense_cfg={} chunks=100 positions={n} | Mean_KLD={mean_kl:.6} Median_KLD={med_kl:.6} p99_KLD={p99_kl:.6} Max_KLD={max_kl:.6} | Top1={top1_matches}/{n} ({top1_pct:.2}%) | Ref_PPL={ref_ppl:.4} Cand_PPL={cand_ppl:.4}",
+                    eng_cand.dense_quant.label()
+                );
+                drop(eng_cand);
+            }
+            std::env::remove_var("LEANSONIC_NC_DENSE_QUANT");
+            return;
+        }
+
+        // Default out-of-the-box load (`LEANSONIC_NC_DENSE_QUANT` unset, `LEANSONIC_NC_MTP_ADAPTIVE_TAU` unset)
+        std::env::remove_var("LEANSONIC_NC_DENSE_QUANT");
+        std::env::remove_var("LEANSONIC_NC_MTP_ADAPTIVE_TAU");
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), ctx_len)
+            .expect("load NemoChonk out-of-the-box");
+        let (free_vram, total_vram) = eng.ctx.mem_info().expect("mem_info");
+        eprintln!(
+            "[#1677 DEFAULT] device={} total_vram={:.2} GiB free_vram={:.2} GiB offload={} dense_quant={} scratch_is_none={} cert_head_active={} mtp_tau={:.2}",
+            eng.device_name(),
+            total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            eng.is_offloaded(),
+            eng.dense_quant.label(),
+            eng.dequant_bf16_scratch.is_none(),
+            eng.cert_head_active(),
+            eng.mtp_adaptive_tau,
+        );
+        assert!(
+            eng.dequant_bf16_scratch.is_none(),
+            "#1677 must omit 108.56 MiB dequant_bf16_scratch on default NVFP4/Nvfp4TrunkFp8Head"
+        );
+        if total_vram >= 56 * 1024 * 1024 * 1024 {
+            assert_eq!(eng.dense_quant, NcDenseQuantMode::Nvfp4TrunkFp8Head);
+            assert!(
+                eng.cert_head_active(),
+                "#1677 >=56 GiB default must activate 0-ULP CertHead"
+            );
+            assert!((eng.mtp_adaptive_tau - 3.5).abs() < 1e-6);
+        } else {
+            assert_eq!(eng.dense_quant, NcDenseQuantMode::Nvfp4);
+        }
+
+        // Wide B = 2..=max_b verify 0-ULP parity: chunked `<= 16`-row CertHead vs `<= 4`-row MXFP8 GEMV fallback vs Solo 1-by-1!
+        let max_b = eng.pattern_verify_max_b();
+        let seed_ids = {
+            let mut v = vec![1u32];
+            v.extend(tok.encode_ordinary(
+                "Output a JSON array of records:\n[{\"id\": 1, \"status\": \"ok\"}, {\"id\": 2, \"status\": \"ok\"}, ",
+            ));
+            v
+        };
+        let f0 = eng
+            .prefill_tokens_with_mtp(&seed_ids)
+            .expect("prefill wide");
+        let snap = eng.snapshot_prefix_state(&seed_ids).expect("snap wide");
+        // Generate `max_b` true greedy reference tokens 1-by-1
+        let mut solo_seq = Vec::with_capacity(max_b + 1);
+        solo_seq.push(f0);
+        let mut cur = f0;
+        for _ in 0..max_b {
+            cur = eng.forward_token_greedy_id_only(cur).expect("solo step");
+            solo_seq.push(cur);
+        }
+        let test_bs: Vec<usize> = [2usize, 4, 8, 16, 17, 24, 32]
+            .into_iter()
+            .filter(|&b| b <= max_b)
+            .collect();
+        for &b in &test_bs {
+            // (a) CertHead ON (chunked <=16 rows across B <= 32)
+            eng.restore_prefix_snapshot(&snap).expect("restore ch on");
+            eng.set_cert_head_enabled(true);
+            let preds_ch = eng
+                .verify_tokens_batch(&solo_seq[..b], NcRollbackMode::DualSlotReplay)
+                .expect("verify cert_head ON");
+
+            // (b) CertHead OFF (exercises MXFP8/NVFP4 `[262144, 3072]` 1.50 GiB OOB-safe `<= 4`-row GEMV fallback!)
+            eng.restore_prefix_snapshot(&snap).expect("restore ch off");
+            eng.set_cert_head_enabled(false);
+            let preds_gemv = eng
+                .verify_tokens_batch(&solo_seq[..b], NcRollbackMode::DualSlotReplay)
+                .expect("verify cert_head OFF (1.50 GiB OOB-safe GEMV fallback)");
+
+            assert_eq!(
+                &preds_ch[..b],
+                &preds_gemv[..b],
+                "#1677 Chunked CertHead vs OOB-Safe GEMV Fallback 0-ULP mismatch at B={b}"
+            );
+            assert_eq!(
+                &preds_ch[..b],
+                &solo_seq[1..=b],
+                "#1677 Wide Verify vs Solo 1-by-1 0-ULP mismatch at B={b}"
+            );
+        }
+        eng.set_cert_head_enabled(true);
+        eprintln!(
+            "[#1677 WIDE VERIFY 0-ULP] PASS across B={test_bs:?}: Chunked CertHead == OOB-Safe GEMV Fallback == Solo 1-by-1 (100% 0-ULP)"
+        );
+
+        if mode == "pro4500" {
+            return;
+        }
+
+        // N=6 Interleaved ABBA on `tau = 0.0` (unconditional d=3) vs `tau = 3.5` (#1677 resident default) + Solo 1 0-ULP
+        let gen_len = 128usize;
+        let fixtures: &[(&str, &str)] = &[
+            (
+                "conv",
+                "Explain the architectural differences between gated delta networks and sliding-window attention on modern GPUs in clear technical detail.",
+            ),
+            (
+                "struct",
+                "Return ONLY a valid JSON object containing a \"services\" array of 16 microservice entries, each with \"id\" (integer), \"name\" (string), \"port\" (integer), \"healthy\" (boolean), and \"region\" (\"us-west\" or \"ap-northeast\").",
+            ),
+            (
+                "prose",
+                "Write a vivid, literary essay about a midnight thunderstorm passing over a coastal observatory, focusing on sensory detail, varied rhythm, and unexpected metaphors without repeating phrases.",
+            ),
+        ];
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+        let cancel = AtomicBool::new(false);
+        for &(name, user_txt) in fixtures {
+            let prompt_ids = tok.encode_chat_prompt(user_txt, "low");
+            // Reference Solo 1
+            eng.reset().unwrap();
+            let f_solo = eng.prefill_tokens(&prompt_ids).unwrap();
+            let mut solo_out = Vec::with_capacity(gen_len);
+            let t_solo = Instant::now();
+            let _ = eng
+                .decode_streaming(f_solo, gen_len, &[], &cancel, |t| solo_out.push(t))
+                .unwrap();
+            let solo_tps = (solo_out.len() as f64) / t_solo.elapsed().as_secs_f64();
+
+            let mut run_spec = |tau: f32| -> (Vec<u32>, f64, f64, f64, f64) {
+                eng.reset().unwrap();
+                eng.mtp_adaptive_tau = tau;
+                let f_sp = eng.prefill_tokens_with_mtp(&prompt_ids).unwrap();
+                let mut out = Vec::with_capacity(gen_len);
+                let t0 = Instant::now();
+                let (_n, _stopped, st) = eng
+                    .decode_mtp_streaming(
+                        f_sp,
+                        gen_len,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |t| out.push(t),
+                    )
+                    .unwrap();
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let tps = (out.len() as f64) / elapsed_s;
+                let steps = st.verify_steps.max(1) as f64;
+                let step_ms = (elapsed_s * 1000.0) / steps;
+                let acc_len = 1.0 + (st.total_accepted as f64) / steps;
+                let acc_pct = if st.total_drafted > 0 {
+                    100.0 * (st.total_accepted as f64) / (st.total_drafted as f64)
+                } else {
+                    0.0
+                };
+                (out, tps, step_ms, acc_len, acc_pct)
+            };
+
+            // Warmup + 100% 0-ULP check (Solo == Spec tau=0.0 == Spec tau=3.5)
+            let (out_0, _, _, _, _) = run_spec(0.0);
+            let (out_35, _, _, _, _) = run_spec(3.5);
+            assert_eq!(
+                solo_out, out_0,
+                "#1677 Solo vs Spec(tau=0.0) 0-ULP mismatch on {name}"
+            );
+            assert_eq!(
+                solo_out, out_35,
+                "#1677 Solo vs Spec(tau=3.5) 0-ULP mismatch on {name}"
+            );
+
+            let mut a_tps = Vec::with_capacity(pairs);
+            let mut b_tps = Vec::with_capacity(pairs);
+            let mut a_step = Vec::with_capacity(pairs);
+            let mut b_step = Vec::with_capacity(pairs);
+            let mut a_alen = 0.0f64;
+            let mut b_alen = 0.0f64;
+            let mut a_apct = 0.0f64;
+            let mut b_apct = 0.0f64;
+            let mut wins = 0usize;
+            for p in 0..pairs {
+                let (ra, rb) = if p % 2 == 0 {
+                    (run_spec(0.0), run_spec(3.5))
+                } else {
+                    let rb = run_spec(3.5);
+                    let ra = run_spec(0.0);
+                    (ra, rb)
+                };
+                if rb.1 > ra.1 {
+                    wins += 1;
+                }
+                a_tps.push(ra.1);
+                b_tps.push(rb.1);
+                a_step.push(ra.2);
+                b_step.push(rb.2);
+                a_alen = ra.3;
+                b_alen = rb.3;
+                a_apct = ra.4;
+                b_apct = rb.4;
+            }
+            let ma = med(a_tps);
+            let mb = med(b_tps);
+            let msa = med(a_step);
+            let msb = med(b_step);
+            eprintln!(
+                "[#1677 ABBA {name:>6} N={pairs}] Solo={solo_tps:.1} | tau=0.0: {ma:.2} tok/s (step={msa:.2}ms, acc_len={a_alen:.2}, acc={a_apct:.1}%) -> tau=3.5: {mb:.2} tok/s (step={msb:.2}ms, acc_len={b_alen:.2}, acc={b_apct:.1}%) | {:+.2}% (wins={wins}/{pairs}, 0-ULP=EXACT)",
+                (mb - ma) / ma * 100.0
+            );
+        }
+        eng.mtp_adaptive_tau = 3.5;
+    }
 }
