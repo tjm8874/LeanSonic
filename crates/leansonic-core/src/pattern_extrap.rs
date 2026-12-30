@@ -18,7 +18,8 @@ use crate::generated_low_ir::{
     pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
-    PATTERN_CYCLE_MAX_PERIOD_SSOT, PATTERN_EXTRAP_MAX_LEN_SSOT,
+    MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT, MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT,
+    MG_HYBRID_SEARCH_WINDOW_1662_SSOT, PATTERN_CYCLE_MAX_PERIOD_SSOT, PATTERN_EXTRAP_MAX_LEN_SSOT,
     PATTERN_PERIODIC_STEP_MAX_PERIOD_SSOT, PATTERN_REPEAT_MIN_RUN_SSOT,
     PATTERN_STEP_MAX_DELTA_SSOT, PATTERN_STEP_MIN_RUN_SSOT,
 };
@@ -337,6 +338,162 @@ pub fn extrapolate_verbatim_suffix_tokens(
     None
 }
 
+/// Issue `#1662`: Hybrid post-`DFlash-2` N-gram suffix extension over `history ++ extra`
+/// (`extra` = the `15` neural draft tokens `d_1..d_15`).
+///
+/// Combines:
+/// 1. Direct longest backward suffix match (`match_len >= MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT = 5`,
+///    or `4`-gram fallback if no gapped template scores higher) within the trailing
+///    `MG_HYBRID_SEARCH_WINDOW_1662_SSOT` (`2048`) tokens.
+/// 2. Gapped variable-slot template re-synchronization: matches a `>= 5`-token template prefix
+///    before a 1- or 2-token variable span (`g_new ∈ {1, 2}`, e.g. BPE multi-digit IDs/values)
+///    whose subsequent `a ∈ {1, 2, 3}` delimiter tokens re-synchronize after `g_old ∈ {1, 2}`
+///    tokens in the historical template; when `g_old == 1 && g_new == 1`, substitutes `new_var`
+///    at locally context-matched repeats (`left == full[end - 1] && right == full[end + 1]`).
+pub fn extrapolate_hybrid_suffix_1662(
+    history: &[u32],
+    extra: &[u32],
+    max_ext: usize,
+) -> Option<Vec<u32>> {
+    let h_len = history.len();
+    let n = h_len + extra.len();
+    if n < 8 || max_ext == 0 {
+        return None;
+    }
+    let at = |idx: usize| -> u32 {
+        if idx < h_len {
+            history[idx]
+        } else {
+            extra[idx - h_len]
+        }
+    };
+    let lo = n.saturating_sub(MG_HYBRID_SEARCH_WINDOW_1662_SSOT).max(4);
+
+    // 1. Direct >= 4-gram backward scan, tracking longest backward match `best_m`.
+    let mut best_m = 0usize;
+    let mut best_src = 0usize;
+    let mut have_direct = false;
+    let t0 = at(n - 1);
+    let t1 = at(n - 2);
+    let t2 = at(n - 3);
+    let t3 = at(n - 4);
+    for end in (lo..n).rev() {
+        if at(end - 1) == t0 && at(end - 2) == t1 && at(end - 3) == t2 && at(end - 4) == t3 {
+            let mut m = 4usize;
+            while m < 128 && end > m && n > m && at(end - 1 - m) == at(n - 1 - m) {
+                m += 1;
+            }
+            if m > best_m {
+                best_m = m;
+                best_src = end;
+                have_direct = true;
+            }
+        }
+    }
+    if have_direct && best_m >= MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT {
+        let avail = n - best_src;
+        let mut out = Vec::with_capacity(max_ext);
+        for k in 0..max_ext {
+            out.push(at(best_src + (k % avail)));
+        }
+        return Some(out);
+    }
+
+    // 2. Gapped template re-sync: [>=5-gram prefix] + [new_var (1..=2)] + [re-sync tail (1..=3)]
+    struct GappedPlan {
+        src: usize,
+        var_pair: Option<(u32, u32, u32, u32)>,
+    }
+    let mut best_score = 0usize;
+    let mut best_plan: Option<GappedPlan> = None;
+    for a in 1usize..=3 {
+        for g_new in 1usize..=2 {
+            let Some(p_end) = n.checked_sub(a + g_new) else {
+                continue;
+            };
+            if p_end < MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT {
+                continue;
+            }
+            let p0 = at(p_end - 1);
+            let p1 = at(p_end - 2);
+            let p2 = at(p_end - 3);
+            let p3 = at(p_end - 4);
+            let scan_lo = lo.max(MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT).min(p_end);
+            for end in (scan_lo..p_end).rev() {
+                if at(end - 1) != p0 || at(end - 2) != p1 || at(end - 3) != p2 || at(end - 4) != p3
+                {
+                    continue;
+                }
+                for g_old in 1usize..=2 {
+                    let src = end + g_old + a;
+                    if src >= p_end {
+                        continue;
+                    }
+                    let mut after_ok = true;
+                    for off in 0..a {
+                        if at(end + g_old + off) != at(n - a + off) {
+                            after_ok = false;
+                            break;
+                        }
+                    }
+                    if !after_ok {
+                        continue;
+                    }
+                    let mut m = 4usize;
+                    while m < 128 && end > m && p_end > m && at(end - 1 - m) == at(p_end - 1 - m) {
+                        m += 1;
+                    }
+                    if m < MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT {
+                        continue;
+                    }
+                    let score = m + 2 * a;
+                    if score > best_score {
+                        best_score = score;
+                        let var_pair = if g_old == 1 && g_new == 1 {
+                            Some((at(end), at(p_end), at(end - 1), at(end + 1)))
+                        } else {
+                            None
+                        };
+                        best_plan = Some(GappedPlan { src, var_pair });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(plan) = best_plan {
+        let src = plan.src;
+        let var_pair = plan.var_pair;
+        let avail = n - src;
+        let mut out = Vec::with_capacity(max_ext);
+        for k in 0..max_ext {
+            let idx = src + (k % avail);
+            let mut tok = at(idx);
+            if let Some((old_v, new_v, left_ctx, right_ctx)) = var_pair {
+                if tok == old_v
+                    && idx >= 1
+                    && idx + 1 < n
+                    && at(idx - 1) == left_ctx
+                    && at(idx + 1) == right_ctx
+                {
+                    tok = new_v;
+                }
+            }
+            out.push(tok);
+        }
+        return Some(out);
+    }
+
+    if have_direct {
+        let avail = n - best_src;
+        let mut out = Vec::with_capacity(max_ext);
+        for k in 0..max_ext {
+            out.push(at(best_src + (k % avail)));
+        }
+        return Some(out);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +573,29 @@ mod tests {
         // 8. Normal non-patterned text returns None (zero false triggers).
         let prose = [12, 405, 88, 721, 19, 304, 650, 42, 901, 173, 55, 211];
         assert!(extrapolate_pattern_tokens(&prose, &[], 16, vocab, true, false, 64).is_none());
+    }
+
+    #[test]
+    fn red_green_1662_hybrid_suffix_direct_gapped_and_var_subst() {
+        // Simulated 2-record JSON where multi-digit BPE IDs (580 -> 974) are non-linear and
+        // repeated inside `"id": <ID>, "name": "item_<ID>"` with identical delimiters around <ID>?
+        // Note: when left/right context differs (e.g. `:` vs `_`), gapped re-sync still recovers
+        // the invariant span right up to the variable slot; when left/right context matches
+        // (e.g. `(` <ID> `)`), local bound-variable substitution replaces `old_v -> new_v`!
+        let hist = vec![
+            10, 20, 30, 40, 50,  // 5-tok prefix
+            580, // old_var
+            60, 70, 80, 90, 50, 580, 60, 100, 110, 120,
+        ];
+        // DFlash-2 drafts prefix `[10, 20, 30, 40, 50]`, new_var `974`, and re-sync delimiter `60`:
+        let extra = [10u32, 20, 30, 40, 50, 974, 60];
+        let ext = extrapolate_hybrid_suffix_1662(&hist, &extra, 9).expect("gapped hit");
+        // Expects `[70, 80, 90, 50, 974 (substituted!), 60, 100, 110, 120]`!
+        assert_eq!(ext, vec![70, 80, 90, 50, 974, 60, 100, 110, 120]);
+
+        // Unpatterned prose returns None.
+        let prose_h = [11u32, 22, 33, 44, 55, 66, 77, 88, 99, 101, 202, 303];
+        let prose_e = [404u32, 505, 606, 707, 808];
+        assert!(extrapolate_hybrid_suffix_1662(&prose_h, &prose_e, 16).is_none());
     }
 }

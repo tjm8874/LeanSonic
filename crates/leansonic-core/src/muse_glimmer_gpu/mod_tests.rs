@@ -3497,4 +3497,509 @@ mod tests {
             sess_w2.len()
         );
     }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 weights"]
+    fn mg_1662_gpu_hybrid_suffix_0ulp_and_abba() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let fixture_dir = std::env::var("MG_1662_FIXTURE_DIR").ok();
+        let rounds: usize = std::env::var("MG_1662_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let struct_long_gen: usize = std::env::var("MG_1662_STRUCT_LONG_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(7456);
+
+        let tok = crate::qwen_bpe::QwenBpeTokenizer::load_from_file(
+            Path::new(&model_dir).join("tokenizer.json"),
+        )
+        .expect("load Muse-Glimmer tokenizer");
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), 8192)
+            .expect("load MuseGlimmerGpuEngine");
+        assert!(
+            eng.load_dflash2_from_dir(Path::new(&model_dir))
+                .expect("load DFlash-2"),
+            "DFlash-2 assistant must be present"
+        );
+
+        let encode_chat = |reasoning: u32, user_text: &str| -> Vec<u32> {
+            let mut ids = Vec::with_capacity(512);
+            ids.push(crate::generated_spec::MG_TOK_BOS_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("system"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(&format!(
+                "You are a concise assistant.\n\nReasoning strength: {reasoning}.\n\n# Valid recipients: \"self\", \"user\"."
+            )));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(user_text));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("assistant to=user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids
+        };
+
+        let load_ids_or = |fname: &str, fallback_r: u32, fallback_msg: &str| -> Vec<u32> {
+            if let Some(ref d) = fixture_dir {
+                let p = Path::new(d).join(fname);
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let parsed: Vec<u32> = raw
+                        .split([',', ' ', '\n', '\r', '\t'])
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<u32>().expect("token id"))
+                        .collect();
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            encode_chat(fallback_r, fallback_msg)
+        };
+
+        let struct_prompt = load_ids_or(
+            "struct.ids",
+            8,
+            "Output a JSON array of 200 objects, no prose, no fence. Keys in order: \"id\" (1..200), \"name\" (\"item_\"+id), \"category\" (cycle alpha,beta,gamma,delta), \"value\" (id*7), \"active\" (true if id even), \"tags\" ([\"t1\",\"t2\"]). Start with [ end with ].",
+        );
+        let conv_prompt = load_ids_or(
+            "conv.ids",
+            8,
+            "Explain three practical ways to reduce CUDA kernel launch overhead in a modern GPU inference engine.",
+        );
+        let prose_prompt = load_ids_or(
+            "prose.ids",
+            8,
+            "Write a vivid two-paragraph story about a lighthouse keeper listening to an approaching winter storm.",
+        );
+        let code_edit_prompt = encode_chat(
+            0,
+            "Return the entire Rust module below verbatim except change `MAX_RETRIES` from `3` to `5`, with no markdown fences and no commentary:\npub mod transport {\n    pub const MAX_RETRIES: usize = 3;\n    pub const BACKOFF_BASE_MS: u64 = 25;\n    pub const MAX_FRAME_BYTES: usize = 65536;\n\n    #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n    pub struct RetryPolicy {\n        pub max_retries: usize,\n        pub backoff_base_ms: u64,\n        pub jitter_enabled: bool,\n    }\n\n    impl RetryPolicy {\n        pub const fn standard() -> Self {\n            Self {\n                max_retries: MAX_RETRIES,\n                backoff_base_ms: BACKOFF_BASE_MS,\n                jitter_enabled: true,\n            }\n        }\n\n        pub const fn delay_for_attempt(&self, attempt: usize) -> u64 {\n            let shift = if attempt < 6 { attempt } else { 6 };\n            self.backoff_base_ms << shift\n        }\n    }\n}\n",
+        );
+
+        let suites: Vec<(&str, Vec<u32>, usize, bool)> = vec![
+            (
+                "struct_full_200obj",
+                struct_prompt.clone(),
+                struct_long_gen,
+                true,
+            ),
+            ("struct_256", struct_prompt, 256, false),
+            ("code_edit_200", code_edit_prompt, 200, false),
+            ("conv_256", conv_prompt, 256, false),
+            ("prose_256", prose_prompt, 256, false),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let run_once = |eng: &mut MuseGlimmerGpuEngine,
+                        prompt: &[u32],
+                        n_gen: usize,
+                        stop_eos: bool,
+                        hyb: bool|
+         -> (u32, Vec<u32>, usize, usize, f64) {
+            eng.reset();
+            eng.set_hybrid_suffix_1662(hyb);
+            let f = eng.prefill_tokens(prompt).expect("prefill");
+            let t0 = Instant::now();
+            if stop_eos {
+                let mut ids = Vec::with_capacity(n_gen);
+                let (_em, _hit, acc, cyc) = eng
+                    .decode_streaming(f, n_gen, true, &MG_STOP_TOKENS_SSOT, &cancel, |t| {
+                        ids.push(t);
+                    })
+                    .expect("decode_streaming");
+                let dt = t0.elapsed().as_secs_f64();
+                (f, ids, acc, cyc, dt)
+            } else {
+                let (ids, acc, cyc) = eng.decode_dflash2_n(f, n_gen).expect("decode_dflash2_n");
+                let dt = t0.elapsed().as_secs_f64();
+                (f, ids, acc, cyc, dt)
+            }
+        };
+
+        for (label, prompt, n_gen, stop_eos) in &suites {
+            // Warmup & 0-ULP exact parity check (both verify32 graph and verify16 graph warmed!)
+            let (fa, ids_a, acc_a, cyc_a, _) = run_once(&mut eng, prompt, *n_gen, *stop_eos, false);
+            let (fb, ids_b, acc_b, cyc_b, _) = run_once(&mut eng, prompt, *n_gen, *stop_eos, true);
+            let skip_b = eng.last_pattern_skip_cycles();
+            let hyb_b = eng.last_hybrid_ext_cycles();
+            assert_eq!(fa, fb, "first token mismatch on {label}");
+            assert_eq!(
+                ids_b, ids_a,
+                "0-ULP mismatch between Arm B (#1662) and Arm A (baseline) on {label}"
+            );
+            let dec_toks = ids_a.len().saturating_sub(1);
+            println!(
+                "[1662-PARITY] {label} (emitted={}): 0-ULP PASS! A_cyc={cyc_a} (acc={acc_a}, avg_step={:.2}) -> B_cyc={cyc_b} (acc={acc_b}, avg_step={:.2}, skip_df2={skip_b}, hyb_ext={hyb_b})",
+                ids_a.len(),
+                dec_toks as f64 / cyc_a.max(1) as f64,
+                dec_toks as f64 / cyc_b.max(1) as f64,
+            );
+
+            let mut a_tps = Vec::with_capacity(2 * rounds);
+            let mut b_tps = Vec::with_capacity(2 * rounds);
+            let mut a_step_ms = Vec::with_capacity(2 * rounds);
+            let mut b_step_ms = Vec::with_capacity(2 * rounds);
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let mut run_arm = |hyb: bool| -> (f64, f64, usize) {
+                    let (_f, ids, _acc, cyc, dt) =
+                        run_once(&mut eng, prompt, *n_gen, *stop_eos, hyb);
+                    assert_eq!(ids, ids_a, "ABBA 0-ULP mismatch on {label} R{r} hyb={hyb}");
+                    let tps = dec_toks as f64 / dt;
+                    let sms = (dt * 1000.0) / cyc.max(1) as f64;
+                    (tps, sms, cyc)
+                };
+                let (a1, sa1, ca1) = run_arm(false);
+                let (b1, sb1, cb1) = run_arm(true);
+                let (b2, sb2, cb2) = run_arm(true);
+                let (a2, sa2, ca2) = run_arm(false);
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                let _ = (ca1, cb1, cb2, ca2);
+                a_tps.extend_from_slice(&[a1, a2]);
+                b_tps.extend_from_slice(&[b1, b2]);
+                a_step_ms.extend_from_slice(&[sa1, sa2]);
+                b_step_ms.extend_from_slice(&[sb1, sb2]);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            a_step_ms.sort_by(|x, y| x.total_cmp(y));
+            b_step_ms.sort_by(|x, y| x.total_cmp(y));
+            let mid = a_tps.len() / 2;
+            let ma = (a_tps[mid - 1] + a_tps[mid]) * 0.5;
+            let mb = (b_tps[mid - 1] + b_tps[mid]) * 0.5;
+            let msa = (a_step_ms[mid - 1] + a_step_ms[mid]) * 0.5;
+            let msb = (b_step_ms[mid - 1] + b_step_ms[mid]) * 0.5;
+            let pct = (mb - ma) / ma * 100.0;
+            println!(
+                "[1662-ABBA] {label}: A={ma:.2} tok/s (step={msa:.2}ms, acc_len={:.2}) -> B={mb:.2} tok/s (step={msb:.2}ms, acc_len={:.2}) | delta={pct:+.2}% wins={wins}/{rounds}",
+                dec_toks as f64 / cyc_a.max(1) as f64,
+                dec_toks as f64 / cyc_b.max(1) as f64,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU for exact-size compute-sanitizer memcheck + red control"]
+    fn mg_1662_memcheck_b16_l2_pair_b32() {
+        use crate::cuda_ffi::{CudaContextHandle, DeviceBuf};
+        let ctx = CudaContextHandle::init(0).expect("init cuda ctx");
+        let fns = MgKernelFns::compile(&ctx, &crate::muse_glimmer_gpu::cuda_mg_src())
+            .expect("compile muse_glimmer_sm120.cu");
+        let plant_fault = std::env::var("PLANT_FAULT_1662").ok().as_deref() == Some("1");
+        let m: usize = 64;
+        let k: usize = 256;
+        let b_alloc: usize = 32;
+        let b_launch: usize = if plant_fault { 48 } else { 32 };
+
+        let mk_bytes = |len: usize, seed: u32| -> Vec<u8> {
+            let mut x = seed;
+            (0..len)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((x >> 16) & 0x7F) as u8
+                })
+                .collect()
+        };
+        let w_u8 = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(m * (k / 2), 11)).unwrap();
+        let w_sc = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(m * (k / 16), 22)).unwrap();
+        let wu_u8 = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(m * (k / 2), 33)).unwrap();
+        let wu_sc = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(m * (k / 16), 44)).unwrap();
+        let x0_h = mk_bytes(b_launch * (k / 2), 55);
+        let xs0_h = mk_bytes(b_launch * (k / 16), 66);
+        let x1_h = mk_bytes(b_launch * (k / 2), 77);
+        let xs1_h = mk_bytes(b_launch * (k / 16), 88);
+        let gs0_f: Vec<f32> = (0..b_launch).map(|i| 0.01f32 * (i as f32 + 1.0)).collect();
+        let gs1_f: Vec<f32> = (0..b_launch).map(|i| 0.002f32 * (i as f32 + 1.0)).collect();
+        let gs0_b =
+            unsafe { core::slice::from_raw_parts(gs0_f.as_ptr().cast::<u8>(), b_launch * 4) };
+        let gs1_b =
+            unsafe { core::slice::from_raw_parts(gs1_f.as_ptr().cast::<u8>(), b_launch * 4) };
+
+        let x0_u8 = DeviceBuf::from_host_bytes(&ctx, &x0_h).unwrap();
+        let x0_sc = DeviceBuf::from_host_bytes(&ctx, &xs0_h).unwrap();
+        let x0_gs = DeviceBuf::from_host_bytes(&ctx, gs0_b).unwrap();
+        let x1_u8 = DeviceBuf::from_host_bytes(&ctx, &x1_h).unwrap();
+        let x1_sc = DeviceBuf::from_host_bytes(&ctx, &xs1_h).unwrap();
+        let x1_gs = DeviceBuf::from_host_bytes(&ctx, gs1_b).unwrap();
+
+        // Exact-size output buffers (`--padding 65536` catches any 1-byte OOB immediately!)
+        let y_b32 = DeviceBuf::alloc_zeroed(&ctx, b_alloc * m * 4).unwrap();
+        let y_sp_b32 = DeviceBuf::alloc_zeroed(&ctx, 2 * b_alloc * m * 4).unwrap();
+        let mid_b32 = DeviceBuf::alloc_zeroed(&ctx, b_alloc * m * 2).unwrap();
+
+        let stream = ctx.compute_stream;
+        let mut wp = w_u8.ptr;
+        let mut ws = w_sc.ptr;
+        let mut wup = wu_u8.ptr;
+        let mut wus = wu_sc.ptr;
+        let mut sc2: f32 = 0.25;
+        let mut x0p = x0_u8.ptr;
+        let mut xs0p = x0_sc.ptr;
+        let mut xg0p = x0_gs.ptr;
+        let mut x1p = x1_u8.ptr;
+        let mut xs1p = x1_sc.ptr;
+        let mut xg1p = x1_gs.ptr;
+        let mut yp = y_b32.ptr;
+        let mut ysp = y_sp_b32.ptr;
+        let mut midp = mid_b32.ptr;
+        let mut ma = m as i32;
+        let mut ka = k as i32;
+        let mut ba = b_launch as i32;
+        let mut nsp: i32 = 2;
+        let mut swiz: i32 = 0;
+
+        unsafe {
+            let mut p_gemm: [*mut c_void; 14] = [
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut x0p as *mut CUdeviceptr).cast(),
+                (&mut xs0p as *mut CUdeviceptr).cast(),
+                (&mut xg0p as *mut CUdeviceptr).cast(),
+                (&mut x1p as *mut CUdeviceptr).cast(),
+                (&mut xs1p as *mut CUdeviceptr).cast(),
+                (&mut xg1p as *mut CUdeviceptr).cast(),
+                (&mut yp as *mut CUdeviceptr).cast(),
+                (&mut ma as *mut i32).cast(),
+                (&mut ka as *mut i32).cast(),
+                (&mut ba as *mut i32).cast(),
+                (&mut swiz as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_w4a4_gemm_b16,
+                    (m as u32).div_ceil(32),
+                    (b_launch as u32).div_ceil(16),
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    p_gemm.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "memcheck_gemm_b16",
+            )
+            .unwrap();
+
+            let mut p_sp: [*mut c_void; 15] = [
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut x0p as *mut CUdeviceptr).cast(),
+                (&mut xs0p as *mut CUdeviceptr).cast(),
+                (&mut xg0p as *mut CUdeviceptr).cast(),
+                (&mut x1p as *mut CUdeviceptr).cast(),
+                (&mut xs1p as *mut CUdeviceptr).cast(),
+                (&mut xg1p as *mut CUdeviceptr).cast(),
+                (&mut ysp as *mut CUdeviceptr).cast(),
+                (&mut ma as *mut i32).cast(),
+                (&mut ka as *mut i32).cast(),
+                (&mut ba as *mut i32).cast(),
+                (&mut nsp as *mut i32).cast(),
+                (&mut swiz as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_w4a4_gemm_b16_splitk,
+                    (m as u32).div_ceil(32),
+                    (b_launch as u32).div_ceil(16),
+                    2,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    p_sp.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "memcheck_gemm_b16_splitk",
+            )
+            .unwrap();
+
+            let mut p_sw: [*mut c_void; 17] = [
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut wup as *mut CUdeviceptr).cast(),
+                (&mut wus as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut x0p as *mut CUdeviceptr).cast(),
+                (&mut xs0p as *mut CUdeviceptr).cast(),
+                (&mut xg0p as *mut CUdeviceptr).cast(),
+                (&mut x1p as *mut CUdeviceptr).cast(),
+                (&mut xs1p as *mut CUdeviceptr).cast(),
+                (&mut xg1p as *mut CUdeviceptr).cast(),
+                (&mut midp as *mut CUdeviceptr).cast(),
+                (&mut ma as *mut i32).cast(),
+                (&mut ka as *mut i32).cast(),
+                (&mut ba as *mut i32).cast(),
+                (&mut swiz as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_w4a4_swiglu_b16,
+                    (m as u32).div_ceil(32),
+                    (b_launch as u32).div_ceil(16),
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    p_sw.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "memcheck_swiglu_b16",
+            )
+            .unwrap();
+        }
+        // Also memcheck `mg_nvfp4_w4a4_qkvg_b16` (`K = MG_D_SSOT = 6656`, `Q = 4096, K = 256, V = 256, G = 4096`)
+        let k_qkvg: usize = crate::generated_spec::MG_D_SSOT;
+        let q_dim: usize = crate::generated_spec::MG_Q_DIM_SSOT;
+        let kv_dim: usize = crate::generated_spec::MG_KV_DIM_SSOT;
+        let wq_u8 = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(q_dim * (k_qkvg / 2), 91)).unwrap();
+        let wq_sc = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(q_dim * (k_qkvg / 16), 92)).unwrap();
+        let wk_u8 = DeviceBuf::from_host_bytes(&ctx, &mk_bytes(kv_dim * (k_qkvg / 2), 93)).unwrap();
+        let wk_sc =
+            DeviceBuf::from_host_bytes(&ctx, &mk_bytes(kv_dim * (k_qkvg / 16), 94)).unwrap();
+        let qx0_u8 =
+            DeviceBuf::from_host_bytes(&ctx, &mk_bytes(b_launch * (k_qkvg / 2), 95)).unwrap();
+        let qx0_sc =
+            DeviceBuf::from_host_bytes(&ctx, &mk_bytes(b_launch * (k_qkvg / 16), 96)).unwrap();
+        let qx1_u8 =
+            DeviceBuf::from_host_bytes(&ctx, &mk_bytes(b_launch * (k_qkvg / 2), 97)).unwrap();
+        let qx1_sc =
+            DeviceBuf::from_host_bytes(&ctx, &mk_bytes(b_launch * (k_qkvg / 16), 98)).unwrap();
+        let q_out = DeviceBuf::alloc_zeroed(&ctx, b_alloc * q_dim * 4).unwrap();
+        let k_out = DeviceBuf::alloc_zeroed(&ctx, b_alloc * kv_dim * 4).unwrap();
+        let v_out = DeviceBuf::alloc_zeroed(&ctx, b_alloc * kv_dim * 4).unwrap();
+        let g_out = DeviceBuf::alloc_zeroed(&ctx, b_alloc * q_dim * 4).unwrap();
+        unsafe {
+            let mut wqp = wq_u8.ptr;
+            let mut wqs = wq_sc.ptr;
+            let mut wkp = wk_u8.ptr;
+            let mut wks = wk_sc.ptr;
+            let mut qx0p = qx0_u8.ptr;
+            let mut qxs0p = qx0_sc.ptr;
+            let mut qx1p = qx1_u8.ptr;
+            let mut qxs1p = qx1_sc.ptr;
+            let mut qop = q_out.ptr;
+            let mut kop = k_out.ptr;
+            let mut vop = v_out.ptr;
+            let mut gop = g_out.ptr;
+            let mut p_qkvg: [*mut c_void; 24] = [
+                (&mut wqp as *mut CUdeviceptr).cast(),
+                (&mut wqs as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut wkp as *mut CUdeviceptr).cast(),
+                (&mut wks as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut wkp as *mut CUdeviceptr).cast(),
+                (&mut wks as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut wqp as *mut CUdeviceptr).cast(),
+                (&mut wqs as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut qx0p as *mut CUdeviceptr).cast(),
+                (&mut qxs0p as *mut CUdeviceptr).cast(),
+                (&mut xg0p as *mut CUdeviceptr).cast(),
+                (&mut qx1p as *mut CUdeviceptr).cast(),
+                (&mut qxs1p as *mut CUdeviceptr).cast(),
+                (&mut xg1p as *mut CUdeviceptr).cast(),
+                (&mut qop as *mut CUdeviceptr).cast(),
+                (&mut kop as *mut CUdeviceptr).cast(),
+                (&mut vop as *mut CUdeviceptr).cast(),
+                (&mut gop as *mut CUdeviceptr).cast(),
+                (&mut ba as *mut i32).cast(),
+                (&mut swiz as *mut i32).cast(),
+            ];
+            let qkvg_rows = (2 * q_dim + 2 * kv_dim) as u32;
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_w4a4_qkvg_b16,
+                    qkvg_rows.div_ceil(32),
+                    (b_launch as u32).div_ceil(16),
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    p_qkvg.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "memcheck_qkvg_b16",
+            )
+            .unwrap();
+        }
+        ctx.sync_compute().unwrap();
+
+        if !plant_fault {
+            // Verify 0-ULP bitwise parity of grid.y=2 (B=32 L2-paired) vs two grid.y=1 (B=16) launches!
+            let y_ref = DeviceBuf::alloc_zeroed(&ctx, b_alloc * m * 4).unwrap();
+            for half in 0..2usize {
+                let mut x0h = x0_u8.ptr + (half * 16 * (k / 2)) as u64;
+                let mut xs0h = x0_sc.ptr + (half * 16 * (k / 16)) as u64;
+                let mut xg0h = x0_gs.ptr + (half * 16 * 4) as u64;
+                let mut x1h = x1_u8.ptr + (half * 16 * (k / 2)) as u64;
+                let mut xs1h = x1_sc.ptr + (half * 16 * (k / 16)) as u64;
+                let mut xg1h = x1_gs.ptr + (half * 16 * 4) as u64;
+                let mut yrh = y_ref.ptr + (half * 16 * m * 4) as u64;
+                let mut b16: i32 = 16;
+                unsafe {
+                    let mut p_ref: [*mut c_void; 14] = [
+                        (&mut wp as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                        (&mut sc2 as *mut f32).cast(),
+                        (&mut x0h as *mut CUdeviceptr).cast(),
+                        (&mut xs0h as *mut CUdeviceptr).cast(),
+                        (&mut xg0h as *mut CUdeviceptr).cast(),
+                        (&mut x1h as *mut CUdeviceptr).cast(),
+                        (&mut xs1h as *mut CUdeviceptr).cast(),
+                        (&mut xg1h as *mut CUdeviceptr).cast(),
+                        (&mut yrh as *mut CUdeviceptr).cast(),
+                        (&mut ma as *mut i32).cast(),
+                        (&mut ka as *mut i32).cast(),
+                        (&mut b16 as *mut i32).cast(),
+                        (&mut swiz as *mut i32).cast(),
+                    ];
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.nvfp4_w4a4_gemm_b16,
+                            (m as u32).div_ceil(32),
+                            1,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            p_ref.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "memcheck_gemm_b16_ref",
+                    )
+                    .unwrap();
+                }
+            }
+            ctx.sync_compute().unwrap();
+            let mut out_b32 = vec![0u8; b_alloc * m * 4];
+            let mut out_ref = vec![0u8; b_alloc * m * 4];
+            y_b32.copy_to_host_bytes(&mut out_b32).unwrap();
+            y_ref.copy_to_host_bytes(&mut out_ref).unwrap();
+            assert_eq!(out_b32, out_ref, "L2-paired B=32 vs 2x B=16 0-ULP mismatch");
+            println!("[1662-MEMCHECK] L2-paired B=32 kernels 0-ULP exact & 0 OOB!");
+        }
+    }
 }

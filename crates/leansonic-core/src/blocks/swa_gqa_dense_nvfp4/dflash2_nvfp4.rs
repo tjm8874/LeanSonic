@@ -15,9 +15,9 @@ use crate::generated_low_ir::{
     mg_batch_max_slots_1236_ir, mg_df2_bf16_splitk_v370_ir, mg_df2_bf16_use_splitk_v370_ir,
     mg_df2_bidir_alloc_rows_v370_ir, mg_df2_bidir_splits_v370_ir,
     mg_df2_can_use_fused_kv5l_1256_ir, mg_df2_max_draft_rows_v370_ir,
-    mg_df2_prefill_skip_end_1236_ir, mg_df2_tap_gather_rows_v370_ir,
-    mg_df2_valid_slot_count_v370_ir, mg_is_single_row_1236_ir, mg_non_empty_1236_ir,
-    mg_slot_in_bounds_1236_ir,
+    mg_df2_prefill_skip_end_1236_ir, mg_df2_tap_commit_chunk_1662_ir,
+    mg_df2_tap_gather_rows_v370_ir, mg_df2_valid_slot_count_v370_ir, mg_is_single_row_1236_ir,
+    mg_non_empty_1236_ir, mg_slot_in_bounds_1236_ir,
 };
 use crate::generated_spec::{
     MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_DF2_BF16_PART_CAP_SSOT, MG_DF2_BLOCK_SSOT, MG_DF2_CHUNKS_SSOT,
@@ -854,98 +854,113 @@ impl MuseGlimmerDflash2Gpu {
             u32,
         ) -> Result<(), String>,
     {
-        if !mg_df2_can_use_fused_kv5l_1256_ir(n_tok as u64, self.ctx_f32.byte_len as u64) {
-            return self.commit_context_taps_slot(ctx, stream, 0, 0, n_tok, launch_nvfp4);
+        if !mg_non_empty_1236_ir(n_tok as u64) {
+            return Ok(());
         }
-        let b_u32 = n_tok as u32;
-        launch_nvfp4(
-            stream,
-            &self.fc,
-            self.tap_f16.ptr,
-            self.ctx_f32.ptr,
-            MG_D as i32,
-            (DF2_LAYERS * MG_D) as i32,
-            b_u32,
-        )?;
-        {
-            let mut xp = self.ctx_f32.ptr;
-            let mut wp = self.hidden_norm.ptr;
-            let mut yf32: CUdeviceptr = 0;
-            let mut yf16 = self.ctx_f16.ptr;
-            let mut params: [*mut c_void; 4] = [
-                (&mut xp as *mut CUdeviceptr).cast(),
-                (&mut wp as *mut CUdeviceptr).cast(),
-                (&mut yf32 as *mut CUdeviceptr).cast(),
-                (&mut yf16 as *mut CUdeviceptr).cast(),
-            ];
-            unsafe {
-                check_cu(
-                    (ctx.api.cuLaunchKernel)(
-                        self.fns.rmsnorm,
-                        1,
-                        b_u32,
-                        1,
-                        256,
-                        1,
-                        1,
-                        0,
-                        stream,
-                        params.as_mut_ptr(),
-                        core::ptr::null_mut(),
-                    ),
-                    "mg_df2_rmsnorm(hidden_norm_1256)",
+        // Issue `#1662`: Slice wide `B = 32..64` accepted tap commits (`n_tok > 16`) into
+        // `<= 16`-row fused `kv5l` chunks so assistant context KV stays 100% `0-ULP` identical
+        // to `B = 16` verification while staying on the fast fused 5-layer `kv5l` kernel!
+        let mut tap_off = 0usize;
+        let mut rem = n_tok;
+        while rem > 0 {
+            let chunk = mg_df2_tap_commit_chunk_1662_ir(rem as u64) as usize;
+            if !mg_df2_can_use_fused_kv5l_1256_ir(chunk as u64, self.ctx_f32.byte_len as u64) {
+                self.commit_context_taps_slot(ctx, stream, 0, tap_off, chunk, &mut launch_nvfp4)?;
+            } else {
+                let b_u32 = chunk as u32;
+                let tap_src = self.tap_f16.ptr + (tap_off * DF2_LAYERS * MG_D * 2) as u64;
+                launch_nvfp4(
+                    stream,
+                    &self.fc,
+                    tap_src,
+                    self.ctx_f32.ptr,
+                    MG_D as i32,
+                    (DF2_LAYERS * MG_D) as i32,
+                    b_u32,
                 )?;
-            }
-        }
-        // Reuse ctx_f32 (at least 64*6656*4 = 1.7 MB >= 10*16*1024*4 = 655 KB)
-        launch_kv5l(
-            stream,
-            self.kv5l_w_u8.ptr,
-            self.kv5l_w_sc.ptr,
-            self.kv5l_w_sc2.ptr,
-            self.ctx_f16.ptr,
-            self.ctx_f32.ptr,
-            b_u32,
-        )?;
-        {
-            let mut kv_all = self.ctx_f32.ptr;
-            let mut knp = self.kv5l_knorm.ptr;
-            let mut kcp = self.kv5l_kcache.ptr;
-            let mut vcp = self.kv5l_vcache.ptr;
-            let mut slot_off: u64 = 0;
-            let mut b_arg = b_u32 as i32;
-            let mut pb = self.slot_ctx_len[0] as i32;
-            let mut params: [*mut c_void; 7] = [
-                (&mut kv_all as *mut CUdeviceptr).cast(),
-                (&mut knp as *mut CUdeviceptr).cast(),
-                (&mut kcp as *mut CUdeviceptr).cast(),
-                (&mut vcp as *mut CUdeviceptr).cast(),
-                (&mut slot_off as *mut u64).cast(),
-                (&mut b_arg as *mut i32).cast(),
-                (&mut pb as *mut i32).cast(),
-            ];
-            unsafe {
-                check_cu(
-                    (ctx.api.cuLaunchKernel)(
-                        self.fns.ctx_kv_commit_5l,
-                        DF2_KV_HEADS as u32,
-                        b_u32,
-                        DF2_LAYERS as u32,
-                        64,
-                        1,
-                        1,
-                        0,
-                        stream,
-                        params.as_mut_ptr(),
-                        core::ptr::null_mut(),
-                    ),
-                    "mg_df2_ctx_kv_commit_5l",
+                {
+                    let mut xp = self.ctx_f32.ptr;
+                    let mut wp = self.hidden_norm.ptr;
+                    let mut yf32: CUdeviceptr = 0;
+                    let mut yf16 = self.ctx_f16.ptr;
+                    let mut params: [*mut c_void; 4] = [
+                        (&mut xp as *mut CUdeviceptr).cast(),
+                        (&mut wp as *mut CUdeviceptr).cast(),
+                        (&mut yf32 as *mut CUdeviceptr).cast(),
+                        (&mut yf16 as *mut CUdeviceptr).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuLaunchKernel)(
+                                self.fns.rmsnorm,
+                                1,
+                                b_u32,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_df2_rmsnorm(hidden_norm_1256)",
+                        )?;
+                    }
+                }
+                // Reuse ctx_f32 (at least 64*6656*4 = 1.7 MB >= 10*16*1024*4 = 655 KB)
+                launch_kv5l(
+                    stream,
+                    self.kv5l_w_u8.ptr,
+                    self.kv5l_w_sc.ptr,
+                    self.kv5l_w_sc2.ptr,
+                    self.ctx_f16.ptr,
+                    self.ctx_f32.ptr,
+                    b_u32,
                 )?;
+                {
+                    let mut kv_all = self.ctx_f32.ptr;
+                    let mut knp = self.kv5l_knorm.ptr;
+                    let mut kcp = self.kv5l_kcache.ptr;
+                    let mut vcp = self.kv5l_vcache.ptr;
+                    let mut slot_off: u64 = 0;
+                    let mut b_arg = b_u32 as i32;
+                    let mut pb = self.slot_ctx_len[0] as i32;
+                    let mut params: [*mut c_void; 7] = [
+                        (&mut kv_all as *mut CUdeviceptr).cast(),
+                        (&mut knp as *mut CUdeviceptr).cast(),
+                        (&mut kcp as *mut CUdeviceptr).cast(),
+                        (&mut vcp as *mut CUdeviceptr).cast(),
+                        (&mut slot_off as *mut u64).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuLaunchKernel)(
+                                self.fns.ctx_kv_commit_5l,
+                                DF2_KV_HEADS as u32,
+                                b_u32,
+                                DF2_LAYERS as u32,
+                                64,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_df2_ctx_kv_commit_5l",
+                        )?;
+                    }
+                }
+                self.slot_ctx_len[0] += chunk;
+                self.ctx_len = self.slot_ctx_len[0];
+                self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
             }
+            tap_off += chunk;
+            rem -= chunk;
         }
-        self.slot_ctx_len[0] += n_tok;
-        self.ctx_len = self.slot_ctx_len[0];
-        self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
         Ok(())
     }
 

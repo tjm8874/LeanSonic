@@ -2634,6 +2634,17 @@ static __device__ __forceinline__ void cp_async_wait_group_0() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
+static __device__ __forceinline__ void mg_b16_l2_pair_cta_1662(int* m_tile, int* b_tile) {
+    if (gridDim.y == 2u) {
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        *m_tile = static_cast<int>(lin >> 1);
+        *b_tile = static_cast<int>(lin & 1u);
+    } else {
+        *m_tile = static_cast<int>(blockIdx.x);
+        *b_tile = static_cast<int>(blockIdx.y);
+    }
+}
+
 static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     const uint8_t* __restrict__ w_u8,
     const uint8_t* __restrict__ w_sc,
@@ -2646,6 +2657,7 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     const float* __restrict__ x1_gs,
     float* __restrict__ y_out,
     int m_cta,
+    int b0,
     int M,
     int K,
     int B,
@@ -2660,7 +2672,6 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     const int w_m = warp >> 1;   // 0 -> rows 0..15, 1 -> rows 16..31
     const int w_t = warp & 1;    // 0 -> toks 0..7,  1 -> toks 8..15
 
-    const int b0    = static_cast<int>(blockIdx.y) * 16;
     const int b_cnt = (B - b0 < 16) ? (B - b0) : 16;
 
     // 2-stage double-buffered SMEM (+4 u32 padding = 144B/row eliminates 8-way bank conflicts!):
@@ -3069,8 +3080,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_gemm_b16_spli
     const int w_m = warp >> 1;
     const int w_t = warp & 1;
 
-    const int m_cta = static_cast<int>(blockIdx.x) * 32;
-    const int b0    = static_cast<int>(blockIdx.y) * 16;
+    int m_tile = 0, b_tile = 0;
+    mg_b16_l2_pair_cta_1662(&m_tile, &b_tile);
+    const int m_cta = m_tile * 32;
+    const int b0    = b_tile * 16;
     const int b_cnt = (B - b0 < 16) ? (B - b0) : 16;
     const int sp    = static_cast<int>(blockIdx.z);
 
@@ -3203,11 +3216,13 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_gemm_b16(
     int K,
     int B,
     int is_swiz) {
+    int m_tile = 0, b_tile = 0;
+    mg_b16_l2_pair_cta_1662(&m_tile, &b_tile);
     mg_w4a4_gemm_2term_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
         x1_u8, x1_sc, x1_gs,
-        y_out, static_cast<int>(blockIdx.x) * 32, M, K, B, is_swiz);
+        y_out, m_tile * 32, b_tile * 16, M, K, B, is_swiz);
 }
 
 // Fused Q + K + V + O_gate (4096 + 256 + 256 + 4096 = 8704 rows -> 272 CTAs, 1 launch, 1 quant!)
@@ -3224,7 +3239,9 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_qkvg_b16(
     float* __restrict__ g_out,
     int B,
     int is_swiz) {
-    const int m_glob = static_cast<int>(blockIdx.x) * 32;
+    int m_tile = 0, b_tile = 0;
+    mg_b16_l2_pair_cta_1662(&m_tile, &b_tile);
+    const int m_glob = m_tile * 32;
     const uint8_t* w_u8;
     const uint8_t* w_sc;
     float w_sc2;
@@ -3244,7 +3261,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_qkvg_b16(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
         x1_u8, x1_sc, x1_gs,
-        y_out, m_cta, M, kMgD, B, is_swiz);
+        y_out, m_cta, b_tile * 16, M, kMgD, B, is_swiz);
 }
 
 // ----------------------------------------------------------------------------
@@ -3281,8 +3298,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
     const int w_m = warp >> 1;
     const int w_t = warp & 1;
 
-    const int m_cta = static_cast<int>(blockIdx.x) * 32;
-    const int b0    = static_cast<int>(blockIdx.y) * 16;
+    int m_tile = 0, b_tile = 0;
+    mg_b16_l2_pair_cta_1662(&m_tile, &b_tile);
+    const int m_cta = m_tile * 32;
+    const int b0    = b_tile * 16;
     const int b_cnt = (B - b0 < 16) ? (B - b0) : 16;
 
     // 2-stage double-buffered SMEM (+4 u32 padding eliminates 8-way bank conflicts!):
