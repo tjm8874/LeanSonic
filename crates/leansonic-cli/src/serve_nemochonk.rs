@@ -2,7 +2,9 @@
 //! (`#1353`, `C=1`, `TekkenTokenizer`, `DualSlotReplaySSM`, Native MTP, `CompiledGrammar`,
 //! `ReasoningBudgetGuard`, OpenAI `tools`, and `~24.6 MiB` host GDP snapshot `0-ULP` Prefix Reuse).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -10,13 +12,13 @@ use leansonic_core::generated_low_ir::{
     nc_channel_next_state_1367_ir, nc_cursor_has_more_1387_ir,
     nc_exact_resend_live_gdp_republish_1568_ir, nc_exact_resend_live_gdp_skip_eligible_1568_ir,
     nc_finish_reason_tool_calls_1367_ir, nc_grammar_argmax_block_idx_1368_ir,
-    nc_grammar_fast_argmax_ok_1368_ir, nc_prefill_is_last_chunk_1387_ir,
-    nc_prefix_copy_is_legacy_1387_ir, nc_prefix_exact_resend_eligible_1390_ir,
-    nc_prefix_reuse_mode_1353_ir, nc_serve_budget_check_active_1387_ir,
-    nc_serve_grammar_cand_valid_1387_ir, nc_serve_grammar_track_visible_1387_ir,
-    nc_serve_max_new_clamped_1353_ir, nc_serve_prefix_pinned_eligible_1387_ir,
-    nc_serve_save_prefix_eligible_1387_ir, nc_serve_take_one_1387_ir,
-    nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
+    nc_grammar_fast_argmax_ok_1368_ir, nc_multislot_defer_long_prefill_1680_ir,
+    nc_prefill_is_last_chunk_1387_ir, nc_prefix_copy_is_legacy_1387_ir,
+    nc_prefix_exact_resend_eligible_1390_ir, nc_prefix_reuse_mode_1353_ir,
+    nc_serve_budget_check_active_1387_ir, nc_serve_grammar_cand_valid_1387_ir,
+    nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
+    nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
+    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
     park_on_opening_divergence_1651_ir, serving_tool_choice_none_mask_active_1443_ir,
     serving_tools_allow_call_1443_ir,
@@ -24,8 +26,9 @@ use leansonic_core::generated_low_ir::{
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
     NC_CH_TOOL_ARGS_1367_SSOT, NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
-    NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_TEKKEN_TOK_THINK_END_SSOT,
-    NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT, PARK_OPENING_DIVERGENCE_CAP_1651_SSOT,
+    NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT, NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
+    NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
+    PARK_OPENING_DIVERGENCE_CAP_1651_SSOT,
 };
 use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
@@ -603,12 +606,18 @@ impl NcPrefixCache {
     }
 }
 
+enum NemoChonkBackendInner1680 {
+    Single(Box<Mutex<(NemoChonkGpuEngine, NcPrefixCache)>>),
+    Batched(NcBatchSchedulerHandle1680),
+}
+
 pub struct NemoChonkServingBackend {
-    gpu: Mutex<(NemoChonkGpuEngine, NcPrefixCache)>,
+    inner: NemoChonkBackendInner1680,
     tok: TekkenTokenizer,
     grammar_vocab: Arc<SharedGrammarVocab>,
     device_name: String,
     max_ctx: usize,
+    max_slots: usize,
     spec_enabled: bool,
     default_effort: String,
 }
@@ -628,13 +637,20 @@ impl NemoChonkServingBackend {
         let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
+        let max_slots = gpu.max_slots();
         let has_mtp = gpu.has_native_mtp();
+        let inner = if max_slots > 1 {
+            NemoChonkBackendInner1680::Batched(spawn_nc_batch_scheduler_1680(gpu))
+        } else {
+            NemoChonkBackendInner1680::Single(Box::new(Mutex::new((gpu, NcPrefixCache::new()))))
+        };
         Self {
-            gpu: Mutex::new((gpu, NcPrefixCache::new())),
+            inner,
             tok,
             grammar_vocab,
             device_name,
             max_ctx,
+            max_slots,
             spec_enabled: spec_enabled && has_mtp,
             default_effort,
         }
@@ -852,10 +868,17 @@ fn push_nc_json_escaped(out: &mut String, s: &str) {
 
 impl ServingBackend for NemoChonkServingBackend {
     fn backend_label(&self) -> String {
-        format!(
-            "blackwell-gpu:{} (nemochonk-nano-95b-a7b-preview, mtp={})",
-            self.device_name, self.spec_enabled
-        )
+        if self.max_slots > 1 {
+            format!(
+                "blackwell-gpu:{} (nemochonk-nano-95b-a7b-preview, seqs={}, mtp={})",
+                self.device_name, self.max_slots, self.spec_enabled
+            )
+        } else {
+            format!(
+                "blackwell-gpu:{} (nemochonk-nano-95b-a7b-preview, mtp={})",
+                self.device_name, self.spec_enabled
+            )
+        }
     }
 
     fn model_ids(&self) -> Vec<String> {
@@ -977,8 +1000,26 @@ impl ServingBackend for NemoChonkServingBackend {
             || turn_pipe.tool_enforcer_ref().is_some();
         let use_mtp_for_req = self.spec_enabled && !use_step_loop;
 
-        let mut guard = self
-            .gpu
+        let gpu_mtx = match &self.inner {
+            NemoChonkBackendInner1680::Batched(ref sched) => {
+                return self.generate_stream_batched_1680(
+                    sched,
+                    req,
+                    prompt_ids,
+                    max_new,
+                    grammar,
+                    tools_active,
+                    suppress_tool_call_tok,
+                    turn_pipe,
+                    cancel,
+                    t0,
+                    on_event,
+                );
+            }
+            NemoChonkBackendInner1680::Single(ref mtx) => mtx,
+        };
+
+        let mut guard = gpu_mtx
             .lock()
             .map_err(|_| "NemoChonkGpuEngine mutex poisoned".to_string())?;
         let (gpu, cache) = &mut *guard;
@@ -1476,6 +1517,462 @@ impl ServingBackend for NemoChonkServingBackend {
 /// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
 fn argmax_nc_f32(logits: &[f32]) -> u32 {
     leansonic_core::serving::argmax_f32_det_or(logits, TOK_EOS)
+}
+
+enum NcBatchEvent1680 {
+    Token(u32),
+    Done { hit_stop: bool },
+    Error(String),
+}
+
+struct NcBatchJob1680 {
+    prompt_ids: Vec<u32>,
+    max_new: usize,
+    thinking_disabled: bool,
+    has_budget: bool,
+    tools_active: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<CompiledGrammar>,
+    turn_pipe: ServingTurnPipeline<TekkenDialect>,
+    events: mpsc::Sender<NcBatchEvent1680>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct NcBatchSchedulerHandle1680 {
+    tx: mpsc::Sender<NcBatchJob1680>,
+}
+
+struct NcActiveSlot1680 {
+    slot: usize,
+    cur_tok: u32,
+    pending_forced_tok: Option<u32>,
+    generated_len: usize,
+    max_new: usize,
+    ch_state: u64,
+    thinking_disabled: bool,
+    has_budget: bool,
+    tools_active: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<CompiledGrammar>,
+    turn_pipe: ServingTurnPipeline<TekkenDialect>,
+    events: mpsc::Sender<NcBatchEvent1680>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_nc_slot_token_1680(
+    raw_tok: u32,
+    pre_logits: Option<Vec<f32>>,
+    engine: &mut NemoChonkGpuEngine,
+    row_idx: usize,
+    in_reasoning: bool,
+    suppress_tool_call_tok: bool,
+    grammar: Option<&mut CompiledGrammar>,
+    turn_pipe: &ServingTurnPipeline<TekkenDialect>,
+) -> Result<u32, String> {
+    let tok_tool_calls = leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
+    if let Some(enf) = turn_pipe.tool_enforcer_ref() {
+        if enf.is_forcing_active() {
+            let mut logits = match pre_logits {
+                Some(v) => v,
+                None => engine.compute_row_logits_from_x_buf(row_idx)?,
+            };
+            return Ok(enf.select_token_from_logits(&mut logits, TOK_EOS as usize) as u32);
+        }
+    }
+    if let Some(cg) = grammar {
+        if !in_reasoning {
+            let allow = cg.allow_bitset();
+            let mut logits = match pre_logits {
+                Some(v) => v,
+                None => engine.compute_row_logits_from_x_buf(row_idx)?,
+            };
+            if suppress_tool_call_tok {
+                leansonic_core::serving::mask_logits_for_tool_choice_none(
+                    &mut logits,
+                    Some(&ToolChoice::None),
+                    &[tok_tool_calls as usize],
+                );
+            }
+            return Ok(masked_argmax_with_allow(&logits, allow));
+        }
+    }
+    if suppress_tool_call_tok && raw_tok == tok_tool_calls {
+        let mut logits = match pre_logits {
+            Some(v) => v,
+            None => engine.compute_row_logits_from_x_buf(row_idx)?,
+        };
+        leansonic_core::serving::mask_logits_for_tool_choice_none(
+            &mut logits,
+            Some(&ToolChoice::None),
+            &[tok_tool_calls as usize],
+        );
+        return Ok(argmax_nc_f32(&logits));
+    }
+    Ok(raw_tok)
+}
+
+/// Commits one selected token to `slot_st` (`nc_multislot_never_defers_when_idle_1680`), updating
+/// channel state, grammar DFA, reasoning budget / `thinking_disabled` forced closure, and streaming
+/// `NcBatchEvent1680::Token` immediately to the HTTP SSE receiver.
+fn commit_nc_active_slot_token_1680(
+    slot_st: &mut NcActiveSlot1680,
+    mut tok: u32,
+    slot_pos_after_prev: usize,
+    slot_max_ctx: usize,
+) -> (bool, bool) {
+    if slot_st.cancel.load(Ordering::Relaxed) || slot_st.turn_pipe.is_cancelled() {
+        return (true, false);
+    }
+    if nc_tekken_is_stop_tok_1285_ir(tok as u64) || TEKKEN_STOP_TOKENS.contains(&tok) {
+        return (true, true);
+    }
+
+    let in_reasoning = slot_st.ch_state == NC_CH_REASONING_1367_SSOT;
+    // Immediate thinking closure on step 0 when `thinking_disabled()` and model opens `[THINK]`.
+    if slot_st.generated_len == 0
+        && slot_st.thinking_disabled
+        && tok == NC_TEKKEN_TOK_THINK_SSOT
+        && slot_st.max_new >= 3
+        && slot_pos_after_prev + 2 < slot_max_ctx
+    {
+        slot_st.pending_forced_tok = Some(TOK_THINK_END);
+    } else if nc_serve_budget_check_active_1387_ir(in_reasoning, tok as u64, slot_st.has_budget) {
+        let (take, close_now) = slot_st.turn_pipe.accept_thinking_step();
+        if close_now {
+            if nc_serve_take_one_1387_ir(take as u64) {
+                slot_st.pending_forced_tok = Some(TOK_THINK_END);
+            } else {
+                tok = TOK_THINK_END;
+            }
+        }
+    }
+
+    if let Some(ref mut cg) = slot_st.grammar {
+        if nc_serve_grammar_track_visible_1387_ir(in_reasoning, tok as u64) {
+            let _ = cg.advance_token(tok);
+        }
+    }
+
+    let tok_tool_calls = leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
+    let tok_args = leansonic_core::nemochonk_gpu::tekken::TOK_ARGS;
+    slot_st.ch_state = nc_channel_next_state_1367_ir(
+        slot_st.ch_state,
+        tok as u64,
+        tok_tool_calls as u64,
+        tok_args as u64,
+        slot_st.tools_active,
+    );
+    slot_st.turn_pipe.dialect.in_thinking = slot_st.ch_state == NC_CH_REASONING_1367_SSOT;
+    slot_st.turn_pipe.observe_tool_token(tok);
+
+    slot_st.cur_tok = tok;
+    slot_st.generated_len += 1;
+    if slot_st.events.send(NcBatchEvent1680::Token(tok)).is_err() {
+        return (true, false);
+    }
+    let reached_len =
+        !nc_cursor_has_more_1387_ir(slot_st.generated_len as u64, slot_st.max_new as u64);
+    let reached_ctx = slot_pos_after_prev + 1 >= slot_max_ctx;
+    (reached_len || reached_ctx, false)
+}
+
+/// Spawns the dedicated `#1680` continuous-batching worker thread for `C = 2..16` slots
+/// (`nc_multislot_never_defers_when_idle_1680`).
+fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSchedulerHandle1680 {
+    let (tx, rx) = mpsc::channel::<NcBatchJob1680>();
+    std::thread::spawn(move || {
+        if let Err(e) = engine.bind_cuda_ctx() {
+            while let Ok(job) = rx.recv() {
+                let _ = job
+                    .events
+                    .send(NcBatchEvent1680::Error(format!("bind_cuda_ctx: {e}")));
+            }
+            return;
+        }
+        let max_slots = engine.max_slots();
+        let slot_max_ctx = engine.max_ctx();
+        let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+        let mut pending: VecDeque<NcBatchJob1680> = VecDeque::new();
+        let mut active: Vec<NcActiveSlot1680> = Vec::with_capacity(max_slots);
+
+        loop {
+            if active.is_empty() && pending.is_empty() {
+                match rx.recv() {
+                    Ok(job) => pending.push_back(job),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(job) = rx.try_recv() {
+                pending.push_back(job);
+            }
+
+            // Retire any externally cancelled active slots before admitting new jobs.
+            let mut idx = 0;
+            while idx < active.len() {
+                if active[idx].cancel.load(Ordering::Relaxed)
+                    || active[idx].turn_pipe.is_cancelled()
+                {
+                    let done_st = active.swap_remove(idx);
+                    let _ = engine.reset_slot(done_st.slot);
+                    let _ = done_st
+                        .events
+                        .send(NcBatchEvent1680::Done { hit_stop: false });
+                    free_slots.push(done_st.slot);
+                } else {
+                    idx += 1;
+                }
+            }
+
+            // Admit waiting jobs into free slots, deferring at most a second `> 512`-token prefill
+            // for one batched decode tick when active slots are already running (`#1680`).
+            let mut admitted_long = false;
+            while !pending.is_empty() && !free_slots.is_empty() {
+                let next_len = pending[0].prompt_ids.len();
+                if nc_multislot_defer_long_prefill_1680_ir(
+                    admitted_long,
+                    !active.is_empty(),
+                    next_len as u64,
+                ) {
+                    if let Some(short_pos) = pending.iter().position(|j| {
+                        !nc_multislot_defer_long_prefill_1680_ir(
+                            admitted_long,
+                            !active.is_empty(),
+                            j.prompt_ids.len() as u64,
+                        )
+                    }) {
+                        let short_job = pending.remove(short_pos).unwrap();
+                        pending.push_front(short_job);
+                    } else {
+                        break;
+                    }
+                }
+
+                let mut job = pending.pop_front().unwrap();
+                if job.cancel.load(Ordering::Relaxed) || job.max_new == 0 {
+                    let _ = job.events.send(NcBatchEvent1680::Done { hit_stop: false });
+                    continue;
+                }
+
+                let is_long = job.prompt_ids.len() > NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT;
+                let slot = free_slots.pop().unwrap();
+                let need_logits = job.turn_pipe.is_tool_forcing_active()
+                    || job.grammar.is_some()
+                    || job.suppress_tool_call_tok;
+                match engine.prefill_slot(slot, &job.prompt_ids, need_logits) {
+                    Ok((raw_first, logits_opt)) => {
+                        if is_long {
+                            admitted_long = true;
+                        }
+                        let sel_res = select_nc_slot_token_1680(
+                            raw_first,
+                            logits_opt,
+                            &mut engine,
+                            0,
+                            false,
+                            job.suppress_tool_call_tok,
+                            job.grammar.as_mut(),
+                            &job.turn_pipe,
+                        );
+                        match sel_res {
+                            Ok(first_tok) => {
+                                let pos_after_prefill = engine.slot_pos(slot);
+                                let mut slot_st = NcActiveSlot1680 {
+                                    slot,
+                                    cur_tok: first_tok,
+                                    pending_forced_tok: None,
+                                    generated_len: 0,
+                                    max_new: job.max_new,
+                                    ch_state: NC_CH_VISIBLE_1367_SSOT,
+                                    thinking_disabled: job.thinking_disabled,
+                                    has_budget: job.has_budget,
+                                    tools_active: job.tools_active,
+                                    suppress_tool_call_tok: job.suppress_tool_call_tok,
+                                    grammar: job.grammar,
+                                    turn_pipe: job.turn_pipe,
+                                    events: job.events,
+                                    cancel: job.cancel,
+                                };
+                                let (done, hit_stop) = commit_nc_active_slot_token_1680(
+                                    &mut slot_st,
+                                    first_tok,
+                                    pos_after_prefill,
+                                    slot_max_ctx,
+                                );
+                                if done {
+                                    let _ = engine.reset_slot(slot);
+                                    let _ =
+                                        slot_st.events.send(NcBatchEvent1680::Done { hit_stop });
+                                    free_slots.push(slot);
+                                } else {
+                                    active.push(slot_st);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = engine.reset_slot(slot);
+                                let _ = job.events.send(NcBatchEvent1680::Error(e));
+                                free_slots.push(slot);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = engine.reset_slot(slot);
+                        let _ = job.events.send(NcBatchEvent1680::Error(e));
+                        free_slots.push(slot);
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            // Execute ONE batched `0-ULP` decode step across all `b = active.len()` slots!
+            let batch_slots: Vec<usize> = active.iter().map(|a| a.slot).collect();
+            let batch_toks: Vec<u32> = active.iter().map(|a| a.cur_tok).collect();
+            match engine.decode_batch_slots(&batch_slots, &batch_toks) {
+                Ok(raw_next) => {
+                    let mut finished: Vec<(usize, bool, Option<String>)> = Vec::new();
+                    for (row_idx, (slot_st, &raw_tok)) in
+                        active.iter_mut().zip(raw_next.iter()).enumerate()
+                    {
+                        let next_res = if let Some(forced) = slot_st.pending_forced_tok.take() {
+                            Ok(forced)
+                        } else {
+                            let in_reasoning = slot_st.ch_state == NC_CH_REASONING_1367_SSOT;
+                            select_nc_slot_token_1680(
+                                raw_tok,
+                                None,
+                                &mut engine,
+                                row_idx,
+                                in_reasoning,
+                                slot_st.suppress_tool_call_tok,
+                                slot_st.grammar.as_mut(),
+                                &slot_st.turn_pipe,
+                            )
+                        };
+                        match next_res {
+                            Ok(tok) => {
+                                let pos_now = engine.slot_pos(slot_st.slot);
+                                let (done, hit_stop) = commit_nc_active_slot_token_1680(
+                                    slot_st,
+                                    tok,
+                                    pos_now,
+                                    slot_max_ctx,
+                                );
+                                if done {
+                                    finished.push((row_idx, hit_stop, None));
+                                }
+                            }
+                            Err(e) => {
+                                finished.push((row_idx, false, Some(e)));
+                            }
+                        }
+                    }
+                    for (row_idx, hit_stop, err_opt) in finished.into_iter().rev() {
+                        let done_st = active.swap_remove(row_idx);
+                        let _ = engine.reset_slot(done_st.slot);
+                        if let Some(err) = err_opt {
+                            let _ = done_st.events.send(NcBatchEvent1680::Error(err));
+                        } else {
+                            let _ = done_st.events.send(NcBatchEvent1680::Done { hit_stop });
+                        }
+                        free_slots.push(done_st.slot);
+                    }
+                }
+                Err(e) => {
+                    for done_st in active.drain(..) {
+                        let _ = engine.reset_slot(done_st.slot);
+                        let _ = done_st.events.send(NcBatchEvent1680::Error(e.clone()));
+                        free_slots.push(done_st.slot);
+                    }
+                }
+            }
+        }
+    });
+    NcBatchSchedulerHandle1680 { tx }
+}
+
+impl NemoChonkServingBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn generate_stream_batched_1680(
+        &self,
+        sched: &NcBatchSchedulerHandle1680,
+        req: &GenerationRequest,
+        prompt_ids: Vec<u32>,
+        max_new: usize,
+        grammar: Option<CompiledGrammar>,
+        tools_active: bool,
+        suppress_tool_call_tok: bool,
+        turn_pipe: ServingTurnPipeline<TekkenDialect>,
+        cancel: Arc<AtomicBool>,
+        t0: Instant,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        let prompt_len = prompt_ids.len();
+        let (ev_tx, ev_rx) = mpsc::channel::<NcBatchEvent1680>();
+        let job = NcBatchJob1680 {
+            prompt_ids,
+            max_new,
+            thinking_disabled: req.thinking_disabled(),
+            has_budget: req.reasoning_budget_tokens.is_some(),
+            tools_active,
+            suppress_tool_call_tok,
+            grammar,
+            turn_pipe,
+            events: ev_tx,
+            cancel,
+        };
+        sched
+            .tx
+            .send(job)
+            .map_err(|_| "NemoChonk multi-slot batch scheduler stopped".to_string())?;
+
+        let tok_tool_calls = leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
+        let tok_args = leansonic_core::nemochonk_gpu::tekken::TOK_ARGS;
+        let mut ch_dec =
+            NcChannelDecoder::new_with_tools(tools_active, tok_tool_calls, tok_args, &req.tools);
+        let mut all_generated: Vec<u32> = Vec::with_capacity(max_new.min(1024));
+        let mut hit_stop = false;
+
+        while let Ok(ev) = ev_rx.recv() {
+            match ev {
+                NcBatchEvent1680::Token(tok_id) => {
+                    ch_dec.push_tok(tok_id, &self.tok, &mut all_generated, on_event);
+                }
+                NcBatchEvent1680::Done { hit_stop: hs } => {
+                    hit_stop = hs;
+                    break;
+                }
+                NcBatchEvent1680::Error(err) => {
+                    return Err(err);
+                }
+            }
+        }
+        ch_dec.finish(on_event);
+
+        let finish_reason =
+            if nc_finish_reason_tool_calls_1367_ir(ch_dec.tool_calls_json.len() as u64) {
+                FinishReason::ToolCalls
+            } else if hit_stop {
+                FinishReason::Stop
+            } else {
+                FinishReason::Length
+            };
+        let usage = OpenAiUsage::with_cached_tokens(prompt_len, all_generated.len(), 0);
+        Ok(GenerationOutput {
+            model: "nemochonk-nano-95b-a7b-preview".to_string(),
+            text: self.tok.decode(&ch_dec.visible_ids),
+            reasoning_content: self.tok.decode(&ch_dec.reasoning_ids),
+            tool_calls_json: ch_dec.tool_calls_json,
+            token_ids: all_generated.into_iter().map(|t| t as usize).collect(),
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: prompt_len.div_ceil(1024),
+            finish_reason,
+            usage,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
 }
 
 #[cfg(test)]

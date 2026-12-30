@@ -13,6 +13,7 @@ pub use crate::cpu_nvfp4_moe as cpu_moe;
 pub use crate::cublaslt_bf16;
 pub use crate::dense_quant_nvfp4 as dense_quant;
 pub mod mtp;
+pub mod multislot;
 pub use crate::moe_offload_lfu as offload;
 pub mod prefill_macro;
 pub mod tekken;
@@ -66,12 +67,12 @@ use crate::generated_low_ir::{
     nc_mtp_should_defer_sync_1349_ir, nc_mtp_skip_logits_1387_ir,
     nc_mtp_step_fallback_solo_1387_ir, nc_mxfp4_exp_to_e4m3_1270_ir, nc_nvfp4_batch_has8_1387_ir,
     nc_nvfp4_gemv_m1_fast_1387_ir, nc_nvfp4_gemv_small_batch_1387_ir,
-    nc_nvfp4_lmhead_8r_eligible_1344_ir, nc_offload_all_resident_1387_ir,
-    nc_offload_dma_wait_lookahead_1387_ir, nc_offload_has_gpu_work_1387_ir,
-    nc_offload_headroom_for_vram_1303_ir, nc_offload_lookahead_active_1387_ir,
-    nc_offload_wait_dma_before_moe_1387_ir, nc_prefill_is_last_chunk_1387_ir,
-    nc_prefill_use_macro_1387_ir, nc_small_batch_wshare_1387_ir, nc_tekken_text_nonempty_1387_ir,
-    nc_wide_conn_valid_1387_ir, nc_wide_spec_step_can_try_1678_ir,
+    nc_nvfp4_lmhead_8r_eligible_1344_ir, nc_nvfp4_use_b16_smem_1680_ir,
+    nc_offload_all_resident_1387_ir, nc_offload_dma_wait_lookahead_1387_ir,
+    nc_offload_has_gpu_work_1387_ir, nc_offload_headroom_for_vram_1303_ir,
+    nc_offload_lookahead_active_1387_ir, nc_offload_wait_dma_before_moe_1387_ir,
+    nc_prefill_is_last_chunk_1387_ir, nc_prefill_use_macro_1387_ir, nc_small_batch_wshare_1387_ir,
+    nc_tekken_text_nonempty_1387_ir, nc_wide_conn_valid_1387_ir, nc_wide_spec_step_can_try_1678_ir,
     nc_wide_suffix_defer_post_mtp_sync_1678_ir, nc_wide_suffix_draft_cap_1678_ir,
     nc_wide_suffix_next_backoff_1678_ir, nc_wide_suffix_next_cooldown_1678_ir,
     nc_wide_suffix_next_streak_1678_ir, nc_wide_suffix_post_admit_1678_ir,
@@ -446,6 +447,19 @@ pub(crate) struct NcKernelFns {
     pub(crate) nvfp4_epilogue_scale: CUfunction,
     pub(crate) gdp_wy_prep_c16: CUfunction,
     pub(crate) gdp_wy_scan_c16: CUfunction,
+    // Issue #1680: Multi-Slot (C = 2..16) 0-ULP Decode, 16x Weight-Shared NVFP4/BF16 GEMV & MoE Dedup
+    pub(crate) embed_wide_init_multislot_1680: CUfunction,
+    pub(crate) gdp_conv_silu_multislot_1680: CUfunction,
+    pub(crate) gdp_householder3_multislot_1680: CUfunction,
+    pub(crate) dsa_kv_and_idx_k_store_multislot_int8_1680: CUfunction,
+    pub(crate) dsa_kv_and_idx_k_store_multislot_bf16_1680: CUfunction,
+    pub(crate) dsa_mqa_decode_split_int8_u4_multislot_1680: CUfunction,
+    pub(crate) dsa_mqa_decode_split_bf16_u4_multislot_1680: CUfunction,
+    pub(crate) nvfp4_gemv_b16_1680: CUfunction,
+    pub(crate) bf16_gemv_b16_1680: CUfunction,
+    pub(crate) moe_group_dedup_b16_1680: CUfunction,
+    pub(crate) moe_nvfp4_w1_dedup_b16_1680: CUfunction,
+    pub(crate) moe_nvfp4_w2_dedup_b16_1680: CUfunction,
 }
 
 impl NcKernelFns {
@@ -570,6 +584,26 @@ impl NcKernelFns {
             nvfp4_epilogue_scale: get_fn("nc_nvfp4_epilogue_scale")?,
             gdp_wy_prep_c16: get_fn("nc_gdp_wy_prep_c16")?,
             gdp_wy_scan_c16: get_fn("nc_gdp_wy_scan_c16")?,
+            embed_wide_init_multislot_1680: get_fn("nc_embed_wide_init_multislot_1680")?,
+            gdp_conv_silu_multislot_1680: get_fn("nc_gdp_conv_silu_multislot_1680")?,
+            gdp_householder3_multislot_1680: get_fn("nc_gdp_householder3_multislot_1680")?,
+            dsa_kv_and_idx_k_store_multislot_int8_1680: get_fn(
+                "nc_dsa_kv_and_idx_k_store_multislot_int8_1680",
+            )?,
+            dsa_kv_and_idx_k_store_multislot_bf16_1680: get_fn(
+                "nc_dsa_kv_and_idx_k_store_multislot_bf16_1680",
+            )?,
+            dsa_mqa_decode_split_int8_u4_multislot_1680: get_fn(
+                "nc_dsa_mqa_decode_split_int8_u4_multislot_1680",
+            )?,
+            dsa_mqa_decode_split_bf16_u4_multislot_1680: get_fn(
+                "nc_dsa_mqa_decode_split_bf16_u4_multislot_1680",
+            )?,
+            nvfp4_gemv_b16_1680: get_fn("nc_nvfp4_gemv_b16_1680")?,
+            bf16_gemv_b16_1680: get_fn("nc_bf16_gemv_b16_1680")?,
+            moe_group_dedup_b16_1680: get_fn("nc_moe_group_dedup_b16_1680")?,
+            moe_nvfp4_w1_dedup_b16_1680: get_fn("nc_moe_nvfp4_w1_dedup_b16_1680")?,
+            moe_nvfp4_w2_dedup_b16_1680: get_fn("nc_moe_nvfp4_w2_dedup_b16_1680")?,
         })
     }
 }
@@ -1332,6 +1366,8 @@ pub struct NemoChonkGpuEngine {
     pub(crate) mtp_kv_pos: usize, // number of committed tokens currently in MTP DSA KV cache
     // Stage 4: Lazy macro-chunk mxf4nvf4 TC prefill scratch (`16K` / `64K`!)
     pub(crate) macro_prefill: Option<NcMacroPrefillScratch>,
+    // Issue #1680: Multi-slot (`C = 2..16`) per-slot GDP/DSA state pool & graph cache
+    pub(crate) multislot_pool: Option<multislot::NcMultiSlotPool>,
 }
 
 unsafe impl Send for NemoChonkGpuEngine {}
@@ -2266,6 +2302,7 @@ impl NemoChonkGpuEngine {
             prefill_h_norm_bf16,
             mtp_kv_pos: 0,
             macro_prefill: None,
+            multislot_pool: None,
         })
     }
 
@@ -2273,6 +2310,9 @@ impl NemoChonkGpuEngine {
         self.use_graph = use_graph && !self.is_offloaded();
         if !self.use_graph {
             self.decode_graph = None;
+            if let Some(ref mut pool) = self.multislot_pool {
+                pool.decode_graphs.clear();
+            }
         }
     }
 
@@ -4769,6 +4809,33 @@ impl NemoChonkGpuEngine {
                 stream,
             );
         }
+        // Issue #1680 (`nc_sm120_smem_cliffs_b16_1680`): `5 <= B <= 16` conflict-free `8 KiB` SMEM
+        // + pre-barrier `__ldcs` BF16 GEMV (`16x` less GDDR7 router/indexer weight traffic, `0-ULP`!).
+        if nc_nvfp4_use_b16_smem_1680_ir(b.max(0) as u64, k.max(0) as u64) {
+            let mut p_w = w_ptr;
+            let mut p_x = x_ptr;
+            let mut p_o = out_ptr;
+            let mut pm = m;
+            let mut pk = k;
+            let mut pb = b;
+            let mut pmode = mode;
+            let mut args: [*mut c_void; 7] = [
+                (&mut p_w as *mut CUdeviceptr).cast(),
+                (&mut p_x as *mut CUdeviceptr).cast(),
+                (&mut p_o as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pmode as *mut i32).cast(),
+            ];
+            return self.launch(
+                self.fns.bf16_gemv_b16_1680,
+                ((m as u32).div_ceil(8), 1, 1),
+                (256, 1, 1),
+                &mut args,
+                stream,
+            );
+        }
         let mut p_w = w_ptr;
         let mut p_x = x_ptr;
         let mut p_o = out_ptr;
@@ -5772,6 +5839,35 @@ impl NemoChonkGpuEngine {
                         stream,
                     );
                 }
+                if nc_nvfp4_use_b16_smem_1680_ir(b.max(0) as u64, k.max(0) as u64) {
+                    let mut p_d = data;
+                    let mut p_s = scale;
+                    let mut p_s2 = scale2;
+                    let mut p_x = x_ptr;
+                    let mut p_o = out_ptr;
+                    let mut pm = m;
+                    let mut pk = k;
+                    let mut pb = b;
+                    let mut pmode = mode;
+                    let mut args: [*mut c_void; 9] = [
+                        (&mut p_d as *mut CUdeviceptr).cast(),
+                        (&mut p_s as *mut CUdeviceptr).cast(),
+                        (&mut p_s2 as *mut CUdeviceptr).cast(),
+                        (&mut p_x as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut pm as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pmode as *mut i32).cast(),
+                    ];
+                    return self.launch(
+                        self.fns.nvfp4_gemv_b16_1680,
+                        ((m as u32).div_ceil(16), 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    );
+                }
                 let mut p_d = data;
                 let mut p_s = scale;
                 let mut p_s2 = scale2;
@@ -5956,7 +6052,7 @@ impl NemoChonkGpuEngine {
                 // process full 8-row tiles via 24 KiB K-split kernel and handle remainder `0..7` below.
                 let mut off = 0i32;
                 let mode = if accumulate { 1 } else { 0 };
-                if nc_nvfp4_lmhead_8r_eligible_1344_ir(
+                let lmhead_8r = nc_nvfp4_lmhead_8r_eligible_1344_ir(
                     true,
                     true,
                     self.nvfp4_lmhead_8r_mode > 0,
@@ -5964,7 +6060,40 @@ impl NemoChonkGpuEngine {
                     k as u64,
                     b as u64,
                     mode as u64,
-                ) {
+                );
+                // Issue #1680 (`nc_sm120_smem_cliffs_b16_1680`): For `5 <= B <= 16` and `256`-aligned `K`,
+                // run `16 KiB` (`3 CTAs/SM`) 2-row/warp (`16` rows/CTA) conflict-free SMEM + software-pipelined
+                // `__ldcs` NVFP4 GEMV in ONE launch (`4x` less GDDR7 weight traffic, `100% 0-ULP` bit-exact!).
+                if !lmhead_8r && nc_nvfp4_use_b16_smem_1680_ir(b.max(0) as u64, k.max(0) as u64) {
+                    let mut p_d = data;
+                    let mut p_s = scale;
+                    let mut p_s2 = scale2;
+                    let mut p_x = x_ptr;
+                    let mut p_o = out_f32_ptr;
+                    let mut pm = m;
+                    let mut pk = k;
+                    let mut pb = b;
+                    let mut pmode = mode;
+                    let mut args: [*mut c_void; 9] = [
+                        (&mut p_d as *mut CUdeviceptr).cast(),
+                        (&mut p_s as *mut CUdeviceptr).cast(),
+                        (&mut p_s2 as *mut CUdeviceptr).cast(),
+                        (&mut p_x as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut pm as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pmode as *mut i32).cast(),
+                    ];
+                    return self.launch(
+                        self.fns.nvfp4_gemv_b16_1680,
+                        ((m as u32).div_ceil(16), 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    );
+                }
+                if lmhead_8r {
                     let func = if self.nvfp4_lmhead_8r_mode == 2 {
                         self.fns.nvfp4_gemv_lmhead_8r_ksplit_xor
                     } else {

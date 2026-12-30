@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13312,
-  "module_count": 239,
+  "theorem_count": 13352,
+  "module_count": 240,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -653,6 +653,13 @@
     "DORY2_MULTISLOT_DEFAULT_CTX_1682_SSOT",
     "DORY2_MULTISLOT_MIN_CTX_1682_SSOT",
     "DORY2_MULTISLOT_LONG_PROMPT_TOK_1682_SSOT",
+    "NC_MAX_SEQ_SLOTS_1680_SSOT",
+    "NC_MULTISLOT_DEFAULT_CTX_1680_SSOT",
+    "NC_MULTISLOT_MIN_CTX_1680_SSOT",
+    "NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT",
+    "NC_MOE_DEDUP_MAX_GROUP_K_1680_SSOT",
+    "NC_MOE_DEDUP_MAX_GROUPS_B16_1680_SSOT",
+    "NC_MOE_W2_DEDUP_B16_SMEM_BYTES_1680_SSOT",
     "NC_DIM_SSOT",
     "NC_NUM_BLOCKS_SSOT",
     "NC_GDP_LAYERS_SSOT",
@@ -1885,7 +1892,13 @@
     "kNcGdpWyScanSmemBytes1679",
     "kDory2MaxSeqSlots1682",
     "kDory2TargetGdpSlots1682",
-    "kDory2TargetAttnSlots1682"
+    "kDory2TargetAttnSlots1682",
+    "kNcMaxSeqSlots1680",
+    "kNcGdpLayers1680",
+    "kNcDsaLayers1680",
+    "kNcMoeDedupMaxGroupK1680",
+    "kNcMoeDedupMaxGroupsB16_1680",
+    "kNcNvfp4B16SmemTileSb1680"
   ],
   "assumed_unproved_optimizations": [
     "cuda_driver_runtime_ffi",
