@@ -3095,14 +3095,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8192);
-            let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
             let n_seqs: usize = env::var("LEANSONIC_SEQS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            if n_seqs > 1 {
-                gpu.init_slots(n_seqs.clamp(2, 32))?;
-            }
             let spec_k = if spec_auto {
                 15usize
             } else {
@@ -3115,6 +3111,15 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     .unwrap_or(if drafter_path.is_some() { 7 } else { 0 })
                     .min(15)
             };
+            let mut gpu = Qwen4GpuEngine::load_from_dir_for_slots(
+                dir,
+                max_ctx,
+                n_seqs.clamp(1, 32),
+                spec_k > 0,
+            )?;
+            if n_seqs > 1 {
+                gpu.init_slots(n_seqs.clamp(2, 32))?;
+            }
             let mut active_spec = 0usize;
             if spec_k > 0 {
                 let force_mtp = drafter_path.as_deref().is_some_and(|s| {

@@ -83,18 +83,54 @@ impl Qwen4GpuEngine {
     /// Validates the declarative `Qwen4-35B-A3B` `ModelBlueprint` via Lean 4 IR and loads the
     /// composable `blocks::gdn_qsa_moe` engine with `kernels/qwen4_sm120.cu`.
     pub fn load_from_dir(dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
-        let bp_desc = qwen4_blueprint_descriptor(1, max_ctx.max(1), false)?;
-        let _bp_validated = BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;
-        Self::load_from_dir_with_options(dir, max_ctx, None)
+        let planned_slots = std::env::var("LEANSONIC_SEQS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        Self::load_from_dir_for_slots(dir, max_ctx, planned_slots, true)
     }
 
+    /// Slot- and drafter-aware loader (`#1660`): sizes 16 GB NVFP4 MoE VRAM residency headroom
+    /// up front for `planned_slots` (`C in 1..=32`) and `want_drafter` so multi-slot speculative
+    /// decoding (`init_slots(C)` + `load_dflash2` + `Q4MsVerifySnap`) runs out of the box (`0 OOM`).
+    pub fn load_from_dir_for_slots(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        planned_slots: usize,
+        want_drafter: bool,
+    ) -> Result<Self, String> {
+        let bp_desc =
+            qwen4_blueprint_descriptor(planned_slots.clamp(1, 32), max_ctx.max(1), false)?;
+        let _bp_validated = BlueprintEngine::<usize>::new(bp_desc, usize::MAX, 16)?;
+        Self::load_from_dir_with_slot_options(dir, max_ctx, None, planned_slots, want_drafter)
+    }
+
+    #[cfg(test)]
     pub(crate) fn load_from_dir_with_options(
         dir: impl AsRef<Path>,
         max_ctx: usize,
         force_q8_dense: Option<bool>,
     ) -> Result<Self, String> {
+        Self::load_from_dir_with_slot_options(dir, max_ctx, force_q8_dense, 1, true)
+    }
+
+    pub(crate) fn load_from_dir_with_slot_options(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        force_q8_dense: Option<bool>,
+        planned_slots: usize,
+        want_drafter: bool,
+    ) -> Result<Self, String> {
         let src = inline_qwen4_cuda(CUDA_QWEN4_SRC);
-        Self::load_from_dir_with_cuda(dir, max_ctx, force_q8_dense, &src)
+        Self::load_from_dir_with_cuda_and_slots(
+            dir,
+            max_ctx,
+            force_q8_dense,
+            planned_slots,
+            want_drafter,
+            &src,
+        )
     }
 
     /// Auto-discovers or loads an explicit `Qwen4-35B-A3B-Dflash2` drafter (`#495`, `#1555`).
@@ -156,6 +192,197 @@ mod tests_arena_772 {
             used_df2 as f64 / 1048576.0,
             h,
             gen
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_memcheck_1660 {
+    use core::ffi::c_void;
+
+    use super::*;
+    use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
+
+    /// Exact-size `compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77` test
+    /// for `#1660`: allocates an exact `16 * Q4_VOCAB * 4` (`15,892,480 B`) `d_logits_c4` buffer
+    /// (identical to `init_slots(16)` on 16 GB spilled MoE where `cert_head` is `None`), runs
+    /// `b = 32` verify rows through `q4_q8_gemv_b8` + `argmax_vocab` using
+    /// `ms_lm_head_chunk_rows_1660_ir`, and verifies `0-ULP` bit-exactness against a full `32`-row
+    /// (`31,784,960 B`) oracle. Setting `PLANT_FAULT_1660=1` restores legacy
+    /// `sub = (b - off).min(32)` to verify `compute-sanitizer` catches the OOB write (`rc == 77`).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU; run under compute-sanitizer --padding 65536 --error-exitcode 77"]
+    fn memcheck_1660_spilled_16slot_logits_chunking() {
+        let ctx = CudaContextHandle::init(0).expect("CUDA init");
+        let fns = Q4Kernels::compile(&ctx).expect("compile Qwen4 kernels");
+
+        let b = 32usize;
+        let rows = Q4_VOCAB;
+        let cols = Q4_D;
+        let n_blk = cols / 128;
+        let plant_fault = std::env::var("PLANT_FAULT_1660").ok().as_deref() == Some("1");
+
+        let mut h_w = vec![0i8; rows * cols];
+        for r in 0..rows {
+            let base_c = (r * 13) % cols;
+            h_w[r * cols + base_c] = (((r % 121) as i32) - 60) as i8;
+            h_w[r * cols + ((base_c + 64) % cols)] = (((r * 7 % 113) as i32) - 56) as i8;
+        }
+        let h_ws = vec![0.03125f32; rows];
+        let mut h_xq = vec![0i8; b * cols];
+        for bi in 0..b {
+            for c in 0..cols {
+                h_xq[bi * cols + c] = ((((bi * 31 + c * 17) % 127) as i32) - 63) as i8;
+            }
+        }
+        let h_xs = vec![0.0625f32; b * n_blk];
+
+        let w_bytes: &[u8] = unsafe { core::slice::from_raw_parts(h_w.as_ptr().cast(), h_w.len()) };
+        let ws_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_ws.as_ptr().cast(), h_ws.len() * 4) };
+        let xq_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_xq.as_ptr().cast(), h_xq.len()) };
+        let xs_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(h_xs.as_ptr().cast(), h_xs.len() * 4) };
+
+        let d_w = DeviceBuf::from_host_bytes(&ctx, w_bytes).expect("alloc d_w");
+        let d_ws = DeviceBuf::from_host_bytes(&ctx, ws_bytes).expect("alloc d_ws");
+        let d_xq = DeviceBuf::from_host_bytes(&ctx, xq_bytes).expect("alloc d_xq");
+        let d_xs = DeviceBuf::from_host_bytes(&ctx, xs_bytes).expect("alloc d_xs");
+
+        // Exact-size 16-slot d_logits_c4 allocation: 16 * 248,320 * 4 = 15,892,480 bytes.
+        let exact_16slot_bytes = 16 * rows * 4;
+        assert_eq!(exact_16slot_bytes, 15_892_480);
+        let d_logits_16 =
+            DeviceBuf::alloc_zeroed(&ctx, exact_16slot_bytes).expect("alloc exact 16-slot logits");
+        let d_argmax_chunked =
+            DeviceBuf::alloc_zeroed(&ctx, b * 4).expect("alloc exact 32-row argmax");
+
+        let launch_pair = |xq_ptr: CUdeviceptr,
+                           xs_ptr: CUdeviceptr,
+                           logits_ptr: CUdeviceptr,
+                           argmax_ptr: CUdeviceptr,
+                           sub: usize| {
+            let mut wd = d_w.ptr;
+            let mut ws = d_ws.ptr;
+            let mut xq = xq_ptr;
+            let mut xs = xs_ptr;
+            let mut y = logits_ptr;
+            let mut r = rows as i32;
+            let mut c = cols as i32;
+            let mut bb = sub as i32;
+            let mut po = 0i32;
+            let mut args: [*mut c_void; 9] = [
+                (&mut wd as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut xq as *mut CUdeviceptr).cast(),
+                (&mut xs as *mut CUdeviceptr).cast(),
+                (&mut y as *mut CUdeviceptr).cast(),
+                (&mut r as *mut i32).cast(),
+                (&mut c as *mut i32).cast(),
+                (&mut bb as *mut i32).cast(),
+                (&mut po as *mut i32).cast(),
+            ];
+            let gx = (rows as u32).div_ceil(16);
+            let gy = (sub as u32).div_ceil(8);
+            let _ = fns
+                .q8_gemv_b8
+                .build_contract((gx, gy, 1), 256, 0, false)
+                .expect("q8_gemv_b8 contract");
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.q8_gemv_b8.func,
+                        gx,
+                        gy,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "q8_gemv_b8",
+                )
+                .expect("launch q8_gemv_b8");
+            }
+            let mut lg = logits_ptr;
+            let mut out = argmax_ptr;
+            let mut a2: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_vocab.func,
+                        1,
+                        sub as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        a2.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "argmax_vocab",
+                )
+                .expect("launch argmax_vocab");
+            }
+        };
+
+        let mut off = 0usize;
+        while off < b {
+            let sub = if plant_fault {
+                (b - off).min(32)
+            } else {
+                crate::generated_low_ir::ms_lm_head_chunk_rows_1660_ir(
+                    b as u64,
+                    off as u64,
+                    d_logits_16.byte_len as u64,
+                ) as usize
+            };
+            assert!(sub > 0);
+            launch_pair(
+                d_xq.ptr + (off * cols) as u64,
+                d_xs.ptr + (off * n_blk * 4) as u64,
+                d_logits_16.ptr,
+                d_argmax_chunked.ptr + (off * 4) as u64,
+                sub,
+            );
+            off += sub;
+        }
+        ctx.sync_compute().expect("sync chunked");
+
+        // Oracle: full 32-row logits buffer (31,784,960 B) launched in one 32-row shot.
+        let d_logits_32 =
+            DeviceBuf::alloc_zeroed(&ctx, b * rows * 4).expect("alloc 32-row oracle logits");
+        let d_argmax_oracle =
+            DeviceBuf::alloc_zeroed(&ctx, b * 4).expect("alloc 32-row oracle argmax");
+        launch_pair(d_xq.ptr, d_xs.ptr, d_logits_32.ptr, d_argmax_oracle.ptr, b);
+        ctx.sync_compute().expect("sync oracle");
+
+        let mut got = vec![0i32; b];
+        let mut exp = vec![0i32; b];
+        unsafe {
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(got.as_mut_ptr().cast(), d_argmax_chunked.ptr, b * 4),
+                "dtoh chunked",
+            )
+            .expect("dtoh chunked");
+            check_cu(
+                (ctx.api.cuMemcpyDtoH_v2)(exp.as_mut_ptr().cast(), d_argmax_oracle.ptr, b * 4),
+                "dtoh oracle",
+            )
+            .expect("dtoh oracle");
+        }
+        assert_eq!(
+            got, exp,
+            "chunked 16-row d_logits_c4 must be 0-ULP identical to 32-row oracle"
         );
     }
 }

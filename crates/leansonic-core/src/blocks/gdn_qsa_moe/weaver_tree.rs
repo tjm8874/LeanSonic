@@ -1111,13 +1111,7 @@ impl Qwen4GpuEngine {
         self.ctx.bind_current()?;
         self.wait_pending_gdn_commit()?;
         self.ensure_active_slot_kv_rw(base_pos, base_pos + b)?;
-        if self.pf_scratch.is_none() {
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                &self.ctx,
-                self.spilled_layers,
-                b.max(32),
-            )?);
-        }
+        self.ensure_verify_pf_scratch_1660(b.max(32))?;
         let need_logits_bytes = Q4_VERIFY_MAX_B * Q4_VOCAB * 4;
         if self
             .d_logits_c4

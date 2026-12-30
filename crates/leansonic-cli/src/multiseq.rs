@@ -161,7 +161,12 @@ fn run_qwen4(
     if !ms_seq_count_valid_1403_ir(seqs as u64) {
         return Err(format!("Qwen4 multiseq supports C in 1..=32, got {seqs}"));
     }
-    let mut eng = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+    let mut eng = Qwen4GpuEngine::load_from_dir_for_slots(
+        dir,
+        max_ctx,
+        seqs,
+        ms_count_pos_1403_ir(spec as u64),
+    )?;
     eng.init_slots(seqs)?;
     if no_bevy {
         eng.bevy_enabled = false;
@@ -314,9 +319,14 @@ fn run_qwen4(
                             .map(|&s| gen - batched[s].len())
                             .min()
                             .unwrap_or(1);
-                        let cap_k = max_draft
+                        let raw_cap_k = max_draft
                             .min(min_rem.saturating_sub(1))
                             .min((MS_MAX_BATCH_ROWS_1403_SSOT / active.len()).saturating_sub(1));
+                        let cap_k = leansonic_core::generated_low_ir::ms_spilled_cap_k_draft_1660_ir(
+                            eng.spilled_layers as u64,
+                            active.len() as u64,
+                            raw_cap_k as u64,
+                        ) as usize;
                         let batch_k = if use_curvek && ms_count_pos_1403_ir(cap_k as u64) {
                             let raw_k = active
                                 .iter()

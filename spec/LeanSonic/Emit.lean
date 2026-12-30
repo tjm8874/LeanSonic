@@ -92,6 +92,7 @@ import LeanSonic.Proofs.Qwen38MtpRadixSort1637
 import LeanSonic.Proofs.Qwen38MtpNormReuse1646
 import LeanSonic.Proofs.Qwen38TopPExactBound1653
 import LeanSonic.Proofs.Qwen38TopPExpHist1658
+import LeanSonic.Proofs.Qwen4SpilledMultiseqVerify1660
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
@@ -3874,6 +3875,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38MtpNormReuse1646.qwen38MtpNormReuse1646Fns ++
         LeanSonic.Proofs.Qwen38TopPExactBound1653.qwen38TopPExactBound1653Fns ++
         LeanSonic.Proofs.Qwen38TopPExpHist1658.qwen38TopPExpHist1658Fns ++
+        LeanSonic.Proofs.Qwen4SpilledMultiseqVerify1660.qwen4SpilledMultiseqVerify1660Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

@@ -234,13 +234,9 @@ impl Qwen4GpuEngine {
             self.ensure_extra_slots_mtp_kv()?;
         }
         if low_ir::ms_multi_slot_active_1403_ir(n_slots as u64) {
-            if self.pf_scratch.is_none() {
-                self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
-                    &self.ctx,
-                    self.spilled_layers,
-                    n_slots.max(crate::generated_spec::MS_MAX_SLOTS_1403_SSOT),
-                )?);
-            }
+            self.ensure_verify_pf_scratch_1660(
+                n_slots.max(crate::generated_spec::MS_MAX_SLOTS_1403_SSOT),
+            )?;
             let need_logits_bytes = n_slots
                 .max(crate::generated_spec::MS_Q4_DECODE_LOGITS_MIN_SLOTS_1403_SSOT)
                 * Q4_VOCAB
