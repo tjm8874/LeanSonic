@@ -10881,6 +10881,54 @@ pub const fn mg_df2_tap_commit_chunk_1662_ir(rem_committed: u64) -> u64 {
     ({ let _a = rem_committed; let _b = 16u64; if _a <= _b { _a } else { _b } })
 }
 
+/// SSOT #1663: admits 1L MTP + 5L DFlash-2 linear dMTP iff mode in 1..=3, greedy slot 0, pos > 0, and not in ultra-high-EMA (>= 4.50) bypass.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_linear_dmtp_admit_1663_ir(dmtp_mode: u64, has_mtp: bool, has_df2: bool, is_greedy_slot0: bool, pos: u64, k_rec: u64, df2_wins: u64, df2_ema_milli: u64) -> bool {
+    (((0u64) < (dmtp_mode)) && (((dmtp_mode) <= (3u64)) && (has_mtp && (has_df2 && (is_greedy_slot0 && (((0u64) < (pos)) && (((0u64) < (k_rec)) && (((df2_wins) < (4u64)) || ((df2_ema_milli) < (4500u64))))))))))
+}
+
+/// SSOT #1663: bounds linear dMTP draft depth in 1..=7 (short-circuit 1 when p1 < 0.18, <= 4 PDL-GEMV tier when p1 < 0.36, <= 7 otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_linear_dmtp_draft_cap_1663_ir(k_rec: u64, p1_milli: u64) -> u64 {
+    ({ let base_cap: u64 = ({ let _a = ({ let _a = k_rec; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 7u64; if _a <= _b { _a } else { _b } }); (if ((p1_milli) < (180u64)) { 1u64 } else { (if ((p1_milli) < (360u64)) { ({ let _a = base_cap; let _b = 4u64; if _a <= _b { _a } else { _b } }) } else { base_cap }) }) })
+}
+
+/// SSOT #1663: pins linear dMTP step-0 draft token to MTP t1 when t1 is in-vocab and p1 >= 0.20 (or p1 > df2_p0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_linear_dmtp_pin_t1_1663_ir(t1_nonneg: bool, t1_id: u64, vocab: u64, p1_milli: u64, df2_p0_milli: u64) -> bool {
+    (t1_nonneg && (((t1_id) < (vocab)) && (((200u64) <= (p1_milli)) || ((df2_p0_milli) < (p1_milli)))))
+}
+
+/// SSOT #1663: disables auto-loading 1L MTP and WeaverTree on --spec auto when 5L DFlash-2 is loaded unless --tree-spec or linear dMTP mode > 0 is explicitly requested.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_bench_want_mtp_tree_1663_ir(loaded_df2: bool, has_explicit_tree_flag: bool, explicit_tree_val: bool, dmtp_mode: u64) -> bool {
+    (loaded_df2 && (if has_explicit_tree_flag { explicit_tree_val } else { ((0u64) < (dmtp_mode)) }))
+}
+
+/// SSOT #1663: expands suffix burst cap to 15 only on --spec auto (preserving explicit --spec 1..7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_bench_spec_burst_max_1663_ir(has_df2: bool, spec_auto: bool, suffix_burst_on: bool, spec_k: u64) -> u64 {
+    (if (has_df2 && (spec_auto && suffix_burst_on)) { ({ let _a = spec_k; let _b = 15u64; if _a >= _b { _a } else { _b } }) } else { spec_k })
+}
+
+/// SSOT #1663: declines short unconfirmed distant suffix bursts (< 32 match, streak < 2) when DFlash-2 EMA >= 5.00 so structured outputs stay on graphed fast_b8 B=8 verify.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_df2_ultra_high_ema_decline_suffix_1663_ir(adaptive_greedy: bool, df2_wins: u64, df2_ema_milli: u64, match_len: u64, copy_streak: u64) -> bool {
+    (adaptive_greedy && (((4u64) <= (df2_wins)) && (((5000u64) <= (df2_ema_milli)) && (((match_len) < (32u64)) && ((copy_streak) < (2u64))))))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]

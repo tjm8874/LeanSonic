@@ -2055,11 +2055,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             if !loaded_df2 {
                 let _ = gpu.load_mtp()?;
             } else {
-                // Issue #767: Auto-enable rollback-free WeaverTree on `--spec auto` (gated by
-                // `!(df2_wins >= 4 && df2_ema >= 3.10)` inside `qwen4_mtp.rs` so high-EMA
-                // structured spans have `0.0%` tree overhead). Load optional 1-layer MTP only when
-                // `>= 2.5 GiB` VRAM is free; 16 GB cards still get zero-VRAM `alt_step0` rescues.
-                let want_tree = tree_spec_opt.unwrap_or(spec_auto);
+                // Issue #1663: Keep `--spec auto` purely linear `5L DFlash-2` when `DFlash-2` is loaded
+                // (matching `run` and `serve`, saving `1.6 GiB` VRAM and avoiding `1L MTP` KV commit +
+                // tree verify drag unless `--tree-spec` or `linear_dmtp_mode_1663 > 0` is explicit).
+                let want_tree = leansonic_core::generated_low_ir::q4_bench_want_mtp_tree_1663_ir(
+                    loaded_df2,
+                    tree_spec_opt.is_some(),
+                    tree_spec_opt.unwrap_or(false),
+                    gpu.linear_dmtp_mode_1663 as u64,
+                );
                 let vram_ok = gpu.spilled_layers == 0
                     && gpu
                         .ctx
@@ -2068,7 +2072,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 if want_tree && vram_ok {
                     let _ = gpu.load_mtp();
                 }
-                gpu.tree_spec_enabled = want_tree;
+                gpu.tree_spec_enabled = want_tree && gpu.linear_dmtp_mode_1663 == 0;
                 gpu.weaver_tree_enabled = !tree_spec_legacy;
                 gpu.taps_budget_max = taps_budget_opt;
                 gpu.tree_spec_tau = tree_tau_opt;
@@ -2120,13 +2124,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     }
                     if spec_k > 0 {
                         let rem = n_gen - gen_ids.len();
-                        let burst_max = if gpu.has_dflash2()
-                            && std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0")
-                        {
-                            spec_k.max(15)
-                        } else {
-                            spec_k
-                        };
+                        let burst_max =
+                            leansonic_core::generated_low_ir::q4_bench_spec_burst_max_1663_ir(
+                                gpu.has_dflash2(),
+                                spec_auto,
+                                std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref()
+                                    != Some("0"),
+                                spec_k as u64,
+                            ) as usize;
                         let (emitted, drafted, accepted, used_suf) = gpu.spec_decode_step(
                             &history,
                             next,

@@ -3419,6 +3419,52 @@ impl DFlash2W8Drafter {
         max_k: usize,
         use_shortlist: bool,
     ) -> Result<usize, String> {
+        self.enqueue_draft_nosync_dmtp_1663(
+            embed_ptr,
+            target_head,
+            cert_head,
+            next_tok,
+            max_k,
+            use_shortlist,
+            0,
+            0.0,
+        )
+    }
+
+    /// Returns the disjoint `pinned_out` device addresses `(t1_id_dev_ptr, t1_prob_dev_ptr)`
+    /// (`step_meta[273..275]`, bytes `1156..1164` within the current `2048 B` slot, `#1663`).
+    #[inline]
+    pub(crate) fn dmtp_handoff_dev_ptrs_1663(&self) -> (CUdeviceptr, CUdeviceptr) {
+        let sm_ptr = self.pinned_out.dev_ptr + (self.cur * 2048 + 64) as u64;
+        (
+            sm_ptr + (crate::generated_spec::Q4_DF2_DMTP_T1_IDX_1663_SSOT * 4) as u64,
+            sm_ptr + (crate::generated_spec::Q4_DF2_DMTP_PROB_IDX_1663_SSOT * 4) as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn is_graph_warmed_1663(&self, max_k: usize) -> bool {
+        let n = max_k.min(Q4_DF2_BLOCK - 1);
+        if n == 0 {
+            return true;
+        }
+        self.mask_ready && (self.graph_failed || self.draft_graphs[self.cur][n].is_some())
+    }
+
+    /// Issue `#1663`: Enqueues `5L DFlash-2` on `compute_stream` with optional device-stream
+    /// `1L MTP` `t_1` conditioning (`dmtp_mode ∈ 1..=3`, `+0` extra CUDA Graphs, `+0 B` VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_draft_nosync_dmtp_1663<C: Df2SharedCertHead>(
+        &mut self,
+        embed_ptr: CUdeviceptr,
+        target_head: Q4TargetHeadRef,
+        cert_head: Option<&C>,
+        next_tok: u32,
+        max_k: usize,
+        use_shortlist: bool,
+        dmtp_mode: u8,
+        dmtp_pin_tau: f32,
+    ) -> Result<usize, String> {
         let n = max_k.min(Q4_DF2_BLOCK - 1);
         if !df2_nonzero_len_1153_ir(n as u64) || !df2_nonzero_len_1153_ir(self.ctx_end as u64) {
             return Ok(0);
@@ -3449,6 +3495,14 @@ impl DFlash2W8Drafter {
             core::ptr::write_volatile(meta_host.add(5), eff_top_p.to_bits() as i32);
             core::ptr::write_volatile(meta_host.add(6), self.sampling_seed as i32);
             core::ptr::write_volatile(meta_host.add(7), (self.sampling_seed >> 32) as i32);
+            core::ptr::write_volatile(
+                meta_host.add(crate::generated_spec::Q4_DF2_DMTP_MODE_IDX_1663_SSOT),
+                dmtp_mode as i32,
+            );
+            core::ptr::write_volatile(
+                meta_host.add(crate::generated_spec::Q4_DF2_DMTP_TAU_IDX_1663_SSOT),
+                dmtp_pin_tau.to_bits() as i32,
+            );
         }
         let can_graph = self.mask_ready && !self.graph_failed;
         if can_graph {
@@ -3658,6 +3712,78 @@ impl DFlash2W8Drafter {
             }
         }
         (out, raw_step0, alt_step0, alt_step1)
+    }
+
+    /// Issue `#1663`: Reads linear `dMTP` drafts (`1 <= d_len <= 7`, `0` tree branching) after
+    /// single-sync `1L MTP + 5L DFlash-2`, applying Lean 4 `q4_linear_dmtp_draft_cap_1663_ir`.
+    pub(crate) fn read_linear_dmtp_drafts_1663(
+        &mut self,
+        n: usize,
+        mtp_t1: i32,
+        mtp_p1: f32,
+        max_k: usize,
+    ) -> Vec<u32> {
+        self.last_q_pmfs.clear();
+        self.last_raw_marginals.clear();
+        let p1_milli = if mtp_p1.is_finite() && mtp_p1 > 0.0 {
+            (mtp_p1.max(0.0) * 1000.0).floor() as u64
+        } else {
+            0
+        };
+        let d_cap =
+            crate::generated_low_ir::q4_linear_dmtp_draft_cap_1663_ir(max_k as u64, p1_milli)
+                as usize;
+        let mut out = Vec::with_capacity(d_cap);
+        unsafe {
+            let base = self.pinned_out.host_ptr.add(self.cur * 2048);
+            let ids_ptr = base.cast::<i32>();
+            let conf_ptr = base.add(32).cast::<f32>();
+            let lim = n.min(Q4_DF2_BLOCK_SSOT);
+            for i in 0..lim {
+                let id = core::ptr::read_volatile(ids_ptr.add(i));
+                let cf = core::ptr::read_volatile(conf_ptr.add(i));
+                if crate::generated_low_ir::df2_compact_slot_valid_1366_ir(
+                    id >= 0,
+                    id.max(0) as u64,
+                    Q4_DF2_VOCAB_SSOT as u64,
+                ) {
+                    self.last_raw_marginals.push((id as u32, cf));
+                }
+            }
+            if lim == 0 {
+                if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&mtp_t1) {
+                    out.push(mtp_t1 as u32);
+                }
+                return out;
+            }
+            let id0 = core::ptr::read_volatile(ids_ptr);
+            let cf0 = core::ptr::read_volatile(conf_ptr);
+            let first_id = if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&id0) {
+                id0
+            } else {
+                mtp_t1
+            };
+            if !(0..Q4_DF2_VOCAB_SSOT as i32).contains(&first_id) {
+                return out;
+            }
+            out.push(first_id as u32);
+            let (tail_tau, cum_tau) = if self.gate.ema_acc >= 2.8 || cf0 >= 0.55 || mtp_p1 >= 0.55 {
+                (0.24f32, 0.12f32)
+            } else {
+                (0.34f32, 0.18f32)
+            };
+            let mut cum = cf0.max(mtp_p1).clamp(0.10, 1.0);
+            for i in 1..d_cap.min(lim) {
+                let id = core::ptr::read_volatile(ids_ptr.add(i));
+                let cf = core::ptr::read_volatile(conf_ptr.add(i));
+                cum *= cf;
+                if !(0..Q4_DF2_VOCAB_SSOT as i32).contains(&id) || cf < tail_tau || cum < cum_tau {
+                    break;
+                }
+                out.push(id as u32);
+            }
+        }
+        out
     }
 
     /// Runs a single parallel 8-token DFlash2 block-diffusion draft step and returns up to `max_k`

@@ -1901,14 +1901,24 @@ extern "C" __global__ void q4_df2_block_init(
     const int t = blockIdx.x;
     const int tid = threadIdx.x;          // 0..255 (`256 * 8 = 2048` BF16s!)
     float* out = x + static_cast<size_t>(t) * kD;
-    if (t > 0 && use_cache) {
+    const int dmtp_mode = (step_meta != nullptr)
+        ? step_meta[leansonic::verified::kQ4Df2DmtpModeIdx1663] : 0;
+    const int dmtp_t1 = (step_meta != nullptr)
+        ? step_meta[leansonic::verified::kQ4Df2DmtpT1Idx1663] : -1;
+    const float dmtp_p1 = (step_meta != nullptr)
+        ? __int_as_float(step_meta[leansonic::verified::kQ4Df2DmtpProbIdx1663]) : 0.0f;
+    const float dmtp_tau = (step_meta != nullptr)
+        ? __int_as_float(step_meta[leansonic::verified::kQ4Df2DmtpTauIdx1663]) : 0.0f;
+    const bool use_t1_row1 =
+        (dmtp_mode == 1 && dmtp_t1 >= 0 && dmtp_t1 < kDf2Vocab && dmtp_p1 >= dmtp_tau);
+    if ((use_t1_row1 ? (t > 1) : (t > 0)) && use_cache) {
         reinterpret_cast<float4*>(out)[tid]          = reinterpret_cast<const float4*>(mask_row)[tid];
         reinterpret_cast<float4*>(out)[tid + 256]    = reinterpret_cast<const float4*>(mask_row)[tid + 256];
         pdl_trigger();
         return;
     }
     const int eff_anchor = (step_meta != nullptr) ? step_meta[0] : anchor;
-    const int tok = (t == 0) ? eff_anchor : mask_tok;
+    const int tok = (t == 0) ? eff_anchor : ((t == 1 && use_t1_row1) ? dmtp_t1 : mask_tok);
     const uint4 w = embed_bf16[static_cast<size_t>(tok) * (kD / 8) + tid];
     const float4 a = make_float4(
         bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)),
@@ -1922,7 +1932,7 @@ extern "C" __global__ void q4_df2_block_init(
         bf16_to_f32(static_cast<uint16_t>(w.w >> 16)));
     reinterpret_cast<float4*>(out)[tid * 2 + 0] = a;
     reinterpret_cast<float4*>(out)[tid * 2 + 1] = b;
-    if (t == 1) {
+    if ((!use_t1_row1 && t == 1) || (use_t1_row1 && t == 2)) {
         reinterpret_cast<float4*>(mask_row)[tid * 2 + 0] = a;
         reinterpret_cast<float4*>(mask_row)[tid * 2 + 1] = b;
     }
@@ -3092,6 +3102,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_df2_top16_merge(
 // 12. Rank-256 Bilinear Candidate Path Selector (`vocab = 248320`, supports `cap <= 0.0f`!).
 // Shared `__device__` implementation used by both single-slot `q4_df2_select` and batched
 // `q4_df2_select_batch` (`Grid = (C, 1, 1)`, Issue #651).
+template <bool kAllowDmtp1663 = false>
 __device__ __forceinline__ void df2_select_impl(
     int32_t anchor,
     const int32_t* __restrict__ cand,     // [n, 32]
@@ -3289,26 +3300,66 @@ __device__ __forceinline__ void df2_select_impl(
                     }
                 }
                 z = fmaxf(z, ptx_exp(top - m_ref));
-                ids[d] = s_id[best];
-                conf[d] = __fdividef(ptx_exp(top - m_ref), z);
-                if (d == 0) {
-                    int best2 = -1;
-                    for (int c = 0; c < kDf2Top; ++c) {
-                        if (c == best || s_id[c] < 0 || s_id[c] >= kDf2Vocab) continue;
-                        if (best2 < 0 || df2_before(s_sc[c], s_id[c], s_sc[best2], s_id[best2])) {
-                            best2 = c;
+                const int df2_id0 = s_id[best];
+                const float df2_cf0 = __fdividef(ptx_exp(top - m_ref), z);
+                int chosen_id = df2_id0;
+                float chosen_cf = df2_cf0;
+                if (kAllowDmtp1663 && d == 0 && step_meta != nullptr) {
+                    const int dmtp_mode = step_meta[leansonic::verified::kQ4Df2DmtpModeIdx1663];
+                    const int dmtp_t1 = step_meta[leansonic::verified::kQ4Df2DmtpT1Idx1663];
+                    if (dmtp_mode > 0 && dmtp_t1 >= 0 && dmtp_t1 < kDf2Vocab) {
+                        const float dmtp_p1 =
+                            __int_as_float(step_meta[leansonic::verified::kQ4Df2DmtpProbIdx1663]);
+                        const float dmtp_tau =
+                            __int_as_float(step_meta[leansonic::verified::kQ4Df2DmtpTauIdx1663]);
+                        if (dmtp_mode == 1) {
+                            if (dmtp_p1 >= dmtp_tau) {
+                                chosen_id = dmtp_t1;
+                                chosen_cf = fmaxf(dmtp_p1, 0.25f);
+                            }
+                        } else if (dmtp_mode == 2) {
+                            if (dmtp_p1 >= dmtp_tau || dmtp_p1 > df2_cf0) {
+                                chosen_id = dmtp_t1;
+                                chosen_cf = (df2_id0 == dmtp_t1)
+                                    ? fminf(0.99f, fmaxf(dmtp_p1, df2_cf0) + 0.15f)
+                                    : fmaxf(dmtp_p1, 0.25f);
+                            }
+                        } else if (dmtp_mode == 3) {
+                            if (df2_id0 == dmtp_t1) {
+                                chosen_id = dmtp_t1;
+                                chosen_cf = fminf(0.99f, fmaxf(dmtp_p1, df2_cf0) + 0.15f);
+                            } else if (dmtp_p1 > df2_cf0 && dmtp_p1 >= dmtp_tau) {
+                                chosen_id = dmtp_t1;
+                                chosen_cf = dmtp_p1;
+                            }
                         }
                     }
-                    if (best2 >= 0) {
-                        const float sc2 = softcap(s_sc[best2]);
-                        ids[28] = s_id[best2];
-                        ids[29] = __float_as_int(__fdividef(ptx_exp(sc2 - m_ref), z));
+                }
+                ids[d] = chosen_id;
+                conf[d] = chosen_cf;
+                if (d == 0) {
+                    if (chosen_id != df2_id0 && df2_id0 >= 0 && df2_id0 < kDf2Vocab) {
+                        ids[28] = df2_id0;
+                        ids[29] = __float_as_int(df2_cf0);
                     } else {
-                        ids[28] = -1;
-                        ids[29] = 0;
+                        int best2 = -1;
+                        for (int c = 0; c < kDf2Top; ++c) {
+                            if (c == best || s_id[c] < 0 || s_id[c] >= kDf2Vocab) continue;
+                            if (best2 < 0 || df2_before(s_sc[c], s_id[c], s_sc[best2], s_id[best2])) {
+                                best2 = c;
+                            }
+                        }
+                        if (best2 >= 0) {
+                            const float sc2 = softcap(s_sc[best2]);
+                            ids[28] = s_id[best2];
+                            ids[29] = __float_as_int(__fdividef(ptx_exp(sc2 - m_ref), z));
+                        } else {
+                            ids[28] = -1;
+                            ids[29] = 0;
+                        }
                     }
                 }
-                s_prev = s_id[best];
+                s_prev = chosen_id;
             }
         }
         __syncthreads();
@@ -3391,7 +3442,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_df2_select(
     const int32_t* __restrict__ step_meta) {
     pdl_wait();
     pdl_trigger();
-    df2_select_impl(anchor, cand, tail, g, g_splits, g_split_stride, pred, succ, n, cap, ids, conf, step_meta);
+    df2_select_impl<true>(anchor, cand, tail, g, g_splits, g_split_stride, pred, succ, n, cap, ids, conf, step_meta);
 }
 
 // 12b. Batched Rank-256 Candidate Selector (`Grid = (C, 1, 1)`, `Block = 512`, Issue #651).

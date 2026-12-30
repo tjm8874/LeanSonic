@@ -1245,6 +1245,195 @@ impl Qwen4GpuEngine {
         Ok((df2_out, mtp_drafts))
     }
 
+    /// Issue `#1663`: Single-sync device-chained `1L NVFP4 MTP` (`t_1`) -> `5L DFlash-2` (`[d_2..d_K]`)
+    /// linear hybrid `dMTP` drafter (`+0` extra CUDA Graphs, `+0 B` VRAM, `0` intermediate CPU-GPU sync).
+    pub(crate) fn draft_linear_dmtp_1663(
+        &mut self,
+        cur_tok: u32,
+        max_k_df2: usize,
+        dmtp_mode: u8,
+    ) -> Result<Option<Vec<u32>>, String> {
+        if self.mtp.is_none()
+            || self.dflash2.is_none()
+            || self.pos == 0
+            || self.sampling_temp > 0.0
+            || self.active_slot != 0
+            || self.graph_capture_failed
+            || self.allow_bitset_active
+            || self.cert_head.is_none()
+        {
+            return Ok(None);
+        }
+        self.ensure_verify_pf_scratch_1660(32)?;
+        let base_pos = self.pos - 1;
+        if !low_ir::q4_mtp_ctx_admit_1366_ir(base_pos as u64, 1, self.max_ctx as u64)
+            || self.mtp.as_ref().unwrap().step_graph_failed
+        {
+            return Ok(None);
+        }
+        let forbid_id = low_ir::q4_vf_select_u64_1366_ir(
+            self.forbid_thinking,
+            crate::qwen_bpe::QWEN_TOK_THINK_OPEN as u64,
+            (-1i32) as u32 as u64,
+        ) as u32 as i32;
+        let shortlist_k = low_ir::mtp_shortlist_k_1116_ir(
+            self.adaptive_q6,
+            true,
+            self.has_multilingual_tok.get(),
+            base_pos as u64,
+        ) as usize;
+        let want_mtp_sparse = low_ir::mtp_want_sparse_1116_ir(base_pos as u64);
+        if low_ir::q4_mtp_sparse_stale_1366_ir(self.decode_sparse_active, want_mtp_sparse) {
+            self.decode_sparse_active = want_mtp_sparse;
+            self.decode_graph_logits = [None, None];
+            self.decode_graph_nologits = [None, None];
+        }
+        let graph_key = mtp_graph_key(forbid_id, shortlist_k, want_mtp_sparse, false);
+        if low_ir::q4_mtp_graph_key_stale_1366_ir(
+            self.mtp.as_ref().unwrap().multi_graph_key as u32 as u64,
+            graph_key as u32 as u64,
+        ) {
+            let mtp = self.mtp.as_mut().unwrap();
+            mtp.multi_graphs = core::array::from_fn(|_| None);
+            mtp.multi_graph_key = graph_key;
+        }
+        let (idx_ring_ptr, d_ring_snap_ptr, h_top1_dev_ptr, h_top1_ptr) = {
+            let mtp = self.mtp.as_ref().unwrap();
+            let ring_ptr = match &mtp.layer0.attn {
+                AttnLayerGpu::Qsa { idx_raw_k_ring, .. } => idx_raw_k_ring.ptr,
+                _ => 0,
+            };
+            (
+                ring_ptr,
+                mtp.d_ring_snap.ptr,
+                mtp.h_top1_out.dev_ptr,
+                mtp.h_top1_out.host_ptr,
+            )
+        };
+        if self.mtp.as_ref().unwrap().multi_graphs[1].is_none() {
+            self.ctx.sync_compute()?;
+            match CapturedGraphExec::capture(&self.ctx, |_| {
+                let m_p = h_top1_dev_ptr + 160;
+                let id_p = h_top1_dev_ptr + 168;
+                let pr_p = h_top1_dev_ptr + 64;
+                self.record_mtp_draft_step(m_p, id_p, pr_p, forbid_id, shortlist_k)?;
+                if low_ir::q4_mtp_idx_ring_step0_1366_ir(0, idx_ring_ptr) {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                d_ring_snap_ptr,
+                                idx_ring_ptr,
+                                4 * 128 * 4,
+                                self.ctx.compute_stream,
+                            ),
+                            "DtoD(mtp_ring_snap_dmtp1663)",
+                        )?;
+                    }
+                }
+                Ok(())
+            }) {
+                Ok(g) => {
+                    self.mtp.as_mut().unwrap().multi_graphs[1] = Some(g);
+                }
+                Err(_) => {
+                    self.mtp.as_mut().unwrap().step_graph_failed = true;
+                    return Ok(None);
+                }
+            }
+        }
+        // Pre-warm `DFlash-2` `mask_row` + CUDA Graph if not yet captured before streaming MTP -> DF2.
+        if !self
+            .dflash2
+            .as_ref()
+            .unwrap()
+            .is_graph_warmed_1663(max_k_df2)
+        {
+            let _ = self.draft_dflash2_with_step0(cur_tok, max_k_df2)?;
+        }
+        // 1. Flush any pending MTP KV commits and replay 1-step `MTP` CUDA Graph on `compute_stream`.
+        self.flush_mtp_pending()?;
+        let d_hc_cur_ptr = self.mtp.as_ref().unwrap().d_hc_cur.ptr;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    d_hc_cur_ptr,
+                    self.d_hc.ptr,
+                    Q4_HC_D * 4,
+                    self.ctx.compute_stream,
+                ),
+                "DtoD(mtp_hc_init_dmtp1663)",
+            )?;
+            let h_meta = h_top1_ptr.add(160) as *mut i32;
+            core::ptr::write_volatile(h_meta, cur_tok as i32);
+            core::ptr::write_volatile(h_meta.add(1), base_pos as i32);
+            core::ptr::write_volatile(h_meta.add(3), (base_pos + 1) as i32);
+        }
+        if let Some(g) = self.mtp.as_ref().and_then(|m| m.multi_graphs[1].as_ref()) {
+            g.replay()?;
+        }
+        if let Some(mtp) = &mut self.mtp {
+            mtp.committed_pos = base_pos + 1;
+        }
+        // 2. Zero-sync device handoff (`t1_id`, `t1_prob`) from `MTP` output into `DFlash-2` `step_meta[273..275]`.
+        let (dst_t1_dev, dst_p1_dev) = self.dflash2.as_ref().unwrap().dmtp_handoff_dev_ptrs_1663();
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    dst_t1_dev,
+                    h_top1_dev_ptr + 168,
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "DtoD(dmtp1663_t1_id)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    dst_p1_dev,
+                    h_top1_dev_ptr + 64,
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "DtoD(dmtp1663_t1_prob)",
+            )?;
+        }
+        let pin_tau =
+            (crate::generated_spec::Q4_LINEAR_DMTP_PIN_TAU_MILLI_1663_SSOT as f32) * 0.001f32;
+        let head_ref = self.target_head_ref();
+        let embed_ptr = self.embed_tokens.dev_ptr();
+        let cert_ref = self.cert_head.as_ref();
+        let use_shortlist = !self.has_multilingual_tok.get();
+        let n_df2 = self
+            .dflash2
+            .as_mut()
+            .unwrap()
+            .enqueue_draft_nosync_dmtp_1663(
+                embed_ptr,
+                head_ref,
+                cert_ref,
+                cur_tok,
+                max_k_df2,
+                use_shortlist,
+                dmtp_mode,
+                pin_tau,
+            )?;
+        // 3. Single CPU-GPU sync after BOTH `1L MTP` and `5L DFlash-2` finish!
+        self.ctx.sync_compute()?;
+        let (mtp_t1, mtp_p1) = unsafe {
+            let h_meta = h_top1_ptr.add(160) as *const i32;
+            let h_pr = h_top1_ptr.add(64) as *const f32;
+            (
+                core::ptr::read_volatile(h_meta.add(2)),
+                core::ptr::read_volatile(h_pr),
+            )
+        };
+        let drafts = self
+            .dflash2
+            .as_mut()
+            .unwrap()
+            .read_linear_dmtp_drafts_1663(n_df2, mtp_t1, mtp_p1, max_k_df2);
+        Ok(Some(drafts))
+    }
+
     pub(crate) fn flush_mtp_pending(&mut self) -> Result<(), String> {
         let (toks, start_pos, pending_ptr) = {
             let Some(mtp) = self.mtp.as_mut() else {
@@ -6745,12 +6934,27 @@ impl Qwen4GpuEngine {
                     .get(0)
                     .and_then(|c| c.anchored_n.checked_sub(c.src_pos))
                     .unwrap_or(usize::MAX);
+                let (df2_suf_wins, df2_suf_ema_milli) =
+                    self.dflash2.as_ref().map_or((0u64, 0u64), |d| {
+                        let em = low_ir::q4_vf_select_u64_1366_ir(
+                            d.gate.ema_acc.is_finite() && d.gate.ema_acc > 0.0,
+                            (d.gate.ema_acc.max(0.0) * 1000.0).floor() as u64,
+                            0,
+                        );
+                        (d.gate.windows, em)
+                    });
                 if crate::generated_low_ir::dflash2_decline_suffix_ir(
                     adaptive_greedy && self.dflash2.as_ref().is_some_and(|d| d.gate.ema_acc >= 3.1),
                     match_len as u64,
                     burst.len() as u64,
                     self.suffix_copy_streak as u64,
                     distance as u64,
+                ) || crate::generated_low_ir::q4_df2_ultra_high_ema_decline_suffix_1663_ir(
+                    self.ultra_high_ema_decline_suffix_1663 && adaptive_greedy,
+                    df2_suf_wins,
+                    df2_suf_ema_milli,
+                    match_len as u64,
+                    self.suffix_copy_streak as u64,
                 ) {
                     self.suffix_cursors.clear_slot(0);
                     Vec::new()
@@ -6817,7 +7021,8 @@ impl Qwen4GpuEngine {
         }
 
         // Keep the existing exact-copy fast path ahead of timed drafting.
-        if adaptive_greedy
+        if self.linear_dmtp_mode_1663 == 0
+            && adaptive_greedy
             && self.adaptive_q6
             && self.weaver_tree_enabled
             && self.tree_spec_enabled
@@ -6955,7 +7160,67 @@ impl Qwen4GpuEngine {
                 .dflash2
                 .as_ref()
                 .map_or((0u64, 0.0f32), |d| (d.gate.windows, d.gate.ema_acc));
-            let tree_elig = self.tree_spec_enabled
+            let df2_ema_milli_admit = low_ir::q4_vf_select_u64_1366_ir(
+                df2_ema.is_finite() && df2_ema > 0.0,
+                (df2_ema.max(0.0) * 1000.0).floor() as u64,
+                0,
+            );
+            if low_ir::q4_linear_dmtp_admit_1663_ir(
+                self.linear_dmtp_mode_1663 as u64,
+                self.mtp.is_some(),
+                true,
+                greedy,
+                self.pos as u64,
+                k_rec as u64,
+                df2_wins,
+                df2_ema_milli_admit,
+            ) {
+                if let Some(mut dmtp_drafts) =
+                    self.draft_linear_dmtp_1663(cur_tok, k_rec, self.linear_dmtp_mode_1663)?
+                {
+                    self.mtp_tree_fires += 1;
+                    if low_ir::q4_verify_adaptive_cap_ok_1366_ir(adaptive_greedy, cap as u64) {
+                        let raw = &self.dflash2.as_ref().unwrap().last_raw_marginals;
+                        adjust_json_draft(cur_tok, history, &mut dmtp_drafts, raw);
+                    }
+                    if low_ir::df2_nonzero_len_1153_ir(dmtp_drafts.len() as u64) {
+                        let d_tot = dmtp_drafts.len().min(cap);
+                        let b_ver = (1 + d_tot).min(Q4_VERIFY_MAX_B);
+                        let was_warm = self.spilled_layers > 0
+                            || self.graph_capture_failed
+                            || self
+                                .verify_snap
+                                .as_ref()
+                                .and_then(|vs| {
+                                    vs.verify_graphs[self.ssm_parity as usize]
+                                        .get(b_ver)
+                                        .and_then(|g| g.as_ref())
+                                })
+                                .is_some();
+                        let (emitted, acc) = {
+                            let _nvtx =
+                                crate::nvtx_range!("Qwen4::Spec::Verify_LinearDmtp_B{}", b_ver);
+                            self.verify_spec_tokens(cur_tok, &dmtp_drafts[..d_tot])?
+                        };
+                        if acc > 0 {
+                            self.mtp_tree_rescues += 1;
+                        }
+                        if let Some(mtp) = &mut self.mtp {
+                            mtp.ema_acc = 0.85 * mtp.ema_acc + 0.15 * (acc as f32);
+                        }
+                        let step_ms = (low_ir::q4_vf_select_u64_1366_ir(was_warm, 1, 0) as f64)
+                            * (t_step.elapsed().as_secs_f64() * 1000.0);
+                        if let Some(df2) = &mut self.dflash2 {
+                            df2.gate.observe(d_tot, acc);
+                            df2.curvek
+                                .observe_batch_step(&[(slot, d_tot, acc)], d_tot, step_ms);
+                        }
+                        return Ok((emitted, d_tot, acc, false));
+                    }
+                }
+            }
+            let tree_elig = self.linear_dmtp_mode_1663 == 0
+                && self.tree_spec_enabled
                 && self.sampling_temp == 0.0
                 && !self.allow_bitset_active
                 && self.active_slot == 0

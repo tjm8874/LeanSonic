@@ -50,6 +50,7 @@ import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
 import LeanSonic.Proofs.MuseGlimmerHybridSuffix1662
+import LeanSonic.Proofs.Qwen4LinearDmtp1663
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -878,6 +879,12 @@ private def emitRustSpecPart2 : List String :=
     , "pub const MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridDirectMinMatch1662 ++ ";"
     , "pub const MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridGappedMinMatch1662 ++ ";"
     , "pub const MG_HYBRID_SEARCH_WINDOW_1662_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.mgHybridSearchWindow1662 ++ ";"
+    , "pub const Q4_DF2_DMTP_META_BYTE_OFF_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpMetaByteOff1663 ++ ";"
+    , "pub const Q4_DF2_DMTP_MODE_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpModeIdx1663 ++ ";"
+    , "pub const Q4_DF2_DMTP_T1_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpT1Idx1663 ++ ";"
+    , "pub const Q4_DF2_DMTP_PROB_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpProbIdx1663 ++ ";"
+    , "pub const Q4_DF2_DMTP_TAU_IDX_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpTauIdx1663 ++ ";"
+    , "pub const Q4_LINEAR_DMTP_PIN_TAU_MILLI_1663_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4LinearDmtpPinTauMilli1663 ++ ";"
     , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
     , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
     , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
@@ -2912,6 +2919,11 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kFlistWeylMult1565       = " ++ toString LeanSonic.Proofs.CommonCudaSsot1565.flistWeylMult1565 ++ "u;"
     , "static_assert(kQ38DmtpD1565 == kQ38DmtpGroups1565 * 16 && kQ38DmtpDyn1565 == 4 * kQ38DmtpGroups1565, \"#1565 qwen38_dmtp group/dyn SSOT\");"
     , "static_assert(kQ38MtpHcD1565 == 4 * kQ38MtpD1565 && kQ38MtpVocab4_1565 * 4 == kQ38DmtpVocab1565, \"#1565 qwen38_mtp SSOT\");"
+    , "static constexpr int kQ4Df2DmtpModeIdx1663         = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpModeIdx1663 ++ ";"
+    , "static constexpr int kQ4Df2DmtpT1Idx1663           = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpT1Idx1663 ++ ";"
+    , "static constexpr int kQ4Df2DmtpProbIdx1663         = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpProbIdx1663 ++ ";"
+    , "static constexpr int kQ4Df2DmtpTauIdx1663          = " ++ toString LeanSonic.Proofs.Qwen4LinearDmtp1663.q4Df2DmtpTauIdx1663 ++ ";"
+    , "static_assert(64 + kQ4Df2DmtpModeIdx1663 * 4 == 1152 && 64 + (kQ4Df2DmtpTauIdx1663 + 1) * 4 <= 2048, \"#1663 Qwen4 linear dMTP disjoint pinned_out SSOT\");"
     , ""
     , "// Issue `#1567` (Inbound `basalt#4963`): Exact 0-ULP Two-Pass INT8-g16 Decode QSA Block Selector SSOT"
     , "static constexpr int kQsaDecQ8MinBlocks1567        = " ++ toString LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaDecQ8MinBlocks1567 ++ ";"
@@ -3888,6 +3900,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4SpilledMultiseqVerify1660.qwen4SpilledMultiseqVerify1660Fns ++
         LeanSonic.Proofs.MuseGlimmer16GbResidency1661.museGlimmer16GbResidency1661Fns ++
         LeanSonic.Proofs.MuseGlimmerHybridSuffix1662.museGlimmerHybridSuffix1662Fns ++
+        LeanSonic.Proofs.Qwen4LinearDmtp1663.qwen4LinearDmtp1663Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++
