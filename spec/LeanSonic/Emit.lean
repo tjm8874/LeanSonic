@@ -91,6 +91,7 @@ import LeanSonic.Proofs.Qwen38MtpAvx2Prefilter1627
 import LeanSonic.Proofs.Qwen38MtpRadixSort1637
 import LeanSonic.Proofs.Qwen38MtpNormReuse1646
 import LeanSonic.Proofs.Qwen38TopPExactBound1653
+import LeanSonic.Proofs.Qwen38TopPExpHist1658
 import LeanSonic.Proofs.NemoChonkLiveGdpReuse1568
 import LeanSonic.Proofs.GrammarLiteralUnionBsearch1574
 import LeanSonic.Proofs.PrefixParkPurity1582
@@ -2431,6 +2432,22 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactScaleShift1653 ++ ";"
     , "pub const TOPP_EXACT_DENOM_1653_SSOT: u128 = "
       ++ toString LeanSonic.Proofs.Qwen38TopPExactBound1653.toppExactDenom1653 ++ ";"
+    , "pub const TOPP_EXP_HIST_BUCKETS_1658_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistBuckets1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_MAX_BUCKET_1658_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistMaxBucket1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_MIN_CANDS_1658_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistMinCands1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_F64_MANT_MASK_1658_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistF64MantMask1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_F64_HIDDEN_BIT_1658_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistF64HiddenBit1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_EXCL_SHIFT_1658_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistExclShift1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_DENOM_SHIFT_1658_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistDenomShift1658 ++ ";"
+    , "pub const TOPP_EXP_HIST_EARLY_BASE_SHIFT_1658_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38TopPExpHist1658.toppExpHistEarlyBaseShift1658 ++ ";"
     , "pub const Q38_MIXED_EXPERT_BYTES_1650_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit31_1650.q38MixedExpertBytes1650 ++ ";"
     , "pub const Q38_MIXED_TABLE_BYTES_1650_SSOT: usize = "
@@ -3856,6 +3873,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38MtpRadixSort1637.qwen38MtpRadixSort1637Fns ++
         LeanSonic.Proofs.Qwen38MtpNormReuse1646.qwen38MtpNormReuse1646Fns ++
         LeanSonic.Proofs.Qwen38TopPExactBound1653.qwen38TopPExactBound1653Fns ++
+        LeanSonic.Proofs.Qwen38TopPExpHist1658.qwen38TopPExpHist1658Fns ++
         LeanSonic.Proofs.NemoChonkLiveGdpReuse1568.nemoChonkLiveGdpReuse1568Fns ++
         LeanSonic.Proofs.GrammarLiteralUnionBsearch1574.grammarLiteralUnionBsearch1574Fns ++
         LeanSonic.Proofs.QsaInt8ExactSelect1567.qsaInt8ExactSelect1567Fns ++

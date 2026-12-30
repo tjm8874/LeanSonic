@@ -10705,6 +10705,70 @@ pub const fn sampling_topp_exact_p_num_valid_1653_ir(p_num: u64) -> bool {
     (((8388608u64) <= (p_num)) && ((p_num) < (16777216u64)))
 }
 
+/// SSOT #1658: eligible for 30-bucket exact u128 exponent histogram + prefix sort on Qwen3.8 top_k=0, 0.5<=top_p<1, V=248320, force_all=0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_eligible_1658_ir(top_k: u64, top_p_bits: u64, n: u64, force_all: u64, cands_len: u64, dropped_finite: u64, min_cands: u64) -> bool {
+    ((((force_all) == (0u64)) && (((top_k) == (0u64)) && (((n) == (248320u64)) && (((4602678819172646912u64) <= (top_p_bits)) && ((top_p_bits) < (4607182418800017408u64)))))) && (((min_cands) <= (cands_len)) && (((cands_len) <= (131072u64)) && (((cands_len).saturating_add(dropped_finite)) <= (248320u64)))))
+}
+
+/// SSOT #1658: verify rounded f64 weight at AVX2 cutoff is <= 2^-28 - 16 ULP.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_excl_bound_ok_1658_ir(w_excl_bound_bits: u64) -> bool {
+    ((w_excl_bound_bits) <= (4481081629233643504u64))
+}
+
+/// SSOT #1658: verify positive normal IEEE-754 f64 weight lies in [2^-29, 1.0].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_weight_in_range_1658_ir(w_bits: u64) -> bool {
+    (((4476578029606273024u64) <= (w_bits)) && ((w_bits) <= (4607182418800017408u64)))
+}
+
+/// SSOT #1658: map f64 bits in [2^-29, 1.0] to exponent bucket j = 1023 - (bits >> 52) in 0..=29.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_bucket_idx_1658_ir(w_bits: u64) -> u64 {
+    (1023u64).saturating_sub(((w_bits) >> 52u32))
+}
+
+/// SSOT #1658: minimum f64 bit pattern ((1023 - b_idx) << 52) included in prefix buckets 0..=b_idx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_min_bucket_bits_1658_ir(b_idx: u64) -> u64 {
+    (((1023u64).saturating_sub(b_idx)) << 52u32)
+}
+
+/// SSOT #1658: pre-partition abort when b_idx >= 29, m_cnt == 0, or m_cnt > n / 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_partition_abort_1658_ir(b_idx: u64, m_cnt: u64, n: u64) -> bool {
+    (((29u64) <= (b_idx)) || (((m_cnt) == (0u64)) || ((((n) >> 1u32)) < (m_cnt))))
+}
+
+/// SSOT #1658: check whether candidate f64 bits belong to prefix buckets 0..=b_idx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_in_prefix_1658_ir(w_bits: u64, min_bucket_bits: u64) -> bool {
+    ((min_bucket_bits) <= (w_bits))
+}
+
+/// SSOT #1658: verify r-th candidate weight strictly exceeds excluded upper bound 2^-28.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_topp_exp_hist_tail_strict_gt_1658_ir(w_last_bits: u64) -> bool {
+    (((4481081629233643520u64) < (w_last_bits)) && ((w_last_bits) <= (4607182418800017408u64)))
+}
+
 /// SSOT #1568: authorize 0 B H2D live GPU GDP reuse on exact resend iff #1390 holds, live_reusable was set by clean max_new=1, gpu_gen==slot_gen>0, and pos/tokens/mtp/pending/parity+ptrs/history all match.
 #[inline]
 #[rustfmt::skip]
