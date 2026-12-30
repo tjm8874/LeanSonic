@@ -16,11 +16,12 @@ use std::sync::Arc;
 use crate::cublaslt_nvfp4::swizzle_nvfp4_scales_host;
 use crate::cuda_ffi::{CudaContextHandle, DeviceBuf, PinnedHostBuf};
 use crate::generated_low_ir::{
-    nc_cursor_has_more_1387_ir, nc_dense_quant_dims_valid_1285_ir, nc_dense_quant_eff_mode_1387_ir,
+    nc_cursor_has_more_1387_ir, nc_dense_quant_default_mode_1677_ir,
+    nc_dense_quant_dims_valid_1285_ir, nc_dense_quant_eff_mode_1387_ir,
     nc_dense_quant_mxfp8_qscale_valid_1387_ir, nc_dense_quant_mxfp8_valid_1387_ir,
-    nc_dense_quant_nvfp4_valid_1387_ir, nc_e2m1_mag_from_q4_1387_ir, nc_e4m3_is_sat_1387_ir,
-    nc_e4m3_man_carry_1387_ir, nc_e4m3_round_up_1387_ir, nc_ratio_denom_valid_1387_ir,
-    nc_tekken_text_nonempty_1387_ir,
+    nc_dense_quant_needs_dequant_scratch_1677_ir, nc_dense_quant_nvfp4_valid_1387_ir,
+    nc_e2m1_mag_from_q4_1387_ir, nc_e4m3_is_sat_1387_ir, nc_e4m3_man_carry_1387_ir,
+    nc_e4m3_round_up_1387_ir, nc_ratio_denom_valid_1387_ir, nc_tekken_text_nonempty_1387_ir,
 };
 use crate::generated_spec::{
     NC_E4M3_SIGN_MASK_1387_SSOT, NC_MXFP8_GROUP_1387_SSOT, NC_NVFP4_GROUP_1387_SSOT,
@@ -41,27 +42,52 @@ pub enum NcDenseQuantMode {
 }
 
 impl NcDenseQuantMode {
-    pub fn from_env(is_16gb_tier: bool) -> Self {
-        match std::env::var("LEANSONIC_NC_DENSE_QUANT")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+    /// Lean theorem: `nc_fp8head_and_nvfp4_omit_dequant_scratch_1677`.
+    #[inline]
+    pub const fn mode_code(self) -> u64 {
+        // Lean theorem: nc_fp8head_and_nvfp4_omit_dequant_scratch_1677
+        match self {
+            Self::Bf16 => 0,
+            Self::Mxfp8 => 1,
+            Self::Nvfp4 => 2,
+            Self::Nvfp4TrunkFp8Head => 2 + 1,
+        }
+    }
+
+    /// Lean theorem: `nc_dense_quant_default_72gb_is_fp8head_1677`.
+    #[inline]
+    pub const fn default_for_vram_bytes(total_vram_bytes: u64) -> Self {
+        // Lean theorem: nc_dense_quant_default_72gb_is_fp8head_1677
+        if nc_dense_quant_default_mode_1677_ir(total_vram_bytes) != 2 {
+            Self::Nvfp4TrunkFp8Head
+        } else {
+            Self::Nvfp4
+        }
+    }
+
+    /// Lean theorem: `nc_fp8head_and_nvfp4_omit_dequant_scratch_1677`.
+    #[inline]
+    pub const fn needs_dequant_scratch(self) -> bool {
+        nc_dense_quant_needs_dequant_scratch_1677_ir(self.mode_code())
+    }
+
+    /// Lean theorem: `nc_dense_quant_default_never_bf16_1677`.
+    pub fn parse_opt_str(raw: &str, total_vram_bytes: u64) -> Self {
+        // Lean theorem: nc_dense_quant_default_never_bf16_1677
+        match raw.trim().to_ascii_lowercase().as_str() {
             "bf16" | "none" => Self::Bf16,
             "mxfp8" | "fp8" => Self::Mxfp8,
             "nvfp4" | "fp4" | "mxfp4" => Self::Nvfp4,
             "nvfp4_fp8head" | "fp4_fp8head" => Self::Nvfp4TrunkFp8Head,
-            _ => {
-                // On `<= 20 GiB` consumer GPUs (`#1303`), auto-select `NVFP4` dense projections
-                // (`2.11 GiB` vs `8.34 GiB` BF16), freeing `+6.2 GiB` VRAM for ~25% MoE residency
-                // while keeping `0.00%` skipped experts. On `>= 24 GiB` GPUs default to BF16 (`0-ULP`).
-                if is_16gb_tier {
-                    Self::Nvfp4
-                } else {
-                    Self::Bf16
-                }
-            }
+            _ => Self::default_for_vram_bytes(total_vram_bytes),
         }
+    }
+
+    /// Lean theorem: `nc_dense_quant_default_72gb_is_fp8head_1677`.
+    pub fn from_env(total_vram_bytes: u64) -> Self {
+        // Lean theorem: nc_dense_quant_default_72gb_is_fp8head_1677
+        let raw = std::env::var("LEANSONIC_NC_DENSE_QUANT").unwrap_or_default();
+        Self::parse_opt_str(&raw, total_vram_bytes)
     }
 
     pub fn label(self) -> &'static str {
@@ -187,12 +213,7 @@ impl NcLinearWeight {
         mode: NcDenseQuantMode,
         is_lm_head: bool,
     ) -> Result<Self, String> {
-        let mode_code = match mode {
-            NcDenseQuantMode::Bf16 => 0u64,
-            NcDenseQuantMode::Mxfp8 => 1u64,
-            NcDenseQuantMode::Nvfp4 => 2u64,
-            NcDenseQuantMode::Nvfp4TrunkFp8Head => 3u64,
-        };
+        let mode_code = mode.mode_code();
         let eff_code = match mode {
             NcDenseQuantMode::Bf16 => 0u64,
             NcDenseQuantMode::Mxfp8 => {
@@ -707,5 +728,121 @@ mod tests {
         }
         let rel_rmse = (num / den).sqrt();
         assert!(rel_rmse < 0.12, "NVFP4 rel_rmse too high: {rel_rmse}");
+    }
+
+    #[test]
+    fn red_green_1677_nemochonk_dense_default_scratch_oob_and_cert_head_chunks() {
+        use crate::generated_low_ir::{
+            nc_bf16_batch_use_lt_wide_1677_ir, nc_cert_head_verify_chunk_rows_1677_ir,
+            nc_cert_head_wide_verify_eligible_1677_ir, nc_default_mtp_adaptive_tau_milli_1677_ir,
+            nc_dequant_scratch_fits_1677_ir, nc_linear_gemv_chunk_rows_1677_ir,
+        };
+        use crate::generated_spec::{
+            NC_MTP_ADAPTIVE_TAU_DEFAULT_MILLI_1677_SSOT,
+            NC_RESIDENT_FP8HEAD_MIN_VRAM_BYTES_1677_SSOT,
+        };
+
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(NC_RESIDENT_FP8HEAD_MIN_VRAM_BYTES_1677_SSOT, 56 * gib);
+        assert_eq!(NC_MTP_ADAPTIVE_TAU_DEFAULT_MILLI_1677_SSOT, 3500);
+
+        // 1. Two-tier default dense quantization & explicit overrides
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("", 72 * gib),
+            NcDenseQuantMode::Nvfp4TrunkFp8Head
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("", 56 * gib),
+            NcDenseQuantMode::Nvfp4TrunkFp8Head
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("", 48 * gib),
+            NcDenseQuantMode::Nvfp4
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("", 32 * gib),
+            NcDenseQuantMode::Nvfp4
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("", 16 * gib),
+            NcDenseQuantMode::Nvfp4
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("bf16", 72 * gib),
+            NcDenseQuantMode::Bf16
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("mxfp8", 72 * gib),
+            NcDenseQuantMode::Mxfp8
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("nvfp4", 72 * gib),
+            NcDenseQuantMode::Nvfp4
+        );
+        assert_eq!(
+            NcDenseQuantMode::parse_opt_str("nvfp4_fp8head", 16 * gib),
+            NcDenseQuantMode::Nvfp4TrunkFp8Head
+        );
+
+        // 2. 108.56 MiB dequant_bf16_scratch allocated ONLY for Mxfp8
+        assert!(NcDenseQuantMode::Mxfp8.needs_dequant_scratch());
+        assert!(!NcDenseQuantMode::Nvfp4TrunkFp8Head.needs_dequant_scratch());
+        assert!(!NcDenseQuantMode::Nvfp4.needs_dequant_scratch());
+        assert!(!NcDenseQuantMode::Bf16.needs_dequant_scratch());
+
+        // 3. Overflow-free exact byte-fit guard blocks 1.50 GiB [262144, 3072] LM head OOB
+        let scr_bytes: u64 = 18_528 * 3_072 * 2; // 113,836,032 B (108.56 MiB)
+        assert!(nc_dequant_scratch_fits_1677_ir(scr_bytes, 18_528, 3_072));
+        assert!(!nc_dequant_scratch_fits_1677_ir(scr_bytes, 18_529, 3_072));
+        assert!(!nc_dequant_scratch_fits_1677_ir(scr_bytes, 262_144, 3_072));
+        assert!(!nc_dequant_scratch_fits_1677_ir(scr_bytes, 0, 3_072));
+        assert!(!nc_dequant_scratch_fits_1677_ir(scr_bytes, 16, 0));
+        assert!(!nc_dequant_scratch_fits_1677_ir(
+            u64::MAX,
+            u64::MAX,
+            u64::MAX
+        ));
+
+        // 4. Chunked `<= 16`-row CertHead & `<= 4`-row GEMV sub-batch partitioning across B = 1..=32
+        assert!(!nc_cert_head_wide_verify_eligible_1677_ir(true, 0));
+        assert!(!nc_cert_head_wide_verify_eligible_1677_ir(false, 8));
+        assert!(!nc_cert_head_wide_verify_eligible_1677_ir(true, 33));
+        for b in 1u64..=32 {
+            assert!(nc_cert_head_wide_verify_eligible_1677_ir(true, b));
+            let mut off = 0u64;
+            let mut chunks = 0usize;
+            while nc_cursor_has_more_1387_ir(off, b) {
+                let c = nc_cert_head_verify_chunk_rows_1677_ir(off, b);
+                assert!((1..=16).contains(&c));
+                off += c;
+                chunks += 1;
+            }
+            assert_eq!(off, b);
+            assert!(chunks <= 2);
+
+            let mut goff = 0u64;
+            while nc_cursor_has_more_1387_ir(goff, b) {
+                let g = nc_linear_gemv_chunk_rows_1677_ir(goff, b);
+                assert!((1..=4).contains(&g));
+                goff += g;
+            }
+            assert_eq!(goff, b);
+        }
+
+        // 5. Resident + non-16GB offload adaptive MTP tau = 3.5 (3500 milli-nats), 16GB offload = 4.5 (4500)
+        assert_eq!(nc_default_mtp_adaptive_tau_milli_1677_ir(true, true), 4500);
+        assert_eq!(nc_default_mtp_adaptive_tau_milli_1677_ir(false, true), 3500);
+        assert_eq!(
+            nc_default_mtp_adaptive_tau_milli_1677_ir(false, false),
+            3500
+        );
+        assert_eq!(nc_default_mtp_adaptive_tau_milli_1677_ir(true, false), 3500);
+
+        // 6. BF16 linear batch stays on 0-ULP GEMV for all speculative verify widths b <= 32
+        for b in 0u64..=32 {
+            assert!(!nc_bf16_batch_use_lt_wide_1677_ir(b));
+        }
+        assert!(nc_bf16_batch_use_lt_wide_1677_ir(33));
+        assert!(nc_bf16_batch_use_lt_wide_1677_ir(64));
     }
 }
