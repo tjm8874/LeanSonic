@@ -2,20 +2,21 @@
 //! Spilled single-PCIe-read routing inspired by TensorFold (`ashhart/TensorFold`, MIT — PR #5602 by `@shantanugoel`).
 use super::*;
 
-const EMBEDDED_CALIBRATED_19L: &str = include_str!("../profiles/q38_calibrated_19layers.txt");
-const EXPERT_BYTES: usize = crate::generated_spec::Q38_MIXED_EXPERT_BYTES_1650_SSOT; // 972,800 B per projection (`2.78 MiB` across 3 projs)
-const TABLE_BYTES: usize = crate::generated_spec::Q38_MIXED_TABLE_BYTES_1650_SSOT; // 4,096 B per projection
+pub(crate) const EMBEDDED_CALIBRATED_19L: &str =
+    include_str!("../../../profiles/q38_calibrated_19layers.txt");
+pub(crate) const EXPERT_BYTES: usize = crate::generated_spec::Q38_MIXED_EXPERT_BYTES_1650_SSOT; // 972,800 B per projection (`2.78 MiB` across 3 projs)
+pub(crate) const TABLE_BYTES: usize = crate::generated_spec::Q38_MIXED_TABLE_BYTES_1650_SSOT; // 4,096 B per projection
 
-pub(super) enum LayerExpertPlan {
+pub(crate) enum LayerExpertPlan {
     FullVram,
     Mixed(Vec<bool>),
 }
 
-pub(super) struct MixedPlacementPlan {
+pub(crate) struct MixedPlacementPlan {
     pub layers: Vec<LayerExpertPlan>,
 }
 
-fn parse_profile_lists(text: &str) -> Result<Vec<Vec<usize>>, String> {
+pub(crate) fn parse_profile_lists(text: &str) -> Result<Vec<Vec<usize>>, String> {
     let mut out = Vec::with_capacity(Q38_LAYERS);
     for line in text.lines() {
         let trimmed = line.trim();
@@ -48,7 +49,7 @@ fn parse_profile_lists(text: &str) -> Result<Vec<Vec<usize>>, String> {
     Ok(out)
 }
 
-fn build_mask_with_quota(cal_ids: &[usize], quota: usize) -> Vec<bool> {
+pub(crate) fn build_mask_with_quota(cal_ids: &[usize], quota: usize) -> Vec<bool> {
     let mut selected = vec![false; Q38_EXP];
     let mut chosen = 0usize;
     for &id in cal_ids {
@@ -75,7 +76,7 @@ fn build_mask_with_quota(cal_ids: &[usize], quota: usize) -> Vec<bool> {
 }
 
 impl MixedPlacementPlan {
-    pub(super) fn plan_for_device(
+    pub(crate) fn plan_for_device(
         ctx: &CudaContextHandle,
         vram_reserve_bytes: usize,
         host_ram_reserve_bytes: usize,
@@ -225,23 +226,23 @@ impl MixedPlacementPlan {
     }
 }
 
-enum HotExpertSlab {
+pub(crate) enum HotExpertSlab {
     Vram(DeviceBuf),
     HostPinned { _backing: PinnedHostBuf },
 }
 
-pub(super) struct MixedExperts {
-    hot: HotExpertSlab,
-    _cold: PinnedHostBuf,
-    pointers: DeviceBuf,
-    bases: Z24LayerBases,
+pub(crate) struct MixedExperts {
+    pub(crate) hot: HotExpertSlab,
+    pub(crate) _cold: PinnedHostBuf,
+    pub(crate) pointers: DeviceBuf,
+    pub(crate) bases: Z24LayerBases,
     /// Per-expert `(gate_host_ptr, up_host_ptr, down_host_ptr)` for host-pinned experts; `(0, 0, 0)` for VRAM hot experts.
-    cold_host_ptrs: Box<[(u64, u64, u64); Q38_EXP]>,
+    pub(crate) cold_host_ptrs: Box<[(u64, u64, u64); Q38_EXP]>,
 }
 
 impl MixedExperts {
     #[inline]
-    pub(super) fn hot_vram_range(&self) -> (u64, u64) {
+    pub(crate) fn hot_vram_range(&self) -> (u64, u64) {
         match &self.hot {
             HotExpertSlab::Vram(hot) => (hot.ptr, hot.ptr + hot.byte_len as u64),
             HotExpertSlab::HostPinned { .. } => (0, 0),
@@ -249,18 +250,18 @@ impl MixedExperts {
     }
 
     #[inline]
-    pub(super) fn pointers_ptr(&self) -> u64 {
+    pub(crate) fn pointers_ptr(&self) -> u64 {
         self.pointers.ptr
     }
 
     #[inline]
-    pub(super) fn cold_host_ptrs(&self) -> &[(u64, u64, u64); Q38_EXP] {
+    pub(crate) fn cold_host_ptrs(&self) -> &[(u64, u64, u64); Q38_EXP] {
         &self.cold_host_ptrs
     }
 
     /// Move this layer's hot experts to pinned RAM without changing Z24 bytes or expert IDs.
     /// The caller has synchronized both streams and released graphs using the old table.
-    pub(super) fn pin_hot_experts(
+    pub(crate) fn pin_hot_experts(
         &mut self,
         ctx: &Arc<CudaContextHandle>,
     ) -> Result<usize, String> {
@@ -316,7 +317,7 @@ impl MixedExperts {
         Ok(count)
     }
 
-    pub(super) fn load(
+    pub(crate) fn load(
         ctx: &Arc<CudaContextHandle>,
         selected: &[bool],
         layer: usize,
@@ -417,7 +418,7 @@ impl MixedExperts {
 }
 
 impl SwitchMlpTier {
-    pub(super) fn z24_parts(&self) -> Option<([u64; 9], Z24LayerBases)> {
+    pub(crate) fn z24_parts(&self) -> Option<([u64; 9], Z24LayerBases)> {
         let (ptr, bases) = match self {
             Self::Mixed(m) => {
                 let base = m.pointers.ptr;
@@ -457,7 +458,7 @@ impl SwitchMlpTier {
         ))
     }
 
-    pub(super) fn spilled_host_ptrs(&self) -> Option<&[(u64, u64, u64); Q38_EXP]> {
+    pub(crate) fn spilled_host_ptrs(&self) -> Option<&[(u64, u64, u64); Q38_EXP]> {
         match self {
             Self::Mixed(m) => Some(m.cold_host_ptrs()),
             _ => None,

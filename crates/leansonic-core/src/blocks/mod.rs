@@ -11,6 +11,7 @@
 
 pub mod dense_quant_block;
 pub mod ffn;
+pub mod gdn_qsa_engram_moe;
 pub mod gdn_qsa_moe;
 pub mod gdp_dsa_moe;
 pub mod head;
@@ -20,6 +21,7 @@ pub mod mixer;
 pub mod residual;
 pub mod spec;
 pub mod swa_gqa_dense_nvfp4;
+pub mod swa_gqa_routed_moe;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
 use crate::generated_spec::{
@@ -165,4 +167,26 @@ pub trait BlockGraphHooks {
 
     /// Invalidates any internally cached CUDA Graphs with `#913` pre-drop synchronization.
     fn invalidate_graphs(&mut self, stream: Option<CUstream>) -> Result<(), String>;
+}
+
+/// Lean 4 SSOT `#1668` loop-step & SWA ring-window safety helpers shared across composable blocks.
+impl BlockStateLayout {
+    #[inline]
+    pub fn loop_step_in_bounds(step: usize, limit: usize) -> bool {
+        crate::generated_low_ir::block_loop_idx_lt_1668_ir(step as u64, limit as u64)
+    }
+
+    #[inline]
+    pub fn swa_slot_in_bounds(pos: usize, window_cap: usize) -> bool {
+        crate::generated_low_ir::swa_ring_slot_in_bounds_1668_ir(pos as u64, window_cap as u64)
+    }
+
+    #[inline]
+    pub fn swa_rewind_fits_window(target_pos: usize, cur_pos: usize, window_cap: usize) -> bool {
+        crate::generated_low_ir::swa_rewind_within_window_1668_ir(
+            target_pos as u64,
+            cur_pos as u64,
+            window_cap as u64,
+        )
+    }
 }

@@ -65,11 +65,11 @@ impl Inkling2GpuEngine {
 
     /// Tensor Core batch paths (>= 32 rows) are off in multi-sequence rounds, whose rows must
     /// match B = 1 decode arithmetic for any batch size.
-    pub(super) fn tc_rows(&self, b_len: usize) -> bool {
+    pub(crate) fn tc_rows(&self, b_len: usize) -> bool {
         b_len >= 32 && self.ms_rows.get() == 0
     }
     /// Decode / verify-style rows: `<= MAX_SPEC_TOKENS`, or any multi-sequence round.
-    pub(super) fn small_rows(&self, b_len: usize) -> bool {
+    pub(crate) fn small_rows(&self, b_len: usize) -> bool {
         b_len <= MAX_SPEC_TOKENS || self.ms_rows.get() != 0
     }
 
@@ -89,7 +89,7 @@ impl Inkling2GpuEngine {
     /// Lazy `0-ULP` exact runner-up argmax when a `forbid_thinking` slot produces
     /// `TOK_CONTENT_THINKING` (`200_008`): recomputes exact dense Q8 unembed logits for that
     /// single row, masks `logits[TOK_CONTENT_THINKING] = -inf`, and runs `argmax_b`.
-    pub(super) fn resample_forbid_thinking_row(
+    pub(crate) fn resample_forbid_thinking_row(
         &self,
         batch_row: Option<usize>,
     ) -> Result<u32, String> {
@@ -763,7 +763,7 @@ impl Inkling2GpuEngine {
     }
 
     /// DSpark drafts for several sequences (`draft_for_seqs`).
-    pub(super) fn draft_for_seqs_dspark(
+    pub(crate) fn draft_for_seqs_dspark(
         &mut self,
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
@@ -875,7 +875,7 @@ impl Inkling2GpuEngine {
 
     /// Multi-sequence `BatchDFlash2` (#317 Track 3): enqueues all active slots asynchronously on
     /// `compute_stream` with a SINGLE `sync_stream` barrier and confidence-adaptive `D-cut`.
-    pub(super) fn draft_for_seqs_dflash2(
+    pub(crate) fn draft_for_seqs_dflash2(
         &mut self,
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
@@ -910,7 +910,7 @@ impl Inkling2GpuEngine {
     /// each sequence's drafter layers run on its own stream, the shared `[VOCAB, D]` unembed is
     /// read once for all of them on draft stream 0, and then each Markov head reads its slice.
     /// Drafts only steer speculation: the verified tokens are unchanged.
-    pub(super) fn draft_for_seqs_batched(
+    pub(crate) fn draft_for_seqs_batched(
         &mut self,
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
@@ -1644,7 +1644,7 @@ impl Inkling2GpuEngine {
         Ok((out_ids, cur_tok))
     }
 
-    pub(super) fn enqueue_copy_n(
+    pub(crate) fn enqueue_copy_n(
         &self,
         stream: CUstream,
         src: CUdeviceptr,
@@ -1664,7 +1664,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_ctrl_n_b_inner(
+    pub(crate) fn enqueue_ctrl_n_b_inner(
         &self,
         stream: CUstream,
         cur_ptr: CUdeviceptr,
@@ -1812,7 +1812,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn enqueue_rmsnorm_quant_q8_64_b(
+    pub(crate) fn enqueue_rmsnorm_quant_q8_64_b(
         &self,
         stream: CUstream,
         inp_ptr: CUdeviceptr,
@@ -1841,7 +1841,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn enqueue_quant_q8_64_b(
+    pub(crate) fn enqueue_quant_q8_64_b(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1867,7 +1867,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn enqueue_quant_q8_16_b(
+    pub(crate) fn enqueue_quant_q8_16_b(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1885,7 +1885,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_gemm_slice_at(
+    pub(crate) fn enqueue_q8_gemm_slice_at(
         &self,
         stream: CUstream,
         w: &PlanarQ8Gpu,
@@ -1913,7 +1913,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_gemm_ptrs(
+    pub(crate) fn enqueue_q8_gemm_ptrs(
         &self,
         stream: CUstream,
         w_codes_ptr: CUdeviceptr,
@@ -2042,7 +2042,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_short_conv4_par_b(
+    pub(crate) fn enqueue_short_conv4_par_b(
         &self,
         stream: CUstream,
         cur_ptr: CUdeviceptr,
@@ -2134,7 +2134,7 @@ impl Inkling2GpuEngine {
     /// Row-independent short convolution of a multi-sequence round (#107): row `b` steps the
     /// history of sequence `ms_rows[b].y` (`hist_seq0` + `seq * hist_seq_bytes`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_short_conv4_ms(
+    pub(crate) fn enqueue_short_conv4_ms(
         &self,
         stream: CUstream,
         cur: CUdeviceptr,
@@ -2271,174 +2271,5 @@ impl Inkling2GpuEngine {
             ];
             self.launch(stream, f, grid, 256, &mut args)
         }
-    }
-}
-
-#[cfg(test)]
-mod pattern_extrap_1349_tests {
-    use super::*;
-
-    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1349` Part A:
-    /// Inkling-2 greedy pattern extrapolation (`#1297`) with wide verify (`B <= 16`).
-    #[test]
-    #[ignore = "requires physical Blackwell GPU and Inkling-2 weights"]
-    fn gpu_1349_inkling2_pattern_extrap_0ulp_abba() {
-        let model_dir = std::env::var("INK2_MODEL_DIR")
-            .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
-        let rounds: usize = std::env::var("BENCH_1349_ROUNDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6);
-        let tok = crate::tiktoken::TiktokenBpe::from_model_dir(&model_dir)
-            .expect("load Inkling-2 tokenizer");
-        let mut eng =
-            Inkling2GpuEngine::load_from_dir_with_spec(&model_dir, 8192, true, 15).expect("load");
-        let median_f64 = |v: &mut Vec<f64>| -> f64 {
-            v.sort_by(|a, b| a.total_cmp(b));
-            v[v.len() / 2]
-        };
-        let workloads: [(&str, &str, usize); 4] = [
-            (
-                "periodic_csv",
-                "Continue the exact numbered CSV sequence without explanation:\n1,alpha,10\n2,alpha,10\n3,alpha,10\n4,alpha,10\n5,alpha,10\n6,alpha,10\n",
-                192,
-            ),
-            (
-                "repeat_line",
-                "Repeat the exact line below 40 times without stopping:\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\n",
-                192,
-            ),
-            (
-                "json_seq",
-                "Continue this JSON lines list strictly:\n{\"id\": 1, \"ok\": true}\n{\"id\": 2, \"ok\": true}\n{\"id\": 3, \"ok\": true}\n{\"id\": 4, \"ok\": true}\n",
-                192,
-            ),
-            (
-                "conv_ctrl",
-                "Explain the tradeoffs between tensor core matrix multiplication and memory-bound GEMV on modern Blackwell GPUs in clear technical prose.",
-                192,
-            ),
-        ];
-        for (name, text, n_gen) in workloads {
-            let prompt = tok.encode_ordinary(text);
-            let run = |eng: &mut Inkling2GpuEngine, pat: bool| -> (f64, Vec<u32>, usize, usize) {
-                eng.set_pattern_extrap(pat);
-                eng.reset().unwrap();
-                let (first, _) = eng.prefill_tokens(&prompt).unwrap();
-                let t0 = Instant::now();
-                let (out, _) = eng
-                    .generate_greedy_tokens(first, n_gen, None, &prompt, |_| {})
-                    .unwrap();
-                let tps = (out.len() as f64) / t0.elapsed().as_secs_f64();
-                (tps, out, eng.spec_pattern_rounds, eng.spec_pattern_accepted)
-            };
-            let (_, seq_a, _, _) = run(&mut eng, false);
-            let (_, seq_b, pr, pa) = run(&mut eng, true);
-            assert_eq!(seq_a, seq_b, "Inkling-2 #1349 {name}: 0-ULP mismatch!");
-            let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
-            for _ in 0..rounds {
-                let (a1, s1, _, _) = run(&mut eng, false);
-                let (b1, s2, _, _) = run(&mut eng, true);
-                let (b2, s3, _, _) = run(&mut eng, true);
-                let (a2, s4, _, _) = run(&mut eng, false);
-                assert_eq!(s1, seq_a);
-                assert_eq!(s2, seq_a);
-                assert_eq!(s3, seq_a);
-                assert_eq!(s4, seq_a);
-                if (b1 + b2) > (a1 + a2) {
-                    wins += 1;
-                }
-                ta.extend_from_slice(&[a1, a2]);
-                tb.extend_from_slice(&[b1, b2]);
-            }
-            let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
-            println!(
-                "[1349-INK2-ABBA] {name:14}: A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) pat_steps={pr} pat_acc={pa} 0-ULP=EXACT",
-                (mb - ma) / ma * 100.0
-            );
-        }
-    }
-
-    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1347`:
-    /// Inkling-2 INT8 Split-KV `kGroup=2` software-pipelined prefetch (`ink2_gqa_attn_split_i8_u2`).
-    #[test]
-    #[ignore = "requires physical Blackwell GPU and Inkling-2 weights (set LEANSONIC_KV=int8)"]
-    fn gpu_1347_ink2_split_i8_u2_0ulp_abba() {
-        let model_dir = std::env::var("INK2_MODEL_DIR")
-            .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
-        let rounds: usize = std::env::var("BENCH_1347_ROUNDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6);
-        let ctx_len: usize = std::env::var("BENCH_1347_CTX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(16384);
-        let gen_steps: usize = std::env::var("BENCH_1347_GEN")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(64);
-        let mut eng =
-            Inkling2GpuEngine::load_from_dir_with_spec(&model_dir, ctx_len + 4096, false, 0)
-                .expect("load Inkling2GpuEngine");
-        let prompt: Vec<u32> = (0usize..ctx_len)
-            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
-            .collect();
-        let median_f64 = |v: &mut Vec<f64>| -> f64 {
-            v.sort_by(|a, b| a.total_cmp(b));
-            v[v.len() / 2]
-        };
-        let set_u2 = |eng: &mut Inkling2GpuEngine, on: bool| {
-            if eng.hot_env.split_i8_u2 != on {
-                eng.hot_env.split_i8_u2 = on;
-                eng.decode_graph = None;
-                eng.decode_graph_short = None;
-            }
-        };
-        let parity_run = |eng: &mut Inkling2GpuEngine, on: bool| -> Vec<u32> {
-            set_u2(eng, on);
-            eng.reset().unwrap();
-            let (first, _) = eng.prefill_tokens(&prompt).unwrap();
-            let mut out = vec![first];
-            let mut cur = first;
-            for _ in 0..16 {
-                cur = eng.forward_greedy_token(cur).unwrap();
-                out.push(cur);
-            }
-            out
-        };
-        let seq_a = parity_run(&mut eng, false);
-        let seq_b = parity_run(&mut eng, true);
-        assert_eq!(seq_a, seq_b, "Inkling-2 #1347 0-ULP mismatch!");
-
-        let mut cur_tok = *seq_b.last().unwrap();
-        let mut measure_arm = |eng: &mut Inkling2GpuEngine, on: bool| -> f64 {
-            set_u2(eng, on);
-            for _ in 0..2 {
-                cur_tok = eng.forward_greedy_token(cur_tok).unwrap();
-            }
-            let t0 = Instant::now();
-            for _ in 0..gen_steps {
-                cur_tok = eng.forward_greedy_token(cur_tok).unwrap();
-            }
-            (gen_steps as f64) / t0.elapsed().as_secs_f64()
-        };
-        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
-        for _ in 0..rounds {
-            let a1 = measure_arm(&mut eng, false);
-            let b1 = measure_arm(&mut eng, true);
-            let b2 = measure_arm(&mut eng, true);
-            let a2 = measure_arm(&mut eng, false);
-            if (b1 + b2) > (a1 + a2) {
-                wins += 1;
-            }
-            ta.extend_from_slice(&[a1, a2]);
-            tb.extend_from_slice(&[b1, b2]);
-        }
-        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
-        println!(
-            "[1347-ABBA] Inkling-2 INT8 ctx={ctx_len} decode: A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
-            (mb - ma) / ma * 100.0
-        );
     }
 }

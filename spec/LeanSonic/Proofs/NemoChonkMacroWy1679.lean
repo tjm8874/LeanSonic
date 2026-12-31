@@ -74,6 +74,14 @@ abbrev ncSm120MaxWarpsPerSm1679 : Nat := 48
 abbrev ncSm120MaxRegs2Cta256T1679 : Nat := 128
 abbrev ncCudaMaxGridY1679 : Nat := 65535
 
+/-- Packed 60-bit (`12 × 5`-bit `(mt <<< 3) ||| nt`) schedule of the 12 active lower-triangular
+    `16 × 8` tiles in `nc_gdp_wy_prep_c16` (`#1679`, moved to Lean SSOT in `#1694`). -/
+abbrev ncGdpWyLowerTilePack1679 : Nat :=
+  (0x00 <<< 0) ||| (0x01 <<< 5) |||
+  (0x08 <<< 10) ||| (0x09 <<< 15) ||| (0x0A <<< 20) ||| (0x0B <<< 25) |||
+  (0x10 <<< 30) ||| (0x11 <<< 35) ||| (0x12 <<< 40) ||| (0x13 <<< 45) |||
+  (0x14 <<< 50) ||| (0x15 <<< 55)
+
 -- ============================================================================
 -- 2. SMEM Byte-Exact Decomposition, `2 CTAs/SM` Cliff & Alias Disjointness
 -- ============================================================================
@@ -178,6 +186,17 @@ theorem nc_gdp_wy_lower_triangular_tile_filter_complete_1679 (r p : Nat)
 /-- Exact count of active lower-triangular `16 × 8` tiles in `48 × 48` (`2 + 4 + 6 = 12`). -/
 theorem nc_gdp_wy_active_lower_tile_count_exact_1679 :
     2 + 4 + 6 = ncGdpWyActiveLowerTiles1679 := by
+  decide
+
+/-- Machine-checked verification that all 12 5-bit slots of `ncGdpWyLowerTilePack1679` decode to
+    the exact 12 active lower-triangular `(mt, nt)` tiles (`#1679`, `#1694`). -/
+theorem nc_gdp_wy_lower_tile_pack_decodes_exact_1694 :
+    (List.range 12).map (fun i =>
+      let code := (ncGdpWyLowerTilePack1679 >>> (i * 5)) &&& 0x1F
+      (code >>> 3, code &&& 7)) =
+    [ (0, 0), (0, 1)
+    , (1, 0), (1, 1), (1, 2), (1, 3)
+    , (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5) ] := by
   decide
 
 /-- For all `m <= 32` in Step 3 `(I + L)^-1`, every active column `p < m` satisfies `p < 32`

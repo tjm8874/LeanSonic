@@ -1856,7 +1856,8 @@ pub(crate) struct Dory2ChannelStreamer1681<'a> {
 }
 
 impl<'a> Dory2ChannelStreamer1681<'a> {
-    const TOOL_OPEN_TAG: &'static [u8] = b"<tool_call>";
+    const TOOL_OPEN_TAG: &'static [u8] =
+        leansonic_core::generated_spec::DORY2_TOOL_OPEN_TAG_LIT_1668_SSOT;
 
     pub(crate) fn new(vocab_bytes: &'a [Vec<u8>], tools_active: bool) -> Self {
         debug_assert_eq!(

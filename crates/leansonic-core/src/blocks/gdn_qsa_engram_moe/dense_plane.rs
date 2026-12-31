@@ -3,13 +3,13 @@ use crate::safetensors::TensorView;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
-pub(super) enum Plane {
+pub(crate) enum Plane {
     Codes,
     Scales,
 }
 
 impl Plane {
-    pub(super) fn read<'a>(
+    pub(crate) fn read<'a>(
         self,
         tensor: TensorView<'a>,
         rows: usize,
@@ -36,7 +36,13 @@ impl Plane {
     }
 
     #[cfg(feature = "q38-zstd-weights")]
-    fn unpack(self, data: &[u8], rows: usize, cols: usize, size: usize) -> Result<Vec<u8>, String> {
+    pub(crate) fn unpack(
+        self,
+        data: &[u8],
+        rows: usize,
+        cols: usize,
+        size: usize,
+    ) -> Result<Vec<u8>, String> {
         let tag = match self {
             Self::Codes => b"Q8ZC0001",
             Self::Scales => b"Q8ZS0001",
@@ -83,12 +89,12 @@ impl Plane {
 }
 
 #[cfg(feature = "q38-zstd-weights")]
-fn checksummed_frame(frame: &[u8]) -> bool {
+pub(crate) fn checksummed_frame(frame: &[u8]) -> bool {
     frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) && frame.get(4).is_some_and(|b| b & 4 != 0)
 }
 
 #[cfg(feature = "q38-zstd-weights")]
-fn unpack_blocks(payload: &[u8], size: usize, block: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn unpack_blocks(payload: &[u8], size: usize, block: usize) -> Result<Vec<u8>, String> {
     let count = size.div_ceil(block);
     let index_size = count.checked_mul(4).ok_or("Q8 block index too large")?;
     let (index, mut rest) = payload
@@ -142,7 +148,7 @@ fn unpack_blocks(payload: &[u8], size: usize, block: usize) -> Result<Vec<u8>, S
 mod tests {
     use super::*;
 
-    // Standard checksummed Zstd frame for the 16 bytes 0..15.
+    /// Standard checksummed Zstd frame for the 16 bytes `0..15` (`audit32_33_constants_invariants_1694`).
     const FRAME: &[u8] = &[
         0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x10, 0x81, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
         13, 14, 15, 0xf7, 0x69, 0x41, 0xb8,

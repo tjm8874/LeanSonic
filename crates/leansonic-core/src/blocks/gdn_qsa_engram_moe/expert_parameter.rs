@@ -1,15 +1,15 @@
 //! Direct access to raw and dictionary-coded routed expert scale/bias planes.
-use crate::qwen38_pack::Frame;
+use crate::quant_planes::pack_u4::Frame;
 use crate::safetensors::ShardedSafeTensors;
 use std::borrow::Cow;
 
-pub(super) enum ExpertParameter<'a> {
+pub(crate) enum ExpertParameter<'a> {
     Raw(&'a [u8]),
     Packed(Frame<'a>),
 }
 
 impl<'a> ExpertParameter<'a> {
-    pub(super) fn open(
+    pub(crate) fn open(
         st: &'a ShardedSafeTensors,
         key: &str,
         shape: &[usize],
@@ -34,7 +34,7 @@ impl<'a> ExpertParameter<'a> {
     }
 
     /// Borrow raw words or decode just this aligned byte range into a temporary buffer.
-    pub(super) fn bytes(&self, offset: usize, len: usize) -> Result<Cow<'a, [u8]>, String> {
+    pub(crate) fn bytes(&self, offset: usize, len: usize) -> Result<Cow<'a, [u8]>, String> {
         let end = offset.checked_add(len).ok_or("expert range overflow")?;
         if !(offset | len).is_multiple_of(2) {
             return Err("unaligned expert parameter range".into());

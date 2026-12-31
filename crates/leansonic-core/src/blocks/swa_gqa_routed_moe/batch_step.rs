@@ -3,7 +3,7 @@
 use super::*;
 
 impl Inkling2GpuEngine {
-    pub(super) fn enqueue_batch_step_impl(
+    pub(crate) fn enqueue_batch_step_impl(
         &self,
         stream: CUstream,
         tokens_dev_ptr: CUdeviceptr,
@@ -641,7 +641,7 @@ impl Inkling2GpuEngine {
     }
 
     #[inline]
-    pub(super) fn pos_ptr_for_slot(&self, is_global: bool) -> CUdeviceptr {
+    pub(crate) fn pos_ptr_for_slot(&self, is_global: bool) -> CUdeviceptr {
         if is_global && (self.basin_kv.is_some() || self.bounded_kv.is_some()) {
             self.d_global_pos.ptr
         } else {
@@ -649,7 +649,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn set_global_pos_gpu(&self, stream: CUstream, pos: usize) -> Result<(), String> {
+    pub(crate) fn set_global_pos_gpu(&self, stream: CUstream, pos: usize) -> Result<(), String> {
         let p_i32 = pos as i32;
         unsafe {
             check_cu(
@@ -668,7 +668,7 @@ impl Inkling2GpuEngine {
     /// captures the chunk's trailing query `Q` (`12 KiB` DtoH) and, once `host_pos > W`,
     /// selects `Top-K` sparse blocks via `SphereIndex` (`alpha = 0.25`) + `b + 1` 1-Hop
     /// and materializes `[0 .. W)` (`Sinks + Sparse + Local`) into `st.k_cache` / `st.v_cache`.
-    pub(super) fn basin_kv_prefill_prepare_slot(
+    pub(crate) fn basin_kv_prefill_prepare_slot(
         &self,
         stream: CUstream,
         s_idx: usize,
@@ -762,7 +762,7 @@ impl Inkling2GpuEngine {
     /// After `prep_qkv_and_cache_b` on a Global slot during prefill:
     /// copies the newly written chunk `[eff_pos .. eff_pos + b_len)` from GPU to Host RAM
     /// (`INT8` or `WHT-INT4`) and incrementally builds `SphereIndex` blocks.
-    pub(super) fn basin_kv_prefill_append_slot(
+    pub(crate) fn basin_kv_prefill_append_slot(
         &self,
         _stream: CUstream,
         s_idx: usize,
@@ -811,7 +811,7 @@ impl Inkling2GpuEngine {
     /// After prefill completes (when `host_pos > W`), compacts all Global slots back into
     /// `[0 .. W)` using the trailing prompt query so `2,048` free decode slots `[W .. W+2048)`
     /// are available for full-speed GPU decode & speculative verification.
-    pub(super) fn basin_kv_compact_for_decode(&self) -> Result<(), String> {
+    pub(crate) fn basin_kv_compact_for_decode(&self) -> Result<(), String> {
         let Some(ref bkv) = self.basin_kv else {
             return Ok(());
         };

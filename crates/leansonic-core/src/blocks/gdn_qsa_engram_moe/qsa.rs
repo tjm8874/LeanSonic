@@ -4,7 +4,7 @@
 
 use super::*;
 
-pub(super) fn kv_int8_requested() -> bool {
+pub(crate) fn kv_int8_requested() -> bool {
     match std::env::var("LEANSONIC_Q38_KV") {
         Ok(v) => !matches!(
             v.to_ascii_lowercase().as_str(),
@@ -15,22 +15,22 @@ pub(super) fn kv_int8_requested() -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct QsaFastKernels {
-    pub(super) prep_i8: CUfunction,
-    pub(super) score_graph: CUfunction,
-    pub(super) score_graph_u4: Option<CUfunction>,
-    pub(super) select_compact: CUfunction,
-    pub(super) attn_split_i8: CUfunction,
-    pub(super) attn_reduce: CUfunction,
-    pub(super) prep_batch_i8: CUfunction,
-    pub(super) score_tc: CUfunction,
-    pub(super) select_compact_batch: CUfunction,
-    pub(super) attn_sparse_tc_i8: CUfunction,
-    pub(super) attn_sparse4_tc_i8: CUfunction,
+pub(crate) struct QsaFastKernels {
+    pub(crate) prep_i8: CUfunction,
+    pub(crate) score_graph: CUfunction,
+    pub(crate) score_graph_u4: Option<CUfunction>,
+    pub(crate) select_compact: CUfunction,
+    pub(crate) attn_split_i8: CUfunction,
+    pub(crate) attn_reduce: CUfunction,
+    pub(crate) prep_batch_i8: CUfunction,
+    pub(crate) score_tc: CUfunction,
+    pub(crate) select_compact_batch: CUfunction,
+    pub(crate) attn_sparse_tc_i8: CUfunction,
+    pub(crate) attn_sparse4_tc_i8: CUfunction,
 }
 
 impl QsaFastKernels {
-    pub(super) fn load(ctx: &CudaContextHandle, module: CUmodule) -> Result<Option<Self>, String> {
+    pub(crate) fn load(ctx: &CudaContextHandle, module: CUmodule) -> Result<Option<Self>, String> {
         let get = |name| optional_module_function(ctx, module, name);
         Ok(
             match (
@@ -84,17 +84,17 @@ impl QsaFastKernels {
     }
 }
 
-pub(super) const QSA_ATTN_SPLITS: usize = crate::generated_spec::Q38_QSA_ATTN_SPLITS_1633_SSOT;
+pub(crate) const QSA_ATTN_SPLITS: usize = crate::generated_spec::Q38_QSA_ATTN_SPLITS_1633_SSOT;
 
-pub(super) struct QsaDecodeScratch {
-    pub(super) sel_blocks: DeviceBuf, // [512] i32
-    pub(super) part_m: DeviceBuf,     // [24 * 66] f32
-    pub(super) part_l: DeviceBuf,     // [24 * 66] f32
-    pub(super) part_o: DeviceBuf,     // [24 * 66 * 256] f32
+pub(crate) struct QsaDecodeScratch {
+    pub(crate) sel_blocks: DeviceBuf, // [512] i32
+    pub(crate) part_m: DeviceBuf,     // [24 * 66] f32
+    pub(crate) part_l: DeviceBuf,     // [24 * 66] f32
+    pub(crate) part_o: DeviceBuf,     // [24 * 66 * 256] f32
 }
 
 impl QsaDecodeScratch {
-    pub(super) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+    pub(crate) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         Ok(Self {
             sel_blocks: DeviceBuf::alloc_zeroed(ctx, 512 * 4)?,
             part_m: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 4)?,
@@ -109,7 +109,7 @@ impl QsaDecodeScratch {
 
 impl Qwen38GpuEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_qsa_decode_fast(
+    pub(crate) fn launch_qsa_decode_fast(
         &self,
         stream: CUstream,
         qk: &QsaFastKernels,
@@ -226,7 +226,7 @@ impl Qwen38GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_qsa_batch_fast(
+    pub(crate) fn launch_qsa_batch_fast(
         &self,
         stream: CUstream,
         qk: &QsaFastKernels,

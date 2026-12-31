@@ -3,14 +3,14 @@ use super::{EX_W_BYTES, Q38_EXP};
 use crate::safetensors::ShardedSafeTensors;
 use std::borrow::Cow;
 
-pub(super) enum ExpertWeight<'a> {
+pub(crate) enum ExpertWeight<'a> {
     Raw(&'a [u8]),
     #[cfg(feature = "q38-zstd-weights")]
     Packed(Records<'a>),
 }
 
 impl<'a> ExpertWeight<'a> {
-    pub(super) fn open(
+    pub(crate) fn open(
         st: &'a ShardedSafeTensors,
         key: &str,
         shape: &[usize],
@@ -42,7 +42,7 @@ impl<'a> ExpertWeight<'a> {
         }
     }
 
-    pub(super) fn whole(&self) -> Result<Cow<'a, [u8]>, String> {
+    pub(crate) fn whole(&self) -> Result<Cow<'a, [u8]>, String> {
         match self {
             Self::Raw(data) => Ok(Cow::Borrowed(data)),
             #[cfg(feature = "q38-zstd-weights")]
@@ -75,7 +75,7 @@ impl<'a> ExpertWeight<'a> {
         }
     }
 
-    pub(super) fn copy_record(&self, expert: usize, dest: &mut [u8]) -> Result<(), String> {
+    pub(crate) fn copy_record(&self, expert: usize, dest: &mut [u8]) -> Result<(), String> {
         if expert >= Q38_EXP || dest.len() != EX_W_BYTES {
             return Err("invalid expert record range".into());
         }
@@ -91,14 +91,14 @@ impl<'a> ExpertWeight<'a> {
 }
 
 #[cfg(feature = "q38-zstd-weights")]
-pub(super) struct Records<'a> {
-    offsets: &'a [u8],
-    payload: &'a [u8],
+pub(crate) struct Records<'a> {
+    pub(crate) offsets: &'a [u8],
+    pub(crate) payload: &'a [u8],
 }
 
 #[cfg(feature = "q38-zstd-weights")]
 impl<'a> Records<'a> {
-    fn open(data: &'a [u8]) -> Result<Self, String> {
+    pub(crate) fn open(data: &'a [u8]) -> Result<Self, String> {
         const END: usize = crate::generated_spec::Q38_EXPERT_WEIGHT_HDR_END_1650_SSOT;
         if data.len() < END
             || &data[..8] != b"Q38WZ001"
@@ -122,11 +122,11 @@ impl<'a> Records<'a> {
         Ok(records)
     }
 
-    fn offset(&self, i: usize) -> usize {
+    pub(crate) fn offset(&self, i: usize) -> usize {
         u32::from_le_bytes(self.offsets[i * 4..i * 4 + 4].try_into().unwrap()) as usize
     }
 
-    fn decode(&self, i: usize, out: &mut [u8]) -> Result<(), String> {
+    pub(crate) fn decode(&self, i: usize, out: &mut [u8]) -> Result<(), String> {
         let src = &self.payload[self.offset(i)..self.offset(i + 1)];
         if src.len() == EX_W_BYTES {
             out.copy_from_slice(src);
@@ -140,7 +140,7 @@ impl<'a> Records<'a> {
 }
 
 #[cfg(feature = "q38-zstd-weights")]
-pub(super) fn decompress_zstd(src: &[u8], out: &mut [u8]) -> bool {
+pub(crate) fn decompress_zstd(src: &[u8], out: &mut [u8]) -> bool {
     #[link(name = "zstd")]
     unsafe extern "C" {
         fn ZSTD_decompress(dst: *mut u8, dst_size: usize, src: *const u8, src_size: usize)

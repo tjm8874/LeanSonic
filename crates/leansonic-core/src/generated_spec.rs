@@ -2025,3 +2025,22 @@ pub const MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT: usize = 16;
 pub const Q4_QSA_SCORE_BM32_1696_SSOT: usize = 32;
 pub const Q4_QSA_SCORE_BM128_1696_SSOT: usize = 128;
 pub const Q4_QSA_SCORE_BM128_MIN_Q_1696_SSOT: usize = 256;
+
+// Step 5 CUDA Driver FFI Safety & Self-SSOT Audit #32/#33 (`#1686`, `#1668`, `#1694`)
+pub const CUDA_FFI_D32_ELEM_BYTES_1686_SSOT: usize = 4;
+pub const CUDA_FFI_D32_ALIGN_MASK_1686_SSOT: u64 = 3;
+pub const CUDA_FFI_MIN_VMM_GRANULE_1686_SSOT: usize = 4096;
+pub const CUDA_FFI_MAX_GRID_YZ_1686_SSOT: u32 = 65535;
+pub const CUDA_FFI_MAX_BLOCK_THREADS_1686_SSOT: u32 = 1024;
+pub const CUDA_FFI_MAX_SMEM_OPTIN_1686_SSOT: u32 = 101376;
+pub const CUDA_FFI_NAN_SENTINEL_F32_BITS_1686_SSOT: u32 = 2143295110;
+pub const CUDA_FFI_INT_SENTINEL_U32_BITS_1686_SSOT: u32 = 3735928559;
+pub const CUDA_FFI_DEFAULT_GUARD_ELEMS_1686_SSOT: usize = 64;
+pub const NC_GDP_WY_LOWER_TILE_PACK_1679_SSOT: u64 = 779811631489392672;
+pub const Q38_DENSE_PLANE_FRAME_MAGIC_1668_SSOT: &[u8; 4] = b"LQF1";
+pub const DEFAULT_BLACKWELL_MINOR_1694_SSOT: i32 = 0;
+pub const SAFETENSORS_SINGLE_SHARD_FILE_1668_SSOT: &str = "model-00001-of-00001.safetensors";
+pub const EPISODIC_LOG_FILE_NAME_1668_SSOT: &str = "episodes.lser";
+pub const SERVING_THINK_CLOSE_TAG_1668_SSOT: &[u8] = b"</think>";
+pub const DORY2_TOOL_OPEN_TAG_LIT_1668_SSOT: &[u8] = b"<tool_call>";
+pub const CUDA_NVRTC_MISSING_HINT_1694_SSOT: &str = "Hint: set LEANSONIC_CUBIN_PATH=/path/to/sm120a.cubin to skip runtime JIT, or set LEANSONIC_NVRTC_PATH=/path/to/libnvrtc.so.13 (with libnvrtc-builtins.so.13.0 alongside it).";

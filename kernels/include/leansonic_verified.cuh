@@ -439,6 +439,7 @@ static constexpr int kNcGdpWyWarp0InvRows1679      = 32;
 static constexpr int kNcGdpWyBarSyncThreads1679    = 64;
 static constexpr int kNcGdpWyPrepSmemBytes1679     = 27840;
 static constexpr int kNcGdpWyScanSmemBytes1679     = 31744;
+static constexpr uint64_t kNcGdpWyLowerTilePack1679 = 779811631489392672ULL;
 static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, "#1679 GDP WY <= 31,744 B 2-CTA/SM cliff");
 
 // Issue `#1682`: Dory2.0-4B Multi-Slot (`C = 2..16`) Batched Decode SSOT

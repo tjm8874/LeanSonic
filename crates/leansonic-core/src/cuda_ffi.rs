@@ -190,7 +190,8 @@ pub fn parse_cuda_stack_limit_bytes(raw: Option<&str>) -> Option<usize> {
 }
 
 /// Minor compute capability of the active Blackwell device (`0` for `sm_120a`, `1` for `sm_121a`).
-static ACTIVE_BLACKWELL_MINOR: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_BLACKWELL_MINOR: AtomicI32 =
+    AtomicI32::new(crate::generated_spec::DEFAULT_BLACKWELL_MINOR_1694_SSOT);
 
 /// Returns the active Blackwell sub-architecture (`Sm120a` or `Sm121a`), defaulting to `Sm120a`.
 pub fn active_blackwell_arch() -> BlackwellArch {
@@ -1061,10 +1062,15 @@ impl VmmBuffer {
         let reserved_bytes = n_granules
             .checked_mul(granule_size)
             .ok_or_else(|| "VmmBuffer reserved_bytes overflow".to_string())?;
+        let (res_sz, res_al) = crate::ffi_borrow::checked_vmm_reserve_ffi_args(
+            reserved_bytes,
+            granule_size,
+            "cuMemAddressReserve",
+        )?;
         let mut ptr: CUdeviceptr = 0;
         unsafe {
             check_cu(
-                reserve_fn(&mut ptr, reserved_bytes, granule_size, 0, 0),
+                reserve_fn(&mut ptr, res_sz, res_al, 0, 0),
                 "cuMemAddressReserve",
             )?;
         }
@@ -1131,16 +1137,25 @@ impl VmmBuffer {
             .ok_or_else(|| "cuMemMap unavailable".to_string())?;
         let granule = VmmGranule::alloc(&self.ctx, self.granule_size)?;
         let va = self.ptr + (g * self.granule_size) as u64;
+        let (map_va, map_sz, map_h) = crate::ffi_borrow::checked_vmm_map_ffi_args(
+            va,
+            self.granule_size,
+            self.granule_size,
+            granule.handle(),
+            "cuMemMap(rw)",
+        )?;
         unsafe {
-            check_cu(
-                map_fn(va, self.granule_size, 0, granule.handle(), 0),
-                "cuMemMap(rw)",
-            )?;
+            check_cu(map_fn(map_va, map_sz, 0, map_h, 0), "cuMemMap(rw)")?;
         }
         self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
+        let (z_va, z_sz) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+            va,
+            self.granule_size,
+            "cuMemsetD8_v2(vmm_new)",
+        )?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8_v2)(va, 0, self.granule_size),
+                (self.ctx.api.cuMemsetD8_v2)(z_va, 0, z_sz),
                 "cuMemsetD8_v2(vmm_new)",
             )?;
             check_cu(
@@ -1211,9 +1226,14 @@ impl VmmBuffer {
         let copy_len = preserve_prefix_bytes.min(self.granule_size);
 
         let mut scratch_va: CUdeviceptr = 0;
+        let (sc_sz, sc_al) = crate::ffi_borrow::checked_vmm_reserve_ffi_args(
+            self.granule_size,
+            self.granule_size,
+            "cuMemAddressReserve(cow_scratch)",
+        )?;
         unsafe {
             check_cu(
-                reserve_fn(&mut scratch_va, self.granule_size, self.granule_size, 0, 0),
+                reserve_fn(&mut scratch_va, sc_sz, sc_al, 0, 0),
                 "cuMemAddressReserve(cow_scratch)",
             )?;
         }
@@ -1225,22 +1245,27 @@ impl VmmBuffer {
                 },
                 flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
             };
+            let (s_va, s_sz, s_h) = crate::ffi_borrow::checked_vmm_map_ffi_args(
+                scratch_va,
+                self.granule_size,
+                self.granule_size,
+                new_granule.handle(),
+                "cuMemMap(cow_scratch)",
+            )?;
             unsafe {
-                check_cu(
-                    map_fn(scratch_va, self.granule_size, 0, new_granule.handle(), 0),
-                    "cuMemMap(cow_scratch)",
-                )?;
+                check_cu(map_fn(s_va, s_sz, 0, s_h, 0), "cuMemMap(cow_scratch)")?;
                 check_cu(
                     set_fn(scratch_va, self.granule_size, &desc_rw, 1),
                     "cuMemSetAccess(cow_scratch)",
                 )?;
                 if cuda_vmm_needs_tail_zero_1170_ir(copy_len as u64, self.granule_size as u64) {
+                    let (tz_va, tz_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+                        scratch_va + copy_len as u64,
+                        self.granule_size - copy_len,
+                        "cuMemsetD8_v2(cow_tail)",
+                    )?;
                     check_cu(
-                        (self.ctx.api.cuMemsetD8_v2)(
-                            scratch_va + copy_len as u64,
-                            0,
-                            self.granule_size - copy_len,
-                        ),
+                        (self.ctx.api.cuMemsetD8_v2)(tz_va, 0, tz_len),
                         "cuMemsetD8_v2(cow_tail)",
                     )?;
                     check_cu(
@@ -1249,8 +1274,14 @@ impl VmmBuffer {
                     )?;
                 }
                 if cuda_range_non_empty_1170_ir(copy_len as u64) {
+                    let (cp_dst, cp_src, cp_len) = crate::ffi_borrow::checked_dtod_ffi_args(
+                        scratch_va,
+                        va,
+                        copy_len,
+                        "cuMemcpyDtoDAsync(cow_preserve)",
+                    )?;
                     check_cu(
-                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(scratch_va, va, copy_len, stream),
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(cp_dst, cp_src, cp_len, stream),
                         "cuMemcpyDtoDAsync(cow_preserve)",
                     )?;
                     check_cu(
@@ -1271,11 +1302,15 @@ impl VmmBuffer {
         copy_res?;
 
         self.unmap_granule(g)?;
+        let (n_va, n_sz, n_h) = crate::ffi_borrow::checked_vmm_map_ffi_args(
+            va,
+            self.granule_size,
+            self.granule_size,
+            new_granule.handle(),
+            "cuMemMap(cow_new)",
+        )?;
         unsafe {
-            check_cu(
-                map_fn(va, self.granule_size, 0, new_granule.handle(), 0),
-                "cuMemMap(cow_new)",
-            )?;
+            check_cu(map_fn(n_va, n_sz, 0, n_h, 0), "cuMemMap(cow_new)")?;
         }
         self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
         self.slots[g] = Some(VmmMappedGranule {
@@ -1379,11 +1414,15 @@ impl VmmBuffer {
             self.unmap_granule(g_map)?;
             let shared_gran = Arc::clone(&src.slots[g_map].as_ref().unwrap().granule);
             let va = self.ptr + (g_map * self.granule_size) as u64;
+            let (sh_va, sh_sz, sh_h) = crate::ffi_borrow::checked_vmm_map_ffi_args(
+                va,
+                self.granule_size,
+                self.granule_size,
+                shared_gran.handle(),
+                "cuMemMap(share_ro)",
+            )?;
             unsafe {
-                check_cu(
-                    map_fn(va, self.granule_size, 0, shared_gran.handle(), 0),
-                    "cuMemMap(share_ro)",
-                )?;
+                check_cu(map_fn(sh_va, sh_sz, 0, sh_h, 0), "cuMemMap(share_ro)")?;
             }
             self.slots[g_map] = Some(VmmMappedGranule {
                 granule: shared_gran,
@@ -1412,9 +1451,15 @@ impl VmmBuffer {
                 }
             }
             let off = (g_b * self.granule_size) as u64;
+            let (bd_dst, bd_src, bd_len) = crate::ffi_borrow::checked_dtod_ffi_args(
+                self.ptr + off,
+                src.ptr + off,
+                rem,
+                "cuMemcpyDtoDAsync(vmm_boundary)",
+            )?;
             unsafe {
                 check_cu(
-                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(self.ptr + off, src.ptr + off, rem, stream),
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(bd_dst, bd_src, bd_len, stream),
                     "cuMemcpyDtoDAsync(vmm_boundary)",
                 )?;
             }
@@ -1464,11 +1509,15 @@ impl VmmBuffer {
             .ok_or_else(|| "cuMemMap unavailable".to_string())?;
         let granule = VmmGranule::alloc(&self.ctx, self.granule_size)?;
         let va = self.ptr + (g * self.granule_size) as u64;
+        let (u_va, u_sz, u_h) = crate::ffi_borrow::checked_vmm_map_ffi_args(
+            va,
+            self.granule_size,
+            self.granule_size,
+            granule.handle(),
+            "cuMemMap(rw_uninit)",
+        )?;
         unsafe {
-            check_cu(
-                map_fn(va, self.granule_size, 0, granule.handle(), 0),
-                "cuMemMap(rw_uninit)",
-            )?;
+            check_cu(map_fn(u_va, u_sz, 0, u_h, 0), "cuMemMap(rw_uninit)")?;
         }
         if let Err(e) = self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
             if let Some(unmap_fn) = self.ctx.api.cuMemUnmap {
@@ -1585,14 +1634,14 @@ impl VmmBuffer {
                 let lo = start_byte.max(g_lo);
                 let hi = clamped_end.min(g_hi);
                 if cuda_idx_in_bounds_1170_ir(lo as u64, hi as u64) {
+                    let (z_ptr, z_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+                        self.ptr + lo as u64,
+                        hi - lo,
+                        "cuMemsetD8Async(vmm_rw_zero)",
+                    )?;
                     unsafe {
                         check_cu(
-                            (self.ctx.api.cuMemsetD8Async)(
-                                self.ptr + lo as u64,
-                                0,
-                                hi - lo,
-                                stream,
-                            ),
+                            (self.ctx.api.cuMemsetD8Async)(z_ptr, 0, z_len, stream),
                             "cuMemsetD8Async(vmm_rw_zero)",
                         )?;
                     }
@@ -1862,15 +1911,47 @@ impl DeviceBuf {
         if start_byte >= clamped_end {
             return Ok(());
         }
+        let (z_ptr, z_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+            self.ptr + start_byte as u64,
+            clamped_end - start_byte,
+            "cuMemsetD8Async(zero_rw_range)",
+        )?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemsetD8Async)(
-                    self.ptr + start_byte as u64,
-                    0,
-                    clamped_end - start_byte,
-                    stream,
-                ),
+                (self.ctx.api.cuMemsetD8Async)(z_ptr, 0, z_len, stream),
                 "cuMemsetD8Async(zero_rw_range)",
+            )
+        }
+    }
+
+    /// Bounds- and 4-byte-alignment-checked 32-bit pattern fill on `stream` (`#1686`).
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle belonging to `self.ctx`.
+    pub unsafe fn memset_d32_async(
+        &self,
+        offset_bytes: usize,
+        pattern: u32,
+        elem_count: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        let byte_len = elem_count
+            .checked_mul(4)
+            .ok_or_else(|| "DeviceBuf::memset_d32_async byte_len overflow".to_string())?;
+        let dst_base =
+            self.checked_dma_ptr(offset_bytes, byte_len, "DeviceBuf::memset_d32_async")?;
+        if elem_count == 0 {
+            return Ok(());
+        }
+        let (d_ptr, n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(
+            dst_base,
+            elem_count,
+            "cuMemsetD32Async",
+        )?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemsetD32Async)(d_ptr, pattern, n_elems, stream),
+                "cuMemsetD32Async",
             )
         }
     }
@@ -1940,11 +2021,10 @@ impl DeviceBuf {
         // `cuMemsetD8` on device memory is asynchronous and runs on the legacy stream, which the
         // engine's non-blocking streams do not wait for: a kernel launched right after the
         // allocation could otherwise run before the clear and have its output zeroed.
+        let (az_ptr, az_len) =
+            crate::ffi_borrow::checked_memset_d8_ffi_args(buf.ptr, alloc_len, "cuMemsetD8_v2")?;
         unsafe {
-            check_cu(
-                (ctx.api.cuMemsetD8_v2)(buf.ptr, 0, alloc_len),
-                "cuMemsetD8_v2",
-            )?;
+            check_cu((ctx.api.cuMemsetD8_v2)(az_ptr, 0, az_len), "cuMemsetD8_v2")?;
             check_cu(
                 (ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
                 "cuStreamSynchronize(legacy)",
@@ -2212,15 +2292,13 @@ impl CudaContextHandle {
         sizes: &mut [usize],
         attrs: &mut CUmemcpyAttributes,
     ) -> Result<(), String> {
-        let count = dsts.len();
-        if count == 0 || srcs.len() != count || sizes.len() != count {
-            return Err(format!(
-                "memcpy_batch_async_compute length mismatch: dsts={} srcs={} sizes={}",
-                dsts.len(),
-                srcs.len(),
-                sizes.len()
-            ));
-        }
+        let count = crate::ffi_borrow::checked_batch_memcpy_ffi_args(
+            dsts,
+            srcs,
+            sizes,
+            1,
+            "memcpy_batch_async_compute",
+        )?;
         let mut attr_idxs: [usize; 1] = [0];
         if let Some(f_v2) = self.api.cuMemcpyBatchAsync_v2 {
             return unsafe {
@@ -2259,6 +2337,24 @@ impl CudaContextHandle {
             };
         }
         Err("cuMemcpyBatchAsync(_v2) unavailable on this CUDA driver".to_string())
+    }
+
+    /// Lean-SSOT boundary-checked wrapper around `cuMemHostRegister_v2` (`#1686`).
+    ///
+    /// # Safety
+    /// Caller must unregister `slice` via `cuMemHostUnregister` before freeing or moving its backing allocation.
+    pub unsafe fn host_register_checked<T>(
+        &self,
+        slice: &mut [T],
+        flags: c_uint,
+    ) -> Result<(), String> {
+        let (host_ptr, byte_len) =
+            crate::ffi_borrow::checked_host_register_ffi_ptr(slice, "cuMemHostRegister_v2")?;
+        let reg_fn = self
+            .api
+            .cuMemHostRegister_v2
+            .ok_or_else(|| "cuMemHostRegister_v2 unavailable".to_string())?;
+        unsafe { check_cu(reg_fn(host_ptr, byte_len, flags), "cuMemHostRegister_v2") }
     }
 }
 
@@ -3050,8 +3146,7 @@ pub fn compile_cuda_to_ptx_nvrtc(cuda_src: &str, arch: &str) -> Result<Vec<u8>, 
     type NvrtcGetStr = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
     type NvrtcDestroy = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 
-    const HINT: &str = "Hint: set LEANSONIC_CUBIN_PATH=/path/to/sm120a.cubin to skip runtime JIT, \
-        or set LEANSONIC_NVRTC_PATH=/path/to/libnvrtc.so.13 (with libnvrtc-builtins.so.13.0 alongside it).";
+    const HINT: &str = crate::generated_spec::CUDA_NVRTC_MISSING_HINT_1694_SSOT;
 
     let py_dirs = collect_python_nvidia_lib_dirs();
     let mut candidates: Vec<String> = Vec::new();
@@ -3449,6 +3544,13 @@ pub(crate) fn launch_pdl_3d_with_contract(
     params: &mut [*mut c_void],
 ) -> Result<(), String> {
     contract.verify("launch_pdl_3d")?;
+    crate::ffi_borrow::checked_launch_kernel_ffi_args(
+        func as usize,
+        (contract.grid_x, contract.grid_y, contract.grid_z),
+        (contract.block_x, 1, 1),
+        contract.dynamic_smem_bytes,
+        "launch_pdl_3d",
+    )?;
     let launch_ex = ctx
         .api
         .cuLaunchKernelEx
@@ -3512,6 +3614,13 @@ pub(crate) fn launch_pdl_cluster_3d(
 ) -> Result<(), String> {
     let contract = CudaLaunchContract::new(grid, block, 0, shared_mem_bytes, false, 0);
     contract.verify("launch_pdl_cluster_3d")?;
+    crate::ffi_borrow::checked_launch_kernel_ffi_args(
+        func as usize,
+        (contract.grid_x, contract.grid_y, contract.grid_z),
+        (contract.block_x, 1, 1),
+        contract.dynamic_smem_bytes,
+        "launch_pdl_cluster_3d",
+    )?;
     if cluster_x < 2 || !grid.0.is_multiple_of(cluster_x) {
         return Err(format!(
             "invalid cluster_x={cluster_x} for grid_x={}",
@@ -3551,6 +3660,54 @@ pub(crate) fn launch_pdl_cluster_3d(
                 contract.block_x,
                 contract.dynamic_smem_bytes
             ),
+        )
+    }
+}
+
+/// Lean-SSOT boundary-checked wrapper around `cuLaunchKernel` (`#1686`).
+#[inline]
+/// Launches `func` on `stream` after validating non-null handle, positive grid/block
+/// dimensions, `gridDim.{y,z} <= 65,535`, `block <= 1,024`, and `shared_mem_bytes <= 101,376`
+/// via `checked_launch_kernel_ffi_args` (`#1686`).
+///
+/// # Safety
+/// `func` must be a valid `CUfunction` loaded in `ctx`, `stream` must be null or a valid
+/// `CUstream` in `ctx`, and `params` must point to an array of argument pointers matching the
+/// exact parameter ABI of `func` whose referenced device buffers remain valid until completion.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_kernel_checked(
+    ctx: &CudaContextHandle,
+    stream: CUstream,
+    func: CUfunction,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    shared_mem_bytes: u32,
+    params: &mut [*mut c_void],
+    op: &str,
+) -> Result<(), String> {
+    crate::ffi_borrow::checked_launch_kernel_ffi_args(
+        func as usize,
+        grid,
+        block,
+        shared_mem_bytes,
+        op,
+    )?;
+    unsafe {
+        check_cu(
+            (ctx.api.cuLaunchKernel)(
+                func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared_mem_bytes,
+                stream,
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            op,
         )
     }
 }
@@ -3899,17 +4056,30 @@ mod context_tests {
         let mut graph_slot: Option<CapturedGraphExec> = None;
         for iter in 0u32..64 {
             let byte_val = (iter.wrapping_add(1) & 0xff) as u8;
+            let (s_ptr, s_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+                src.ptr,
+                1024 * 1024,
+                "cuMemsetD8Async(graph_capture_913)",
+            )?;
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemsetD8Async)(src.ptr, byte_val, 1024 * 1024, ctx.compute_stream),
+                    (ctx.api.cuMemsetD8Async)(s_ptr, byte_val, s_len, ctx.compute_stream),
                     "cuMemsetD8Async(graph_capture_913)",
                 )?;
             }
-            let captured = CapturedGraphExec::capture(&ctx, |stream| unsafe {
-                check_cu(
-                    (ctx.api.cuMemcpyDtoDAsync_v2)(dst.ptr, src.ptr, 1024 * 1024, stream),
+            let captured = CapturedGraphExec::capture(&ctx, |stream| {
+                let (d_dst, d_src, d_len) = crate::ffi_borrow::checked_dtod_ffi_args(
+                    dst.ptr,
+                    src.ptr,
+                    1024 * 1024,
                     "cuMemcpyDtoDAsync_v2(graph_capture_913)",
-                )
+                )?;
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyDtoDAsync_v2)(d_dst, d_src, d_len, stream),
+                        "cuMemcpyDtoDAsync_v2(graph_capture_913)",
+                    )
+                }
             })?;
             // Replace previous graph while its async replay may still be in flight!
             graph_slot = Some(captured);
@@ -3944,9 +4114,14 @@ mod context_tests {
         let n_bytes = 16 * 1024 * 1024usize;
         let dst = DeviceBuf::alloc_zeroed(&ctx, n_bytes)?;
         let pat = DeviceBuf::alloc_zeroed(&ctx, n_bytes)?;
+        let (p_ptr, p_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+            pat.ptr,
+            n_bytes,
+            "cuMemsetD8Async(pat_0x55)",
+        )?;
         unsafe {
             check_cu(
-                (ctx.api.cuMemsetD8Async)(pat.ptr, 0x55, n_bytes, ctx.compute_stream),
+                (ctx.api.cuMemsetD8Async)(p_ptr, 0x55, p_len, ctx.compute_stream),
                 "cuMemsetD8Async(pat_0x55)",
             )?;
         }
@@ -3955,9 +4130,14 @@ mod context_tests {
             // Seed dst with non-zero bytes, then clear via `zero_rw_range`, then IMMEDIATELY
             // copy `0x55` on `compute_stream` without any host sync in between.
             let seed = ((iter % 200) + 1) as u8;
+            let (sd_ptr, sd_len) = crate::ffi_borrow::checked_memset_d8_ffi_args(
+                dst.ptr,
+                n_bytes,
+                "cuMemsetD8Async(seed)",
+            )?;
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemsetD8Async)(dst.ptr, seed, n_bytes, ctx.compute_stream),
+                    (ctx.api.cuMemsetD8Async)(sd_ptr, seed, sd_len, ctx.compute_stream),
                     "cuMemsetD8Async(seed)",
                 )?;
             }
@@ -3965,14 +4145,15 @@ mod context_tests {
             // Write only the second half with `0x55`; first half must remain 0x00 and second half
             // must be 100% 0x55 (any late Stream-0 clear clobbers the second half back to 0x00!).
             let half = n_bytes / 2;
+            let (h_dst, h_src, h_len) = crate::ffi_borrow::checked_dtod_ffi_args(
+                dst.ptr + half as u64,
+                pat.ptr + half as u64,
+                half,
+                "cuMemcpyDtoDAsync_v2(half_0x55)",
+            )?;
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemcpyDtoDAsync_v2)(
-                        dst.ptr + half as u64,
-                        pat.ptr + half as u64,
-                        half,
-                        ctx.compute_stream,
-                    ),
+                    (ctx.api.cuMemcpyDtoDAsync_v2)(h_dst, h_src, h_len, ctx.compute_stream),
                     "cuMemcpyDtoDAsync_v2(half_0x55)",
                 )?;
             }

@@ -44,12 +44,16 @@ const BLOCK_ROUTED_MOE_NVFP4_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/ffn/routed_moe_nvfp4_sm120.cuh");
 const BLOCK_ROUTED_MOE_W8A8_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/ffn/routed_moe_w8a8_sm120.cuh");
+const BLOCK_MXFP8_Z24_PREFILL_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/ffn/mxfp8_z24_prefill_sm120.cuh");
 const BLOCK_DENSE_SWIGLU_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/ffn/dense_swiglu_sm120.cuh");
 const BLOCK_HC_SM120_CUH: &str = include_str!("../../../kernels/blocks/residual/hc_sm120.cuh");
 const BLOCK_WIDE_RES_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/residual/wide_res_sm120.cuh");
 const BLOCK_LOOP_SM120_CUH: &str = include_str!("../../../kernels/blocks/residual/loop_sm120.cuh");
+const BLOCK_LOOP_LORA_SM120_CUH: &str =
+    include_str!("../../../kernels/blocks/residual/loop_lora_sm120.cuh");
 const BLOCK_DFLASH2_SM120_CUH: &str =
     include_str!("../../../kernels/blocks/spec/dflash2_sm120.cuh");
 const BLOCK_MTP_SM120_CUH: &str = include_str!("../../../kernels/blocks/spec/mtp_sm120.cuh");
@@ -171,6 +175,12 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
                 BLOCK_ROUTED_MOE_W8A8_SM120_CUH,
             ))
         }
+        "blocks/ffn/mxfp8_z24_prefill_sm120.cuh" | "../blocks/ffn/mxfp8_z24_prefill_sm120.cuh" => {
+            Some((
+                "blocks/ffn/mxfp8_z24_prefill_sm120.cuh",
+                BLOCK_MXFP8_Z24_PREFILL_SM120_CUH,
+            ))
+        }
         "blocks/ffn/dense_swiglu_sm120.cuh" | "../blocks/ffn/dense_swiglu_sm120.cuh" => Some((
             "blocks/ffn/dense_swiglu_sm120.cuh",
             BLOCK_DENSE_SWIGLU_SM120_CUH,
@@ -185,6 +195,10 @@ fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
         "blocks/residual/loop_sm120.cuh" | "../blocks/residual/loop_sm120.cuh" => {
             Some(("blocks/residual/loop_sm120.cuh", BLOCK_LOOP_SM120_CUH))
         }
+        "blocks/residual/loop_lora_sm120.cuh" | "../blocks/residual/loop_lora_sm120.cuh" => Some((
+            "blocks/residual/loop_lora_sm120.cuh",
+            BLOCK_LOOP_LORA_SM120_CUH,
+        )),
         "blocks/spec/dflash2_sm120.cuh" | "../blocks/spec/dflash2_sm120.cuh" => {
             Some(("blocks/spec/dflash2_sm120.cuh", BLOCK_DFLASH2_SM120_CUH))
         }
