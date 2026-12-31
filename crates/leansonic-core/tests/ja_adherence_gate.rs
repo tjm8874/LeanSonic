@@ -30,6 +30,20 @@ fn ja_adherence_classifier_self_tests_and_fixture_schema_pass() {
         String::from_utf8_lossy(&out.stderr),
     );
 
+    let cjk_gen = root.join("tools").join("gen_cjk_script_tables_1685.py");
+    let cjk_out = Command::new("python3")
+        .arg(&cjk_gen)
+        .arg("--check")
+        .current_dir(&root)
+        .output()
+        .expect("run tools/gen_cjk_script_tables_1685.py --check");
+    assert!(
+        cjk_out.status.success(),
+        "gen_cjk_script_tables_1685.py --check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cjk_out.stdout),
+        String::from_utf8_lossy(&cjk_out.stderr),
+    );
+
     let fixture = root
         .join("docs")
         .join("benchmarks")

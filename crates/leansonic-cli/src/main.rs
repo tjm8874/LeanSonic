@@ -455,8 +455,39 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             for id in 0..vocab_size {
                 vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
             }
+            let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+            let (mut turn_sf, _dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+                script_filter,
+                &prompt_text,
+                &sf_cache,
+                leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT,
+                |id| leansonic_core::generated_low_ir::dory2_tok_is_special_id_1465_ir(id as u64),
+                |id| {
+                    vocab_bytes
+                        .get(id as usize)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                },
+            );
+            let sf_enabled = turn_sf.is_enabled();
             let t_pf = Instant::now();
-            let first_tok = gpu.prefill_tokens(&prompt_ids, use_spec)?;
+            let mut first_tok = gpu.prefill_tokens(&prompt_ids, use_spec)?;
+            if sf_enabled {
+                first_tok = turn_sf.filter_and_observe_token(
+                    first_tok,
+                    leansonic_core::dory2_gpu::DORY2_TOK_IM_END,
+                    |id| {
+                        leansonic_core::generated_low_ir::dory2_tok_is_special_id_1465_ir(id as u64)
+                    },
+                    |id| {
+                        vocab_bytes
+                            .get(id as usize)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    },
+                    || gpu.read_last_logits(),
+                )?;
+            }
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
             let t_dec = Instant::now();
             let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -465,7 +496,30 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             let mut visible_ids = Vec::new();
             let mut streamer = serve_dory2::Dory2ChannelStreamer1681::new(&vocab_bytes, false);
             let mut printed_think_open = false;
-            let (gen, hit_stop, _stats) = gpu.decode_loop_draft_streaming_with_options_1473(
+            let mut rf = |eng: &leansonic_core::dory2_gpu::Dory2GpuEngine,
+                          row: usize,
+                          cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    leansonic_core::dory2_gpu::DORY2_TOK_IM_END,
+                    |id| {
+                        leansonic_core::generated_low_ir::dory2_tok_is_special_id_1465_ir(id as u64)
+                    },
+                    |id| {
+                        vocab_bytes
+                            .get(id as usize)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    },
+                    || eng.read_verify_row_logits_1685(row),
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+                '_,
+                leansonic_core::dory2_gpu::Dory2GpuEngine,
+                usize,
+            > = if sf_enabled { Some(&mut rf) } else { None };
+            let (gen, hit_stop, _stats) = gpu.decode_loop_draft_streaming_with_filter_1685(
                 first_tok,
                 max_tokens,
                 spec_gamma.max(1),
@@ -473,6 +527,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 &cancel,
                 use_spec,
                 None,
+                rf_opt,
                 |tok_id| {
                     if tok_id == leansonic_core::dory2_gpu::DORY2_TOK_THINK {
                         in_think = true;
@@ -583,6 +638,16 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .unwrap_or(8192)
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = NemoChonkGpuEngine::load_from_dir(dir, max_ctx)?;
+            let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+            let (mut turn_sf, _dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+                script_filter,
+                &prompt_text,
+                &sf_cache,
+                leansonic_core::generated_spec::NC_VOCAB_SSOT,
+                |id| id < 1000,
+                |id| tok.decode_token_bytes(id),
+            );
+            let sf_enabled = turn_sf.is_enabled();
             let t_pf = Instant::now();
             let first_tok = gpu.prefill_tokens(&prompt_ids)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
@@ -625,11 +690,26 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     }
                 }
             };
-            let (emitted, hit_stop) = gpu.decode_streaming(
+            let mut rf = |eng: &mut NemoChonkGpuEngine, row_opt: Option<usize>, cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    TEKKEN_STOP_TOKENS[0],
+                    |id| id < 1000,
+                    |id| tok.decode_token_bytes(id),
+                    || eng.compute_verify_row_logits_1685(row_opt.unwrap_or(0)),
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilterMut1685<
+                '_,
+                NemoChonkGpuEngine,
+                Option<usize>,
+            > = if sf_enabled { Some(&mut rf) } else { None };
+            let (emitted, hit_stop) = gpu.decode_streaming_with_filter_1685(
                 first_tok,
                 max_tokens,
                 &TEKKEN_STOP_TOKENS,
                 &cancel,
+                rf_opt,
                 |tok_id| {
                     if tok_id == TOK_THINK {
                         flush_utf8(
@@ -728,6 +808,16 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             } else {
                 false
             };
+            let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+            let (mut turn_sf, _dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+                script_filter,
+                &prompt_text,
+                &sf_cache,
+                leansonic_core::generated_spec::MG_VOCAB_SSOT,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
+            let sf_enabled = turn_sf.is_enabled();
             let t_pf = Instant::now();
             let first_tok = gpu.prefill_tokens(&prompt_ids)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
@@ -736,12 +826,30 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             let mut dec = serve_muse_glimmer::MgChannelDecoder::new();
             let mut in_think_hdr = false;
             let mut printed_visible = false;
-            let (emitted, hit_stop, acc_drafts, cycles) = gpu.decode_streaming(
+            let mut rf = |eng: &MuseGlimmerGpuEngine, row_opt: Option<usize>, cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    serve_muse_glimmer::MG_STOP_TOKENS[0],
+                    |id| tok.is_special_token(id),
+                    |id| tok.decode_token_bytes(id),
+                    || match row_opt {
+                        Some(r) => eng.compute_verify_row_logits_1685(r),
+                        None => eng.read_slot0_logits_1685(),
+                    },
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+                '_,
+                MuseGlimmerGpuEngine,
+                Option<usize>,
+            > = if sf_enabled { Some(&mut rf) } else { None };
+            let (emitted, hit_stop, acc_drafts, cycles) = gpu.decode_streaming_with_filter_1685(
                 first_tok,
                 max_tokens,
                 has_df2,
                 &serve_muse_glimmer::MG_STOP_TOKENS,
                 &cancel,
+                rf_opt,
                 |tok_id| {
                     dec.push_token(&tok, tok_id, |ev| {
                         if !emit_json {
@@ -771,6 +879,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                             }
                         }
                     });
+                    true
                 },
             )?;
             dec.finish(|ev| {
@@ -841,27 +950,27 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             gpu.set_loop_passes_for_thinking(!thinking_off)?;
             gpu.set_forbid_thinking(thinking_off);
             gpu.set_sampling(temp, top_p, seed);
-            let mut script_guard =
-                leansonic_core::serving::ScriptGuardState::new(script_filter, &prompt_text);
-            let ja_bitset = if script_filter != leansonic_core::serving::ScriptFilterMode::Off {
-                let (bs, dis) = leansonic_core::serving::build_japanese_script_allow_bitset(
-                    leansonic_core::qwen4_gpu::Q4_VOCAB,
-                    |id| tok.is_special_token(id),
-                    |id| tok.decode_token_bytes(id),
-                );
+            let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+            let (mut turn_sf, dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+                script_filter,
+                &prompt_text,
+                &sf_cache,
+                leansonic_core::qwen4_gpu::Q4_VOCAB,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
+            if script_filter != leansonic_core::serving::ScriptFilterMode::Off {
                 eprintln!(
-                    "[leansonic -p] --script-filter={} active={} (masked {dis}/{} non-JIS/foreign tokens)",
+                    "[leansonic -p] --script-filter={} variant={} active={} (masked {dis}/{} tokens)",
                     script_filter.as_str(),
-                    script_guard.is_mask_active(),
+                    turn_sf.guard.target_variant().as_str(),
+                    turn_sf.is_mask_active(),
                     leansonic_core::qwen4_gpu::Q4_VOCAB,
                 );
-                if script_guard.is_mask_active() {
-                    gpu.set_allow_bitset(&bs)?;
+                if let Some(bs) = turn_sf.active_bitset() {
+                    gpu.set_allow_bitset(bs)?;
                 }
-                Some(bs)
-            } else {
-                None
-            };
+            }
             let spec_k = if gpu.loop_active() {
                 0usize
             } else if spec_auto {
@@ -942,15 +1051,15 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
                 gen_ids.push(next);
                 emit_tok(next);
-                if let Some(ref bs) = ja_bitset {
-                    if !tok.is_special_token(next)
-                        && script_guard.observe_bytes(tok.decode_token_bytes(next))
-                    {
-                        if script_guard.is_mask_active() {
-                            gpu.set_allow_bitset(bs)?;
-                        } else {
-                            gpu.clear_allow_bitset();
-                        }
+                if turn_sf.observe_emitted_token(
+                    next,
+                    |id| tok.is_special_token(id),
+                    |id| tok.decode_token_bytes(id),
+                ) {
+                    if let Some(bs) = turn_sf.active_bitset() {
+                        gpu.set_allow_bitset(bs)?;
+                    } else {
+                        gpu.clear_allow_bitset();
                     }
                 }
                 if gen_ids.len() >= max_tokens {
@@ -976,15 +1085,15 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                             }
                             gen_ids.push(etok);
                             emit_tok(etok);
-                            if let Some(ref bs) = ja_bitset {
-                                if !tok.is_special_token(etok)
-                                    && script_guard.observe_bytes(tok.decode_token_bytes(etok))
-                                {
-                                    if script_guard.is_mask_active() {
-                                        gpu.set_allow_bitset(bs)?;
-                                    } else {
-                                        gpu.clear_allow_bitset();
-                                    }
+                            if turn_sf.observe_emitted_token(
+                                etok,
+                                |id| tok.is_special_token(id),
+                                |id| tok.decode_token_bytes(id),
+                            ) {
+                                if let Some(bs) = turn_sf.active_bitset() {
+                                    gpu.set_allow_bitset(bs)?;
+                                } else {
+                                    gpu.clear_allow_bitset();
                                 }
                             }
                             history.push(etok);
@@ -1122,8 +1231,18 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     }
                 }
             };
+            let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+            let (mut turn_sf, _dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+                script_filter,
+                &prompt_text,
+                &sf_cache,
+                leansonic_core::qwen38_gpu::Q38_VOCAB,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
+            let sf_enabled = turn_sf.is_enabled();
             let mut early_emitted_first = false;
-            let (next, first_draft, prefill_ms) =
+            let (mut next, first_draft, prefill_ms) =
                 if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
                     let r = q38_dmtp_spec_prefill_prompt(
                         &mut gpu,
@@ -1143,7 +1262,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         &prompt_ids,
                         max_tokens > 0,
                         |tok1| {
-                            if max_tokens > 0 && !stops.contains(&tok1) {
+                            if !sf_enabled && max_tokens > 0 && !stops.contains(&tok1) {
                                 emit_tok(tok1);
                                 early_emitted_first = true;
                             }
@@ -1159,6 +1278,15 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     let (n0, p_ms) = gpu.prefill_tokens(&prompt_ids)?;
                     (n0, 0, p_ms)
                 };
+            if sf_enabled && max_tokens > 0 {
+                next = turn_sf.filter_and_observe_token(
+                    next,
+                    QWEN_TOK_IM_END,
+                    |id| tok.is_special_token(id),
+                    |id| tok.decode_token_bytes(id),
+                    || gpu.read_last_logits(),
+                )?;
+            }
             let t_gen = Instant::now();
             let mut on_tok = |tok_id: u32| {
                 if early_emitted_first {
@@ -1167,8 +1295,27 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 }
                 emit_tok(tok_id);
             };
+            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
             let generated = if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
-                q38_dmtp_spec_decode_tokens(
+                let mut rf = |eng: &Qwen38GpuEngine, row: usize, cand: u32| {
+                    turn_sf.filter_and_observe_token(
+                        cand,
+                        QWEN_TOK_IM_END,
+                        |id| tok.is_special_token(id),
+                        |id| tok.decode_token_bytes(id),
+                        || {
+                            let mut logits = vec![0.0f32; leansonic_core::qwen38_gpu::Q38_VOCAB];
+                            eng.copy_verify_logits_row(row, &mut logits)?;
+                            Ok(logits)
+                        },
+                    )
+                };
+                let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+                    '_,
+                    Qwen38GpuEngine,
+                    usize,
+                > = if sf_enabled { Some(&mut rf) } else { None };
+                leansonic_core::qwen38_dmtp::dmtp_spec_decode_tokens_cancellable_with_filter_1685(
                     &mut gpu,
                     mtp,
                     dmtp,
@@ -1178,12 +1325,32 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                     first_draft,
                     max_tokens,
                     &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    Some(&cancel_flag),
                     &mut spec_stats,
+                    rf_opt,
                     &mut on_tok,
                 )?
             } else if let Some(mtp) = mtp_opt.as_mut() {
+                let mut rf = |eng: &Qwen38GpuEngine, row: usize, cand: u32| {
+                    turn_sf.filter_and_observe_token(
+                        cand,
+                        QWEN_TOK_IM_END,
+                        |id| tok.is_special_token(id),
+                        |id| tok.decode_token_bytes(id),
+                        || {
+                            let mut logits = vec![0.0f32; leansonic_core::qwen38_gpu::Q38_VOCAB];
+                            eng.copy_verify_logits_row(row, &mut logits)?;
+                            Ok(logits)
+                        },
+                    )
+                };
+                let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+                    '_,
+                    Qwen38GpuEngine,
+                    usize,
+                > = if sf_enabled { Some(&mut rf) } else { None };
                 if spec_auto {
-                    q38_spec_decode_tokens_auto(
+                    leansonic_core::qwen38_mtp::spec_decode_tokens_auto_with_filter_1685(
                         &mut gpu,
                         mtp,
                         refs,
@@ -1194,10 +1361,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         spec_k,
                         &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                         &mut spec_stats,
+                        rf_opt,
                         &mut on_tok,
                     )?
                 } else {
-                    q38_spec_decode_tokens(
+                    leansonic_core::qwen38_mtp::spec_decode_tokens_with_filter_1685(
                         &mut gpu,
                         mtp,
                         refs,
@@ -1207,9 +1375,29 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                         spec_k,
                         &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                         &mut spec_stats,
+                        rf_opt,
                         &mut on_tok,
                     )?
                 }
+            } else if sf_enabled {
+                let mut cur = next;
+                let mut out = Vec::with_capacity(max_tokens);
+                while out.len() < max_tokens && !stops.contains(&cur) {
+                    out.push(cur);
+                    on_tok(cur);
+                    if out.len() >= max_tokens {
+                        break;
+                    }
+                    let raw_cur = gpu.forward_greedy_token(cur)?;
+                    cur = turn_sf.filter_and_observe_token(
+                        raw_cur,
+                        QWEN_TOK_IM_END,
+                        |id| tok.is_special_token(id),
+                        |id| tok.decode_token_bytes(id),
+                        || gpu.read_last_logits(),
+                    )?;
+                }
+                out
             } else {
                 gpu.generate_greedy_tokens(
                     next,
@@ -1289,7 +1477,26 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
             Inkling2GpuEngine::load_for_prompt(dir, max_ctx, true, spec_k, prompt_ids.len())?;
         maybe_attach_memt_from_env(&mut gpu)?;
 
-        let (next, prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
+        let sf_cache = leansonic_core::serving::CjkScriptBitsetCache::new();
+        let (mut turn_sf, _dis) = leansonic_core::serving::TurnScriptFilter::for_prompt(
+            script_filter,
+            &prompt_text,
+            &sf_cache,
+            leansonic_core::inkling2_gpu::VOCAB,
+            |id| tok.is_special_token(id),
+            |id| tok.decode_token_bytes(id),
+        );
+        let sf_enabled = turn_sf.is_enabled();
+        let (mut next, prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
+        if sf_enabled && max_tokens > 0 {
+            next = turn_sf.filter_and_observe_token(
+                next,
+                TOK_END_SAMPLING,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+                || gpu.read_last_logits(),
+            )?;
+        }
         let t_gen = Instant::now();
         let mut dec = InklingChannelDecoder::new();
         let mut vis_stream_cursor = 0usize;
@@ -1297,11 +1504,26 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
         let mut stream_status = Ok(());
-        let (generated, terminal_tok) = gpu.generate_greedy_tokens(
+        let mut rf = |eng: &Inkling2GpuEngine, row: Option<usize>, cand: u32| {
+            turn_sf.filter_and_observe_token(
+                cand,
+                TOK_END_SAMPLING,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+                || eng.read_batch_row_logits_1685(row),
+            )
+        };
+        let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+            '_,
+            Inkling2GpuEngine,
+            Option<usize>,
+        > = if sf_enabled { Some(&mut rf) } else { None };
+        let (generated, terminal_tok) = gpu.generate_greedy_tokens_with_filter_1685(
             next,
             max_tokens,
             Some(TOK_END_SAMPLING),
             &prompt_ids,
+            rf_opt,
             |tok_id| {
                 let ch = dec.push_token_with(tok_id, |id| tok.decode_token_bytes(id));
                 if !emit_json && stream_status.is_ok() {
@@ -1411,7 +1633,11 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         temperature: temp,
         top_p,
         seed,
-        script_filter: None,
+        script_filter: if script_filter == leansonic_core::serving::ScriptFilterMode::Off {
+            None
+        } else {
+            Some(script_filter)
+        },
         num_loops: None,
         cache_salt: None,
     };
@@ -3407,13 +3633,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             let effective_ctx = gpu.max_ctx();
             let want_spec = spec_auto || spec_opt != Some(0);
-            let backend: Arc<dyn ServingBackend> = Arc::new(serve_dory2::Dory2ServingBackend::new(
-                gpu,
-                dory2_num_loops,
-                dory2_kv_mode,
-                dory2_draft_loops,
-                want_spec,
-            )?);
+            let backend: Arc<dyn ServingBackend> = Arc::new(
+                serve_dory2::Dory2ServingBackend::new(
+                    gpu,
+                    dory2_num_loops,
+                    dory2_kv_mode,
+                    dory2_draft_loops,
+                    want_spec,
+                )?
+                .with_script_filter(script_filter),
+            );
             let salt_cap = effective_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
                 &host,
@@ -3456,7 +3685,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 false
             };
             let backend: Arc<dyn ServingBackend> = Arc::new(
-                serve_muse_glimmer::MuseGlimmerServingBackend::new(gpu, tok, effort, has_df2),
+                serve_muse_glimmer::MuseGlimmerServingBackend::new(gpu, tok, effort, has_df2)
+                    .with_script_filter(script_filter),
             );
             let salt_cap = max_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
@@ -3497,7 +3727,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             let effective_ctx = gpu.max_ctx();
             let want_mtp = spec_auto || spec_opt != Some(0);
             let backend: Arc<dyn ServingBackend> = Arc::new(
-                serve_nemochonk::NemoChonkServingBackend::new(gpu, tok, effort, want_mtp),
+                serve_nemochonk::NemoChonkServingBackend::new(gpu, tok, effort, want_mtp)
+                    .with_script_filter(script_filter),
             );
             let salt_cap = effective_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
@@ -3567,22 +3798,19 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     active_spec = spec_k;
                 }
             }
-            let ja_allow_bitset = if script_filter != leansonic_core::serving::ScriptFilterMode::Off
-            {
-                let (bs, dis) = leansonic_core::serving::build_japanese_script_allow_bitset(
-                    leansonic_core::qwen4_gpu::Q4_VOCAB,
-                    |id| tok.is_special_token(id),
-                    |id| tok.decode_token_bytes(id),
-                );
+            let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
+            script_bitsets.prewarm_for_mode(
+                script_filter,
+                leansonic_core::qwen4_gpu::Q4_VOCAB,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
+            if script_filter != leansonic_core::serving::ScriptFilterMode::Off {
                 eprintln!(
-                        "[leansonic serve] --script-filter={} enabled (precomputed {dis}/{} masked non-JIS/foreign tokens)",
-                        script_filter.as_str(),
-                        leansonic_core::qwen4_gpu::Q4_VOCAB,
-                    );
-                Some(bs)
-            } else {
-                None
-            };
+                    "[leansonic serve] --script-filter={} prewarmed for Qwen4",
+                    script_filter.as_str(),
+                );
+            }
             let device_name = gpu.ctx.device_name.clone();
             let yield_cfg = leansonic_core::serving::PrefillYieldConfig::from_env_or_cli(
                 prefill_yield_chunk_opt,
@@ -3597,7 +3825,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     n_seqs.clamp(2, 32),
                     yield_cfg.chunk_rows
                 );
-                serve_qwen4::Qwen4BatchServingBackend::start_with_disk_park(
+                serve_qwen4::Qwen4BatchServingBackend::start_with_disk_park_and_script_filter(
                     gpu,
                     tok,
                     effort,
@@ -3607,6 +3835,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     park_mode,
                     park_disk_dir.as_deref(),
                     park_disk_budget_bytes,
+                    script_filter,
+                    script_bitsets,
                 )?
             } else {
                 let park_budget_bytes =
@@ -3630,7 +3860,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     spec_auto,
                     default_effort: effort,
                     script_filter,
-                    ja_allow_bitset,
+                    script_bitsets,
                     prefix_token_cache: Mutex::new(
                         leansonic_core::qwen_bpe::PrefixTokenCache::new(64, 2_097_152),
                     ),
@@ -3691,6 +3921,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 None
             };
             let active_spec = if mtp_opt.is_some() { spec_k } else { 0 };
+            let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
+            script_bitsets.prewarm_for_mode(
+                script_filter,
+                leansonic_core::qwen38_gpu::Q38_VOCAB,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
             let device_name = gpu.ctx.device_name.clone();
             let backend: Arc<dyn ServingBackend> = Arc::new(QwenGpuServingBackend {
                 gpu: Mutex::new((
@@ -3705,6 +3942,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 spec_k: active_spec,
                 spec_auto,
                 default_effort: effort,
+                script_filter,
+                script_bitsets,
             });
             let salt_cap = max_ctx.saturating_mul(16);
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
@@ -3757,7 +3996,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
             maybe_attach_memt_from_env(&mut gpu)?;
             let backend: Arc<dyn ServingBackend> =
-                serve_batch::InklingBatchServingBackend::start(gpu, tok, effort, spec_k);
+                serve_batch::InklingBatchServingBackend::start_with_script_filter(
+                    gpu,
+                    tok,
+                    effort,
+                    spec_k,
+                    script_filter,
+                );
             let salt_cap = max_ctx.saturating_mul(n_seqs.max(16));
             return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
                 &host,
@@ -3771,6 +4016,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
         let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
         maybe_attach_memt_from_env(&mut gpu)?;
+        let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
+        script_bitsets.prewarm_for_mode(
+            script_filter,
+            leansonic_core::inkling2_gpu::VOCAB,
+            |id| tok.is_special_token(id),
+            |id| tok.decode_token_bytes(id),
+        );
         let device_name = gpu.ctx.device_name.clone();
         let backend: Arc<dyn ServingBackend> = Arc::new(InklingGpuServingBackend {
             gpu: Mutex::new((gpu, leansonic_core::sticky_slot::StickySlotTable::new(1))),
@@ -3778,6 +4030,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             device_name,
             spec_k,
             default_effort: effort,
+            script_filter,
+            script_bitsets,
         });
         let salt_cap = max_ctx.saturating_mul(16);
         return leansonic_core::serving::serve_openai_http_with_backend_and_admission(

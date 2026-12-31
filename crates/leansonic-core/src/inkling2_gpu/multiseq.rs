@@ -162,6 +162,48 @@ impl Inkling2GpuEngine {
         Ok(out_tok as u32)
     }
 
+    /// Issue `#1685`: Lazily materializes and reads the exact dense Q8 unembed FP32 logits for
+    /// `batch_row` (`Some(row)` after `forward_verify_batch_tokens` / `decode_round` / `verify_round`,
+    /// or `None` after a scalar step) ONLY when a `ScriptGuard` disallowed candidate hit occurs.
+    pub fn read_batch_row_logits_1685(&self, batch_row: Option<usize>) -> Result<Vec<f32>, String> {
+        let stream = self.ctx.compute_stream;
+        if let Some(row) = batch_row {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_act_q8_64.ptr,
+                        self.prefill.d_b_act_codes.ptr + (row * D) as u64,
+                        D,
+                        stream,
+                    ),
+                    "DtoD(script_guard_act_q8)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.d_act_sc_64.ptr,
+                        self.prefill.d_b_act_scales.ptr + (row * (D / 64) * 4) as u64,
+                        (D / 64) * 4,
+                        stream,
+                    ),
+                    "DtoD(script_guard_act_sc)",
+                )?;
+            }
+            self.enqueue_q8_gemv_ptrs(
+                stream,
+                self.unembed_q8.codes_ptr(),
+                self.unembed_q8.scales64_ptr(),
+                self.unembed_q8.cols(),
+                0,
+                VOCAB as i32,
+                0,
+                self.d_logits.ptr,
+                30.0,
+            )?;
+            self.logits_dirty.set(false);
+        }
+        self.read_last_logits()
+    }
+
     /// One decode step for up to `MAX_SPEC_TOKENS` independent sequences in a single batched
     /// pass (#107): row `i` feeds `tokens[i]` to sequence `seqs[i]` at that sequence's position
     /// and returns its greedy next token. Each row uses the same arithmetic as a B = 1 decode
@@ -1182,6 +1224,30 @@ impl Inkling2GpuEngine {
         n_gen: usize,
         stop_tok: Option<u32>,
         prompt_tokens: &[u32],
+        on_token: impl FnMut(u32),
+    ) -> Result<(Vec<u32>, u32), String> {
+        self.generate_greedy_tokens_with_filter_1685(
+            first_next,
+            n_gen,
+            stop_tok,
+            prompt_tokens,
+            None,
+            on_token,
+        )
+    }
+
+    /// Issue `#1685`: Unified greedy generation loop (`spec_k == 0` Solo + `spec_k > 0` Speculative)
+    /// with optional lazy single-row `ScriptGuard` validator (`0 B` D2H on unhit tokens).
+    #[allow(clippy::type_complexity)]
+    pub fn generate_greedy_tokens_with_filter_1685(
+        &mut self,
+        first_next: u32,
+        n_gen: usize,
+        stop_tok: Option<u32>,
+        prompt_tokens: &[u32],
+        mut row_filter: Option<
+            &mut dyn FnMut(&Inkling2GpuEngine, Option<usize>, u32) -> Result<u32, String>,
+        >,
         mut on_token: impl FnMut(u32),
     ) -> Result<(Vec<u32>, u32), String> {
         if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n_gen as u64) {
@@ -1189,7 +1255,11 @@ impl Inkling2GpuEngine {
         }
 
         let mut out_ids = Vec::with_capacity(n_gen);
-        let mut cur_tok = first_next;
+        let mut cur_tok = if let Some(rf) = row_filter.as_deref_mut() {
+            rf(self, None, first_next)?
+        } else {
+            first_next
+        };
 
         if crate::generated_low_ir::ink2_spec_disabled_1208_ir(self.spec_k as u64) {
             for step in 0..n_gen {
@@ -1202,7 +1272,12 @@ impl Inkling2GpuEngine {
                     break;
                 }
                 if step + 1 < n_gen || stop_tok.is_none() {
-                    cur_tok = self.forward_greedy_token(cur_tok)?;
+                    let raw_next = self.forward_greedy_token(cur_tok)?;
+                    cur_tok = if let Some(rf) = row_filter.as_deref_mut() {
+                        rf(self, None, raw_next)?
+                    } else {
+                        raw_next
+                    };
                 }
             }
             return Ok((out_ids, cur_tok));
@@ -1409,7 +1484,12 @@ impl Inkling2GpuEngine {
                     break;
                 }
                 let solo_t0 = step_t0.map(|_| Instant::now());
-                cur_tok = self.forward_greedy_token(cur_tok)?;
+                let raw_next = self.forward_greedy_token(cur_tok)?;
+                cur_tok = if let Some(rf) = row_filter.as_deref_mut() {
+                    rf(self, None, raw_next)?
+                } else {
+                    raw_next
+                };
                 if let Some(t0) = solo_t0 {
                     let ns = t0.elapsed().as_nanos() as f64;
                     solo_ns_ema = if solo_ns_ema == 0.0 {
@@ -1428,17 +1508,24 @@ impl Inkling2GpuEngine {
             verify_in.push(cur_tok);
             verify_in.extend_from_slice(&drafts);
 
-            let preds = self.forward_verify_batch_tokens(&verify_in)?;
+            let mut preds = self.forward_verify_batch_tokens(&verify_in)?;
             self.spec_verify_steps += 1;
             self.spec_drafted_total += k_len;
 
             let mut accepted = 0usize;
-            while accepted < k_len {
-                if stop_tok.is_some() && Some(verify_in[accepted]) == stop_tok {
-                    break;
+            loop {
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    preds[accepted] = rf(self, Some(accepted), preds[accepted])?;
                 }
-                if preds[accepted] == drafts[accepted] {
-                    accepted += 1;
+                if accepted < k_len {
+                    if stop_tok.is_some() && Some(verify_in[accepted]) == stop_tok {
+                        break;
+                    }
+                    if preds[accepted] == drafts[accepted] {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }

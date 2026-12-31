@@ -9,15 +9,19 @@
 //! 5. `SpecVerify`: `Standard` / `SelfLoop` / `Cascade2D` (`#457`) + `ReplaySSM` (`#449`)
 //! 6. `LogitMask`: `enable_thinking: false` (`#450`) -> `tool_choice` (`#447`) -> `Grammar` (`#454`)
 
+use std::sync::{Arc, OnceLock};
+
 use crate::generated_low_ir::{
-    glue_stage_can_enter_1129_ir, script_classify_codepoint_1129_ir,
-    script_guard_can_observe_hit_1129_ir, script_guard_fence_closes_1129_ir,
+    glue_stage_can_enter_1129_ir, script_auto_detect_variant_1685_ir,
+    script_classify_codepoint_1129_ir, script_filter_is_strict_1685_ir,
+    script_guard_allows_unlock_1685_ir, script_guard_can_observe_hit_1129_ir,
+    script_guard_effective_mask_active_1685_ir, script_guard_fence_closes_1129_ir,
     script_guard_inline_reset_newline_1129_ir, script_guard_is_fence_char_1129_ir,
     script_guard_is_fence_run_1129_ir, script_guard_is_inline_toggle_1129_ir,
-    script_guard_mask_active_1129_ir, script_guard_should_commit_run_1129_ir,
-    script_guard_within_unlock_window_1129_ir, script_is_bmp_han_1129_ir,
-    script_is_ext_han_1129_ir, script_is_foreign_blocked_ja_1129_ir,
-    script_is_joyo_ext_han_1129_ir, think_close_is_quoted_literal_1129_ir,
+    script_guard_should_commit_run_1129_ir, script_is_bmp_han_1129_ir, script_is_ext_han_1129_ir,
+    script_is_foreign_blocked_ja_1129_ir, script_is_joyo_ext_han_1129_ir,
+    script_is_zh_blocked_kana_1685_ir, script_is_zh_hant_compat_allowed_1685_ir,
+    script_resolve_target_variant_1685_ir, think_close_is_quoted_literal_1129_ir,
     think_close_needs_lookahead_1129_ir, think_fence_toggle_1276_ir,
     think_finish_closes_tag_1129_ir, think_has_full_close_len_1129_ir,
     think_has_pending_bytes_1129_ir, think_has_trailing_visible_1129_ir,
@@ -27,10 +31,19 @@ use crate::generated_low_ir::{
     think_text_close_allowed_1276_ir,
 };
 use crate::generated_spec::{
-    GLUE_STAGE_COUNT_SSOT, SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT, SCRIPT_KIND_COUNT_SSOT,
+    CJK_BMP_BITMAP_WORDS_1685_SSOT, CJK_VARIANT_JA_1685_SSOT, CJK_VARIANT_NONE_1685_SSOT,
+    CJK_VARIANT_ZH_HANS_1685_SSOT, CJK_VARIANT_ZH_HANT_1685_SSOT, GLUE_STAGE_COUNT_SSOT,
+    SCRIPT_FILTER_MODE_AUTO_1685_SSOT, SCRIPT_FILTER_MODE_JA_1685_SSOT,
+    SCRIPT_FILTER_MODE_JA_STRICT_1685_SSOT, SCRIPT_FILTER_MODE_OFF_1685_SSOT,
+    SCRIPT_FILTER_MODE_ZH_HANS_1685_SSOT, SCRIPT_FILTER_MODE_ZH_HANS_STRICT_1685_SSOT,
+    SCRIPT_FILTER_MODE_ZH_HANT_1685_SSOT, SCRIPT_FILTER_MODE_ZH_HANT_STRICT_1685_SSOT,
+    SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT, SCRIPT_KIND_COUNT_SSOT,
 };
 use crate::grammar::{AllowBitset, CompiledGrammar};
-use crate::serving::ToolChoiceEnforcer;
+use crate::serving::cjk_script_tables_1685::{
+    HAN_JA_BITMAP_1685, HAN_ZH_HANS_BITMAP_1685, HAN_ZH_HANT_BITMAP_1685,
+};
+use crate::serving::{GenerationRequest, ToolChoiceEnforcer};
 
 /// Canonical ordered stages of the LeanSonic serving & decode glue pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,398 +570,335 @@ impl ThinkTagStreamParser {
 }
 
 // =============================================================================
-// Issue #585 Part 2: Opt-In `--script-filter` (`ScriptGuard`, Default OFF)
+// Issue #585 / #1685: Symmetric 3-Variant CJK `ScriptGuard` (`JA` / `ZH-Hans` / `ZH-Hant`)
 // =============================================================================
 
-/// Opt-in deterministic script filtering mode (`--script-filter <off|ja|auto>`, `#585`).
+/// Closed CJK target variant resolved by `ScriptFilterMode` + prompt analysis (`#1685`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u64)]
+pub enum CjkHanVariant {
+    #[default]
+    None = CJK_VARIANT_NONE_1685_SSOT,
+    Ja = CJK_VARIANT_JA_1685_SSOT,
+    ZhHans = CJK_VARIANT_ZH_HANS_1685_SSOT,
+    ZhHant = CJK_VARIANT_ZH_HANT_1685_SSOT,
+}
+
+impl CjkHanVariant {
+    #[inline]
+    pub const fn from_lean_ir(code: u64) -> Self {
+        match code {
+            CJK_VARIANT_JA_1685_SSOT => Self::Ja,
+            CJK_VARIANT_ZH_HANS_1685_SSOT => Self::ZhHans,
+            CJK_VARIANT_ZH_HANT_1685_SSOT => Self::ZhHant,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub const fn to_lean_ir(self) -> u64 {
+        self as u64
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ja => "ja",
+            Self::ZhHans => "zh-hans",
+            Self::ZhHant => "zh-hant",
+        }
+    }
+}
+
+/// Opt-in deterministic script filtering mode (`--script-filter`, `#585` / `#1685`).
 /// Default is `Off` (`0%` overhead, `100% 0-ULP` bit-exact invariance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u64)]
 pub enum ScriptFilterMode {
     #[default]
-    Off,
-    Ja,
-    Auto,
+    Off = SCRIPT_FILTER_MODE_OFF_1685_SSOT,
+    Auto = SCRIPT_FILTER_MODE_AUTO_1685_SSOT,
+    Ja = SCRIPT_FILTER_MODE_JA_1685_SSOT,
+    JaStrict = SCRIPT_FILTER_MODE_JA_STRICT_1685_SSOT,
+    ZhHans = SCRIPT_FILTER_MODE_ZH_HANS_1685_SSOT,
+    ZhHansStrict = SCRIPT_FILTER_MODE_ZH_HANS_STRICT_1685_SSOT,
+    ZhHant = SCRIPT_FILTER_MODE_ZH_HANT_1685_SSOT,
+    ZhHantStrict = SCRIPT_FILTER_MODE_ZH_HANT_STRICT_1685_SSOT,
 }
 
 impl ScriptFilterMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "false" | "0" => Ok(Self::Off),
-            "ja" | "jp" | "japanese" => Ok(Self::Ja),
             "auto" => Ok(Self::Auto),
+            "ja" | "jp" | "japanese" => Ok(Self::Ja),
+            "ja-strict" | "ja_strict" | "jp-strict" => Ok(Self::JaStrict),
+            "zh-hans" | "zh_hans" | "zh-cn" | "zh_cn" | "zh-sg" | "hans" | "simplified" => {
+                Ok(Self::ZhHans)
+            }
+            "zh-hans-strict" | "zh_hans_strict" | "zh-cn-strict" | "hans-strict" => {
+                Ok(Self::ZhHansStrict)
+            }
+            "zh-hant" | "zh_hant" | "zh-tw" | "zh_tw" | "zh-hk" | "hant" | "traditional" => {
+                Ok(Self::ZhHant)
+            }
+            "zh-hant-strict"
+            | "zh_hant_strict"
+            | "zh-tw-strict"
+            | "zh-hk-strict"
+            | "hant-strict" => Ok(Self::ZhHantStrict),
             other => Err(format!(
-                "invalid --script-filter `{other}` (expected `off`, `ja`, or `auto`)"
+                "invalid --script-filter `{other}` (expected `off`, `auto`, `ja`, `ja-strict`, `zh-hans`, `zh-hans-strict`, `zh-hant`, or `zh-hant-strict`)"
             )),
         }
+    }
+
+    #[inline]
+    pub const fn to_lean_ir(self) -> u64 {
+        self as u64
+    }
+
+    #[inline]
+    pub fn is_strict(self) -> bool {
+        script_filter_is_strict_1685_ir(self.to_lean_ir())
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Ja => "ja",
             Self::Auto => "auto",
+            Self::Ja => "ja",
+            Self::JaStrict => "ja-strict",
+            Self::ZhHans => "zh-hans",
+            Self::ZhHansStrict => "zh-hans-strict",
+            Self::ZhHant => "zh-hant",
+            Self::ZhHantStrict => "zh-hant-strict",
         }
     }
 }
 
-// Exact JIS X 0208 Level 1 & 2 (`iso2022_jp`) + 2010 Revised Joyo / Jinmeiyo bitmap
-// over BMP CJK Unified Ideographs `U+4E00..=U+9FFF` (`6,365 / 20,992` allowed codepoints,
-// 1-to-1 consistent with `tools/audit_ja_adherence.py::is_allowed_japanese_cjk`).
-const JIS_JOYO_CJK_BITMAP: [u64; 328] = [
-    0x9b46244243f36f8b,
-    0x400a0004e3e0e82c,
-    0x04497977db365f65,
-    0x08c56038e3f0ecd7,
-    0x355180003403e602,
-    0x986982007eabe0c8,
-    0x8060e8032942a948,
-    0x4568c03aad93441c,
-    0x02403f7a8656aa60,
-    0x2174102014618388,
-    0x40bc300007022021,
-    0x0a2060a84462a624,
-    0x9c84040285740217,
-    0x11e27f2414157bfb,
-    0x20ff1f7502efb665,
-    0x676326c338403a70,
-    0x0fc946b020924dd9,
-    0xa03f86386850bc98,
-    0x52323e0988162388,
-    0xc72c00dde3a422aa,
-    0x8f0a840b26e1a166,
-    0x89bbc241559e27eb,
-    0x0849636185400014,
-    0x05cfff3e8ad07f0c,
-    0x7b407a41e803ff1a,
-    0x38eb050080024745,
-    0x710c99340005d851,
-    0x2404636601000397,
-    0x430ac000005180d0,
-    0x5800000830c89071,
-    0x00415f80f7000e99,
-    0x62800018941000b0,
-    0x0156820009d00240,
-    0x05101d1008095004,
-    0x10504025001084c1,
-    0xa60d40094d8a410f,
-    0x098121c0914cab19,
-    0x800006520003c485,
-    0x0009041d00080b04,
-    0x16900009905c4849,
-    0x2433841222200c65,
-    0x42250a0647960c03,
-    0x4f08490090880028,
-    0x3e87d830d3aa14a2,
-    0x41867ea41f618604,
-    0x211857a505b3c390,
-    0x4a0411282a48241e,
-    0x88400d60161b0a40,
-    0x106082219502020a,
-    0x8000144404000243,
-    0x700000000c040000,
-    0x0c00024a00c11a06,
-    0x4045140400401a00,
-    0x052b0a78bdb30029,
-    0x8379407cbfa0bba9,
-    0xc5694bf6e81d12fc,
-    0xff022115044aeff6,
-    0x0242d033482bed63,
-    0x59ca1b0200131000,
-    0x2c41a703020000a0,
-    0x000002048ff24880,
-    0x0048920010055800,
-    0x3480500420011894,
-    0x68be49ea684c3200,
-    0x21c9a8202e42184c,
-    0xfffc001e80b050b9,
-    0x01e028c114e0849a,
-    0xdddb130fac49870e,
-    0x51a2a2e089fbbe1a,
-    0x928b3e4632ca5502,
-    0x32186703438f1dbf,
-    0xa923081133c03028,
-    0x04028fe33a65c000,
-    0x00a1bf3d86252c4e,
-    0x317c06c98cd43a1a,
-    0x0edb018b950a00e0,
-    0xf01011828c20e34b,
-    0x40fbc9aca7287d94,
-    0x44445a9006534484,
-    0xf5d4004800013fc8,
-    0x891dc442ec577701,
-    0xd242410949286b83,
-    0x3a22180059fe061d,
-    0xc0eaf0033b9fb7e4,
-    0xe400898082021386,
-    0x0cc44b8010a1b200,
-    0x48341faf8944d309,
-    0x0450420a0c458259,
-    0x4450314010c8a040,
-    0x0540828001004004,
-    0x1a056a30442c0108,
-    0x645690cf051420a6,
-    0xcbf09c1831000021,
-    0x01b5104c63e2a120,
-    0x3281b8b29a83538c,
-    0x0c0233e70a84987a,
-    0x9070a1a19018d4cc,
-    0x0451c3d4e0048a1e,
-    0x5310484421c2439a,
-    0xf3bd024136400292,
-    0xa5d27dc0e8f0ab09,
-    0xd0afa43fd24bc242,
-    0x03d8824734a11aa0,
-    0xc83ad294651bc452,
-    0x33140e0640c8001c,
-    0xc0d00088b21b614f,
-    0x166ba1c5a898a02a,
-    0x0604c08b85b42e50,
-    0xa251056e1e04f933,
-    0x73b8ec0776380400,
-    0xc816408118324406,
-    0xaa04298063097c8a,
-    0x27604e0eca9c1c24,
-    0x8104004683000990,
-    0x0908540d10816011,
-    0x0c000500cc0a000e,
-    0x6784008ba0440430,
-    0x8b18865e8a195288,
-    0x9cbe8c1041602e59,
-    0x00089800891c6861,
-    0x41900018089a8100,
-    0x640d0505e4a14007,
-    0xff0a48060e4d310e,
-    0x000b852e2aa81632,
-    0x696c0e20ca841800,
-    0x0390565816000032,
-    0x112480001a285120,
-    0x0eaa5d52432618e1,
-    0x4500fa7bae280fa0,
-    0xc044c88089406408,
-    0x24c48424b1419005,
-    0xc1949000603a1a34,
-    0xc106180d003a8246,
-    0x1511e05099100022,
-    0x020a041a00824057,
-    0x444ad8138930004f,
-    0x400510c0ed228a02,
-    0x3101880801021000,
-    0x0708f00002044600,
-    0x22020000a2008900,
-    0x1040004216100200,
-    0x200052f402605200,
-    0x4202110082308510,
-    0x9a2070e180b54308,
-    0xfc65350008012040,
-    0x62140286ab0419c1,
-    0x0244908500440087,
-    0x338032070a85405c,
-    0xc0d0ce20b8c00400,
-    0x0d2505080080c030,
-    0x080c020000400a90,
-    0x4102642140006505,
-    0x847c002400000268,
-    0x40498619de200002,
-    0x2001008440000808,
-    0x01c742cd10108400,
-    0x1d8f1968d52a7038,
-    0x81d92ef53e12be50,
-    0x732e08282412cec4,
-    0xd41d020c4b3424ac,
-    0x081100d780002a02,
-    0x7d451786114411c4,
-    0x87914000064949d9,
-    0x491444bad8c4254c,
-    0x15800271c8001b92,
-    0xc200096a0c000081,
-    0xba49302140024800,
-    0x1008e2ac1c802080,
-    0x841400e100341004,
-    0x1014980020000020,
-    0x5420868804aa70c2,
-    0x2010918004130c62,
-    0x54001c4002064082,
-    0x84802125e4e90383,
-    0xe60944c02000e433,
-    0x080112da81260a03,
-    0xf886400197906901,
-    0xa6510a0e0081e24d,
-    0x8441c60081ec011a,
-    0x8741a46fb62cadb8,
-    0x026811614b028d54,
-    0x043350a02057bb60,
-    0x01122402b7b4a8c0,
-    0x00c8227120009ad3,
-    0xe1800c8a809e2081,
-    0x402810318151b009,
-    0x620e69b689a52a0e,
-    0x4d548085d1444425,
-    0x862dd8071fb12c75,
-    0x226e414e4841d87c,
-    0xed37f80c9e088200,
-    0x0814931375268c80,
-    0x6ea6484ec8040e32,
-    0xba012ec066702c4a,
-    0x00000000185dd30c,
-    0x0000000000000000,
-    0x0540000000000000,
-    0x03a54f8181337020,
-    0x2344c318641055ec,
-    0x1a090a4300341462,
-    0xa848010213a5187b,
-    0xe2dd8106c5440440,
-    0x0416b6262d481af0,
-    0x311280326e405058,
-    0x420a82080c0007e4,
-    0x87134860803b4840,
-    0xe52903193428850d,
-    0x5c1825a9870a2345,
-    0x03e85e00d9c577a6,
-    0x41c6cd54a7000081,
-    0x2b0ab860a2042800,
-    0x0e1a08eada9e0020,
-    0x0376890811c0427c,
-    0x18a8000001058621,
-    0x20220d05c44846a0,
-    0x28978a0191485422,
-    0x3122160500087898,
-    0x06a2fa4e08804240,
-    0x9b04200292110814,
-    0x9010500006432e52,
-    0x2020304285ba0041,
-    0x4080270805a04f0b,
-    0x0600df501a930591,
-    0x4e8006303021a202,
-    0x8001a00404c80cc4,
-    0x0a020880d4316000,
-    0x00418e1800281c00,
-    0x4b00f210ca106ad0,
-    0x889002201506274d,
-    0x8150454982a85a00,
-    0x2c08880480002004,
-    0x4ac48001000508d1,
-    0x0a42008e0062e020,
-    0xe0a5090e6a8c3055,
-    0x80b3481442c42906,
-    0x731c0102b330803e,
-    0x09400c20600d1494,
-    0xc094a451c040301a,
-    0xa40c96c205c88dca,
-    0x011000c834040001,
-    0x1c5a2428a9c9550d,
-    0x100f7a4d48370142,
-    0x9205317b452a32b4,
-    0x458a68d75c44b894,
-    0x420819432ed15097,
-    0x209798409d40d202,
-    0x00000000064d5409,
-    0x0000000000000000,
-    0x8480000000000000,
-    0x17001c0604215542,
-    0xb9ddff8761107624,
-    0x3c00245d5c0a659f,
-    0x000000000059adb0,
-    0x009b28d000000000,
-    0x4408010802000422,
-    0x90288d0aac409804,
-    0x00310400e0018700,
-    0x1054001982211794,
-    0x40039c02021a2cb2,
-    0x7900080c88043d60,
-    0xcb088640ba3c1628,
-    0x0000001e90807274,
-    0x9c87e188d8000000,
-    0x2791ae6404124034,
-    0x5366408fe6fbe86b,
-    0xb5e4e32b537feea6,
-    0x012285480002869f,
-    0x20a0211608004402,
-    0x0005200002040004,
-    0x01ac162c01547e00,
-    0x05308c1410852a84,
-    0x906000cab943fbc3,
-    0x8090120040326000,
-    0x400200544c810b30,
-    0x028020001d6a0029,
-    0x150c261000048000,
-    0x0c24d94d07018040,
-    0x5020500118502810,
-    0x0201708004d01000,
-    0x0000013221c30108,
-    0x0560080207190088,
-    0xf0a104054c0e0012,
-    0x0000000000000002,
-    0x0000000000000000,
-    0x0000000000000000,
-    0x0080000000000000,
-    0x5a0421bd035a8e8d,
-    0x0000002611703488,
-    0x8804c50210000000,
-    0x25ed147cf801b815,
-    0x1bd705891bb0ed60,
-    0x0ac50d0c1a627af3,
-    0x63050490524ae5d1,
-    0x16122b5752440354,
-    0x001829491101a872,
-    0x886c600010080948,
-    0x39913012058f916e,
-    0x001b88804930f840,
-    0x0042850000000000,
-    0x7014ea0498000058,
-    0x60005113611d1628,
-    0x0000000000a71a24,
-    0x1018712003c00000,
-    0x89066004a9270172,
-    0x40810900020cc022,
-    0x00000e348ca0202d,
-    0x1101210000000000,
-    0x0892ec4cc11a8011,
-    0x1806c7ac85000040,
-    0x001080000512e03e,
-    0x02106d0180ce4008,
-    0x0027011e08568641,
-    0x4e05e032083d3750,
-    0x01400081048401c0,
-    0x0000000000000000,
-    0x00591aa000000000,
-    0xc8001d48882443c8,
-    0x0404901372030152,
-    0x0d148a1004008280,
-    0x2704a04002088056,
-    0x000000004c000000,
-    0xa320000000000000,
-    0xdf002660a0ae1902,
-    0x3ad081217b15f010,
-    0x4800100300284180,
-    0x00c414cf8014cc00,
-    0x0000000130202000,
-    0x0000000000000000,
-];
+#[inline]
+fn bmp_cjk_in_bitmap(cp: u32, bitmap: &[u64; CJK_BMP_BITMAP_WORDS_1685_SSOT]) -> bool {
+    let idx = (cp - 0x4E00) as usize;
+    ((bitmap[idx >> 6] >> (idx & 63)) & 1) != 0
+}
 
-/// Returns `true` if `ch` is allowed in Japanese (`--script-filter ja`) prose (`#1129`).
+/// Returns `true` if `ch` is allowed in Japanese (`ja` / `ja-strict`) prose (`#1129` / `#1685`).
 #[inline]
 pub fn is_allowed_japanese_char(ch: char) -> bool {
     let cp = ch as u32;
     if script_is_bmp_han_1129_ir(cp as u64) {
-        let idx = (cp - 0x4E00) as usize;
-        return ((JIS_JOYO_CJK_BITMAP[idx >> 6] >> (idx & 63)) & 1) != 0;
+        return bmp_cjk_in_bitmap(cp, &HAN_JA_BITMAP_1685);
     }
     if script_is_ext_han_1129_ir(cp as u64) {
         return script_is_joyo_ext_han_1129_ir(cp as u64); // 𠮟, 𡈽 (2010 Joyo)
     }
-    // Block non-Japanese foreign scripts (Hangul, Cyrillic, Arabic, Hebrew, Devanagari, Thai, etc.).
     if script_is_foreign_blocked_ja_1129_ir(cp as u64) {
         return false;
     }
     true
 }
 
-/// Returns `true` if `text` contains Hiragana or Katakana (used by `--script-filter auto`).
+/// Returns `true` if `ch` is allowed in Simplified Chinese (`zh-hans` / `zh-hans-strict`) prose (`#1685`).
+#[inline]
+pub fn is_allowed_zh_hans_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if script_is_bmp_han_1129_ir(cp as u64) {
+        return bmp_cjk_in_bitmap(cp, &HAN_ZH_HANS_BITMAP_1685);
+    }
+    if script_is_ext_han_1129_ir(cp as u64) {
+        return false;
+    }
+    if script_is_zh_blocked_kana_1685_ir(cp as u64)
+        || script_is_foreign_blocked_ja_1129_ir(cp as u64)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `ch` is allowed in Traditional Chinese (`zh-hant` / `zh-hant-strict`) prose (`#1685`).
+#[inline]
+pub fn is_allowed_zh_hant_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if script_is_bmp_han_1129_ir(cp as u64) {
+        return bmp_cjk_in_bitmap(cp, &HAN_ZH_HANT_BITMAP_1685);
+    }
+    if script_is_ext_han_1129_ir(cp as u64) {
+        return script_is_zh_hant_compat_allowed_1685_ir(cp as u64);
+    }
+    if script_is_zh_blocked_kana_1685_ir(cp as u64)
+        || script_is_foreign_blocked_ja_1129_ir(cp as u64)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `ch` is allowed under `variant` (`#1685`).
+#[inline]
+pub fn is_allowed_cjk_variant_char(variant: CjkHanVariant, ch: char) -> bool {
+    match variant {
+        CjkHanVariant::None => true,
+        CjkHanVariant::Ja => is_allowed_japanese_char(ch),
+        CjkHanVariant::ZhHans => is_allowed_zh_hans_char(ch),
+        CjkHanVariant::ZhHant => is_allowed_zh_hant_char(ch),
+    }
+}
+
+/// Returns `true` if `text` contains Hiragana or Katakana letters (excluding `U+30FB` `・`).
 pub fn contains_japanese_kana(text: &str) -> bool {
-    text.chars().any(|c| {
-        let cp = c as u32;
-        (0x3040..=0x309F).contains(&cp) || (0x30A0..=0x30FF).contains(&cp)
-    })
+    text.chars()
+        .any(|c| script_is_zh_blocked_kana_1685_ir(c as u32 as u64))
+}
+
+/// Counts `(has_kana, hans_exclusive_count, hant_exclusive_count)` in `text` outside fenced/inline
+/// code spans, backing Lean 4 `script_auto_detect_variant_1685_ir` (`#1685`).
+pub fn analyze_cjk_prompt_signals(text: &str) -> (bool, u64, u64) {
+    let mut in_fenced = false;
+    let mut fence_char = 0u8;
+    let mut in_inline = false;
+    let mut run_char = 0u8;
+    let mut run_len = 0usize;
+    let flush = |in_fenced: &mut bool,
+                 fence_char: &mut u8,
+                 in_inline: &mut bool,
+                 run_char: &mut u8,
+                 run_len: &mut usize| {
+        if !think_has_pending_bytes_1129_ir(*run_len as u64) {
+            return;
+        }
+        let ch = *run_char;
+        let len = *run_len;
+        *run_char = 0;
+        *run_len = 0;
+        if script_guard_is_fence_run_1129_ir(len as u64, ch as u64) {
+            if !*in_fenced {
+                *in_fenced = true;
+                *fence_char = ch;
+                *in_inline = false;
+            } else if script_guard_fence_closes_1129_ir(*in_fenced, *fence_char as u64, ch as u64) {
+                *in_fenced = false;
+                *fence_char = 0;
+            }
+        } else if script_guard_is_inline_toggle_1129_ir(ch as u64, *in_fenced, len as u64) {
+            *in_inline = !*in_inline;
+        }
+    };
+
+    let mut has_kana = false;
+    let mut hans_excl = 0u64;
+    let mut hant_excl = 0u64;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp <= 0x7F {
+            let b = cp as u8;
+            if script_guard_is_fence_char_1129_ir(b as u64) {
+                if run_char == b {
+                    run_len += 1;
+                } else {
+                    flush(
+                        &mut in_fenced,
+                        &mut fence_char,
+                        &mut in_inline,
+                        &mut run_char,
+                        &mut run_len,
+                    );
+                    run_char = b;
+                    run_len = 1;
+                }
+                continue;
+            }
+            flush(
+                &mut in_fenced,
+                &mut fence_char,
+                &mut in_inline,
+                &mut run_char,
+                &mut run_len,
+            );
+            if script_guard_inline_reset_newline_1129_ir(b as u64, in_inline) {
+                in_inline = false;
+            }
+            continue;
+        }
+        flush(
+            &mut in_fenced,
+            &mut fence_char,
+            &mut in_inline,
+            &mut run_char,
+            &mut run_len,
+        );
+        if in_fenced || in_inline {
+            continue;
+        }
+        if script_is_zh_blocked_kana_1685_ir(cp as u64) {
+            has_kana = true;
+        } else if script_is_bmp_han_1129_ir(cp as u64) {
+            let in_s = bmp_cjk_in_bitmap(cp, &HAN_ZH_HANS_BITMAP_1685);
+            let in_t = bmp_cjk_in_bitmap(cp, &HAN_ZH_HANT_BITMAP_1685);
+            if in_s && !in_t {
+                hans_excl = hans_excl.saturating_add(1);
+            } else if in_t && !in_s {
+                hant_excl = hant_excl.saturating_add(1);
+            }
+        }
+    }
+    (has_kana, hans_excl, hant_excl)
+}
+
+/// Detects the prompt CJK variant under `--script-filter auto` (`#1685`):
+/// - Kana present -> `Ja`
+/// - No Kana + Simplified-exclusive Hanzi (`hans_excl > 0 && hant_excl == 0`) -> `ZhHans`
+/// - No Kana + Traditional-exclusive Hanzi (`hant_excl > 0 && hans_excl == 0`) -> `ZhHant`
+/// - Shared-only or mixed-exclusive Hanzi -> `None` (safe unmasked fallback, `0` false positives).
+pub fn detect_cjk_prompt_variant(prompt_text: &str) -> CjkHanVariant {
+    let (has_kana, hans_excl, hant_excl) = analyze_cjk_prompt_signals(prompt_text);
+    CjkHanVariant::from_lean_ir(script_auto_detect_variant_1685_ir(
+        has_kana, hans_excl, hant_excl,
+    ))
+}
+
+/// Resolves the target CJK variant for an OpenAI `GenerationRequest` (`#1685`), prioritizing
+/// the latest `"user"` message before falling back to prior `"user"` / `"system"` turns (and
+/// ignoring `"tool"` outputs so scraped external tool payloads never hijack the user's language).
+pub fn resolve_request_cjk_variant(
+    mode: ScriptFilterMode,
+    req: &GenerationRequest,
+) -> CjkHanVariant {
+    if mode == ScriptFilterMode::Off {
+        return CjkHanVariant::None;
+    }
+    if mode != ScriptFilterMode::Auto {
+        return CjkHanVariant::from_lean_ir(script_resolve_target_variant_1685_ir(
+            mode.to_lean_ir(),
+            false,
+            0,
+            0,
+        ));
+    }
+    if think_has_pending_bytes_1129_ir(req.messages.len() as u64) {
+        if let Some((_, last_user)) = req.messages.iter().rev().find(|(r, c)| {
+            r.eq_ignore_ascii_case("user") && think_has_pending_bytes_1129_ir(c.trim().len() as u64)
+        }) {
+            let v = detect_cjk_prompt_variant(last_user);
+            if v != CjkHanVariant::None {
+                return v;
+            }
+        }
+        for (role, content) in req.messages.iter().rev() {
+            if (role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("system"))
+                && think_has_pending_bytes_1129_ir(content.trim().len() as u64)
+            {
+                let v = detect_cjk_prompt_variant(content);
+                if v != CjkHanVariant::None {
+                    return v;
+                }
+            }
+        }
+        return CjkHanVariant::None;
+    }
+    detect_cjk_prompt_variant(&req.prompt)
 }
 
 /// Sliding-window size (in tokens) for `ScriptGuard` adaptive cross-script unlock (`#614`).
@@ -996,15 +946,19 @@ pub fn classify_unicode_script(ch: char) -> ScriptKind {
     }
 }
 
-/// Deterministic `ScriptGuard` adaptive-unlock state machine (`Issue #585`, hardened `#614`).
+/// Deterministic `ScriptGuard` state machine (`Issue #585`, `#614`, `#1685`).
 ///
 /// Tracks:
-/// 1. Fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) across streaming tokens.
-/// 2. A `16`-token sliding window (`SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS`) per disallowed script so
-///    explicit cross-script translation requests permanently unlock even across neutral/ASCII gaps.
+/// 1. Resolved symmetric CJK target variant (`None` / `Ja` / `ZhHans` / `ZhHant`).
+/// 2. Fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) across streaming tokens.
+/// 3. A `16`-token sliding window (`SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS`) restricted strictly to
+///    non-strict cross-script translation families (`Hangul`, `Cyrillic`, `Arabic`, `Hebrew`,
+///    `Greek`, `Devanagari`, `Thai`), so intra-CJK Hanzi/Kana variant leaks and `*-strict` modes
+///    can **never** trigger permanent unlock in long-form generation (`#1685`).
 #[derive(Debug, Clone)]
 pub struct ScriptGuardState {
     mode: ScriptFilterMode,
+    target_variant: CjkHanVariant,
     active_for_prompt: bool,
     in_fenced_code: bool,
     fence_char: u8,
@@ -1019,13 +973,36 @@ pub struct ScriptGuardState {
 
 impl ScriptGuardState {
     pub fn new(mode: ScriptFilterMode, prompt_text: &str) -> Self {
-        let active_for_prompt = match mode {
-            ScriptFilterMode::Off => false,
-            ScriptFilterMode::Ja => true,
-            ScriptFilterMode::Auto => contains_japanese_kana(prompt_text),
+        let (has_kana, hans_excl, hant_excl) = if mode == ScriptFilterMode::Auto {
+            analyze_cjk_prompt_signals(prompt_text)
+        } else {
+            (false, 0, 0)
         };
+        let target_variant = CjkHanVariant::from_lean_ir(script_resolve_target_variant_1685_ir(
+            mode.to_lean_ir(),
+            has_kana,
+            hans_excl,
+            hant_excl,
+        ));
+        Self::with_resolved_variant(mode, target_variant)
+    }
+
+    pub fn for_request(mode: ScriptFilterMode, req: &GenerationRequest) -> Self {
+        let target_variant = resolve_request_cjk_variant(mode, req);
+        Self::with_resolved_variant(mode, target_variant)
+    }
+
+    pub fn with_resolved_variant(mode: ScriptFilterMode, target_variant: CjkHanVariant) -> Self {
+        let active_for_prompt = script_guard_effective_mask_active_1685_ir(
+            mode.to_lean_ir(),
+            target_variant.to_lean_ir(),
+            false,
+            false,
+            false,
+        );
         Self {
             mode,
+            target_variant,
             active_for_prompt,
             in_fenced_code: false,
             fence_char: 0,
@@ -1044,11 +1021,22 @@ impl ScriptGuardState {
         self.mode
     }
 
+    #[inline]
+    pub fn target_variant(&self) -> CjkHanVariant {
+        self.target_variant
+    }
+
+    #[inline]
+    pub fn is_active_for_prompt(&self) -> bool {
+        self.active_for_prompt
+    }
+
     /// Returns `true` when filtering should be enforced on the next token's logits.
     #[inline]
     pub fn is_mask_active(&self) -> bool {
-        script_guard_mask_active_1129_ir(
-            self.active_for_prompt,
+        script_guard_effective_mask_active_1685_ir(
+            self.mode.to_lean_ir(),
+            self.target_variant.to_lean_ir(),
             self.permanently_unlocked,
             self.in_fenced_code,
             self.in_inline_code,
@@ -1070,10 +1058,12 @@ impl ScriptGuardState {
         self.permanently_unlocked || self.unlocked_scripts[kind as usize]
     }
 
-    /// Observes a pre-mask candidate token at the current stream position (`#614`).
-    /// If the token contains a disallowed script that was also requested within the last
-    /// `SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS` (`16`) tokens (even across neutral/ASCII tokens),
-    /// permanently unlocks that script and returns `true`.
+    /// Observes a pre-mask candidate token at the current stream position (`#614` / `#1685`).
+    /// Governed by Lean 4 `script_guard_allows_unlock_1685_ir`:
+    /// - In `*-strict` modes: NEVER unlocks (`false`).
+    /// - For intra-CJK `ScriptKind::Han` (`3`) or `ScriptKind::Kana` (`2`): NEVER unlocks (`false`).
+    /// - In non-strict modes for cross-script foreign families (`Hangul`, `Cyrillic`, `Arabic`, ...):
+    ///   permanently unlocks if requested twice within `SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS` (`16`).
     pub fn observe_candidate_hit(&mut self, token_bytes: &[u8]) -> bool {
         if !script_guard_can_observe_hit_1129_ir(self.active_for_prompt, self.permanently_unlocked)
         {
@@ -1084,13 +1074,19 @@ impl ScriptGuardState {
         };
         let mut unlocked_now = false;
         for ch in s.chars() {
-            if is_allowed_japanese_char(ch) {
+            if is_allowed_cjk_variant_char(self.target_variant, ch) {
                 continue;
             }
             let kind = classify_unicode_script(ch);
             let idx = kind as usize;
             if let Some(prev) = self.last_hit_pos[idx] {
-                if script_guard_within_unlock_window_1129_ir(self.pos as u64, prev as u64) {
+                if script_guard_allows_unlock_1685_ir(
+                    self.mode.to_lean_ir(),
+                    self.target_variant.to_lean_ir(),
+                    idx as u64,
+                    self.pos as u64,
+                    prev as u64,
+                ) {
                     self.unlocked_scripts[idx] = true;
                     self.permanently_unlocked = true;
                     unlocked_now = true;
@@ -1113,7 +1109,7 @@ impl ScriptGuardState {
     }
 
     fn flush_run(&mut self) {
-        if self.run_len == 0 {
+        if !think_has_pending_bytes_1129_ir(self.run_len as u64) {
             return;
         }
         let ch = self.run_char;
@@ -1177,15 +1173,39 @@ impl ScriptGuardState {
     /// Apply `bitset` to `logits` in-place when active and locked; exact `0-ULP` identity when off/unlocked.
     #[inline]
     pub fn apply_to_logits(&self, logits: &mut [f32], bitset: &AllowBitset) {
-        if script_guard_mask_active_1129_ir(
-            self.active_for_prompt,
-            self.permanently_unlocked,
-            self.in_fenced_code,
-            self.in_inline_code,
-        ) {
+        if self.is_mask_active() {
             bitset.apply_to_logits(logits);
         }
     }
+}
+
+/// Precompute a vocabulary `AllowBitset` for any `CjkHanVariant` (`#1685`, `0` external deps).
+/// Returns `(bitset, disallowed_count)`.
+pub fn build_cjk_variant_allow_bitset<'a>(
+    variant: CjkHanVariant,
+    n_vocab: usize,
+    is_special: impl Fn(u32) -> bool,
+    decode_bytes: impl Fn(u32) -> &'a [u8],
+) -> (AllowBitset, usize) {
+    let mut bitset = AllowBitset::new_all(n_vocab);
+    if variant == CjkHanVariant::None {
+        return (bitset, 0);
+    }
+    let mut disallowed = 0usize;
+    for id in 0..n_vocab {
+        let tid = id as u32;
+        if is_special(tid) {
+            continue;
+        }
+        let raw = decode_bytes(tid);
+        if let Ok(s) = std::str::from_utf8(raw) {
+            if !s.chars().all(|ch| is_allowed_cjk_variant_char(variant, ch)) {
+                bitset.disallow(id);
+                disallowed += 1;
+            }
+        }
+    }
+    (bitset, disallowed)
 }
 
 /// Precompute a vocabulary `AllowBitset` for `--script-filter ja` (`0` external deps).
@@ -1195,22 +1215,255 @@ pub fn build_japanese_script_allow_bitset<'a>(
     is_special: impl Fn(u32) -> bool,
     decode_bytes: impl Fn(u32) -> &'a [u8],
 ) -> (AllowBitset, usize) {
-    let mut bitset = AllowBitset::new_all(n_vocab);
-    let mut disallowed = 0usize;
-    for id in 0..n_vocab {
-        let tid = id as u32;
-        if is_special(tid) {
-            continue;
+    build_cjk_variant_allow_bitset(CjkHanVariant::Ja, n_vocab, is_special, decode_bytes)
+}
+
+/// Lazy thread-safe per-vocabulary `AllowBitset` cache for all 3 symmetric CJK variants (`#1685`).
+///
+/// Allocates `0 B` when `--script-filter off` and no per-request `"script_filter"` is sent,
+/// while supporting both upfront startup prewarming and `< 2 ms` on-demand per-request caching.
+#[derive(Default)]
+pub struct CjkScriptBitsetCache {
+    ja: OnceLock<(Arc<AllowBitset>, usize)>,
+    zh_hans: OnceLock<(Arc<AllowBitset>, usize)>,
+    zh_hant: OnceLock<(Arc<AllowBitset>, usize)>,
+}
+
+impl CjkScriptBitsetCache {
+    pub const fn new() -> Self {
+        Self {
+            ja: OnceLock::new(),
+            zh_hans: OnceLock::new(),
+            zh_hant: OnceLock::new(),
         }
-        let raw = decode_bytes(tid);
-        if let Ok(s) = std::str::from_utf8(raw) {
-            if !s.chars().all(is_allowed_japanese_char) {
-                bitset.disallow(id);
-                disallowed += 1;
+    }
+
+    pub fn get_or_init_with_count<'a>(
+        &self,
+        variant: CjkHanVariant,
+        n_vocab: usize,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> Option<(Arc<AllowBitset>, usize)> {
+        let cell = match variant {
+            CjkHanVariant::None => return None,
+            CjkHanVariant::Ja => &self.ja,
+            CjkHanVariant::ZhHans => &self.zh_hans,
+            CjkHanVariant::ZhHant => &self.zh_hant,
+        };
+        let (bs, dis) = cell.get_or_init(|| {
+            let (b, d) = build_cjk_variant_allow_bitset(variant, n_vocab, is_special, decode_bytes);
+            (Arc::new(b), d)
+        });
+        Some((Arc::clone(bs), *dis))
+    }
+
+    pub fn prewarm_for_mode<'a>(
+        &self,
+        mode: ScriptFilterMode,
+        n_vocab: usize,
+        is_special: impl Fn(u32) -> bool + Copy,
+        decode_bytes: impl Fn(u32) -> &'a [u8] + Copy,
+    ) {
+        match mode {
+            ScriptFilterMode::Off => {}
+            ScriptFilterMode::Ja | ScriptFilterMode::JaStrict => {
+                let _ = self.get_or_init_with_count(
+                    CjkHanVariant::Ja,
+                    n_vocab,
+                    is_special,
+                    decode_bytes,
+                );
+            }
+            ScriptFilterMode::ZhHans | ScriptFilterMode::ZhHansStrict => {
+                let _ = self.get_or_init_with_count(
+                    CjkHanVariant::ZhHans,
+                    n_vocab,
+                    is_special,
+                    decode_bytes,
+                );
+            }
+            ScriptFilterMode::ZhHant | ScriptFilterMode::ZhHantStrict => {
+                let _ = self.get_or_init_with_count(
+                    CjkHanVariant::ZhHant,
+                    n_vocab,
+                    is_special,
+                    decode_bytes,
+                );
+            }
+            ScriptFilterMode::Auto => {
+                for v in [
+                    CjkHanVariant::Ja,
+                    CjkHanVariant::ZhHans,
+                    CjkHanVariant::ZhHant,
+                ] {
+                    let _ = self.get_or_init_with_count(v, n_vocab, is_special, decode_bytes);
+                }
             }
         }
     }
-    (bitset, disallowed)
+}
+
+/// Borrowed row-wise `ScriptGuard` filter callback for immutable-engine verify loops (`#1685`).
+pub type RowScriptFilter1685<'a, E, R> =
+    Option<&'a mut dyn FnMut(&E, R, u32) -> Result<u32, String>>;
+
+/// Borrowed row-wise `ScriptGuard` filter callback for mutable-engine verify loops (`#1685`).
+pub type RowScriptFilterMut1685<'a, E, R> =
+    Option<&'a mut dyn FnMut(&mut E, R, u32) -> Result<u32, String>>;
+
+/// Shared stateful per-turn `ScriptGuard` filter wired across all 6 model serving backends (`#1685`).
+///
+/// Implements the `masked_argmax_subset_fast_accept_1685` fast-accept theorem:
+/// - When `Off` or `CjkHanVariant::None`: `is_enabled() == false` (`0` overhead, `100% 0-ULP`).
+/// - On greedy steps when active: checks `bitset.is_allowed(cand_tok)` in `~1 ns` with `0 B` D2H,
+///   invoking `fetch_logits` ONLY on the rare step where `cand_tok` actually leaks a disallowed
+///   CJK variant or foreign script outside fenced/inline code spans.
+#[derive(Clone)]
+pub struct TurnScriptFilter {
+    pub guard: ScriptGuardState,
+    pub bitset: Option<Arc<AllowBitset>>,
+}
+
+impl TurnScriptFilter {
+    pub fn disabled() -> Self {
+        Self {
+            guard: ScriptGuardState::with_resolved_variant(
+                ScriptFilterMode::Off,
+                CjkHanVariant::None,
+            ),
+            bitset: None,
+        }
+    }
+
+    pub fn for_request<'a>(
+        default_mode: ScriptFilterMode,
+        req: &GenerationRequest,
+        cache: &CjkScriptBitsetCache,
+        n_vocab: usize,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> Self {
+        let eff_mode = req.script_filter.unwrap_or(default_mode);
+        if eff_mode == ScriptFilterMode::Off {
+            return Self::disabled();
+        }
+        let guard = ScriptGuardState::for_request(eff_mode, req);
+        let bitset = cache
+            .get_or_init_with_count(guard.target_variant(), n_vocab, is_special, decode_bytes)
+            .map(|(bs, _)| bs);
+        Self { guard, bitset }
+    }
+
+    pub fn for_prompt<'a>(
+        mode: ScriptFilterMode,
+        prompt_text: &str,
+        cache: &CjkScriptBitsetCache,
+        n_vocab: usize,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> (Self, usize) {
+        if mode == ScriptFilterMode::Off {
+            return (Self::disabled(), 0);
+        }
+        let guard = ScriptGuardState::new(mode, prompt_text);
+        match cache.get_or_init_with_count(
+            guard.target_variant(),
+            n_vocab,
+            is_special,
+            decode_bytes,
+        ) {
+            Some((bs, dis)) => (
+                Self {
+                    guard,
+                    bitset: Some(bs),
+                },
+                dis,
+            ),
+            None => (
+                Self {
+                    guard,
+                    bitset: None,
+                },
+                0,
+            ),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.bitset.is_some() && self.guard.is_active_for_prompt()
+    }
+
+    #[inline]
+    pub fn is_mask_active(&self) -> bool {
+        self.bitset.is_some() && self.guard.is_mask_active()
+    }
+
+    #[inline]
+    pub fn active_bitset(&self) -> Option<&AllowBitset> {
+        if self.guard.is_mask_active() {
+            self.bitset.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Observe an already-selected token's bytes and return `true` if `is_mask_active()` changed.
+    #[inline]
+    pub fn observe_emitted_token<'a>(
+        &mut self,
+        tok: u32,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> bool {
+        if !self.is_enabled() || is_special(tok) {
+            return false;
+        }
+        self.guard.observe_bytes(decode_bytes(tok))
+    }
+
+    /// Validates `cand_tok` via `masked_argmax_subset_fast_accept_1685` (`~1 ns`, `0 B` D2H on
+    /// allowed tokens), lazily invoking `fetch_logits` ONLY when `is_mask_active()` holds and
+    /// `cand_tok` is disallowed, then advances fence/inline-code tracking on the chosen token.
+    pub fn filter_and_observe_token<'a, F>(
+        &mut self,
+        cand_tok: u32,
+        fallback_id: u32,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+        fetch_logits: F,
+    ) -> Result<u32, String>
+    where
+        F: FnOnce() -> Result<Vec<f32>, String>,
+    {
+        let Some(ref bs) = self.bitset else {
+            return Ok(cand_tok);
+        };
+        if is_special(cand_tok) {
+            return Ok(cand_tok);
+        }
+        if !self.guard.is_mask_active() {
+            let _ = self.guard.observe_bytes(decode_bytes(cand_tok));
+            return Ok(cand_tok);
+        }
+        if bs.is_allowed(cand_tok as usize) {
+            let _ = self.guard.observe_bytes(decode_bytes(cand_tok));
+            return Ok(cand_tok);
+        }
+        let cand_bytes = decode_bytes(cand_tok);
+        let unlocked = self.guard.observe_candidate_hit(cand_bytes);
+        if unlocked || !self.guard.is_mask_active() {
+            let _ = self.guard.observe_bytes(cand_bytes);
+            return Ok(cand_tok);
+        }
+        let logits = fetch_logits()?;
+        let chosen = crate::serving::masked_argmax_with_allow_or(&logits, bs, fallback_id);
+        if !is_special(chosen) {
+            let _ = self.guard.observe_bytes(decode_bytes(chosen));
+        }
+        Ok(chosen)
+    }
 }
 
 #[cfg(test)]
@@ -1755,5 +2008,193 @@ mod tests {
         assert_eq!(pcache.oversized_skips(), 1);
         assert!(pcache.insert_structured("high", &[turn], &[1, 2, 3]));
         assert_eq!(pcache.len(), 1);
+    }
+
+    #[test]
+    fn red_green_1685_symmetric_cjk_variants_auto_detect_and_long_form_strict_lock() {
+        // 1. Real Red→Green: Two consecutive leaked Simplified Chinese candidates ("这", "个")
+        //    within the 16-token sliding window inside a 2,500-token Japanese response MUST NOT
+        //    unlock `ScriptGuardState` (neither in `Ja`, `Auto`, nor `JaStrict`)!
+        //    Pre-fix: `observe_candidate_hit("个")` hit `ScriptKind::Han` twice within 16 tokens,
+        //    setting `permanently_unlocked = true` and dropping `is_mask_active()` to `false`!
+        for mode in [
+            ScriptFilterMode::Ja,
+            ScriptFilterMode::Auto,
+            ScriptFilterMode::JaStrict,
+        ] {
+            let mut guard =
+                ScriptGuardState::new(mode, "長文の日本語でアーキテクチャを解説してください。");
+            assert_eq!(guard.target_variant(), CjkHanVariant::Ja);
+            assert!(guard.is_mask_active());
+            for step in 0..2500 {
+                if step % 200 == 50 {
+                    // Double Simplified-Chinese leak attempt within <= 16 tokens:
+                    assert!(!guard.observe_candidate_hit("这".as_bytes()));
+                    guard.observe_bytes("この".as_bytes());
+                    assert!(!guard.observe_candidate_hit("个".as_bytes()));
+                    guard.observe_bytes("設計".as_bytes());
+                    assert!(!guard.observe_candidate_hit("问题".as_bytes()));
+                    guard.observe_bytes("問題".as_bytes());
+                    assert!(
+                        !guard.is_permanently_unlocked(),
+                        "mode={mode:?} step={step}: intra-CJK double hit must NEVER unlock!"
+                    );
+                    assert!(guard.is_mask_active());
+                } else if step == 1000 {
+                    // Code fence temporarily exempts identifiers/comments, then re-locks cleanly!
+                    assert!(guard.observe_bytes(b"```rust\n"));
+                    assert!(!guard.is_mask_active());
+                    guard.observe_bytes("let msg = \"这个问题\";\n".as_bytes());
+                    assert!(!guard.is_mask_active());
+                    assert!(guard.observe_bytes(b"```\n"));
+                    assert!(guard.is_mask_active());
+                } else {
+                    guard.observe_bytes("推論処理".as_bytes());
+                    assert!(guard.is_mask_active());
+                }
+            }
+        }
+
+        // 2. `*-strict` modes NEVER unlock even on repeated cross-script foreign hits (Hangul/Cyrillic),
+        //    while inline & fenced code blocks remain exempt (`code_span_always_exempt_1685`).
+        for (mode, prompt, expected_var) in [
+            (ScriptFilterMode::JaStrict, "日本語", CjkHanVariant::Ja),
+            (
+                ScriptFilterMode::ZhHansStrict,
+                "请用简体中文解释",
+                CjkHanVariant::ZhHans,
+            ),
+            (
+                ScriptFilterMode::ZhHantStrict,
+                "請用繁體中文解釋",
+                CjkHanVariant::ZhHant,
+            ),
+        ] {
+            let mut g = ScriptGuardState::new(mode, prompt);
+            assert_eq!(g.target_variant(), expected_var);
+            assert!(g.mode().is_strict());
+            assert!(g.is_mask_active());
+            assert!(!g.observe_candidate_hit("\u{C548}".as_bytes()));
+            g.observe_bytes(b" ");
+            assert!(!g.observe_candidate_hit("\u{B155}".as_bytes()));
+            assert!(!g.is_permanently_unlocked());
+            assert!(g.is_mask_active());
+            // Inline code span still exempts and re-locks:
+            assert!(g.observe_bytes(b"`"));
+            assert!(!g.is_mask_active());
+            assert!(g.observe_bytes(b"foo_bar`"));
+            assert!(g.is_mask_active());
+        }
+
+        // 3. Disjoint `Auto` prompt detection & safe ambiguous fallback (`auto_detection_disjoint_fallback_1685`):
+        assert_eq!(
+            detect_cjk_prompt_variant("Rustで高速なサーバを書いて"),
+            CjkHanVariant::Ja
+        );
+        // Middle dot `・` (U+30FB) in Chinese foreign names must NOT false-trigger Japanese Kana!
+        assert_eq!(
+            detect_cjk_prompt_variant("请详细介绍阿尔伯特・爱因斯坦的相对论"),
+            CjkHanVariant::ZhHans
+        );
+        assert_eq!(
+            detect_cjk_prompt_variant("請詳細說明臺灣半導體產業與阿爾伯特・愛因斯坦的貢獻"),
+            CjkHanVariant::ZhHant
+        );
+        // Shared-only Hanzi ("日本東京大學") or pure English or mixed Simplified+Traditional -> safe None!
+        assert_eq!(
+            detect_cjk_prompt_variant("日本山水日月"),
+            CjkHanVariant::None
+        );
+        assert_eq!(
+            detect_cjk_prompt_variant("Implement quicksort in Rust"),
+            CjkHanVariant::None
+        );
+        assert_eq!(
+            detect_cjk_prompt_variant("简体与繁體混合比較"),
+            CjkHanVariant::None
+        );
+
+        // 4. Symmetric 3-Variant CJK `TurnScriptFilter` + `masked_argmax_subset_fast_accept_1685`:
+        let vocab = [
+            "<|im_end|>", // 0 (special)
+            "江戸",       // 1 (JA-only `戸`)
+            "江户",       // 2 (ZH-Hans-only `户`)
+            "江戶",       // 3 (ZH-Hant-only `戶`)
+            "の",         // 4 (Kana: JA-only)
+            "```",        // 5 (code fence)
+        ];
+        let cache = CjkScriptBitsetCache::new();
+        let logits = vec![0.1f32, 8.0, 9.5, 9.0, 7.0, 1.0]; // raw argmax = 2 ("江户")
+
+        // Under JA-strict: raw candidate 2 ("江户") is rejected -> selects 1 ("江戸", 8.0)!
+        let (mut f_ja, _) = TurnScriptFilter::for_prompt(
+            ScriptFilterMode::JaStrict,
+            "日本語",
+            &cache,
+            vocab.len(),
+            |id| id == 0,
+            |id| vocab[id as usize].as_bytes(),
+        );
+        let picked_ja = f_ja
+            .filter_and_observe_token(
+                2,
+                0,
+                |id| id == 0,
+                |id| vocab[id as usize].as_bytes(),
+                || Ok(logits.clone()),
+            )
+            .unwrap();
+        assert_eq!(picked_ja, 1);
+
+        // Under ZH-Hans-strict: raw candidate 2 ("江户") fast-accepts with 0 logit fetches!
+        let (mut f_hans, _) = TurnScriptFilter::for_prompt(
+            ScriptFilterMode::ZhHansStrict,
+            "简体",
+            &cache,
+            vocab.len(),
+            |id| id == 0,
+            |id| vocab[id as usize].as_bytes(),
+        );
+        let picked_hans = f_hans
+            .filter_and_observe_token(
+                2,
+                0,
+                |id| id == 0,
+                |id| vocab[id as usize].as_bytes(),
+                || Err("fast-accept must NOT fetch logits when cand_tok is allowed!".to_string()),
+            )
+            .unwrap();
+        assert_eq!(picked_hans, 2);
+        // Kana token 4 ("の") is blocked in ZH-Hans -> reselects 2 ("江户", 9.5)!
+        let picked_no_kana = f_hans
+            .filter_and_observe_token(
+                4,
+                0,
+                |id| id == 0,
+                |id| vocab[id as usize].as_bytes(),
+                || Ok(logits.clone()),
+            )
+            .unwrap();
+        assert_eq!(picked_no_kana, 2);
+
+        // Under ZH-Hant-strict: raw candidate 2 ("江户") is rejected -> selects 3 ("江戶", 9.0)!
+        let (mut f_hant, _) = TurnScriptFilter::for_prompt(
+            ScriptFilterMode::ZhHantStrict,
+            "繁體",
+            &cache,
+            vocab.len(),
+            |id| id == 0,
+            |id| vocab[id as usize].as_bytes(),
+        );
+        let picked_hant = f_hant
+            .filter_and_observe_token(
+                2,
+                0,
+                |id| id == 0,
+                |id| vocab[id as usize].as_bytes(),
+                || Ok(logits.clone()),
+            )
+            .unwrap();
+        assert_eq!(picked_hant, 3);
     }
 }

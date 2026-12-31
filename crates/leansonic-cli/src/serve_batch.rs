@@ -58,6 +58,7 @@ struct Job {
     reasoning_budget_tokens: Option<usize>,
     forbid_thinking: bool,
     tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
+    script_filter: leansonic_core::serving::TurnScriptFilter,
 }
 
 struct PendingPrefill {
@@ -263,7 +264,9 @@ fn warmup_serve_engine(gpu: &mut Inkling2GpuEngine, spec_k: usize) {
 
 pub struct InklingBatchServingBackend {
     jobs: Mutex<Sender<Job>>,
-    tok: TiktokenBpe,
+    tok: Arc<TiktokenBpe>,
+    default_script_filter: leansonic_core::serving::ScriptFilterMode,
+    script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
     device_name: String,
     n_seqs: usize,
     max_ctx: usize,
@@ -271,20 +274,48 @@ pub struct InklingBatchServingBackend {
 }
 
 impl InklingBatchServingBackend {
+    #[allow(dead_code)]
     pub fn start(
         gpu: Inkling2GpuEngine,
         tok: TiktokenBpe,
         default_effort: String,
         spec_k: usize,
     ) -> Arc<Self> {
+        Self::start_with_script_filter(
+            gpu,
+            tok,
+            default_effort,
+            spec_k,
+            leansonic_core::serving::ScriptFilterMode::Off,
+        )
+    }
+
+    pub fn start_with_script_filter(
+        gpu: Inkling2GpuEngine,
+        tok: TiktokenBpe,
+        default_effort: String,
+        spec_k: usize,
+        default_script_filter: leansonic_core::serving::ScriptFilterMode,
+    ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel::<Job>();
         let device_name = gpu.ctx.device_name.clone();
         let n_seqs = gpu.n_seqs;
         let max_ctx = gpu.max_ctx;
-        thread::spawn(move || scheduler(gpu, rx, spec_k));
+        let tok = Arc::new(tok);
+        let tok_bg = Arc::clone(&tok);
+        let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
+        script_bitsets.prewarm_for_mode(
+            default_script_filter,
+            leansonic_core::inkling2_gpu::VOCAB,
+            |id| tok.is_special_token(id),
+            |id| tok.decode_token_bytes(id),
+        );
+        thread::spawn(move || scheduler(gpu, tok_bg, rx, spec_k));
         Arc::new(Self {
             jobs: Mutex::new(tx),
             tok,
+            default_script_filter,
+            script_bitsets,
             device_name,
             n_seqs,
             max_ctx,
@@ -437,13 +468,16 @@ fn drain_cancelled_active(active: &mut Vec<Active>, slots: &mut StickySlotTable)
     released
 }
 
-fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
+fn scheduler(mut gpu: Inkling2GpuEngine, tok: Arc<TiktokenBpe>, rx: Receiver<Job>, spec_k: usize) {
     let n_seqs = gpu.n_seqs;
     let copy_match = spec_copy_match();
     warmup_serve_engine(&mut gpu, spec_k);
     let mut slots = StickySlotTable::new(n_seqs);
     let mut active: Vec<Active> = Vec::new();
     let mut pending: Vec<PendingPrefill> = Vec::new();
+    let mut slot_sfs: Vec<leansonic_core::serving::TurnScriptFilter> = (0..n_seqs.max(1))
+        .map(|_| leansonic_core::serving::TurnScriptFilter::disabled())
+        .collect();
     let chunk_len = PREFILL_CHUNK_TOKENS.max(1);
     loop {
         // Admit waiting requests into sticky/free slots (block only when nothing is running).
@@ -502,6 +536,9 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             match init_res {
                 Ok(()) => {
                     gpu.set_seq_forbid_thinking(seq, job.forbid_thinking);
+                    if seq < slot_sfs.len() {
+                        slot_sfs[seq] = job.script_filter;
+                    }
                     pending.push(PendingPrefill {
                         seq,
                         prompt: job.prompt,
@@ -574,7 +611,27 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                                 &p,
                             );
                         } else if p.cursor >= p.prompt.len() {
-                            let t = t_opt.expect("final outer chunk always produces next token");
+                            let mut t =
+                                t_opt.expect("final outer chunk always produces next token");
+                            if p.seq < slot_sfs.len() && slot_sfs[p.seq].is_enabled() {
+                                if let Ok(ft) = slot_sfs[p.seq].filter_and_observe_token(
+                                    t,
+                                    TOK_END_SAMPLING,
+                                    |id| tok.is_special_token(id),
+                                    |id| tok.decode_token_bytes(id),
+                                    || {
+                                        let mut v = gpu.read_last_logits()?;
+                                        if p.forbid_thinking
+                                            && (TOK_CONTENT_THINKING as usize) < v.len()
+                                        {
+                                            v[TOK_CONTENT_THINKING as usize] = f32::NEG_INFINITY;
+                                        }
+                                        Ok(v)
+                                    },
+                                ) {
+                                    t = ft;
+                                }
+                            }
                             let turn_pipe = Active::make_turn_pipe(
                                 false,
                                 p.reasoning_budget_tokens,
@@ -621,7 +678,13 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             continue;
         }
         if spec_k > 0 && gpu.has_neural_drafter() {
-            if let Err(e) = spec_round(&mut gpu, &mut active, &mut slots, spec_k) {
+            if let Err(e) = spec_round(
+                &mut gpu,
+                &mut active,
+                &mut slots,
+                spec_k,
+                Some((tok.as_ref(), &mut slot_sfs)),
+            ) {
                 for a in active.drain(..) {
                     let _ = a.events.send(Event::Error(e.clone()));
                     slots.release_free(a.seq);
@@ -637,7 +700,37 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
             let seqs: Vec<usize> = chunk.iter().map(|a| a.seq).collect();
             let toks: Vec<u32> = chunk.iter().map(|a| a.cur).collect();
             match gpu.decode_round(&seqs, &toks) {
-                Ok(n) => next_all.extend(n),
+                Ok(mut n) => {
+                    for (row_idx, a) in chunk.iter().enumerate() {
+                        if a.seq < slot_sfs.len() && slot_sfs[a.seq].is_enabled() {
+                            match slot_sfs[a.seq].filter_and_observe_token(
+                                n[row_idx],
+                                TOK_END_SAMPLING,
+                                |id| tok.is_special_token(id),
+                                |id| tok.decode_token_bytes(id),
+                                || {
+                                    let mut v = gpu.read_batch_row_logits_1685(Some(row_idx))?;
+                                    if a.forbid_thinking
+                                        && (TOK_CONTENT_THINKING as usize) < v.len()
+                                    {
+                                        v[TOK_CONTENT_THINKING as usize] = f32::NEG_INFINITY;
+                                    }
+                                    Ok(v)
+                                },
+                            ) {
+                                Ok(ft) => n[row_idx] = ft,
+                                Err(e) => {
+                                    failed = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if failed.is_some() {
+                        break;
+                    }
+                    next_all.extend(n);
+                }
                 Err(e) => {
                     failed = Some(e);
                     break;
@@ -858,8 +951,12 @@ fn spec_round(
     active: &mut Vec<Active>,
     slots: &mut StickySlotTable,
     spec_k: usize,
+    sf_ctx: Option<(
+        &TiktokenBpe,
+        &mut [leansonic_core::serving::TurnScriptFilter],
+    )>,
 ) -> Result<(), String> {
-    spec_round_with_modes_1540(gpu, active, slots, spec_k, true, true)
+    spec_round_with_modes_1540(gpu, active, slots, spec_k, true, true, sf_ctx)
 }
 
 #[cfg(test)]
@@ -870,9 +967,18 @@ fn spec_round_with_mode_1523(
     spec_k: usize,
     allow_tool_think_spec: bool,
 ) -> Result<(), String> {
-    spec_round_with_modes_1540(gpu, active, slots, spec_k, allow_tool_think_spec, false)
+    spec_round_with_modes_1540(
+        gpu,
+        active,
+        slots,
+        spec_k,
+        allow_tool_think_spec,
+        false,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec_round_with_modes_1540(
     gpu: &mut Inkling2GpuEngine,
     active: &mut Vec<Active>,
@@ -880,6 +986,10 @@ fn spec_round_with_modes_1540(
     spec_k: usize,
     allow_tool_think_spec: bool,
     allow_forced_prefix_batch: bool,
+    mut sf_ctx: Option<(
+        &TiktokenBpe,
+        &mut [leansonic_core::serving::TurnScriptFilter],
+    )>,
 ) -> Result<(), String> {
     let n = active.len().min(MAX_MS_ROWS);
     // Drafting runs per sequence, so it pays off only for a few concurrent sequences
@@ -1030,11 +1140,14 @@ fn spec_round_with_modes_1540(
         })
         .collect();
     let refs: Vec<(usize, &[u32])> = runs.iter().map(|(s, r)| (*s, r.as_slice())).collect();
-    let preds = gpu.verify_round(&refs)?;
+    let mut preds = gpu.verify_round(&refs)?;
     let mut keep = Vec::with_capacity(n);
     let mut done = vec![false; n];
     let mut cache_ok = vec![true; n];
-    for (i, ((_, run), p)) in runs.iter().zip(&preds).enumerate() {
+    let mut flat_off = 0usize;
+    for (i, ((seq_i, run), p)) in runs.iter().zip(preds.iter_mut()).enumerate() {
+        let row_base = flat_off;
+        flat_off += run.len();
         if is_forced_batch[i] {
             let (keep_len, done_i) = consume_forced_prefix_verify_slot_1540(&mut active[i], run, p);
             keep.push(keep_len);
@@ -1043,8 +1156,38 @@ fn spec_round_with_modes_1540(
             continue;
         }
         let mut acc = 0;
-        while acc + 1 < run.len() && p[acc] == run[acc + 1] {
-            acc += 1;
+        if let Some((tok_ref, ref mut sfs)) = sf_ctx.as_mut() {
+            if *seq_i < sfs.len() && sfs[*seq_i].is_enabled() {
+                for k in 0..run.len() {
+                    let forbid_th = active[i].forbid_thinking;
+                    p[k] = sfs[*seq_i].filter_and_observe_token(
+                        p[k],
+                        TOK_END_SAMPLING,
+                        |id| tok_ref.is_special_token(id),
+                        |id| tok_ref.decode_token_bytes(id),
+                        || {
+                            let mut v = gpu.read_batch_row_logits_1685(Some(row_base + k))?;
+                            if forbid_th && (TOK_CONTENT_THINKING as usize) < v.len() {
+                                v[TOK_CONTENT_THINKING as usize] = f32::NEG_INFINITY;
+                            }
+                            Ok(v)
+                        },
+                    )?;
+                    if k + 1 < run.len() && p[k] == run[k + 1] {
+                        acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while acc + 1 < run.len() && p[acc] == run[acc + 1] {
+                    acc += 1;
+                }
+            }
+        } else {
+            while acc + 1 < run.len() && p[acc] == run[acc + 1] {
+                acc += 1;
+            }
         }
         if run.len() > 1 {
             let rate = (acc as f32) / ((run.len() - 1) as f32);
@@ -1238,6 +1381,14 @@ impl ServingBackend for InklingBatchServingBackend {
         } else {
             None
         };
+        let script_filter = leansonic_core::serving::TurnScriptFilter::for_request(
+            self.default_script_filter,
+            req,
+            &self.script_bitsets,
+            leansonic_core::inkling2_gpu::VOCAB,
+            |id| self.tok.is_special_token(id),
+            |id| self.tok.decode_token_bytes(id),
+        );
         let (etx, erx) = mpsc::channel();
         self.jobs
             .lock()
@@ -1250,6 +1401,7 @@ impl ServingBackend for InklingBatchServingBackend {
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 forbid_thinking,
                 tool_enforcer,
+                script_filter,
             })
             .map_err(|_| "scheduler stopped".to_string())?;
         let mut dec = InklingChannelDecoder::new_for_effort_with_tools(effort, tools_active);
@@ -2675,6 +2827,7 @@ mod tests {
                         spec_k,
                         true,
                         forced_batch,
+                        None,
                     )
                     .expect("spec_round 1540");
                 } else {
@@ -2833,7 +2986,7 @@ mod tests {
                     .and_then(|x| x.turn_pipe.tool_enforcer_ref())
                     .is_some_and(|e| e.is_forcing_active() && e.step_mode() == 4);
                 let rt0 = Instant::now();
-                spec_round_with_modes_1540(g, &mut active, &mut slots, 7, true, forced_batch)
+                spec_round_with_modes_1540(g, &mut active, &mut slots, 7, true, forced_batch, None)
                     .expect("c2 spec_round");
                 let now = Instant::now();
                 let round_ms = now.duration_since(rt0).as_secs_f64() * 1e3;

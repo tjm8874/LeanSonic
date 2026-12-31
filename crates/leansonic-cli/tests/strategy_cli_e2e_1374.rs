@@ -284,3 +284,113 @@ fn e2e_strategy_cli_canonical_identity_not_matched_by_display_name_1407() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Gate 5 Out-of-Process Compiled-Binary HTTP E2E for Issue `#1685`:
+/// Verifies `leansonic serve --script-filter auto` and per-request `"script_filter"`
+/// (`"off"`, `"auto"`, `"ja-strict"`, `"zh-hans-strict"`, `"zh-hant-strict"`, plus HTTP `400`
+/// rejection on unknown modes) end-to-end over TCP `/v1/chat/completions`.
+#[test]
+fn e2e_serve_http_cjk_script_filter_modes_and_bad_mode_400_1685() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().expect("local_addr").port()
+    };
+    let child = Command::new(leansonic_bin())
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--script-filter",
+            "auto",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn leansonic serve");
+    let _guard = ChildGuard(child);
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(&addr) {
+            let _ = s.write_all(
+                format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("200 OK") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for leansonic serve /health on {addr}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let post_json = |body: &str| -> String {
+        let mut s = TcpStream::connect(&addr).expect("connect to server");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).expect("write HTTP request");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read HTTP response");
+        resp
+    };
+
+    for (mode, prompt) in [
+        ("off", "Hello world"),
+        ("auto", "日本語で説明してください"),
+        ("auto", "请用简体中文介绍软件开发"),
+        ("auto", "請用繁體中文介紹軟體開發"),
+        ("ja-strict", "日本語で詳しく解説してください"),
+        ("zh-hans-strict", "请详细介绍阿尔伯特・爱因斯坦"),
+        ("zh-hant-strict", "請詳細介紹阿爾伯特・愛因斯坦"),
+    ] {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"{prompt}"}}],"max_tokens":8,"stream":false,"script_filter":"{mode}"}}"#
+        );
+        let resp = post_json(&body);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for script_filter={mode}, got:\n{resp}"
+        );
+        assert!(
+            resp.contains("\"choices\":"),
+            "missing choices in 200 OK response for {mode}:\n{resp}"
+        );
+    }
+
+    let bad_resp = post_json(
+        r#"{"messages":[{"role":"user","content":"test"}],"max_tokens":4,"stream":false,"script_filter":"bogus-cjk-mode"}"#,
+    );
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 Bad Request on invalid script_filter, got:\n{bad_resp}"
+    );
+    assert!(
+        bad_resp.contains("script_filter"),
+        "400 error payload must mention script_filter:\n{bad_resp}"
+    );
+}

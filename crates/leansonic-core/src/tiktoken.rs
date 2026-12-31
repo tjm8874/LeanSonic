@@ -65,6 +65,11 @@ pub enum TiktokenShortMergeMode1600 {
 }
 
 impl TiktokenBpe {
+    #[inline]
+    pub fn is_special_token(&self, id: u32) -> bool {
+        is_inkling2_control_token(id)
+    }
+
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = model_dir.as_ref();
         let mut candidates = vec![

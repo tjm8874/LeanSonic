@@ -10,13 +10,13 @@ use std::time::Instant;
 use leansonic_core::generated_spec::PREFILL_CHUNK_TOKENS;
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
 use leansonic_core::qwen38_dmtp::{
-    dmtp_spec_decode_tokens_cancellable as q38_dmtp_spec_decode_tokens_cancellable,
+    dmtp_spec_decode_tokens_cancellable_with_filter_1685 as q38_dmtp_spec_decode_tokens_cancellable_with_filter_1685,
     dmtp_spec_prefill_prompt as q38_dmtp_spec_prefill_prompt, Qwen38DmtpDrafter,
 };
-use leansonic_core::qwen38_gpu::Qwen38GpuEngine;
+use leansonic_core::qwen38_gpu::{Qwen38GpuEngine, Q38_VOCAB};
 use leansonic_core::qwen38_mtp::{
-    spec_decode_tokens as q38_spec_decode_tokens,
-    spec_decode_tokens_auto as q38_spec_decode_tokens_auto,
+    spec_decode_tokens_auto_with_filter_1685 as q38_spec_decode_tokens_auto_with_filter_1685,
+    spec_decode_tokens_with_filter_1685 as q38_spec_decode_tokens_with_filter_1685,
     spec_prefill_prompt_with_early_token as q38_spec_prefill_prompt_with_early_token,
     spec_reserve_verify as q38_spec_reserve_verify, Qwen38MtpDrafter, SpecStats as Q38SpecStats,
 };
@@ -101,6 +101,8 @@ pub(crate) struct InklingGpuServingBackend {
     pub(crate) device_name: String,
     pub(crate) spec_k: usize,
     pub(crate) default_effort: String,
+    pub(crate) script_filter: leansonic_core::serving::ScriptFilterMode,
+    pub(crate) script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
 }
 
 impl ServingBackend for InklingGpuServingBackend {
@@ -189,13 +191,21 @@ impl ServingBackend for InklingGpuServingBackend {
         }
 
         let delta_prompt = &prompt_ids[reuse_len..];
-        let (next, _prefill_ms) = match gpu.prefill_tokens(delta_prompt) {
+        let (mut next, _prefill_ms) = match gpu.prefill_tokens(delta_prompt) {
             Ok(v) => v,
             Err(e) => {
                 slots.release_free(0);
                 return Err(e);
             }
         };
+        let mut turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+            self.script_filter,
+            req,
+            &self.script_bitsets,
+            leansonic_core::inkling2_gpu::VOCAB,
+            |id| self.tok.is_special_token(id),
+            |id| self.tok.decode_token_bytes(id),
+        );
         let tools_active = leansonic_core::generated_low_ir::serving_tools_allow_call_1443_ir(
             !req.tools.is_empty(),
             matches!(
@@ -217,6 +227,15 @@ impl ServingBackend for InklingGpuServingBackend {
             );
         };
         let (generated, terminal_tok) = if req.reasoning_budget_tokens.is_some() {
+            if turn_sf.is_enabled() {
+                next = turn_sf.filter_and_observe_token(
+                    next,
+                    TOK_END_SAMPLING,
+                    |id| self.tok.is_special_token(id),
+                    |id| self.tok.decode_token_bytes(id),
+                    || gpu.read_last_logits(),
+                )?;
+            }
             // Issue `#1352`: Enforce exact `ReasoningBudgetGuard` on Inkling-2 C=1 serving.
             let mut budget_guard =
                 leansonic_core::serving::ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
@@ -267,9 +286,39 @@ impl ServingBackend for InklingGpuServingBackend {
                 if generated.len() >= max_new {
                     break;
                 }
-                cur = gpu.forward_greedy_token(cur)?;
+                let raw_cur = gpu.forward_greedy_token(cur)?;
+                cur = if turn_sf.is_enabled() {
+                    turn_sf.filter_and_observe_token(
+                        raw_cur,
+                        TOK_END_SAMPLING,
+                        |id| self.tok.is_special_token(id),
+                        |id| self.tok.decode_token_bytes(id),
+                        || gpu.read_last_logits(),
+                    )?
+                } else {
+                    raw_cur
+                };
             }
             (generated, terminal_tok)
+        } else if turn_sf.is_enabled() {
+            let tok_ref = &self.tok;
+            let mut rf = |eng: &Inkling2GpuEngine, row_opt: Option<usize>, cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    TOK_END_SAMPLING,
+                    |id| tok_ref.is_special_token(id),
+                    |id| tok_ref.decode_token_bytes(id),
+                    || eng.read_batch_row_logits_1685(row_opt),
+                )
+            };
+            gpu.generate_greedy_tokens_with_filter_1685(
+                next,
+                max_new,
+                Some(TOK_END_SAMPLING),
+                &prompt_ids,
+                Some(&mut rf),
+                emit_ink_tok,
+            )?
         } else {
             gpu.generate_greedy_tokens(
                 next,
@@ -336,6 +385,8 @@ pub(crate) struct QwenGpuServingBackend {
     /// `--spec auto` (#297): per-cycle suffix-vs-MTP choice, `spec_k` = MTP depth cap.
     pub(crate) spec_auto: bool,
     pub(crate) default_effort: String,
+    pub(crate) script_filter: leansonic_core::serving::ScriptFilterMode,
+    pub(crate) script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
 }
 
 impl ServingBackend for QwenGpuServingBackend {
@@ -493,8 +544,17 @@ impl ServingBackend for QwenGpuServingBackend {
                 on_event,
             );
         };
+        let mut turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+            self.script_filter,
+            req,
+            &self.script_bitsets,
+            Q38_VOCAB,
+            |id| self.tok.is_special_token(id),
+            |id| self.tok.decode_token_bytes(id),
+        );
+        let sf_enabled = turn_sf.is_enabled();
         let mut early_emitted_first = false;
-        let (next, first_draft, _prefill_ms) = if let (Some(mtp), Some(dmtp)) =
+        let (mut next, first_draft, _prefill_ms) = if let (Some(mtp), Some(dmtp)) =
             (mtp_opt.as_mut(), dmtp_opt.as_mut())
         {
             let r =
@@ -519,7 +579,7 @@ impl ServingBackend for QwenGpuServingBackend {
                 delta_prompt,
                 max_new > 0,
                 |tok1| {
-                    if max_new > 0 && !stops.contains(&tok1) {
+                    if !sf_enabled && max_new > 0 && !stops.contains(&tok1) {
                         emit_tok(tok1);
                         early_emitted_first = true;
                     }
@@ -553,6 +613,15 @@ impl ServingBackend for QwenGpuServingBackend {
             };
             (n0, 0, p_ms)
         };
+        if sf_enabled {
+            next = turn_sf.filter_and_observe_token(
+                next,
+                QWEN_TOK_IM_END,
+                |id| self.tok.is_special_token(id),
+                |id| self.tok.decode_token_bytes(id),
+                || gpu.read_last_logits(),
+            )?;
+        }
         // Issue #1353: Snapshot prompt-end PLE+GDN recurrent state to host RAM (+0 B VRAM)
         // so branching/shared-system-prompt turns rewind cleanly without resetting to 0!
         if allow_reuse {
@@ -604,11 +673,38 @@ impl ServingBackend for QwenGpuServingBackend {
                 if out.len() >= max_new {
                     break;
                 }
-                cur = gpu.forward_greedy_token(cur)?;
+                let raw_cur = gpu.forward_greedy_token(cur)?;
+                cur = if sf_enabled {
+                    turn_sf.filter_and_observe_token(
+                        raw_cur,
+                        QWEN_TOK_IM_END,
+                        |id| self.tok.is_special_token(id),
+                        |id| self.tok.decode_token_bytes(id),
+                        || gpu.read_last_logits(),
+                    )?
+                } else {
+                    raw_cur
+                };
             }
             out
         } else if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
-            q38_dmtp_spec_decode_tokens_cancellable(
+            let tok_ref = &self.tok;
+            let mut rf = |eng: &Qwen38GpuEngine, row: usize, cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    QWEN_TOK_IM_END,
+                    |id| tok_ref.is_special_token(id),
+                    |id| tok_ref.decode_token_bytes(id),
+                    || {
+                        let mut logits = vec![0.0f32; Q38_VOCAB];
+                        eng.copy_verify_logits_row(row, &mut logits)?;
+                        Ok(logits)
+                    },
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilter1685<'_, Qwen38GpuEngine, usize> =
+                if sf_enabled { Some(&mut rf) } else { None };
+            q38_dmtp_spec_decode_tokens_cancellable_with_filter_1685(
                 gpu,
                 mtp,
                 dmtp,
@@ -620,11 +716,28 @@ impl ServingBackend for QwenGpuServingBackend {
                 &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                 Some(&_cancel),
                 &mut spec_stats,
+                rf_opt,
                 &mut on_tok,
             )?
         } else if let Some(mtp) = mtp_opt.as_mut() {
+            let tok_ref = &self.tok;
+            let mut rf = |eng: &Qwen38GpuEngine, row: usize, cand: u32| {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    QWEN_TOK_IM_END,
+                    |id| tok_ref.is_special_token(id),
+                    |id| tok_ref.decode_token_bytes(id),
+                    || {
+                        let mut logits = vec![0.0f32; Q38_VOCAB];
+                        eng.copy_verify_logits_row(row, &mut logits)?;
+                        Ok(logits)
+                    },
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilter1685<'_, Qwen38GpuEngine, usize> =
+                if sf_enabled { Some(&mut rf) } else { None };
             if self.spec_auto {
-                q38_spec_decode_tokens_auto(
+                q38_spec_decode_tokens_auto_with_filter_1685(
                     gpu,
                     mtp,
                     refs,
@@ -635,10 +748,11 @@ impl ServingBackend for QwenGpuServingBackend {
                     spec_k_auto,
                     &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                     &mut spec_stats,
+                    rf_opt,
                     &mut on_tok,
                 )?
             } else {
-                q38_spec_decode_tokens(
+                q38_spec_decode_tokens_with_filter_1685(
                     gpu,
                     mtp,
                     refs,
@@ -648,9 +762,32 @@ impl ServingBackend for QwenGpuServingBackend {
                     self.spec_k,
                     &[QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
                     &mut spec_stats,
+                    rf_opt,
                     &mut on_tok,
                 )?
             }
+        } else if sf_enabled {
+            let mut out = Vec::with_capacity(max_new);
+            let mut cur = next;
+            for step in 0..max_new {
+                if _cancel.load(std::sync::atomic::Ordering::Relaxed) || stops.contains(&cur) {
+                    break;
+                }
+                out.push(cur);
+                on_tok(cur);
+                if step + 1 == max_new {
+                    break;
+                }
+                let raw_cur = gpu.forward_greedy_token(cur)?;
+                cur = turn_sf.filter_and_observe_token(
+                    raw_cur,
+                    QWEN_TOK_IM_END,
+                    |id| self.tok.is_special_token(id),
+                    |id| self.tok.decode_token_bytes(id),
+                    || gpu.read_last_logits(),
+                )?;
+            }
+            out
         } else {
             gpu.generate_greedy_tokens(
                 next,
@@ -706,7 +843,7 @@ pub(crate) struct Qwen4GpuServingBackend {
     pub(crate) spec_auto: bool,
     pub(crate) default_effort: String,
     pub(crate) script_filter: leansonic_core::serving::ScriptFilterMode,
-    pub(crate) ja_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    pub(crate) script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
     pub(crate) prefix_token_cache: Mutex<leansonic_core::qwen_bpe::PrefixTokenCache>,
 }
 
@@ -858,15 +995,16 @@ impl ServingBackend for Qwen4GpuServingBackend {
             reuse_len = 0;
         }
         let _ = gpu.audit_dflash2_slot_alignment(slot_id);
-        let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
-        let mut script_guard =
-            leansonic_core::serving::ScriptGuardState::new(eff_script_filter, &req.prompt);
-        if let Some(ref bs) = self.ja_allow_bitset {
-            if script_guard.is_mask_active() {
-                gpu.set_allow_bitset(bs)?;
-            } else {
-                gpu.clear_allow_bitset();
-            }
+        let mut turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+            self.script_filter,
+            req,
+            &self.script_bitsets,
+            leansonic_core::qwen4_gpu::Q4_VOCAB,
+            |id| self.tok.is_special_token(id),
+            |id| self.tok.decode_token_bytes(id),
+        );
+        if let Some(bs) = turn_sf.active_bitset() {
+            gpu.set_allow_bitset(bs)?;
         } else {
             gpu.clear_allow_bitset();
         }
@@ -948,15 +1086,15 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             generated.push(next);
             emit_tok(next);
-            if let Some(ref bs) = self.ja_allow_bitset {
-                if !self.tok.is_special_token(next)
-                    && script_guard.observe_bytes(self.tok.decode_token_bytes(next))
-                {
-                    if script_guard.is_mask_active() {
-                        gpu.set_allow_bitset(bs)?;
-                    } else {
-                        gpu.clear_allow_bitset();
-                    }
+            if turn_sf.observe_emitted_token(
+                next,
+                |id| self.tok.is_special_token(id),
+                |id| self.tok.decode_token_bytes(id),
+            ) {
+                if let Some(bs) = turn_sf.active_bitset() {
+                    gpu.set_allow_bitset(bs)?;
+                } else {
+                    gpu.clear_allow_bitset();
                 }
             }
             if generated.len() >= max_new || cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1001,16 +1139,15 @@ impl ServingBackend for Qwen4GpuServingBackend {
                             } else {
                                 generated.push(etok);
                                 emit_tok(etok);
-                                if let Some(ref bs) = self.ja_allow_bitset {
-                                    if !self.tok.is_special_token(etok)
-                                        && script_guard
-                                            .observe_bytes(self.tok.decode_token_bytes(etok))
-                                    {
-                                        if script_guard.is_mask_active() {
-                                            gpu.set_allow_bitset(bs)?;
-                                        } else {
-                                            gpu.clear_allow_bitset();
-                                        }
+                                if turn_sf.observe_emitted_token(
+                                    etok,
+                                    |id| self.tok.is_special_token(id),
+                                    |id| self.tok.decode_token_bytes(id),
+                                ) {
+                                    if let Some(bs) = turn_sf.active_bitset() {
+                                        gpu.set_allow_bitset(bs)?;
+                                    } else {
+                                        gpu.clear_allow_bitset();
                                     }
                                 }
                                 if generated.len() >= max_new {
