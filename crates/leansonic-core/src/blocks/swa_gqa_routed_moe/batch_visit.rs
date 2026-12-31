@@ -4,7 +4,7 @@ use super::*;
 
 impl Inkling2GpuEngine {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_batch_visit(
+    pub(crate) fn enqueue_batch_visit(
         &self,
         stream: CUstream,
         il: usize,

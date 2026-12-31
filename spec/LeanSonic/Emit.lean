@@ -60,6 +60,8 @@ import LeanSonic.Proofs.NemoChonkMacroWy1679
 import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Proofs.NemoChonkMultiSlotServing1680
 import LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696
+import LeanSonic.Proofs.CudaFfiUnsafeContracts
+import LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -2582,6 +2584,36 @@ private def emitRustSpecPart3 : List String :=
     , "pub const Q4_QSA_SCORE_BM128_MIN_Q_1696_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.q4QsaScoreBm128MinQ1696 ++ ";"
     , ""
+    , "// Step 5 CUDA Driver FFI Safety & Self-SSOT Audit #32/#33 (`#1686`, `#1668`, `#1694`)"
+    , "pub const CUDA_FFI_D32_ELEM_BYTES_1686_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiD32ElemBytes1686 ++ ";"
+    , "pub const CUDA_FFI_D32_ALIGN_MASK_1686_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiD32AlignMask1686 ++ ";"
+    , "pub const CUDA_FFI_MIN_VMM_GRANULE_1686_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiMinVmmGranule1686 ++ ";"
+    , "pub const CUDA_FFI_MAX_GRID_YZ_1686_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiMaxGridYZ1686 ++ ";"
+    , "pub const CUDA_FFI_MAX_BLOCK_THREADS_1686_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiMaxBlockThreads1686 ++ ";"
+    , "pub const CUDA_FFI_MAX_SMEM_OPTIN_1686_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiMaxSmemOptIn1686 ++ ";"
+    , "pub const CUDA_FFI_NAN_SENTINEL_F32_BITS_1686_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiNanSentinelF32Bits1686 ++ ";"
+    , "pub const CUDA_FFI_INT_SENTINEL_U32_BITS_1686_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiIntSentinelU32Bits1686 ++ ";"
+    , "pub const CUDA_FFI_DEFAULT_GUARD_ELEMS_1686_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiDefaultGuardElems1686 ++ ";"
+    , "pub const NC_GDP_WY_LOWER_TILE_PACK_1679_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyLowerTilePack1679 ++ ";"
+    , "pub const Q38_DENSE_PLANE_FRAME_MAGIC_1668_SSOT: &[u8; 4] = b\"LQF1\";"
+    , "pub const DEFAULT_BLACKWELL_MINOR_1694_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694.defaultBlackwellMinor1694 ++ ";"
+    , "pub const SAFETENSORS_SINGLE_SHARD_FILE_1668_SSOT: &str = \"model-00001-of-00001.safetensors\";"
+    , "pub const EPISODIC_LOG_FILE_NAME_1668_SSOT: &str = \"episodes.lser\";"
+    , "pub const SERVING_THINK_CLOSE_TAG_1668_SSOT: &[u8] = b\"</think>\";"
+    , "pub const DORY2_TOOL_OPEN_TAG_LIT_1668_SSOT: &[u8] = b\"<tool_call>\";"
+    , "pub const CUDA_NVRTC_MISSING_HINT_1694_SSOT: &str = \"Hint: set LEANSONIC_CUBIN_PATH=/path/to/sm120a.cubin to skip runtime JIT, or set LEANSONIC_NVRTC_PATH=/path/to/libnvrtc.so.13 (with libnvrtc-builtins.so.13.0 alongside it).\";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3060,6 +3092,7 @@ def emitCudaHeader : String :=
     , "static constexpr int kNcGdpWyBarSyncThreads1679    = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyBarSyncThreads1679 ++ ";"
     , "static constexpr int kNcGdpWyPrepSmemBytes1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyPrepSmemBytes1679 ++ ";"
     , "static constexpr int kNcGdpWyScanSmemBytes1679     = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyScanSmemBytes1679 ++ ";"
+    , "static constexpr uint64_t kNcGdpWyLowerTilePack1679 = " ++ toString LeanSonic.Proofs.NemoChonkMacroWy1679.ncGdpWyLowerTilePack1679 ++ "ULL;"
     , "static_assert(kNcGdpWyPrepSmemBytes1679 <= 31744 && kNcGdpWyScanSmemBytes1679 <= 31744, \"#1679 GDP WY <= 31,744 B 2-CTA/SM cliff\");"
     , ""
     , "// Issue `#1682`: Dory2.0-4B Multi-Slot (`C = 2..16`) Batched Decode SSOT"
@@ -4071,6 +4104,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.step4GpuAndSpecOpt1671_1696Fns ++
+        LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiUnsafeContracts1686Fns ++
+        LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694.selfSsotAudit32_33_1668_1694Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

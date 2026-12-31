@@ -6790,10 +6790,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void nc_gdp_wy_prep_c16(
 
     // 2. Compute strictly lower-triangular L = diag(beta) * exp(g[m/3]-g[p/3]) * (K @ K^T) -> s_a[48][52]
     //    12 active lower-triangular `(mt, nt)` tiles packed 5 bits/tile (`(mt << 3) | nt`, 0 local memory!).
-    static constexpr uint64_t kLowerTilePack =
-        (0x00ULL <<  0) | (0x01ULL <<  5) |
-        (0x08ULL << 10) | (0x09ULL << 15) | (0x0AULL << 20) | (0x0BULL << 25) |
-        (0x10ULL << 30) | (0x11ULL << 35) | (0x12ULL << 40) | (0x13ULL << 45) | (0x14ULL << 50) | (0x15ULL << 55);
+    static constexpr uint64_t kLowerTilePack = leansonic::verified::kNcGdpWyLowerTilePack1679;
 
     float l0_0 = 0.0f, l0_1 = 0.0f, l0_2 = 0.0f, l0_3 = 0.0f;
     float l1_0 = 0.0f, l1_1 = 0.0f, l1_2 = 0.0f, l1_3 = 0.0f;

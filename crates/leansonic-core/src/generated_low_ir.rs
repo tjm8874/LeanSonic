@@ -13201,6 +13201,158 @@ pub const fn q4_qsa_score_tile_first_grid_y_1696_ir(max_n_blocks: u64, sm_count:
     ({ let _a = 65535u64; let _b = ({ let _a = ({ let _a = 1u64; let _b = (((max_n_blocks).saturating_add(31u64)) >> 5u32); if _a >= _b { _a } else { _b } }); let _b = ({ let _a = 1u64; let _b = (match ((({ let _a = 16u64; let _b = sm_count; if _a >= _b { _a } else { _b } })).saturating_mul((if use_bm128 { 1u64 } else { 3u64 }))).checked_div(({ let _a = 1u64; let _b = grid_x; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
 }
 
+/// SSOT #1686: validates cuMemsetD8_v2 / cuMemsetD8Async non-null device pointer and u64 non-wrapping byte span.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_memset_d8_valid_1686_ir(dst_ptr: u64, byte_len: u64) -> bool {
+    (((byte_len) == (0u64)) || (((dst_ptr) != (0u64)) && ((byte_len) <= ((18446744073709551615u64).saturating_sub(dst_ptr)))))
+}
+
+/// SSOT #1686: validates cuMemsetD32Async non-null, 4-byte aligned device pointer and overflow-free 4*N byte span.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_memset_d32_valid_1686_ir(dst_ptr: u64, elem_count: u64) -> bool {
+    (((elem_count) == (0u64)) || (((dst_ptr) != (0u64)) && ((((match (dst_ptr).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((elem_count) <= ((((18446744073709551615u64).saturating_sub(dst_ptr)) >> 2u32))))))
+}
+
+/// SSOT #1686: validates cuMemcpyDtoDAsync_v2 non-null, non-wrapping, non-overlapping device spans.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_dtod_valid_1686_ir(dst_ptr: u64, src_ptr: u64, byte_len: u64) -> bool {
+    (((byte_len) == (0u64)) || (((dst_ptr) != (0u64)) && (((src_ptr) != (0u64)) && (((byte_len) <= ((18446744073709551615u64).saturating_sub(dst_ptr))) && (((byte_len) <= ((18446744073709551615u64).saturating_sub(src_ptr))) && ((((dst_ptr).saturating_add(byte_len)) <= (src_ptr)) || (((src_ptr).saturating_add(byte_len)) <= (dst_ptr))))))))
+}
+
+/// SSOT #1686: validates cuMemcpyBatchAsync(_v2) non-empty equal-length pointer/size arrays and num_attrs > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_batch_header_valid_1686_ir(dsts_len: u64, srcs_len: u64, sizes_len: u64, num_attrs: u64) -> bool {
+    (((0u64) < (dsts_len)) && (((dsts_len) == (srcs_len)) && (((dsts_len) == (sizes_len)) && ((0u64) < (num_attrs)))))
+}
+
+/// SSOT #1686: validates each cuMemcpyBatchAsync(_v2) entry has non-zero size and non-overlapping valid pointers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_batch_entry_valid_1686_ir(dst_ptr: u64, src_ptr: u64, byte_len: u64) -> bool {
+    (((0u64) < (byte_len)) && (((dst_ptr) != (0u64)) && (((src_ptr) != (0u64)) && (((byte_len) <= ((18446744073709551615u64).saturating_sub(dst_ptr))) && (((byte_len) <= ((18446744073709551615u64).saturating_sub(src_ptr))) && ((((dst_ptr).saturating_add(byte_len)) <= (src_ptr)) || (((src_ptr).saturating_add(byte_len)) <= (dst_ptr))))))))
+}
+
+/// SSOT #1686: validates cuMemHostRegister_v2 non-null host pointer, positive length, and non-wrapping u64 span.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_host_register_valid_1686_ir(host_ptr: u64, byte_len: u64) -> bool {
+    (((0u64) < (byte_len)) && (((host_ptr) != (0u64)) && ((byte_len) <= ((18446744073709551615u64).saturating_sub(host_ptr)))))
+}
+
+/// SSOT #1686: validates cuMemAddressReserve positive granule-aligned size and power-of-two alignment >= 4096.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_vmm_reserve_valid_1686_ir(size_bytes: u64, align_bytes: u64) -> bool {
+    (((0u64) < (size_bytes)) && (((4096u64) <= (align_bytes)) && (((((align_bytes) & ((align_bytes).saturating_sub(1u64)))) == (0u64)) && (((match (size_bytes).checked_rem(align_bytes) { Some(v) => v, None => 0u64 })) == (0u64)))))
+}
+
+/// SSOT #1686: validates cuMemMap non-null granule-aligned VA, non-zero physical handle, and non-wrapping span.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_vmm_map_valid_1686_ir(va_ptr: u64, size_bytes: u64, gran_bytes: u64, handle: u64) -> bool {
+    (((va_ptr) != (0u64)) && (((handle) != (0u64)) && (((0u64) < (size_bytes)) && (((4096u64) <= (gran_bytes)) && (((((gran_bytes) & ((gran_bytes).saturating_sub(1u64)))) == (0u64)) && ((((match (va_ptr).checked_rem(gran_bytes) { Some(v) => v, None => 0u64 })) == (0u64)) && ((((match (size_bytes).checked_rem(gran_bytes) { Some(v) => v, None => 0u64 })) == (0u64)) && ((size_bytes) <= ((18446744073709551615u64).saturating_sub(va_ptr))))))))))
+}
+
+/// SSOT #1686: validates cuLaunchKernel / cuLaunchKernelEx non-null CUfunction, grid YZ <= 65535, threads <= 1024, and smem <= 101376.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_launch_valid_1686_ir(func_ptr: u64, grid_x: u64, grid_y: u64, grid_z: u64, block_x: u64, block_y: u64, block_z: u64, smem_bytes: u64) -> bool {
+    (((func_ptr) != (0u64)) && (((0u64) < (grid_x)) && (((0u64) < (grid_y)) && (((grid_y) <= (65535u64)) && (((0u64) < (grid_z)) && (((grid_z) <= (65535u64)) && (((0u64) < (block_x)) && (((0u64) < (block_y)) && (((0u64) < (block_z)) && (((((block_x).saturating_mul(block_y)).saturating_mul(block_z)) <= (1024u64)) && ((smem_bytes) <= (101376u64))))))))))))
+}
+
+/// SSOT #1686: validates non-contiguous strided buffer dimensions (cols <= row_stride, bounded overflow-free total bytes).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_strided_span_valid_1686_ir(rows: u64, cols: u64, row_stride: u64, guard_elems: u64, elem_bytes: u64) -> bool {
+    (((0u64) < (elem_bytes)) && (((elem_bytes) <= (16u64)) && (((cols) <= (row_stride)) && (((rows) <= (1048576u64)) && (((row_stride) <= (1048576u64)) && ((guard_elems) <= (1048576u64)))))))
+}
+
+/// SSOT #1686: computes exact element count for a strided buffer wrapped with head and tail sentinel guard margins.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_ffi_strided_total_elems_1686_ir(rows: u64, cols: u64, row_stride: u64, guard_elems: u64) -> u64 {
+    ({ let guards: u64 = (2u64).saturating_mul(guard_elems); (if ((rows) == (0u64)) { guards } else { (guards).saturating_add((((rows).saturating_sub(1u64)).saturating_mul(row_stride)).saturating_add(cols)) }) })
+}
+
+/// SSOT #1668: bounded CLI argument cursor guard idx < len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_arg_idx_lt_1668_ir(idx: u64, len: u64) -> bool {
+    ((idx) < (len))
+}
+
+/// SSOT #1668: clamps requested generation budget to model/context capacity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_max_tokens_clamp_1668_ir(requested: u64, cap: u64) -> u64 {
+    ({ let _a = requested; let _b = cap; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1668: clamps CLI concurrency slot count into 1..=64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_seqs_clamp_1668_ir(seqs: u64) -> u64 {
+    ({ let _a = 1u64; let _b = ({ let _a = seqs; let _b = 64u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1668: validates CLI max context length lies in [64, 1,048,576].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_ctx_valid_1668_ir(ctx: u64) -> bool {
+    (((64u64) <= (ctx)) && ((ctx) <= (1048576u64)))
+}
+
+/// SSOT #1668: bounded shared-block iteration guard idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn block_loop_idx_lt_1668_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// SSOT #1668: certifies SWA ring slot index lies strictly inside [0, ring_cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn swa_ring_slot_in_bounds_1668_ir(slot: u64, ring_cap: u64) -> bool {
+    (((0u64) < (ring_cap)) && ((slot) < (ring_cap)))
+}
+
+/// SSOT #1668: certifies SWA KV rewind distance cur_pos - target_pos fits inside retained window_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn swa_rewind_within_window_1668_ir(target_pos: u64, cur_pos: u64, window_cap: u64) -> bool {
+    (((target_pos) <= (cur_pos)) && (((cur_pos).saturating_sub(target_pos)) <= (window_cap)))
+}
+
+/// SSOT #1694: authorizes reserving an extra SHA-256 NVMe verify worker iff active_workers < max_workers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_verify_worker_can_acquire_1694_ir(active_workers: u64, max_workers: u64) -> bool {
+    ((active_workers) < (max_workers))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

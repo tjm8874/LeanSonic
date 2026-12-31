@@ -1,5 +1,6 @@
 //! Four Engram rows share 320 Q4 weight bytes and two 25-byte planes of ten-bit indices.
 use super::ShardedSafeTensors;
+use crate::blocks::memory::tiered_engram::EngramBytes;
 use crate::generated_low_ir::{
     engram_tile_header_valid_1296_ir, engram_tile_index_of_row_1296_ir,
     engram_tile_param_bit_offset_1296_ir, engram_tile_slot_of_row_1296_ir,
@@ -9,26 +10,25 @@ use crate::generated_spec::{
     ENGRAM_TILE_PARAMS_PER_ROW_SSOT, ENGRAM_TILE_PLANE_BYTES_SSOT,
     ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT, ENGRAM_TILE_WEIGHT_BYTES_SSOT,
 };
-use crate::qwen38_engram::EngramBytes;
 
-pub(super) type EngramRow<'a> = (
+pub(crate) type EngramRow<'a> = (
     &'a [u8; ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT],
     [u16; ENGRAM_TILE_PARAMS_PER_ROW_SSOT],
     [u16; ENGRAM_TILE_PARAMS_PER_ROW_SSOT],
 );
 
-pub(super) struct TiledShard {
-    pub(super) bytes: EngramBytes,
-    layout: Layout,
+pub(crate) struct TiledShard {
+    pub(crate) bytes: EngramBytes,
+    pub(crate) layout: Layout,
 }
 
-struct Layout {
-    scale_end: usize,
-    bias_end: usize,
+pub(crate) struct Layout {
+    pub(crate) scale_end: usize,
+    pub(crate) bias_end: usize,
 }
 
 impl Layout {
-    fn parse(data: &[u8], expected: usize) -> Result<Self, String> {
+    pub(crate) fn parse(data: &[u8], expected: usize) -> Result<Self, String> {
         if data.len() < ENGRAM_TILE_HEADER_BYTES_SSOT || &data[..8] != b"Q38TILE4" {
             return Err("invalid Engram tile header".into());
         }
@@ -52,7 +52,7 @@ impl Layout {
         })
     }
 
-    fn row<'a>(&self, data: &'a [u8], row: usize) -> Result<EngramRow<'a>, String> {
+    pub(crate) fn row<'a>(&self, data: &'a [u8], row: usize) -> Result<EngramRow<'a>, String> {
         let tiles = data[self.bias_end..]
             .as_chunks::<ENGRAM_TILE_BYTES_SSOT>()
             .0;
@@ -79,7 +79,7 @@ impl Layout {
     }
 }
 
-fn parameters(
+pub(crate) fn parameters(
     indices: &[u8],
     slot: usize,
     dictionary: &[u8],
@@ -101,7 +101,7 @@ fn parameters(
 }
 
 impl TiledShard {
-    pub(super) fn open(
+    pub(crate) fn open(
         st: &ShardedSafeTensors,
         name: &str,
         expected: usize,
@@ -119,10 +119,10 @@ impl TiledShard {
             layout,
         })
     }
-    pub(super) fn bytes<'a>(&'a self, st: &'a ShardedSafeTensors) -> &'a [u8] {
+    pub(crate) fn bytes<'a>(&'a self, st: &'a ShardedSafeTensors) -> &'a [u8] {
         self.bytes.get(st)
     }
-    pub(super) fn row<'a>(
+    pub(crate) fn row<'a>(
         &'a self,
         st: &'a ShardedSafeTensors,
         row: usize,
@@ -130,7 +130,7 @@ impl TiledShard {
         self.layout.row(self.bytes(st), row)
     }
 
-    pub(super) fn gpu_parts<'a>(
+    pub(crate) fn gpu_parts<'a>(
         &'a self,
         st: &'a ShardedSafeTensors,
     ) -> (&'a [u8], &'a [u8], usize) {

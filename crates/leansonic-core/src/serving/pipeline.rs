@@ -191,7 +191,7 @@ impl<'a> LogitMaskPipeline<'a> {
 // Issue #585 Part 1: Sticky `</think>` Stream & Non-Stream Parser (`EMPTY-0229`)
 // =============================================================================
 
-const THINK_CLOSE_TAG: &[u8] = b"</think>";
+const THINK_CLOSE_TAG: &[u8] = crate::generated_spec::SERVING_THINK_CLOSE_TAG_1668_SSOT;
 
 #[inline]
 fn is_quote_delim(b: u8) -> bool {

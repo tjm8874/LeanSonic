@@ -188,4 +188,6 @@ import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Proofs.NemoChonkMultiSlotServing1680
 import LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696
+import LeanSonic.Proofs.CudaFfiUnsafeContracts
+import LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694
 import LeanSonic.Export.PlanFfi

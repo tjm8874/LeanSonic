@@ -33,7 +33,7 @@ use crate::generated_spec::{
 };
 use crate::sha256::sha256_hex;
 
-const LOG_FILE_NAME: &str = "episodes.lser";
+const LOG_FILE_NAME: &str = crate::generated_spec::EPISODIC_LOG_FILE_NAME_1668_SSOT;
 const FILE_MAGIC: &[u8; 8] = b"LSER0001";
 const REC_MAGIC: u32 = crate::generated_spec::EPISODIC_RECALL_MAGIC_1633_SSOT; // "REC1"
 const REC_HEADER_BYTES: usize = EPISODIC_REC_HEADER_BYTES_SSOT; // 56 B (Lean 4 SSOT #1083)

@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-LeanSonic Gate 2 — Rust ⇄ CUDA/C FFI Pointer Provenance & Non-Aliasing Static Auditor (#1318, #1370)
-====================================================================================================
+LeanSonic Gate 2 — Complete Rust ⇄ CUDA Driver FFI Safety & Pointer Provenance Auditor
+(`#1318`, `#1370`, `#1488`, `#1686`)
+======================================================================================
 Clean-room static audit enforcing that:
   1. Every `cuMemcpyHtoD*` / `cuMemcpyDtoH*` call site in `cuda_ffi.rs` passes a `(ptr, len)`
      variable pair bound directly by the matching Lean-SSOT FFI span guard
      (`checked_host_ro_ffi_ptr` for HtoD, `checked_host_rw_ffi_ptr` for DtoH) in the same
-     enclosing function without intervening shadowing/reassignment — catching both inline
-     raw casts (`src.as_ptr().cast()`) AND variable-indirected casts (`let src_ptr = ...`)
-     or mismatched pointer/length pairs (#1370).
-  2. `crates/leansonic-core/src/ffi_borrow.rs` delegates all Tree Borrows permission codes
-     and non-aliasing / reborrow decisions to Lean-generated `generated_spec.rs` constants
-     and `generated_low_ir.rs` (`*_1318_ir`) functions without hardcoded magic integers.
-  3. Local Gate 2 (`tools/check_all_gates.sh`) and CI Gate 2 (`.github/workflows/ci_gates.yml`)
-     both enforce `audit_ffi_aliasing.py --self-test` and `audit_ffi_aliasing.py` (#1370).
-  4. Includes `--self-test` planted-fault mutants verifying 100% kill rate.
+     enclosing function without intervening shadowing/reassignment (#1318, #1370).
+  2. Every remaining CUDA Driver `unsafe extern "C"` boundary call in `cuda_ffi.rs`
+     (`cuMemsetD8_v2`, `cuMemsetD8Async`, `cuMemsetD32Async`, `cuMemcpyDtoDAsync_v2`,
+     `cuMemcpyBatchAsync`, `cuMemcpyBatchAsync_v2`, `cuMemHostRegister_v2`,
+     `cuMemAddressReserve`, `cuMemMap`, `cuLaunchKernel`, `cuLaunchKernelEx`) — whether
+     invoked directly or via an `Option`-unwrapped function-pointer binding — executes the
+     matching Lean-SSOT `checked_*_ffi_*` precondition guard in its enclosing function (#1686,
+     `KaPilot` `arXiv:2607.21957`).
+  3. `crates/leansonic-core/src/ffi_borrow.rs` delegates all Tree Borrows permission codes,
+     non-aliasing / reborrow decisions, and CUDA Driver boundary predicates to Lean-generated
+     `generated_spec.rs` and `generated_low_ir.rs` (`*_1318_ir` & `cuda_ffi_*_1686_ir`).
+  4. Local Gate 2 (`tools/check_all_gates.sh`) and CI Gate 2 (`.github/workflows/ci_gates.yml`)
+     both enforce `audit_ffi_aliasing.py --self-test` and `audit_ffi_aliasing.py`.
 """
 
 from __future__ import annotations
@@ -28,6 +33,34 @@ ROOT = Path(__file__).resolve().parent.parent
 
 RE_CUMEMCPY_CALL = re.compile(
     r'\b(cuMemcpy(?:HtoD|DtoH)(?:Async)?_v2)\s*\)?\s*\(',
+)
+
+DRIVER_EXTENDED_APIS_1686: dict[str, str] = {
+    "cuMemsetD8_v2": "checked_memset_d8_ffi_args",
+    "cuMemsetD8Async": "checked_memset_d8_ffi_args",
+    "cuMemsetD32Async": "checked_memset_d32_ffi_args",
+    "cuMemcpyDtoDAsync_v2": "checked_dtod_ffi_args",
+    "cuMemcpyBatchAsync_v2": "checked_batch_memcpy_ffi_args",
+    "cuMemcpyBatchAsync": "checked_batch_memcpy_ffi_args",
+    "cuMemHostRegister_v2": "checked_host_register_ffi_ptr",
+    "cuMemAddressReserve": "checked_vmm_reserve_ffi_args",
+    "cuMemMap": "checked_vmm_map_ffi_args",
+    "cuLaunchKernel": "checked_launch_kernel_ffi_args",
+    "cuLaunchKernelEx": "checked_launch_kernel_ffi_args",
+}
+
+_EXT_API_ALT_1686 = "|".join(
+    sorted(DRIVER_EXTENDED_APIS_1686.keys(), key=len, reverse=True)
+)
+
+RE_EXTENDED_DIRECT_CALL_1686 = re.compile(
+    rf'\b({_EXT_API_ALT_1686})\s*\)*\s*\(',
+)
+
+RE_EXTENDED_ALIAS_BIND_1686 = re.compile(
+    rf'\blet\s+(?:Some\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|([A-Za-z_][A-Za-z0-9_]*))\s*='
+    rf'[^;{{]*?\.\s*({_EXT_API_ALT_1686})\b',
+    re.DOTALL,
 )
 
 RE_IDENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
@@ -63,6 +96,15 @@ REQUIRED_FFI_BORROW_TOKENS = (
     "FFI_BORROW_PERM_ACTIVE_1318_SSOT",
     "FFI_BORROW_PERM_FROZEN_1318_SSOT",
     "FFI_BORROW_PERM_DISABLED_1318_SSOT",
+    "cuda_ffi_memset_d8_valid_1686_ir",
+    "cuda_ffi_memset_d32_valid_1686_ir",
+    "cuda_ffi_dtod_valid_1686_ir",
+    "cuda_ffi_batch_header_valid_1686_ir",
+    "cuda_ffi_batch_entry_valid_1686_ir",
+    "cuda_ffi_host_register_valid_1686_ir",
+    "cuda_ffi_vmm_reserve_valid_1686_ir",
+    "cuda_ffi_vmm_map_valid_1686_ir",
+    "cuda_ffi_launch_valid_1686_ir",
 )
 
 RE_HARDCODED_PERM_MATCH = re.compile(
@@ -87,8 +129,7 @@ def strip_rust_comments(src: str) -> str:
 
 
 def _mask_rust_strings(src: str) -> str:
-    """Replace double-quoted string literal contents with spaces while preserving line numbers
-    so diagnostic labels like `"cuMemcpyDtoH_v2(ctx)"` are never matched as FFI calls."""
+    """Replace double-quoted string literal contents with spaces while preserving line numbers."""
     out: list[str] = []
     i = 0
     n = len(src)
@@ -154,15 +195,13 @@ def _extract_balanced_call_args(src: str, open_paren_idx: int) -> list[str] | No
     return None
 
 
-def _find_enclosing_fn_body_prefix(src: str, call_pos: int) -> str:
-    """Return the source text from the opening `{` of the enclosing `fn` up to `call_pos`."""
-    # Find the latest `fn <name>` header before `call_pos` whose body `{ ... }` encloses `call_pos`.
+def _find_enclosing_fn_bounds(src: str, call_pos: int) -> tuple[int, int]:
+    """Return `(open_brace_idx + 1, close_brace_idx)` of the innermost `fn` enclosing `call_pos`."""
     fn_starts = [m.start() for m in RE_FN_HEADER.finditer(src, 0, call_pos)]
     for start in reversed(fn_starts):
         brace_idx = src.find("{", start, call_pos)
         if brace_idx == -1:
             continue
-        # Verify the `{` belongs to this `fn` (no `;` at brace depth 0 between header and `{`).
         paren_depth = 0
         semi_before_brace = False
         for ch in src[start:brace_idx]:
@@ -175,12 +214,11 @@ def _find_enclosing_fn_body_prefix(src: str, call_pos: int) -> str:
                 break
         if semi_before_brace:
             continue
-        # Walk braces from brace_idx to call_pos; if depth stays >= 1, call_pos is inside this fn.
         depth = 0
         in_str = False
         escape = False
-        closed_early = False
-        for idx in range(brace_idx, call_pos):
+        close_idx = -1
+        for idx in range(brace_idx, len(src)):
             ch = src[idx]
             if in_str:
                 if escape:
@@ -197,11 +235,16 @@ def _find_enclosing_fn_body_prefix(src: str, call_pos: int) -> str:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        closed_early = True
+                        close_idx = idx
                         break
-        if not closed_early and depth >= 1:
-            return src[brace_idx + 1 : call_pos]
-    return src[:call_pos]
+        if close_idx != -1 and brace_idx < call_pos < close_idx:
+            return (brace_idx + 1, close_idx)
+    return (0, len(src))
+
+
+def _find_enclosing_fn_body_prefix(src: str, call_pos: int) -> str:
+    body_start, _ = _find_enclosing_fn_bounds(src, call_pos)
+    return src[body_start:call_pos]
 
 
 def _active_guarded_pairs(prefix: str) -> dict[tuple[str, str], str]:
@@ -236,7 +279,6 @@ def _active_guarded_pairs(prefix: str) -> dict[tuple[str, str], str]:
     for _, kind, payload in events:
         if kind == "guard":
             ptr_var, len_var, guard_fn = payload  # type: ignore[misc]
-            # Invalidate any prior pair mentioning either identifier.
             for k in list(live.keys()):
                 if ptr_var in k or len_var in k:
                     del live[k]
@@ -249,9 +291,50 @@ def _active_guarded_pairs(prefix: str) -> dict[tuple[str, str], str]:
     return live
 
 
+def _audit_extended_driver_calls_1686(label: str, src: str) -> list[str]:
+    """Issue #1686 (`KaPilot` `arXiv:2607.21957`): verify every direct or Option-aliased call
+    to `cuMemset*`, `cuMemcpyDtoD*`, `cuMemcpyBatch*`, `cuMemHostRegister*`,
+    `cuMemAddressReserve`, `cuMemMap`, and `cuLaunchKernel*` is preceded in its enclosing
+    function by the matching Lean-SSOT `checked_*_ffi_*` guard."""
+    violations: list[str] = []
+
+    # 1. Direct `(*.cuApi)(...)` or `cuApi(...)` invocations.
+    for m in RE_EXTENDED_DIRECT_CALL_1686.finditer(src):
+        api_name = m.group(1)
+        expected_guard = DRIVER_EXTENDED_APIS_1686[api_name]
+        line_no = src[: m.start()].count("\n") + 1
+        prefix = _find_enclosing_fn_body_prefix(src, m.start())
+        if re.search(rf'\b{re.escape(expected_guard)}\s*\(', prefix) is None:
+            violations.append(
+                f"{label}:{line_no}: `{api_name}` invoked without preceding Lean-SSOT "
+                f"`{expected_guard}(...)` boundary guard in enclosing function (#1686)"
+            )
+
+    # 2. Aliased function-pointer bindings (`let f = ctx.api.cuLaunchKernelEx...` / `if let Some(f) = ...`).
+    for bm in RE_EXTENDED_ALIAS_BIND_1686.finditer(src):
+        alias_var = bm.group(1) or bm.group(2)
+        api_name = bm.group(3)
+        if not alias_var:
+            continue
+        expected_guard = DRIVER_EXTENDED_APIS_1686[api_name]
+        body_start, body_end = _find_enclosing_fn_bounds(src, bm.start())
+        search_region = src[bm.end() : body_end]
+        for cm in re.finditer(rf'\b{re.escape(alias_var)}\s*\(', search_region):
+            abs_call_pos = bm.end() + cm.start()
+            line_no = src[:abs_call_pos].count("\n") + 1
+            prefix = src[body_start:abs_call_pos]
+            if re.search(rf'\b{re.escape(expected_guard)}\s*\(', prefix) is None:
+                violations.append(
+                    f"{label}:{line_no}: aliased `{api_name}` (`{alias_var}(...)`) invoked without "
+                    f"preceding Lean-SSOT `{expected_guard}(...)` boundary guard (#1686)"
+                )
+    return violations
+
+
 def audit_cuda_ffi_source(label: str, raw_src: str) -> list[str]:
     """Verify every `cuMemcpy(HtoD|DtoH)*` call passes a live `(ptr, len)` pair returned by
-    the matching Lean-SSOT host slice guard (`checked_host_ro_ffi_ptr` / `checked_host_rw_ffi_ptr`)."""
+    the matching Lean-SSOT host slice guard, and every extended CUDA Driver FFI boundary call
+    is preceded by its matching Lean-SSOT `checked_*_ffi_*` precondition guard (#1318/#1370/#1686)."""
     violations: list[str] = []
     src = _mask_rust_strings(strip_rust_comments(raw_src))
     for m in RE_CUMEMCPY_CALL.finditer(src):
@@ -295,17 +378,19 @@ def audit_cuda_ffi_source(label: str, raw_src: str) -> list[str]:
                 f"(`{host_ptr_arg}`, `{len_arg}`; bound_guard={bound_guard!r}, expected `{expected_guard}`); "
                 f"must pass the exact `(ptr, len)` pair returned by `{expected_guard}` without shadowing (#1318/#1370)"
             )
+
+    violations.extend(_audit_extended_driver_calls_1686(label, src))
     return violations
 
 
 def audit_ffi_borrow_module(label: str, raw_src: str) -> list[str]:
-    """Verify `ffi_borrow.rs` delegates to Lean 4 SSOT constants and `*_1318_ir` functions."""
+    """Verify `ffi_borrow.rs` delegates to Lean 4 SSOT constants and `*_1318_ir` / `*_1686_ir` functions."""
     violations: list[str] = []
     src = strip_rust_comments(raw_src)
     for tok in REQUIRED_FFI_BORROW_TOKENS:
         if tok not in src:
             violations.append(
-                f"{label}: missing required Lean 4 SSOT FFI borrow binding `{tok}` (#1318)"
+                f"{label}: missing required Lean 4 SSOT FFI contract binding `{tok}` (#1318/#1686)"
             )
     for m in RE_HARDCODED_PERM_MATCH.finditer(src):
         line_no = src[: m.start()].count("\n") + 1
@@ -351,8 +436,7 @@ def audit_safeffi_boundary_concentration_1488(
     label: str, raw_src: str, *, is_safe_hotpath: bool
 ) -> list[str]:
     """Issue #1488 (SafeFFI, arXiv:2510.20688): verify `safe` hot-path compute modules stay
-    100% free of raw `extern \"C\"` / `cuMemcpy*` FFI boundaries (0 sanitizer overhead on safe
-    hot paths), concentrating FFI spatial/provenance checks strictly at FFI adapter modules."""
+    100% free of raw `extern \"C\"` / CUDA Driver FFI boundaries."""
     violations: list[str] = []
     if not is_safe_hotpath:
         return violations
@@ -369,6 +453,12 @@ def audit_safeffi_boundary_concentration_1488(
             f"{label}:{line_no}: SafeFFI boundary violation — raw `{m.group(1)}` call inside "
             f"safe hot-path module (route through guarded `cuda_ffi.rs` boundary, #1488)"
         )
+    for m in RE_EXTENDED_DIRECT_CALL_1686.finditer(src):
+        line_no = src[: m.start()].count("\n") + 1
+        violations.append(
+            f"{label}:{line_no}: SafeFFI boundary violation — raw `{m.group(1)}` call inside "
+            f"safe hot-path module (#1488/#1686)"
+        )
     return violations
 
 
@@ -382,78 +472,185 @@ def run_self_test() -> int:
         let (dst_ptr, byte_len) = crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "read_ok")?;
         unsafe { check_cu((self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr, src_ptr, byte_len), "cuMemcpyDtoH_v2") }
     }
+    pub fn ext_ok(&self, f: CUfunction, s: CUstream, params: &mut [*mut c_void]) -> Result<(), String> {
+        let (d, n) = crate::ffi_borrow::checked_memset_d8_ffi_args(0x1000, 64, "d8")?;
+        unsafe { check_cu((self.ctx.api.cuMemsetD8Async)(d, 0, n, s), "cuMemsetD8Async")?; }
+        let (dd, ss, nb) = crate::ffi_borrow::checked_dtod_ffi_args(0x1000, 0x2000, 64, "dtod")?;
+        unsafe { check_cu((self.ctx.api.cuMemcpyDtoDAsync_v2)(dd, ss, nb, s), "dtod")?; }
+        let (va, sz, h) = crate::ffi_borrow::checked_vmm_map_ffi_args(0x20_0000, 0x20_0000, 0x20_0000, 1, "map")?;
+        let map_fn = self.ctx.api.cuMemMap.ok_or("no vmm")?;
+        unsafe { check_cu(map_fn(va, sz, 0, h, 0), "cuMemMap")?; }
+        crate::ffi_borrow::checked_launch_kernel_ffi_args(f as usize, (1, 1, 1), (128, 1, 1), 0, "lk")?;
+        if let Some(launch_ex) = self.ctx.api.cuLaunchKernelEx {
+            unsafe { check_cu(launch_ex(core::ptr::null(), f, params.as_mut_ptr(), core::ptr::null_mut()), "ex")?; }
+        }
+        unsafe { check_cu((self.ctx.api.cuLaunchKernel)(f, 1, 1, 1, 128, 1, 1, 0, s, params.as_mut_ptr(), core::ptr::null_mut()), "lk") }
+    }
     """
     if v := audit_cuda_ffi_source("clean_cuda_ffi.rs", clean_cuda_ffi):
-        print(f"[FAIL] #1318/#1370 FFI audit self-test rejected clean cuda_ffi: {v}", file=sys.stderr)
+        print(f"[FAIL] FFI audit self-test rejected clean cuda_ffi: {v}", file=sys.stderr)
         return 1
 
-    bad_htod = """
-    pub fn bad_htod(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src.as_ptr().cast(), src.len()), "cuMemcpyHtoD_v2") }
-    }
-    """
-    bad_htod_var = """
-    pub fn bad_htod_var(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
-        let src_ptr = src.as_ptr().cast();
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, src.len()), "cuMemcpyHtoD_v2") }
-    }
-    """
-    bad_htod_var_both = """
-    pub fn bad_htod_var_both(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
-        let src_ptr = src.as_ptr().cast();
-        let byte_len = src.len();
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, byte_len), "cuMemcpyHtoD_v2") }
-    }
-    """
-    bad_htod_mismatched_len = """
-    pub fn bad_htod_mismatched_len(&self, dst_ptr: CUdeviceptr, src: &[u8], other: &[u8]) -> Result<(), String> {
-        let (src_ptr, _byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(src, "mismatched")?;
-        let (_other_ptr, other_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(other, "other")?;
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, other_len), "cuMemcpyHtoD_v2") }
-    }
-    """
-    bad_htod_shadowed = """
-    pub fn bad_htod_shadowed(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
-        let (src_ptr, byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(src, "shadow")?;
-        let src_ptr = src.as_ptr().cast();
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, byte_len), "cuMemcpyHtoD_v2") }
-    }
-    """
-    bad_dtoh = """
-    pub fn bad_dtoh(&self, src_ptr: CUdeviceptr, dst: &mut [f32]) -> Result<(), String> {
-        unsafe { check_cu((self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, 16), "cuMemcpyDtoH_v2") }
-    }
-    """
-    bad_dtoh_ro_guard = """
-    pub fn bad_dtoh_ro_guard(&self, src_ptr: CUdeviceptr, dst: &mut [f32]) -> Result<(), String> {
-        let (dst_ptr, byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(dst, "wrong_dir")?;
-        unsafe { check_cu((self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr as *mut _, src_ptr, byte_len), "cuMemcpyDtoH_v2") }
-    }
-    """
-    bad_async = """
-    pub fn bad_async(&self, dst_ptr: CUdeviceptr, src: &[u8], s: CUstream) -> Result<(), String> {
-        unsafe { check_cu((self.ctx.api.cuMemcpyHtoDAsync_v2)(dst_ptr, src.as_ptr() as *const c_void, src.len(), s), "async") }
-    }
-    """
-    for name, snippet in [
-        ("unguarded_htod_inline", bad_htod),
-        ("unguarded_htod_via_var", bad_htod_var),
-        ("unguarded_htod_via_two_vars", bad_htod_var_both),
-        ("mismatched_ptr_len_pair", bad_htod_mismatched_len),
-        ("shadowed_checked_ptr", bad_htod_shadowed),
-        ("unguarded_dtoh_inline", bad_dtoh),
-        ("dtoh_with_ro_guard", bad_dtoh_ro_guard),
-        ("unguarded_htod_async", bad_async),
-    ]:
+    mutants_cuda_ffi = [
+        (
+            "unguarded_htod_inline",
+            """
+            pub fn bad(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src.as_ptr().cast(), src.len()), "htod") }
+            }
+            """,
+        ),
+        (
+            "unguarded_htod_via_var",
+            """
+            pub fn bad(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
+                let src_ptr = src.as_ptr().cast();
+                let byte_len = src.len();
+                unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, byte_len), "htod") }
+            }
+            """,
+        ),
+        (
+            "mismatched_ptr_len_pair",
+            """
+            pub fn bad(&self, dst_ptr: CUdeviceptr, src: &[u8], other: &[u8]) -> Result<(), String> {
+                let (src_ptr, _byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(src, "mismatched")?;
+                let (_other_ptr, other_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(other, "other")?;
+                unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, other_len), "htod") }
+            }
+            """,
+        ),
+        (
+            "shadowed_checked_ptr",
+            """
+            pub fn bad(&self, dst_ptr: CUdeviceptr, src: &[u8]) -> Result<(), String> {
+                let (src_ptr, byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(src, "shadow")?;
+                let src_ptr = src.as_ptr().cast();
+                unsafe { check_cu((self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, byte_len), "htod") }
+            }
+            """,
+        ),
+        (
+            "unguarded_dtoh_inline",
+            """
+            pub fn bad(&self, src_ptr: CUdeviceptr, dst: &mut [f32]) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, 16), "dtoh") }
+            }
+            """,
+        ),
+        (
+            "dtoh_with_ro_guard",
+            """
+            pub fn bad(&self, src_ptr: CUdeviceptr, dst: &mut [f32]) -> Result<(), String> {
+                let (dst_ptr, byte_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(dst, "wrong_dir")?;
+                unsafe { check_cu((self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr as *mut _, src_ptr, byte_len), "dtoh") }
+            }
+            """,
+        ),
+        (
+            "unguarded_htod_async",
+            """
+            pub fn bad(&self, dst_ptr: CUdeviceptr, src: &[u8], s: CUstream) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemcpyHtoDAsync_v2)(dst_ptr, src.as_ptr() as *const c_void, src.len(), s), "async") }
+            }
+            """,
+        ),
+        (
+            "unguarded_memset_d8_1686",
+            """
+            pub fn bad(&self, p: CUdeviceptr) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemsetD8_v2)(p, 0, 64), "d8") }
+            }
+            """,
+        ),
+        (
+            "unguarded_memset_d8_async_1686",
+            """
+            pub fn bad(&self, p: CUdeviceptr, s: CUstream) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemsetD8Async)(p, 0, 64, s), "d8a") }
+            }
+            """,
+        ),
+        (
+            "unguarded_memset_d32_async_1686",
+            """
+            pub fn bad(&self, p: CUdeviceptr, s: CUstream) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(p, 0, 16, s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "unguarded_dtod_async_1686",
+            """
+            pub fn bad(&self, d: CUdeviceptr, src: CUdeviceptr, s: CUstream) -> Result<(), String> {
+                unsafe { check_cu((self.ctx.api.cuMemcpyDtoDAsync_v2)(d, src, 64, s), "dtod") }
+            }
+            """,
+        ),
+        (
+            "unguarded_batch_memcpy_alias_1686",
+            """
+            pub fn bad(&self, d: &mut [u64], s: &mut [u64], z: &mut [usize]) -> Result<(), String> {
+                if let Some(f_v2) = self.api.cuMemcpyBatchAsync_v2 {
+                    return unsafe { check_cu(f_v2(d.as_mut_ptr(), s.as_mut_ptr(), z.as_mut_ptr(), 1, core::ptr::null_mut(), core::ptr::null_mut(), 0, self.compute_stream), "batch") };
+                }
+                Ok(())
+            }
+            """,
+        ),
+        (
+            "unguarded_host_register_alias_1686",
+            """
+            pub fn bad(&self, buf: &mut [u8]) -> Result<(), String> {
+                let reg_fn = self.api.cuMemHostRegister_v2.ok_or("no reg")?;
+                unsafe { check_cu(reg_fn(buf.as_mut_ptr().cast(), buf.len(), 0), "reg") }
+            }
+            """,
+        ),
+        (
+            "unguarded_vmm_reserve_alias_1686",
+            """
+            pub fn bad(&self) -> Result<u64, String> {
+                let reserve_fn = self.api.cuMemAddressReserve.ok_or("no res")?;
+                let mut ptr = 0u64;
+                unsafe { check_cu(reserve_fn(&mut ptr, 4096, 4096, 0, 0), "res")?; }
+                Ok(ptr)
+            }
+            """,
+        ),
+        (
+            "unguarded_vmm_map_alias_1686",
+            """
+            pub fn bad(&self, va: u64, h: u64) -> Result<(), String> {
+                let map_fn = self.api.cuMemMap.ok_or("no map")?;
+                unsafe { check_cu(map_fn(va, 4096, 0, h, 0), "map") }
+            }
+            """,
+        ),
+        (
+            "unguarded_launch_kernel_1686",
+            """
+            pub fn bad(&self, f: CUfunction, s: CUstream, p: &mut [*mut c_void]) -> Result<(), String> {
+                unsafe { check_cu((self.api.cuLaunchKernel)(f, 1, 1, 1, 128, 1, 1, 0, s, p.as_mut_ptr(), core::ptr::null_mut()), "lk") }
+            }
+            """,
+        ),
+        (
+            "unguarded_launch_kernel_ex_alias_1686",
+            """
+            pub fn bad(&self, f: CUfunction, p: &mut [*mut c_void]) -> Result<(), String> {
+                let launch_ex = self.api.cuLaunchKernelEx.ok_or("no ex")?;
+                unsafe { check_cu(launch_ex(core::ptr::null(), f, p.as_mut_ptr(), core::ptr::null_mut()), "ex") }
+            }
+            """,
+        ),
+    ]
+    for name, snippet in mutants_cuda_ffi:
         if not audit_cuda_ffi_source(name, snippet):
-            print(f"[FAIL] #1318/#1370 FFI audit mutant `{name}` was NOT caught!", file=sys.stderr)
+            print(f"[FAIL] FFI audit mutant `{name}` was NOT caught!", file=sys.stderr)
             return 1
 
-    clean_borrow = """
-    use crate::generated_low_ir::{
-        ffi_span_valid_1318_ir, ffi_spans_non_aliasing_1318_ir,
-        ffi_tree_borrow_step_1318_ir, ffi_reborrow_allowed_1318_ir,
-    };
+    clean_borrow = "\n".join(f"use crate::generated_low_ir::{t};" for t in REQUIRED_FFI_BORROW_TOKENS if t.endswith("_ir")) + "\n" + """
     use crate::generated_spec::{
         FFI_BORROW_PERM_RESERVED_1318_SSOT, FFI_BORROW_PERM_ACTIVE_1318_SSOT,
         FFI_BORROW_PERM_FROZEN_1318_SSOT, FFI_BORROW_PERM_DISABLED_1318_SSOT,
@@ -468,17 +665,17 @@ def run_self_test() -> int:
     }
     """
     if v := audit_ffi_borrow_module("clean_ffi_borrow.rs", clean_borrow):
-        print(f"[FAIL] #1318/#1370 FFI audit self-test rejected clean ffi_borrow: {v}", file=sys.stderr)
+        print(f"[FAIL] FFI audit self-test rejected clean ffi_borrow: {v}", file=sys.stderr)
         return 1
 
     bad_magic = clean_borrow.replace("FFI_BORROW_PERM_ACTIVE_1318_SSOT,", "1,")
-    bad_missing_ir = clean_borrow.replace("ffi_reborrow_allowed_1318_ir,", "")
+    bad_missing_ir = clean_borrow.replace("cuda_ffi_launch_valid_1686_ir", "other_fn")
     for name, snippet in [
         ("hardcoded_perm_literal", bad_magic),
-        ("missing_lean_ir_guard", bad_missing_ir),
+        ("missing_lean_1686_ir_guard", bad_missing_ir),
     ]:
         if not audit_ffi_borrow_module(name, snippet):
-            print(f"[FAIL] #1318/#1370 FFI audit mutant `{name}` was NOT caught!", file=sys.stderr)
+            print(f"[FAIL] FFI audit mutant `{name}` was NOT caught!", file=sys.stderr)
             return 1
 
     clean_gate_script = (
@@ -499,14 +696,16 @@ def run_self_test() -> int:
     for name, snippet in [
         ("safeffi_extern_c_in_hotpath", 'extern "C" { fn raw_c_op(p: *mut u8, n: usize); }'),
         ("safeffi_cumemcpy_in_hotpath", "unsafe { cuMemcpyHtoD_v2(dst, ptr, len); }"),
+        ("safeffi_culanch_in_hotpath_1686", "unsafe { cuLaunchKernel(f, 1, 1, 1, 32, 1, 1, 0, s, p, e); }"),
     ]:
         if not audit_safeffi_boundary_concentration_1488(name, snippet, is_safe_hotpath=True):
-            print(f"[FAIL] #1488 SafeFFI mutant `{name}` was NOT caught!", file=sys.stderr)
+            print(f"[FAIL] #1488/#1686 SafeFFI mutant `{name}` was NOT caught!", file=sys.stderr)
             return 1
 
+    total_mutants = len(mutants_cuda_ffi) + 2 + 1 + 3
     print(
-        "[PASS] FFI pointer-provenance & SafeFFI boundary static audit self-test (#1318/#1370/#1488): "
-        "4 clean + 13 mutants verified (100% kill rate)."
+        f"[PASS] Complete CUDA Driver FFI safety & pointer-provenance static audit self-test "
+        f"(#1318/#1370/#1488/#1686): 4 clean + {total_mutants} mutants verified (100% kill rate)."
     )
     return 0
 
@@ -553,15 +752,15 @@ def run_repo_audit(root: Path) -> int:
             print(f"[FAIL] {v}", file=sys.stderr)
         return 1
     print(
-        "[PASS] FFI pointer-provenance & non-aliasing static audit clean "
-        "(cuda_ffi.rs + ffi_borrow.rs + local/CI Gate 2 parity, #1318/#1370)."
+        "[PASS] Complete CUDA Driver FFI safety & pointer-provenance static audit clean "
+        "(cuda_ffi.rs + ffi_borrow.rs + local/CI Gate 2 parity, #1318/#1370/#1488/#1686)."
     )
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="LeanSonic FFI pointer-provenance & non-aliasing auditor (#1318/#1370)"
+        description="LeanSonic FFI pointer-provenance & CUDA Driver boundary auditor (#1318/#1370/#1686)"
     )
     parser.add_argument("--self-test", action="store_true", help="Run mutation-killing self-test suite")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root")

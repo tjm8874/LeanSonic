@@ -7,40 +7,40 @@
 //!   `hybrid_pcie_cpu_split_strictly_beats_single_tier`.
 
 use super::*;
-use crate::qwen38_cpu_moe::{
+use crate::cpu_avx_moe::{
     CpuDecodeExpertJob, CpuExpertJob, CpuIsaTier, CpuMoePool, CpuPrefetchExpert, MAX_POOL_WARM,
     Z24_RECORD_BYTES,
 };
 
-const EXPERT_TOTAL_BYTES: usize = crate::generated_spec::Q38_EXPERT_TOTAL_BYTES_SSOT; // 2,918,400 B
+pub(crate) const EXPERT_TOTAL_BYTES: usize = crate::generated_spec::Q38_EXPERT_TOTAL_BYTES_SSOT; // 2,918,400 B
 
 #[inline]
-fn align256(n: usize) -> usize {
+pub(crate) fn align256(n: usize) -> usize {
     (n + 255) & !255
 }
 
-pub(super) struct HybridSpilledWorkspace {
-    cap_rows: usize,
-    isa_tier: CpuIsaTier,
-    cpu_share: f64,
-    pool: CpuMoePool,
-    h_eoff: PinnedHostBuf,
-    h_epairs: PinnedHostBuf,
-    h_wts11: PinnedHostBuf,
-    h_x_i8: PinnedHostBuf,
-    h_x_sc: PinnedHostBuf,
-    h_x_sum: PinnedHostBuf,
-    h_cpu_out: PinnedHostBuf,
-    h_cpu_slot10: PinnedHostBuf,
-    h_res_tiles: PinnedHostBuf,
-    h_dma_ptrs: [PinnedHostBuf; 2],
-    h_dma_tiles: [PinnedHostBuf; 2],
-    d_res_tiles: DeviceBuf,
-    d_dma_ptrs: [DeviceBuf; 2],
-    d_dma_tiles: [DeviceBuf; 2],
-    dma_ready: [CUevent; 2],
-    dma_done: [CUevent; 2],
-    ctx: Arc<CudaContextHandle>,
+pub(crate) struct HybridSpilledWorkspace {
+    pub(crate) cap_rows: usize,
+    pub(crate) isa_tier: CpuIsaTier,
+    pub(crate) cpu_share: f64,
+    pub(crate) pool: CpuMoePool,
+    pub(crate) h_eoff: PinnedHostBuf,
+    pub(crate) h_epairs: PinnedHostBuf,
+    pub(crate) h_wts11: PinnedHostBuf,
+    pub(crate) h_x_i8: PinnedHostBuf,
+    pub(crate) h_x_sc: PinnedHostBuf,
+    pub(crate) h_x_sum: PinnedHostBuf,
+    pub(crate) h_cpu_out: PinnedHostBuf,
+    pub(crate) h_cpu_slot10: PinnedHostBuf,
+    pub(crate) h_res_tiles: PinnedHostBuf,
+    pub(crate) h_dma_ptrs: [PinnedHostBuf; 2],
+    pub(crate) h_dma_tiles: [PinnedHostBuf; 2],
+    pub(crate) d_res_tiles: DeviceBuf,
+    pub(crate) d_dma_ptrs: [DeviceBuf; 2],
+    pub(crate) d_dma_tiles: [DeviceBuf; 2],
+    pub(crate) dma_ready: [CUevent; 2],
+    pub(crate) dma_done: [CUevent; 2],
+    pub(crate) ctx: Arc<CudaContextHandle>,
 }
 
 impl Drop for HybridSpilledWorkspace {
@@ -56,7 +56,7 @@ impl Drop for HybridSpilledWorkspace {
 }
 
 impl HybridSpilledWorkspace {
-    pub(super) fn alloc(ctx: &Arc<CudaContextHandle>, cap_rows: usize) -> Result<Self, String> {
+    pub(crate) fn alloc(ctx: &Arc<CudaContextHandle>, cap_rows: usize) -> Result<Self, String> {
         let isa_tier = CpuIsaTier::detect();
         let num_workers = std::env::var("LEANSONIC_CPU_MOE_THREADS")
             .ok()
@@ -164,7 +164,7 @@ impl Qwen38GpuEngine {
     ///
     /// Returns `Ok(true)` if executed, or `Ok(false)` to fall back to Track 2 if scratch is too tight.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_run_hybrid_spilled_moe_i8g32(
+    pub(crate) fn try_run_hybrid_spilled_moe_i8g32(
         &self,
         stream: CUstream,
         bb: &Qwen38BatchBuffers,
@@ -703,19 +703,19 @@ impl Qwen38GpuEngine {
 /// Zero-GPU-sync online inter-layer cold-expert predictor (`Issue #354`).
 /// Tracks per-layer recent cold experts + 2-slot `(layer, ex_l) -> ex_{l+1}` co-activation
 /// transitions in `O(1)` (`< 1 µs`) to select the top `pool_warm` next-layer cold experts.
-struct InterLayerExpertPredictor {
-    pool_warm: usize,
-    recent_cold: [[u16; Q38_TOP_K]; Q38_LAYERS],
-    recent_len: [u8; Q38_LAYERS],
+pub(crate) struct InterLayerExpertPredictor {
+    pub(crate) pool_warm: usize,
+    pub(crate) recent_cold: [[u16; Q38_TOP_K]; Q38_LAYERS],
+    pub(crate) recent_len: [u8; Q38_LAYERS],
     // Compact 2-entry saturating transition table: for each (layer, ex_prev), top-2 next-layer cold experts
-    trans_ex: Vec<[u16; 2]>,
-    trans_cnt: Vec<[u16; 2]>,
-    prev_layer_sel: [u16; Q38_TOP_K],
-    prev_layer_idx: usize,
+    pub(crate) trans_ex: Vec<[u16; 2]>,
+    pub(crate) trans_cnt: Vec<[u16; 2]>,
+    pub(crate) prev_layer_sel: [u16; Q38_TOP_K],
+    pub(crate) prev_layer_idx: usize,
 }
 
 impl InterLayerExpertPredictor {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let pool_warm = std::env::var("LEANSONIC_POOL_WARM")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -733,7 +733,7 @@ impl InterLayerExpertPredictor {
     }
 
     #[inline]
-    fn observe_and_predict(
+    pub(crate) fn observe_and_predict(
         &mut self,
         layer_idx: usize,
         sel_ids: &[i32],
@@ -849,34 +849,34 @@ impl InterLayerExpertPredictor {
 
 /// Persistent workspace for `B = 1` 5-Way `0-ULP` Hybrid CPU (DDR5) + GPU (PCIe) Spilled MoE Decode
 /// (`Issue #344`, `Issue #354`). Total footprint is ~110 KiB VRAM + ~60 KiB pinned host RAM.
-pub(super) struct HybridDecodeB1Workspace {
-    isa_tier: CpuIsaTier,
-    decode_cpu_share: f64,
-    pool: CpuMoePool,
-    predictor: InterLayerExpertPredictor,
-    d_x_i8: DeviceBuf,
-    d_x_sc: DeviceBuf,
-    d_x_sum: DeviceBuf,
-    d_sel_ids10_gpu: DeviceBuf,
-    d_act10_f32: DeviceBuf,
-    d_act10_i8: DeviceBuf,
-    d_act10_sc: DeviceBuf,
-    d_act10_sum: DeviceBuf,
-    d_dpart10_f16: DeviceBuf,
-    d_sh_gu_out: DeviceBuf,
-    d_sh_act_f32: DeviceBuf,
-    h_sel_ids10: PinnedHostBuf,
-    h_sel_ids10_gpu: PinnedHostBuf,
-    h_sel_wts11: PinnedHostBuf,
-    h_x_i8: PinnedHostBuf,
-    h_x_sc: PinnedHostBuf,
-    h_x_sum: PinnedHostBuf,
-    h_cpu_out: PinnedHostBuf,
-    h_cpu_slot10: PinnedHostBuf,
+pub(crate) struct HybridDecodeB1Workspace {
+    pub(crate) isa_tier: CpuIsaTier,
+    pub(crate) decode_cpu_share: f64,
+    pub(crate) pool: CpuMoePool,
+    pub(crate) predictor: InterLayerExpertPredictor,
+    pub(crate) d_x_i8: DeviceBuf,
+    pub(crate) d_x_sc: DeviceBuf,
+    pub(crate) d_x_sum: DeviceBuf,
+    pub(crate) d_sel_ids10_gpu: DeviceBuf,
+    pub(crate) d_act10_f32: DeviceBuf,
+    pub(crate) d_act10_i8: DeviceBuf,
+    pub(crate) d_act10_sc: DeviceBuf,
+    pub(crate) d_act10_sum: DeviceBuf,
+    pub(crate) d_dpart10_f16: DeviceBuf,
+    pub(crate) d_sh_gu_out: DeviceBuf,
+    pub(crate) d_sh_act_f32: DeviceBuf,
+    pub(crate) h_sel_ids10: PinnedHostBuf,
+    pub(crate) h_sel_ids10_gpu: PinnedHostBuf,
+    pub(crate) h_sel_wts11: PinnedHostBuf,
+    pub(crate) h_x_i8: PinnedHostBuf,
+    pub(crate) h_x_sc: PinnedHostBuf,
+    pub(crate) h_x_sum: PinnedHostBuf,
+    pub(crate) h_cpu_out: PinnedHostBuf,
+    pub(crate) h_cpu_slot10: PinnedHostBuf,
 }
 
 impl HybridDecodeB1Workspace {
-    pub(super) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+    pub(crate) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let isa_tier = CpuIsaTier::detect();
         let num_workers = std::env::var("LEANSONIC_CPU_MOE_THREADS")
             .ok()
@@ -949,7 +949,7 @@ impl HybridDecodeB1Workspace {
 
 impl Qwen38GpuEngine {
     #[inline]
-    pub(super) fn hybrid_decode_b1_enabled(&self) -> bool {
+    pub(crate) fn hybrid_decode_b1_enabled(&self) -> bool {
         self.mixed_expert_layers > 0
             && self.fns.gdn_wy.is_some()
             && !self.hot_env.hybrid_decode_disabled
@@ -959,7 +959,7 @@ impl Qwen38GpuEngine {
     /// (`AVX-512 VNNI == AVX-VNNI == AVX2+FMA == Scalar == Blackwell dp4a`)
     /// Hybrid CPU (DDR5) + GPU (VRAM + PCIe) execution (`Issue #344`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_run_hybrid_spilled_decode_b1(
+    pub(crate) fn try_run_hybrid_spilled_decode_b1(
         &self,
         stream: CUstream,
         layer_idx: usize,

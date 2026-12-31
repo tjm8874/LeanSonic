@@ -3,7 +3,7 @@
 use super::*;
 
 impl Inkling2GpuEngine {
-    pub(super) fn prefill_resize_bytes(&self, capacity: usize) -> usize {
+    pub(crate) fn prefill_resize_bytes(&self, capacity: usize) -> usize {
         let kv_int8 = self.slots.iter().any(|st| st.k_scale.is_some());
         let has_flash_tc = self.tc_attn
             && self.fns.flash_attn_tc_q8_b.is_some()
@@ -48,7 +48,7 @@ impl Inkling2GpuEngine {
         new_arena.max(arena_delta + ring_delta + single_slot_peak)
     }
 
-    pub(super) fn resize_prefill(&mut self, capacity: usize) -> Result<(), String> {
+    pub(crate) fn resize_prefill(&mut self, capacity: usize) -> Result<(), String> {
         let kv_int8 = self.slots.iter().any(|st| st.k_scale.is_some());
         let has_flash_tc = self.tc_attn
             && self.fns.flash_attn_tc_q8_b.is_some()
@@ -142,7 +142,7 @@ impl Inkling2GpuEngine {
         Ok(())
     }
 
-    pub(super) fn load_module_functions(
+    pub(crate) fn load_module_functions(
         ctx: &Arc<CudaContextHandle>,
         image: &[u8],
         pack_gpu_scales: bool,
@@ -491,14 +491,16 @@ impl Inkling2GpuEngine {
 
     /// Attach a Native MIT MemT Persistent Memory Sidecar (`inkling2-memt-*.safetensors`)
     /// and optionally load a portable `12.58 MB` `memory_state.safetensors` (`#258`, `v2.2.0`).
-    pub fn attach_memt(
+    pub fn attach_memt_with_cuda(
         &mut self,
         sidecar_path: &Path,
         state_path: Option<&Path>,
+        memt_cuda_src: &str,
     ) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
-        let mut sidecar = Inkling2MemTSidecarGpu::load(&self.ctx, sidecar_path)?;
+        let mut sidecar =
+            Inkling2MemTSidecarGpu::load_with_cuda(&self.ctx, sidecar_path, memt_cuda_src)?;
         if let Some(sp) = state_path {
             if sp.exists() {
                 sidecar.load_state_file(sp)?;
@@ -762,7 +764,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_smem(
+    pub(crate) fn launch_smem(
         &self,
         stream: CUstream,
         func: CUfunction,
@@ -781,7 +783,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn launch_smem_3d(
+    pub(crate) fn launch_smem_3d(
         &self,
         stream: CUstream,
         func: CUfunction,
@@ -825,7 +827,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch(
+    pub(crate) fn launch(
         &self,
         stream: CUstream,
         func: CUfunction,
@@ -838,7 +840,7 @@ impl Inkling2GpuEngine {
 
     // Uses the ordinary stream ordering at both scratch reuse boundaries. The next
     // projection can overwrite the buffer after its preceding consumer completes.
-    pub(super) fn mxfp8_weight_ptr(
+    pub(crate) fn mxfp8_weight_ptr(
         &self,
         stream: CUstream,
         weight: &TierBuf,
@@ -870,7 +872,7 @@ impl Inkling2GpuEngine {
         Ok(dst)
     }
 
-    pub(super) fn raw_nvfp4_down(
+    pub(crate) fn raw_nvfp4_down(
         &self,
         il: usize,
         stream: CUstream,
@@ -886,7 +888,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn raw_nvfp4_up(
+    pub(crate) fn raw_nvfp4_up(
         &self,
         stream: CUstream,
         weight: &TierBuf,
@@ -898,7 +900,7 @@ impl Inkling2GpuEngine {
         self.expand_nvfp4(stream, weight, scratch, N_EXP * D * FF / 8)
     }
 
-    pub(super) fn expand_nvfp4(
+    pub(crate) fn expand_nvfp4(
         &self,
         stream: CUstream,
         weight: &TierBuf,
@@ -929,7 +931,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_pdl(
+    pub(crate) fn launch_pdl(
         &self,
         stream: CUstream,
         func: CUfunction,
@@ -965,7 +967,7 @@ impl Inkling2GpuEngine {
         self.launch_smem(stream, func, grid, block, 0, params)
     }
 
-    pub(super) fn enqueue_copy_d(
+    pub(crate) fn enqueue_copy_d(
         &self,
         stream: CUstream,
         src: CUdeviceptr,
@@ -983,7 +985,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_ctrl_n(
+    pub(crate) fn enqueue_ctrl_n(
         &self,
         stream: CUstream,
         cur_ptr: CUdeviceptr,
@@ -1062,7 +1064,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn enqueue_rmsnorm_quant_q8_64(
+    pub(crate) fn enqueue_rmsnorm_quant_q8_64(
         &self,
         stream: CUstream,
         inp_ptr: CUdeviceptr,
@@ -1089,7 +1091,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_bf16_gemv(
+    pub(crate) fn enqueue_bf16_gemv(
         &self,
         stream: CUstream,
         w_ptr: CUdeviceptr,
@@ -1124,7 +1126,7 @@ impl Inkling2GpuEngine {
         self.launch_pdl(stream, self.fns.bf16_gemv, (grid_x, 1), block, &mut args)
     }
 
-    pub(super) fn enqueue_quant_q8_64(
+    pub(crate) fn enqueue_quant_q8_64(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1147,7 +1149,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn enqueue_quant_q8_16(
+    pub(crate) fn enqueue_quant_q8_16(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1164,7 +1166,7 @@ impl Inkling2GpuEngine {
         )
     }
 
-    pub(super) fn enqueue_quant_q8_groups(
+    pub(crate) fn enqueue_quant_q8_groups(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1194,7 +1196,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_gemv_slice_at(
+    pub(crate) fn enqueue_q8_gemv_slice_at(
         &self,
         stream: CUstream,
         w: &PlanarQ8Gpu,
@@ -1218,7 +1220,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_gemv_ptrs(
+    pub(crate) fn enqueue_q8_gemv_ptrs(
         &self,
         stream: CUstream,
         w_codes_ptr: CUdeviceptr,
@@ -1291,7 +1293,7 @@ impl Inkling2GpuEngine {
     /// `None` falls back to the unfused attention + separate quantization path.
     /// `staged`: the latency-staged variant for single-token decode and small verify batches
     /// (falls back to the plain kernel when the cubin lacks it).
-    pub(super) fn attn_q8_fn(&self, st: &SlotStateGpu, staged: bool) -> Option<CUfunction> {
+    pub(crate) fn attn_q8_fn(&self, st: &SlotStateGpu, staged: bool) -> Option<CUfunction> {
         match (st.k_scale.is_some(), staged) {
             (false, false) => self.fns.gqa_rel_sink_attn_q8_b,
             (false, true) => self
@@ -1306,7 +1308,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn attn_g1_q8_fn(&self, st: &SlotStateGpu) -> Option<CUfunction> {
+    pub(crate) fn attn_g1_q8_fn(&self, st: &SlotStateGpu) -> Option<CUfunction> {
         if !self.g1_attn {
             return None;
         }
@@ -1318,7 +1320,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_rmsnorm_quant_q8_16_2t_b(
+    pub(crate) fn enqueue_rmsnorm_quant_q8_16_2t_b(
         &self,
         stream: CUstream,
         inp_ptr: CUdeviceptr,
@@ -1352,7 +1354,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn enqueue_quant_q8_16_2t_b(
+    pub(crate) fn enqueue_quant_q8_16_2t_b(
         &self,
         stream: CUstream,
         x_ptr: CUdeviceptr,
@@ -1379,7 +1381,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_16_2t_gemm_slice_at(
+    pub(crate) fn enqueue_q8_16_2t_gemm_slice_at(
         &self,
         stream: CUstream,
         w: &PlanarQ8Gpu,
@@ -1458,7 +1460,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_q8_16_2t_qkv3(
+    pub(crate) fn enqueue_q8_16_2t_qkv3(
         &self,
         stream: CUstream,
         l: &LayerGpu,
@@ -1562,7 +1564,7 @@ impl Inkling2GpuEngine {
         self.drafter.is_some() || self.dflash2.is_some()
     }
 
-    pub(super) fn has_short_decode_regime(&self) -> bool {
+    pub(crate) fn has_short_decode_regime(&self) -> bool {
         self.short_unsplit_attn
             && self.ms_rows.get() == 0
             && ((self.attn_split_g_decode == 0 && self.attn_split_g_decode_global == 0)
@@ -1571,7 +1573,7 @@ impl Inkling2GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn enqueue_gqa_attn_split_impl(
+    pub(crate) fn enqueue_gqa_attn_split_impl(
         &self,
         stream: CUstream,
         qrgs_ptr: CUdeviceptr,
@@ -1976,7 +1978,7 @@ impl Inkling2GpuEngine {
         }
     }
 
-    pub(super) fn enqueue_nvfp4_up(
+    pub(crate) fn enqueue_nvfp4_up(
         &self,
         stream: CUstream,
         w13: &TierBuf,
