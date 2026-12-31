@@ -609,6 +609,33 @@ impl super::LoopGdpGqaEngine {
         sync_draft_bank: bool,
         row6_save_at_abs_pos: Option<usize>,
     ) -> Result<(u32, bool), String> {
+        let (tok, row6_ok, _) = self.prefill_tail_tokens_ex_1720(
+            tail_tokens,
+            start_offset,
+            sync_draft_bank,
+            row6_save_at_abs_pos,
+            None,
+            None,
+        )?;
+        Ok((tok, row6_ok))
+    }
+
+    /// Issue `#1720`: Extended tail prefill supporting:
+    /// - `total_tokens_override` so resumed follower tails (`[P..total_len)`) preserve full-prompt
+    ///   `cur_prefill_total_tokens` decisions (`#1458`), and
+    /// - `fork_dtod_at_abs_pos = Some((fork_abs_pos, dest_extra_idx))` to duplicate all `56` target
+    ///   `gdp_state`/`conv_state` buffers and `[0..fork_abs_pos)` of all `15` target `k_cache`/`v_cache`
+    ///   buffers on `compute_stream` right after non-terminal chunk `[0..fork_abs_pos)` completes
+    ///   and strictly before chunk `[fork_abs_pos..)` overwrites recurrent state.
+    pub(super) fn prefill_tail_tokens_ex_1720(
+        &mut self,
+        tail_tokens: &[u32],
+        start_offset: usize,
+        sync_draft_bank: bool,
+        row6_save_at_abs_pos: Option<usize>,
+        total_tokens_override: Option<usize>,
+        fork_dtod_at_abs_pos: Option<(usize, usize)>,
+    ) -> Result<(u32, bool, bool), String> {
         if tail_tokens.is_empty() {
             return Err("Dory2 prefill_tail_tokens: empty tail".into());
         }
@@ -620,8 +647,12 @@ impl super::LoopGdpGqaEngine {
             ));
         }
         self.live_kv.on_kv_write_at(start_offset);
-        self.prefill_state.set_total_tokens(tail_tokens.len());
+        self.prefill_state.invalidate_x_scratch();
+        self.prefill_state
+            .set_total_tokens(total_tokens_override.unwrap_or(tail_tokens.len()));
         let mut row6_saved_ok = false;
+        let mut fork_copied_ok = false;
+        let mut chunks_executed = 0u64;
         let mut offset = 0usize;
         while offset < tail_tokens.len() {
             let chunk = (tail_tokens.len() - offset).min(self.effective_prefill_chunk);
@@ -652,6 +683,7 @@ impl super::LoopGdpGqaEngine {
                 is_last,
                 !is_last,
             )?;
+            chunks_executed += 1;
             self.batch_c.prefill_target_layer_calls += (14 + self.num_loops * 24 + 14) as u64;
             if sync_draft_bank
                 && crate::generated_low_ir::dory2_loop_draft_enabled_1423_ir(
@@ -675,6 +707,14 @@ impl super::LoopGdpGqaEngine {
                 )?;
                 self.batch_c.prefill_draft_layer_calls += (self.draft_loops * 24 + 14) as u64;
             }
+            if !is_last {
+                if let Some((fork_pos, dest_extra_idx)) = fork_dtod_at_abs_pos {
+                    if abs_pos == 0 && abs_pos + chunk == fork_pos {
+                        fork_copied_ok =
+                            self.copy_chunk_boundary_to_extra_slot_1720(dest_extra_idx, fork_pos)?;
+                    }
+                }
+            }
             if row6_save_at_abs_pos == Some(abs_pos + chunk) {
                 if self.live_kv.take_inject_row6_save_error_1496() {
                     row6_saved_ok = false;
@@ -688,10 +728,18 @@ impl super::LoopGdpGqaEngine {
             }
             offset += chunk;
         }
+        if let Some(ref mut pool) = self.multislot_pool {
+            pool.fork_stats_1720.actual_chunks_executed += chunks_executed;
+            pool.fork_stats_1720.actual_tokens_prefilled += tail_tokens.len() as u64;
+        }
         self.prefill_state.set_total_tokens(0);
         self.pos = start_offset + tail_tokens.len();
         self.logits_valid = true;
-        Ok((self.argmax_logits_rows(1)?[0], row6_saved_ok))
+        Ok((
+            self.argmax_logits_rows(1)?[0],
+            row6_saved_ok,
+            fork_copied_ok,
+        ))
     }
 
     /// Prefill prompt tokens into Target (and Draft 1-loop bank if `sync_draft_bank` is true)

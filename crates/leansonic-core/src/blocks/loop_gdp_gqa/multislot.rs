@@ -3,17 +3,29 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
+use std::time::Instant;
 
-use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec, DeviceBuf};
+use crate::cuda_ffi::{check_cu, CUdeviceptr, CapturedGraphExec, DeviceBuf, PinnedHostBuf};
+use crate::ffi_borrow::checked_dtod_ffi_args;
 use crate::generated_low_ir::{
-    dory2_attn_slot_idx_1423_ir, dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
+    dory2_attn_slot_idx_1423_ir, dory2_c2_fork_dest_extra_idx_1720_ir, dory2_gdp_slot_idx_1423_ir,
+    dory2_gqa3_splits_for_tier_1452_ir, dory2_ms_imma_eligible_1714_ir,
+    dory2_ms_imma_use_bn16_1714_ir, dory2_ms_json_gpu_dispatch_eligible_1706_ir,
     dory2_multislot_attn_flat_idx_1682_ir, dory2_multislot_clamp_seqs_1682_ir,
     dory2_multislot_ctx_cap_1682_ir, dory2_multislot_gdp_flat_idx_1682_ir,
 };
 use crate::generated_spec::{
-    DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT, DORY2_ATTN_KV_HEADS_1423_SSOT,
-    DORY2_GDP6_CTA_TOTAL_1446_SSOT, DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GQA3_CTA_TOTAL_1446_SSOT,
-    DORY2_GQA3_MAX_SPLITS_1452_SSOT, DORY2_INPUT_LAYERS_1423_SSOT, DORY2_MAX_SEQ_SLOTS_1682_SSOT,
+    DORY2_AD_UP_Q8_OUT_BLOCKS_1447V2_SSOT, DORY2_ATTN_HEADS_1423_SSOT,
+    DORY2_ATTN_HEAD_DIM_1423_SSOT, DORY2_ATTN_KV_HEADS_1423_SSOT,
+    DORY2_FORK_CHUNK_TOKENS_1720_SSOT, DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT,
+    DORY2_GDP6_CTA_TOTAL_1446_SSOT, DORY2_GDP6_IMMA_CTA_TOTAL_1714_SSOT,
+    DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GQA3_CTA_TOTAL_1446_SSOT,
+    DORY2_GQA3_IMMA_CTA_TOTAL_1714_SSOT, DORY2_GQA3_MAX_SPLITS_1452_SSOT,
+    DORY2_INPUT_LAYERS_1423_SSOT, DORY2_JSON_MASK_MAX_BYTES_1706_SSOT,
+    DORY2_JSON_MASK_ROW_BYTES_1706_SSOT, DORY2_JSON_MASK_WORDS_1706_SSOT,
+    DORY2_JSON_STAGE1_CHUNKS_1706_SSOT, DORY2_JSON_STAGE1_IDS_OFF_BYTES_1706_SSOT,
+    DORY2_JSON_STAGE1_KEYS_OFF_BYTES_1706_SSOT, DORY2_JSON_STAGE1_THREADS_1706_SSOT,
+    DORY2_JSON_STAGE2_THREADS_1706_SSOT, DORY2_MAX_SEQ_SLOTS_1682_SSOT,
     DORY2_PHYS_LAYERS_1423_SSOT, DORY2_Q8_BLOCK_1423_SSOT, DORY2_RECURRENT_LAYERS_1423_SSOT,
     DORY2_TARGET_ATTN_SLOTS_1682_SSOT, DORY2_TARGET_GDP_SLOTS_1682_SSOT,
     DORY2_TOTAL_ATTN_SLOTS_1423_SSOT,
@@ -22,8 +34,27 @@ use crate::generated_spec::{
 use super::{
     rec_cond_slot, Dory2KvMode, Dory2Layer, Dory2Linear, Dory2Mixer, LoopGdpGqaEngine,
     DORY2_CONV_CH, DORY2_CONV_STATE_FLOATS, DORY2_D, DORY2_FFN, DORY2_GDP_STATE_FLOATS,
-    DORY2_MAX_VERIFY_B, DORY2_RANK, DORY2_VOCAB,
+    DORY2_MAX_VERIFY_B, DORY2_RANK, DORY2_TOK_IM_END, DORY2_VOCAB,
 };
+
+/// Issue `#1720`: Leader prefill + chunk-0 fork return tuple `(first_tok, first_logits, fork_gen)`.
+pub type Dory2LeaderForkResult1720 = (u32, Option<Vec<f32>>, Option<u64>);
+
+/// Issue `#1720`: Full target `(gdp_u32, conv_u32, k_bf16_u16, v_bf16_u16)` slot state dump.
+pub type Dory2SlotStateDump1720 = (Vec<u32>, Vec<u32>, Vec<u16>, Vec<u16>);
+
+/// Issue `#1720`: Exact runtime telemetry for opt-in `C = 2` non-terminal chunk state fork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dory2ForkStats1720 {
+    pub forks_completed: u64,
+    pub forks_resumed: u64,
+    pub forks_invalidated: u64,
+    pub actual_chunks_executed: u64,
+    pub actual_tokens_prefilled: u64,
+    pub last_dtod_bytes: usize,
+    pub total_dtod_bytes: u64,
+    pub last_dtod_us: u64,
+}
 
 pub(crate) struct Dory2ExtraSlotBank {
     pub(crate) gdp_state: Vec<DeviceBuf>,
@@ -45,6 +76,13 @@ pub(crate) struct Dory2MultiSlotPool {
     /// `[0..64)`: `tok_ids[0..16]`, `[64..128)`: `slot_ids[0..16]`, `[128..192)`: `slot_pos[0..16]`.
     pub(crate) step_ctrl_dev: DeviceBuf,
     pub(crate) decode_graphs: HashMap<(usize, usize, Dory2KvMode, u8), CapturedGraphExec>,
+    /// Issue `#1706`: Reusable `256 KiB` (`16 × 16 KiB`) pinned host buffer for packed grammar masks.
+    pub(crate) json_masks_pinned_1706: PinnedHostBuf,
+    /// Issue `#1720`: Monotonic generation counter & active `(slot_b, gen, fork_pos)` reservation.
+    pub(crate) fork_gen_1720: u64,
+    pub(crate) reserved_fork_1720: Option<(usize, u64, usize)>,
+    pub(crate) fork_stats_1720: Dory2ForkStats1720,
+    pub(crate) inject_fork_copy_error_1720: bool,
 }
 
 struct SlotZeroSwapGuard<'a> {
@@ -291,6 +329,8 @@ impl LoopGdpGqaEngine {
         let v_ptrs_dev = upload_u64(&host_v_ptrs)?;
         let step_ctrl_dev =
             DeviceBuf::alloc_zeroed(&self.ctx, DORY2_MAX_SEQ_SLOTS_1682_SSOT * 3 * 4)?;
+        let json_masks_pinned_1706 =
+            PinnedHostBuf::alloc_zeroed(&self.ctx, DORY2_JSON_MASK_MAX_BYTES_1706_SSOT)?;
 
         self.ctx.sync_compute()?;
         let (free_after, _) = self.ctx.mem_info().unwrap_or((0, total_vram));
@@ -311,6 +351,11 @@ impl LoopGdpGqaEngine {
             v_ptrs_dev,
             step_ctrl_dev,
             decode_graphs: HashMap::new(),
+            json_masks_pinned_1706,
+            fork_gen_1720: 0,
+            reserved_fork_1720: None,
+            fork_stats_1720: Dory2ForkStats1720::default(),
+            inject_fork_copy_error_1720: false,
         });
         Ok(slot_max_ctx)
     }
@@ -380,8 +425,416 @@ impl LoopGdpGqaEngine {
         self.ctx.sync_compute()?;
         if let Some(ref mut pool) = self.multislot_pool {
             pool.slot_pos[slot] = 0;
+            if pool.reserved_fork_1720.map(|(s, _, _)| s) == Some(slot) {
+                pool.reserved_fork_1720 = None;
+                pool.fork_stats_1720.forks_invalidated += 1;
+            }
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn multislot_decode_graph_count(&self) -> usize {
+        self.multislot_pool
+            .as_ref()
+            .map_or(0, |p| p.decode_graphs.len())
+    }
+
+    #[inline]
+    pub fn fork_stats_1720(&self) -> Dory2ForkStats1720 {
+        self.multislot_pool
+            .as_ref()
+            .map_or_else(Dory2ForkStats1720::default, |p| p.fork_stats_1720)
+    }
+
+    pub fn reset_fork_stats_1720(&mut self) {
+        if let Some(ref mut pool) = self.multislot_pool {
+            pool.fork_stats_1720 = Dory2ForkStats1720::default();
+        }
+    }
+
+    pub fn set_inject_fork_copy_error_1720(&mut self, inject: bool) {
+        if let Some(ref mut pool) = self.multislot_pool {
+            pool.inject_fork_copy_error_1720 = inject;
+        }
+    }
+
+    /// Issue `#1720`: Copies `self.{gdp_state,conv_state}[0..56]` and `[0..fork_tokens)` of
+    /// `self.{k_cache,v_cache}[0..15]` into `pool.extra_slots[dest_extra_idx]` on `compute_stream`
+    /// while `SlotZeroSwapGuard(slot_a)` is active (`303,267,840 B` at `fork_tokens = 4,096`).
+    /// Returns `Ok(false)` (leaving leader `slot_a` intact) when the test mid-copy fault hook fires.
+    pub(super) fn copy_chunk_boundary_to_extra_slot_1720(
+        &mut self,
+        dest_extra_idx: usize,
+        fork_tokens: usize,
+    ) -> Result<bool, String> {
+        let stream = self.ctx.compute_stream;
+        let kv_prefix_bytes = fork_tokens
+            .checked_mul(DORY2_ATTN_KV_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT * 2)
+            .ok_or_else(|| "fork_1720 kv_prefix_bytes overflow".to_string())?;
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+
+        {
+            let pool = self
+                .multislot_pool
+                .as_mut()
+                .ok_or_else(|| "fork_1720 requires multislot_pool".to_string())?;
+            let inject_err = pool.inject_fork_copy_error_1720;
+            pool.inject_fork_copy_error_1720 = false;
+            if dest_extra_idx >= pool.extra_slots.len() {
+                return Err(format!(
+                    "fork_1720 dest_extra_idx {dest_extra_idx} >= {}",
+                    pool.extra_slots.len()
+                ));
+            }
+            let dst_bank = &pool.extra_slots[dest_extra_idx];
+            for g in 0..DORY2_TARGET_GDP_SLOTS_1682_SSOT {
+                if inject_err && g == DORY2_TARGET_GDP_SLOTS_1682_SSOT / 2 {
+                    pool.fork_stats_1720.forks_invalidated += 1;
+                    return Ok(false);
+                }
+                let gdp_len = self.gdp_state[g].byte_len;
+                let (d_gdp, s_gdp, l_gdp) = checked_dtod_ffi_args(
+                    dst_bank.gdp_state[g].ptr,
+                    self.gdp_state[g].ptr,
+                    gdp_len,
+                    "dory2_fork_1720_gdp",
+                )?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(d_gdp, s_gdp, l_gdp, stream),
+                        "dory2_fork_1720_gdp_dtod",
+                    )?;
+                }
+                total_bytes += l_gdp;
+
+                let conv_len = self.conv_state[g].byte_len;
+                let (d_conv, s_conv, l_conv) = checked_dtod_ffi_args(
+                    dst_bank.conv_state[g].ptr,
+                    self.conv_state[g].ptr,
+                    conv_len,
+                    "dory2_fork_1720_conv",
+                )?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(d_conv, s_conv, l_conv, stream),
+                        "dory2_fork_1720_conv_dtod",
+                    )?;
+                }
+                total_bytes += l_conv;
+            }
+            for a in 0..DORY2_TARGET_ATTN_SLOTS_1682_SSOT {
+                if kv_prefix_bytes > self.k_cache[a].byte_len
+                    || kv_prefix_bytes > dst_bank.k_cache[a].byte_len
+                {
+                    return Err(format!(
+                        "fork_1720 kv_prefix_bytes {kv_prefix_bytes} exceeds kv capacity {}",
+                        self.k_cache[a].byte_len
+                    ));
+                }
+                let (dk, sk, lk) = checked_dtod_ffi_args(
+                    dst_bank.k_cache[a].ptr,
+                    self.k_cache[a].ptr,
+                    kv_prefix_bytes,
+                    "dory2_fork_1720_k",
+                )?;
+                let (dv, sv, lv) = checked_dtod_ffi_args(
+                    dst_bank.v_cache[a].ptr,
+                    self.v_cache[a].ptr,
+                    kv_prefix_bytes,
+                    "dory2_fork_1720_v",
+                )?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(dk, sk, lk, stream),
+                        "dory2_fork_1720_k_dtod",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(dv, sv, lv, stream),
+                        "dory2_fork_1720_v_dtod",
+                    )?;
+                }
+                total_bytes += lk + lv;
+            }
+        }
+        // Synchronize `compute_stream` to record physical D2D completion time and guarantee
+        // boundary copy completion before chunk 1 overwrites `self.{gdp_state,conv_state}`.
+        self.ctx.sync_compute()?;
+        let dtod_us = t0.elapsed().as_micros() as u64;
+        if let Some(ref mut pool) = self.multislot_pool {
+            if fork_tokens == DORY2_FORK_CHUNK_TOKENS_1720_SSOT {
+                debug_assert_eq!(total_bytes, DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT);
+            }
+            pool.fork_stats_1720.forks_completed += 1;
+            pool.fork_stats_1720.last_dtod_bytes = total_bytes;
+            pool.fork_stats_1720.total_dtod_bytes += total_bytes as u64;
+            pool.fork_stats_1720.last_dtod_us = dtod_us;
+        }
+        Ok(true)
+    }
+
+    /// Issue `#1720`: Resets `slot_a` and `slot_b`, prefills leader `prompt_a` into `slot_a`,
+    /// duplicates the non-terminal `fork_tokens` (`4,096`) boundary state into `slot_b`'s physical
+    /// bank before leader's tail `[fork_tokens..)` runs, and returns `(first_tok_a, logits_a, Some(gen))`
+    /// when the boundary copy succeeded (or `(..., None)` with `slot_b` reset if mid-copy declined).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_leader_and_fork_chunk0_1720(
+        &mut self,
+        slot_a: usize,
+        slot_b: usize,
+        prompt_a: &[u32],
+        fork_tokens: usize,
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_logits_a: bool,
+    ) -> Result<Dory2LeaderForkResult1720, String> {
+        self.ctx.bind_current()?;
+        let max_slots = self.max_slots();
+        if slot_a >= max_slots || slot_b >= max_slots || slot_a == slot_b {
+            return Err(format!(
+                "prefill_leader_and_fork_chunk0_1720: invalid slots ({slot_a}, {slot_b}) for max_slots={max_slots}"
+            ));
+        }
+        if prompt_a.len() <= fork_tokens || fork_tokens != self.effective_prefill_chunk {
+            return Err(format!(
+                "prefill_leader_and_fork_chunk0_1720: prompt_len={} must exceed fork_tokens={fork_tokens} (eff_chunk={})",
+                prompt_a.len(),
+                self.effective_prefill_chunk
+            ));
+        }
+        if prompt_a.len() >= self.max_ctx {
+            return Err(format!(
+                "prompt len {} exceeds slot max_ctx {}",
+                prompt_a.len(),
+                self.max_ctx
+            ));
+        }
+        self.reset_slot(slot_a)?;
+        self.reset_slot(slot_b)?;
+
+        let dest_extra_idx =
+            dory2_c2_fork_dest_extra_idx_1720_ir(slot_a as u64, slot_b as u64) as usize;
+        let next_gen = {
+            let pool = self
+                .multislot_pool
+                .as_mut()
+                .ok_or_else(|| "fork_1720 requires init_slots(>= 2)".to_string())?;
+            pool.fork_gen_1720 = pool.fork_gen_1720.wrapping_add(1).max(1);
+            pool.reserved_fork_1720 = None;
+            pool.fork_gen_1720
+        };
+
+        let (first_tok_a, logits_opt, fork_ok) = {
+            let guard = SlotZeroSwapGuard::enter(self, slot_a, num_loops, kv_mode);
+            let (tok, _, copied_ok) = guard.eng.prefill_tail_tokens_ex_1720(
+                prompt_a,
+                0,
+                false,
+                None,
+                Some(prompt_a.len()),
+                Some((fork_tokens, dest_extra_idx)),
+            )?;
+            let logits = if need_logits_a {
+                Some(guard.eng.read_logits_row(0)?)
+            } else {
+                None
+            };
+            (tok, logits, copied_ok)
+        };
+        self.ctx.sync_compute()?;
+        if let Some(ref mut pool) = self.multislot_pool {
+            pool.slot_pos[slot_a] = prompt_a.len();
+        }
+        if fork_ok {
+            if let Some(ref mut pool) = self.multislot_pool {
+                pool.slot_pos[slot_b] = fork_tokens;
+                pool.reserved_fork_1720 = Some((slot_b, next_gen, fork_tokens));
+            }
+            Ok((first_tok_a, logits_opt, Some(next_gen)))
+        } else {
+            // Mid-copy failure: clean up `slot_b` after stream sync so it can safely cold-prefill!
+            self.reset_slot(slot_b)?;
+            Ok((first_tok_a, logits_opt, None))
+        }
+    }
+
+    /// Issue `#1720`: Invalidates an active follower fork reservation (`sync_compute` + `reset_slot`)
+    /// before returning `slot_b` to `free_slots` or falling back to a full cold prefill.
+    pub fn invalidate_fork_reservation_1720(
+        &mut self,
+        slot_b: usize,
+        expected_gen: u64,
+    ) -> Result<(), String> {
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        if let Some(ref mut pool) = self.multislot_pool {
+            if pool.reserved_fork_1720.map(|(s, g, _)| (s, g)) == Some((slot_b, expected_gen)) {
+                pool.reserved_fork_1720 = None;
+                pool.fork_stats_1720.forks_invalidated += 1;
+            }
+        }
+        self.reset_slot(slot_b)
+    }
+
+    /// Issue `#1720`: Resumes follower `slot_b` from its verified `(slot_b, expected_gen, fork_tokens)`
+    /// boundary state by running ONLY `&full_prompt_b[fork_tokens..]` at `abs_pos = fork_tokens`
+    /// without re-zeroing `slot_b`, passing `full_prompt_b.len()` to `cur_prefill_total_tokens`.
+    /// If the reservation was invalidated or generation mismatched, falls back to cold `prefill_slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_forked_follower_tail_1720(
+        &mut self,
+        slot_b: usize,
+        expected_gen: u64,
+        full_prompt_b: &[u32],
+        fork_tokens: usize,
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        need_logits_b: bool,
+    ) -> Result<(u32, Option<Vec<f32>>), String> {
+        self.ctx.bind_current()?;
+        if full_prompt_b.len() <= fork_tokens || full_prompt_b.len() >= self.max_ctx {
+            self.invalidate_fork_reservation_1720(slot_b, expected_gen)?;
+            return self.prefill_slot(slot_b, full_prompt_b, num_loops, kv_mode, need_logits_b);
+        }
+        let valid_reservation = match self.multislot_pool.as_mut() {
+            Some(pool) => {
+                let ok = pool.reserved_fork_1720 == Some((slot_b, expected_gen, fork_tokens))
+                    && pool.slot_pos.get(slot_b).copied() == Some(fork_tokens);
+                if ok {
+                    pool.reserved_fork_1720 = None;
+                }
+                ok
+            }
+            None => false,
+        };
+        if !valid_reservation {
+            self.invalidate_fork_reservation_1720(slot_b, expected_gen)?;
+            return self.prefill_slot(slot_b, full_prompt_b, num_loops, kv_mode, need_logits_b);
+        }
+
+        let tail = &full_prompt_b[fork_tokens..];
+        let res: Result<(u32, Option<Vec<f32>>), String> = {
+            let guard = SlotZeroSwapGuard::enter(self, slot_b, num_loops, kv_mode);
+            guard.eng.pos = fork_tokens;
+            match guard.eng.prefill_tail_tokens_ex_1720(
+                tail,
+                fork_tokens,
+                false,
+                None,
+                Some(full_prompt_b.len()),
+                None,
+            ) {
+                Ok((tok, _, _)) => {
+                    let logits = if need_logits_b {
+                        Some(guard.eng.read_logits_row(0)?)
+                    } else {
+                        None
+                    };
+                    Ok((tok, logits))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match res {
+            Ok((first_tok, logits_opt)) => {
+                if let Some(ref mut pool) = self.multislot_pool {
+                    pool.slot_pos[slot_b] = full_prompt_b.len();
+                    pool.fork_stats_1720.forks_resumed += 1;
+                }
+                Ok((first_tok, logits_opt))
+            }
+            Err(e) => {
+                let _ = self.ctx.sync_compute();
+                let _ = self.reset_slot(slot_b);
+                Err(e)
+            }
+        }
+    }
+
+    /// Test/Verification helper (`#1720`): reads all `56` target `gdp_state` (`u32` bits),
+    /// `56` target `conv_state` (`u32` bits), and `[0..kv_tokens)` of all `15` target `k_cache`
+    /// & `v_cache` (`u16` BF16 bits) for `slot` to prove `100% 0-ULP` boundary & sentinel identity.
+    pub fn dump_slot_state_and_kv_prefix_1720(
+        &mut self,
+        slot: usize,
+        kv_tokens: usize,
+    ) -> Result<Dory2SlotStateDump1720, String> {
+        self.ctx.bind_current()?;
+        self.ctx.sync_compute()?;
+        let max_slots = self.max_slots();
+        if slot >= max_slots {
+            return Err(format!("dump_slot_state: slot {slot} >= {max_slots}"));
+        }
+        let kv_u16_elems =
+            kv_tokens * DORY2_ATTN_KV_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT;
+        let guard = SlotZeroSwapGuard::enter(self, slot, self.num_loops, self.kv_mode);
+        let mut gdp_all =
+            Vec::with_capacity(DORY2_TARGET_GDP_SLOTS_1682_SSOT * DORY2_GDP_STATE_FLOATS);
+        let mut conv_all =
+            Vec::with_capacity(DORY2_TARGET_GDP_SLOTS_1682_SSOT * DORY2_CONV_STATE_FLOATS);
+        for g in 0..DORY2_TARGET_GDP_SLOTS_1682_SSOT {
+            let mut gbuf = vec![0u32; DORY2_GDP_STATE_FLOATS];
+            unsafe {
+                check_cu(
+                    (guard.eng.ctx.api.cuMemcpyDtoH_v2)(
+                        gbuf.as_mut_ptr().cast(),
+                        guard.eng.gdp_state[g].ptr,
+                        DORY2_GDP_STATE_FLOATS * 4,
+                    ),
+                    "dump_slot_gdp",
+                )?;
+            }
+            gdp_all.extend_from_slice(&gbuf);
+
+            let mut cbuf = vec![0u32; DORY2_CONV_STATE_FLOATS];
+            unsafe {
+                check_cu(
+                    (guard.eng.ctx.api.cuMemcpyDtoH_v2)(
+                        cbuf.as_mut_ptr().cast(),
+                        guard.eng.conv_state[g].ptr,
+                        DORY2_CONV_STATE_FLOATS * 4,
+                    ),
+                    "dump_slot_conv",
+                )?;
+            }
+            conv_all.extend_from_slice(&cbuf);
+        }
+        let mut k_all = Vec::with_capacity(DORY2_TARGET_ATTN_SLOTS_1682_SSOT * kv_u16_elems);
+        let mut v_all = Vec::with_capacity(DORY2_TARGET_ATTN_SLOTS_1682_SSOT * kv_u16_elems);
+        for a in 0..DORY2_TARGET_ATTN_SLOTS_1682_SSOT {
+            if kv_u16_elems * 2 > guard.eng.k_cache[a].byte_len {
+                return Err(format!(
+                    "kv_tokens {kv_tokens} exceeds slot kv capacity {}",
+                    guard.eng.k_cache[a].byte_len
+                ));
+            }
+            let mut kbuf = vec![0u16; kv_u16_elems];
+            let mut vbuf = vec![0u16; kv_u16_elems];
+            if kv_u16_elems > 0 {
+                unsafe {
+                    check_cu(
+                        (guard.eng.ctx.api.cuMemcpyDtoH_v2)(
+                            kbuf.as_mut_ptr().cast(),
+                            guard.eng.k_cache[a].ptr,
+                            kv_u16_elems * 2,
+                        ),
+                        "dump_slot_k",
+                    )?;
+                    check_cu(
+                        (guard.eng.ctx.api.cuMemcpyDtoH_v2)(
+                            vbuf.as_mut_ptr().cast(),
+                            guard.eng.v_cache[a].ptr,
+                            kv_u16_elems * 2,
+                        ),
+                        "dump_slot_v",
+                    )?;
+                }
+            }
+            k_all.extend_from_slice(&kbuf);
+            v_all.extend_from_slice(&vbuf);
+        }
+        Ok((gdp_all, conv_all, k_all, v_all))
     }
 
     /// Prefills `prompt_ids` into `slot` using the full `#1452` Spatial Conv1d + WY-GDP +
@@ -471,10 +924,30 @@ impl LoopGdpGqaEngine {
         num_loops: usize,
         kv_mode: Dory2KvMode,
     ) -> Result<Vec<u32>, String> {
+        let (ids, _) =
+            self.decode_batch_slots_with_json_masks_1706(slots, toks, num_loops, kv_mode, 0, &[])?;
+        Ok(ids)
+    }
+
+    /// Issue `#1706`: Batched `C = 1..=16` decode step with optional in-stream `+0 B` device VRAM
+    /// GPU masked re-selection over subset `row_mask_r` (`M = row_mask_r.count_ones()` packed
+    /// `4,096 × u32` masks uploaded once into post-layer `self.gqa_part_o` before `sync_compute()`).
+    /// Returns `(out_tok_ids, gpu_masked_applied)`. Never re-runs an already-consumed decode step
+    /// if mask upload is declined; non-selected rows in `target_toks_dev` and all raw `logits_buf`
+    /// rows remain `100%` untouched (`0-ULP`).
+    pub fn decode_batch_slots_with_json_masks_1706(
+        &mut self,
+        slots: &[usize],
+        toks: &[u32],
+        num_loops: usize,
+        kv_mode: Dory2KvMode,
+        row_mask_r: u32,
+        packed_allow_words: &[u32],
+    ) -> Result<(Vec<u32>, bool), String> {
         self.ctx.bind_current()?;
         let b = slots.len();
         if b == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         if b != toks.len() {
             return Err(format!(
@@ -492,7 +965,7 @@ impl LoopGdpGqaEngine {
             if b == 1 && slots[0] == 0 {
                 self.num_loops = num_loops;
                 self.kv_mode = kv_mode;
-                return Ok(vec![self.forward_token(toks[0])?]);
+                return Ok((vec![self.forward_token(toks[0])?], false));
             }
             return Err("decode_batch_slots requires init_slots(>= 2)".into());
         }
@@ -568,6 +1041,65 @@ impl LoopGdpGqaEngine {
             self.record_multislot_step_1682(b, num_loops, kv_mode, max_tier)?;
         }
 
+        // Advance `slot_pos` immediately once the decode graph/eager step has been enqueued
+        // so any subsequent post-processing path never re-executes the consumed decode step!
+        if let Some(ref mut pool) = self.multislot_pool {
+            for &s in slots {
+                pool.slot_pos[s] += 1;
+            }
+        }
+        self.logits_valid = true;
+
+        let valid_row_bits = if b == 32 { u32::MAX } else { (1u32 << b) - 1 };
+        let eff_mask_r = row_mask_r & valid_row_bits;
+        let m_rows = eff_mask_r.count_ones() as usize;
+        let mut gpu_masked_applied = false;
+        if eff_mask_r != 0
+            && eff_mask_r == row_mask_r
+            && packed_allow_words.len() == m_rows * DORY2_JSON_MASK_WORDS_1706_SSOT
+        {
+            let pinned_cap = self
+                .multislot_pool
+                .as_ref()
+                .map_or(0, |p| p.json_masks_pinned_1706.byte_len);
+            if dory2_ms_json_gpu_dispatch_eligible_1706_ir(
+                self.use_ms_json_gpu_1706,
+                b as u64,
+                eff_mask_r as u64,
+                m_rows as u64,
+                self.gqa_part_o.byte_len as u64,
+                (self.gqa_part_o.ptr & 15) == 0,
+                pinned_cap as u64,
+            ) {
+                let upload_bytes = m_rows * DORY2_JSON_MASK_ROW_BYTES_1706_SSOT;
+                {
+                    let pool = self.multislot_pool.as_mut().unwrap();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            packed_allow_words.as_ptr().cast::<u8>(),
+                            pool.json_masks_pinned_1706.host_ptr,
+                            upload_bytes,
+                        );
+                    }
+                }
+                let copy_res = {
+                    let pool = self.multislot_pool.as_ref().unwrap();
+                    self.gqa_part_o.copy_from_pinned_compute_async(
+                        &pool.json_masks_pinned_1706,
+                        0,
+                        upload_bytes,
+                    )
+                };
+                if copy_res.is_ok()
+                    && self
+                        .launch_subset_masked_argmax_in_gqa_part_o_1706(b, eff_mask_r)
+                        .is_ok()
+                {
+                    gpu_masked_applied = true;
+                }
+            }
+        }
+
         self.ctx.sync_compute()?;
         let mut out_ids = vec![0i32; b];
         let id_bytes =
@@ -582,13 +1114,136 @@ impl LoopGdpGqaEngine {
                 "dory2 multislot argmax d2h",
             )?;
         }
-        if let Some(ref mut pool) = self.multislot_pool {
-            for &s in slots {
-                pool.slot_pos[s] += 1;
-            }
+        Ok((
+            out_ids.into_iter().map(|i| i as u32).collect(),
+            gpu_masked_applied,
+        ))
+    }
+
+    fn launch_subset_masked_argmax_in_gqa_part_o_1706(
+        &self,
+        b: usize,
+        row_mask_r: u32,
+    ) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let mut plog = self.logits_buf.ptr;
+        let mut pmasks = self.gqa_part_o.ptr;
+        let mut pkeys = self.gqa_part_o.ptr + DORY2_JSON_STAGE1_KEYS_OFF_BYTES_1706_SSOT;
+        let mut pids = self.gqa_part_o.ptr + DORY2_JSON_STAGE1_IDS_OFF_BYTES_1706_SSOT;
+        let mut pr = row_mask_r;
+        let mut pv = DORY2_VOCAB as i32;
+        let mut pmw = DORY2_JSON_MASK_WORDS_1706_SSOT as i32;
+        let mut args1: [*mut c_void; 7] = [
+            (&mut plog as *mut CUdeviceptr).cast(),
+            (&mut pmasks as *mut CUdeviceptr).cast(),
+            (&mut pkeys as *mut CUdeviceptr).cast(),
+            (&mut pids as *mut CUdeviceptr).cast(),
+            (&mut pr as *mut u32).cast(),
+            (&mut pv as *mut i32).cast(),
+            (&mut pmw as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.argmax_masked_subset_stage1_1706,
+                (DORY2_JSON_STAGE1_CHUNKS_1706_SSOT, b as u32, 1),
+                (DORY2_JSON_STAGE1_THREADS_1706_SSOT, 1, 1),
+                &mut args1,
+                stream,
+            )?;
         }
-        self.logits_valid = true;
-        Ok(out_ids.into_iter().map(|i| i as u32).collect())
+
+        let mut pkeys2 = pkeys;
+        let mut pids2 = pids;
+        let mut pout = self.target_toks_dev.ptr;
+        let mut pr2 = row_mask_r;
+        let mut pfb = DORY2_TOK_IM_END as i32;
+        let mut args2: [*mut c_void; 5] = [
+            (&mut pkeys2 as *mut CUdeviceptr).cast(),
+            (&mut pids2 as *mut CUdeviceptr).cast(),
+            (&mut pout as *mut CUdeviceptr).cast(),
+            (&mut pr2 as *mut u32).cast(),
+            (&mut pfb as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.argmax_masked_subset_stage2_1706,
+                (b as u32, 1, 1),
+                (DORY2_JSON_STAGE2_THREADS_1706_SSOT, 1, 1),
+                &mut args2,
+                stream,
+            )
+        }
+    }
+
+    /// Test/Verification helper (`#1706`): uploads synthetic FP32 `host_logits` (`b * DORY2_VOCAB`),
+    /// sentinel `initial_tok_ids` (`b`), and `packed_allow_words` (`M * 4096`), runs
+    /// `dory2_argmax_masked_subset_stage1/2_1706` borrowing `self.gqa_part_o`, and verifies both
+    /// selected-row order-key argmax and non-selected sentinel preservation (`+0 B` extra VRAM).
+    pub fn run_subset_masked_argmax_on_host_logits_1706(
+        &mut self,
+        b: usize,
+        row_mask_r: u32,
+        host_logits: &[f32],
+        packed_allow_words: &[u32],
+        initial_tok_ids: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        self.ctx.bind_current()?;
+        if b == 0 || b > DORY2_MAX_SEQ_SLOTS_1682_SSOT {
+            return Err(format!("invalid b={b}"));
+        }
+        if host_logits.len() != b * DORY2_VOCAB || initial_tok_ids.len() != b {
+            return Err("host_logits / initial_tok_ids length mismatch".into());
+        }
+        let m_rows = row_mask_r.count_ones() as usize;
+        if packed_allow_words.len() != m_rows * DORY2_JSON_MASK_WORDS_1706_SSOT {
+            return Err("packed_allow_words length mismatch".into());
+        }
+        let logit_bytes = unsafe {
+            core::slice::from_raw_parts(host_logits.as_ptr().cast::<u8>(), host_logits.len() * 4)
+        };
+        self.logits_buf.copy_from_host_bytes_fenced(logit_bytes)?;
+        let init_i32: Vec<i32> = initial_tok_ids.iter().map(|&x| x as i32).collect();
+        let init_bytes =
+            unsafe { core::slice::from_raw_parts(init_i32.as_ptr().cast::<u8>(), b * 4) };
+        self.target_toks_dev
+            .copy_from_host_bytes_fenced(init_bytes)?;
+
+        if m_rows > 0 {
+            let upload_bytes = m_rows * DORY2_JSON_MASK_ROW_BYTES_1706_SSOT;
+            {
+                let pool = self
+                    .multislot_pool
+                    .as_mut()
+                    .ok_or_else(|| "init_slots(>=2) required".to_string())?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        packed_allow_words.as_ptr().cast::<u8>(),
+                        pool.json_masks_pinned_1706.host_ptr,
+                        upload_bytes,
+                    );
+                }
+            }
+            let pool = self.multislot_pool.as_ref().unwrap();
+            self.gqa_part_o.copy_from_pinned_compute_async(
+                &pool.json_masks_pinned_1706,
+                0,
+                upload_bytes,
+            )?;
+            self.launch_subset_masked_argmax_in_gqa_part_o_1706(b, row_mask_r)?;
+        }
+        self.ctx.sync_compute()?;
+        let mut out_ids = vec![0i32; b];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoH_v2)(
+                    out_ids.as_mut_ptr().cast(),
+                    self.target_toks_dev.ptr,
+                    b * 4,
+                ),
+                "subset_masked_argmax test d2h",
+            )?;
+        }
+        Ok(out_ids.into_iter().map(|x| x as u32).collect())
     }
 
     fn record_multislot_step_1682(
@@ -929,12 +1584,26 @@ impl LoopGdpGqaEngine {
                         (&mut pk as *mut i32).cast(),
                         (&mut pam as *mut i32).cast(),
                     ];
-                    let f = if b <= DORY2_MAX_VERIFY_B {
-                        self.fns.q8_dp4a_gemm_b8_f32
+                    let (f, launch_gx) = if dory2_ms_imma_eligible_1714_ir(
+                        self.use_ms_imma_1714,
+                        self.is_bf16_weights,
+                        b as u64,
+                        *k_in as u64,
+                    ) {
+                        if dory2_ms_imma_use_bn16_1714_ir(*n_out as u64) {
+                            (
+                                self.fns.w8a8_imma_0ulp_bn16_b16_1714_f32,
+                                (*n_out as u32).div_ceil(16),
+                            )
+                        } else {
+                            (self.fns.w8a8_imma_0ulp_bn8_b16_1714_f32, gx)
+                        }
+                    } else if b <= DORY2_MAX_VERIFY_B {
+                        (self.fns.q8_dp4a_gemm_b8_f32, gx)
                     } else {
-                        self.fns.q8_dp4a_gemm_b16_1682_f32
+                        (self.fns.q8_dp4a_gemm_b16_1682_f32, gx)
                     };
-                    unsafe { self.launch(f, (gx, 1, 1), (256, 1, 1), &mut args, stream) }
+                    unsafe { self.launch(f, (launch_gx, 1, 1), (256, 1, 1), &mut args, stream) }
                 }
             }
             Dory2Linear::Bf16 {
@@ -1069,29 +1738,30 @@ impl LoopGdpGqaEngine {
                     n_out,
                     k_in,
                     ..
-                } if b == 1 && *n_out == DORY2_D && *k_in == DORY2_RANK => {
-                    self.quantize_x(self.ad_mid_buf.ptr, 1, DORY2_RANK)?;
-                    let gx = (DORY2_D as u32).div_ceil(8);
+                } if (b == 1 || (self.use_ms_imma_1714 && b <= DORY2_MAX_SEQ_SLOTS_1682_SSOT))
+                    && *n_out == DORY2_D
+                    && *k_in == DORY2_RANK =>
+                {
                     let mut pw = w_i8.ptr;
                     let mut pws = w_scale_f16.ptr;
-                    let mut px = self.q8_x_i8.ptr;
-                    let mut pxs = self.q8_x_scale.ptr;
+                    let mut pam = self.ad_mid_buf.ptr;
                     let mut pu = self.u_buf.ptr;
                     let mut pqi = self.q8_x_i8.ptr;
                     let mut pqs = self.q8_x_scale.ptr;
+                    let mut pb = b as i32;
                     let mut args: [*mut c_void; 7] = [
                         (&mut pw as *mut CUdeviceptr).cast(),
                         (&mut pws as *mut CUdeviceptr).cast(),
-                        (&mut px as *mut CUdeviceptr).cast(),
-                        (&mut pxs as *mut CUdeviceptr).cast(),
+                        (&mut pam as *mut CUdeviceptr).cast(),
                         (&mut pu as *mut CUdeviceptr).cast(),
                         (&mut pqi as *mut CUdeviceptr).cast(),
                         (&mut pqs as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
                     ];
                     unsafe {
                         self.launch(
                             self.fns.ad_up_res_q8_f32,
-                            (gx, 1, 1),
+                            (DORY2_AD_UP_Q8_OUT_BLOCKS_1447V2_SSOT as u32, b as u32, 1),
                             (256, 1, 1),
                             &mut args,
                             stream,
@@ -1262,19 +1932,29 @@ impl LoopGdpGqaEngine {
                                 (&mut pb as *mut i32).cast(),
                                 (&mut pk as *mut i32).cast(),
                             ];
-                            let f = if b <= DORY2_MAX_VERIFY_B {
-                                self.fns.q8_dp4a_gdp6_b8_f32
+                            let (f, gdp6_gx) = if dory2_ms_imma_eligible_1714_ir(
+                                self.use_ms_imma_1714,
+                                self.is_bf16_weights,
+                                b as u64,
+                                DORY2_D as u64,
+                            ) {
+                                (
+                                    self.fns.w8a8_imma_gdp6_0ulp_b16_1714_f32,
+                                    DORY2_GDP6_IMMA_CTA_TOTAL_1714_SSOT as u32,
+                                )
+                            } else if b <= DORY2_MAX_VERIFY_B {
+                                (
+                                    self.fns.q8_dp4a_gdp6_b8_f32,
+                                    DORY2_GDP6_CTA_TOTAL_1446_SSOT as u32,
+                                )
                             } else {
-                                self.fns.q8_dp4a_gdp6_b16_1682_f32
+                                (
+                                    self.fns.q8_dp4a_gdp6_b16_1682_f32,
+                                    DORY2_GDP6_CTA_TOTAL_1446_SSOT as u32,
+                                )
                             };
                             unsafe {
-                                self.launch(
-                                    f,
-                                    (DORY2_GDP6_CTA_TOTAL_1446_SSOT as u32, 1, 1),
-                                    (256, 1, 1),
-                                    &mut args,
-                                    stream,
-                                )?;
+                                self.launch(f, (gdp6_gx, 1, 1), (256, 1, 1), &mut args, stream)?;
                             }
                         }
                         true
@@ -1542,19 +2222,29 @@ impl LoopGdpGqaEngine {
                                 (&mut pb as *mut i32).cast(),
                                 (&mut pk as *mut i32).cast(),
                             ];
-                            let f = if b <= DORY2_MAX_VERIFY_B {
-                                self.fns.q8_dp4a_gqa3_b8_f32
+                            let (f, gqa3_gx) = if dory2_ms_imma_eligible_1714_ir(
+                                self.use_ms_imma_1714,
+                                self.is_bf16_weights,
+                                b as u64,
+                                DORY2_D as u64,
+                            ) {
+                                (
+                                    self.fns.w8a8_imma_gqa3_0ulp_b16_1714_f32,
+                                    DORY2_GQA3_IMMA_CTA_TOTAL_1714_SSOT as u32,
+                                )
+                            } else if b <= DORY2_MAX_VERIFY_B {
+                                (
+                                    self.fns.q8_dp4a_gqa3_b8_f32,
+                                    DORY2_GQA3_CTA_TOTAL_1446_SSOT as u32,
+                                )
                             } else {
-                                self.fns.q8_dp4a_gqa3_b16_1682_f32
+                                (
+                                    self.fns.q8_dp4a_gqa3_b16_1682_f32,
+                                    DORY2_GQA3_CTA_TOTAL_1446_SSOT as u32,
+                                )
                             };
                             unsafe {
-                                self.launch(
-                                    f,
-                                    (DORY2_GQA3_CTA_TOTAL_1446_SSOT as u32, 1, 1),
-                                    (256, 1, 1),
-                                    &mut args,
-                                    stream,
-                                )?;
+                                self.launch(f, (gqa3_gx, 1, 1), (256, 1, 1), &mut args, stream)?;
                             }
                         }
                         true
@@ -1969,6 +2659,499 @@ mod tests {
                 "C=16 slot {s} (prompt_len={}) diverged from C=1 Solo 0-ULP reference!",
                 prompts[s].len()
             );
+        }
+
+        // Issue `#1714` Regression Check: verify `b == 1` inside `init_slots(16)` matches `C = 1` Solo 0-ULP
+        // AND verify `IMMA` (`use_ms_imma_1714 = true`) == `DP4A` (`use_ms_imma_1714 = false`) 0-ULP!
+        let (b1_t0, _) = eng
+            .prefill_slot(5, &prompts[2], 4, Dory2KvMode::PerLoop, false)
+            .expect("b=1 prefill slot 5");
+        let mut b1_seq = vec![b1_t0];
+        let mut b1_cur = b1_t0;
+        for _ in 1..gen_steps {
+            let nxt = eng
+                .decode_batch_slots(&[5], &[b1_cur], 4, Dory2KvMode::PerLoop)
+                .expect("b=1 decode slot 5");
+            b1_cur = nxt[0];
+            b1_seq.push(b1_cur);
+        }
+        assert_eq!(
+            b1_seq, solo_trajs[2],
+            "b=1 multislot decode (ad_up_res_q8_f32 fix) diverged from C=1 Solo!"
+        );
+    }
+
+    #[test]
+    fn test_dory2_wave3_cpu_invariants_1706_1714_1720() {
+        use crate::generated_low_ir::{
+            dory2_c2_chunk_fork_admit_1720_ir, dory2_c2_fork_dest_extra_idx_1720_ir,
+            dory2_ms_imma_eligible_1714_ir, dory2_ms_imma_use_bn16_1714_ir,
+            dory2_ms_json_gpu_dispatch_eligible_1706_ir, dory2_ms_json_row_eligible_1706_ir,
+        };
+
+        // 1. `#1706`: All 131,070 `(B, R)` pairs across `B = 1..=16`, `R = 0..(1<<B)` map bijectively via popcount.
+        let mut pair_count = 0usize;
+        let mut selected_rows_total = 0usize;
+        for b in 1..=16u32 {
+            let max_r = 1u32 << b;
+            for r in 0..max_r {
+                pair_count += 1;
+                let m = r.count_ones() as usize;
+                let mut enum_idx = 0usize;
+                for row in 0..b {
+                    if ((r >> row) & 1) != 0 {
+                        let pop_idx = (r & ((1u32 << row) - 1)).count_ones() as usize;
+                        assert_eq!(pop_idx, enum_idx);
+                        assert!(pop_idx < m);
+                        enum_idx += 1;
+                        selected_rows_total += 1;
+                    }
+                }
+                assert_eq!(enum_idx, m);
+            }
+        }
+        assert_eq!(pair_count, 131_070);
+        assert_eq!(selected_rows_total, 983_041);
+
+        assert!(dory2_ms_json_row_eligible_1706_ir(
+            true, false, false, false, false
+        ));
+        assert!(!dory2_ms_json_row_eligible_1706_ir(
+            true, true, false, false, false
+        ));
+        assert!(dory2_ms_json_gpu_dispatch_eligible_1706_ir(
+            true, 16, 0xFFFF, 16, 3_145_728, true, 262_144
+        ));
+        assert!(!dory2_ms_json_gpu_dispatch_eligible_1706_ir(
+            true, 16, 0, 0, 3_145_728, true, 262_144
+        ));
+
+        // 2. `#1714`: IMMA eligibility & BN=16 threshold.
+        assert!(!dory2_ms_imma_eligible_1714_ir(true, false, 7, 3072));
+        assert!(dory2_ms_imma_eligible_1714_ir(true, false, 8, 3072));
+        assert!(dory2_ms_imma_eligible_1714_ir(true, false, 16, 256));
+        assert!(!dory2_ms_imma_use_bn16_1714_ir(256));
+        assert!(dory2_ms_imma_use_bn16_1714_ir(1024));
+        assert!(dory2_ms_imma_use_bn16_1714_ir(3072));
+
+        // 3. `#1720`: All 1,360 ordered `(a, b)` pairs across `C = 2..=16` preserve `b = P`, `a = tail_a`, and all bystanders.
+        let mut ordered_pairs = 0usize;
+        let mut b_zero_pairs = 0usize;
+        for c in 2..=16usize {
+            for a in 0..c {
+                for b in 0..c {
+                    if a == b {
+                        continue;
+                    }
+                    ordered_pairs += 1;
+                    if b == 0 {
+                        b_zero_pairs += 1;
+                    }
+                    let mut st: Vec<u32> = (0..c as u32).map(|i| 100 + i).collect();
+                    if a > 0 {
+                        st.swap(0, a);
+                    }
+                    st[0] = 4096;
+                    let dest_extra =
+                        dory2_c2_fork_dest_extra_idx_1720_ir(a as u64, b as u64) as usize;
+                    assert!(dest_extra + 1 < c);
+                    st[dest_extra + 1] = st[0];
+                    st[0] = 4352;
+                    if a > 0 {
+                        st.swap(0, a);
+                    }
+                    assert_eq!(st[a], 4352);
+                    assert_eq!(st[b], 4096);
+                    for (k, &v) in st.iter().enumerate() {
+                        if k != a && k != b {
+                            assert_eq!(v, 100 + k as u32);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(ordered_pairs, 1_360);
+        assert_eq!(b_zero_pairs, 120);
+
+        assert!(dory2_c2_chunk_fork_admit_1720_ir(
+            true, 2, 0, 2, 2, true, 128, 128, 4, 4, true, true, true, 4096, 4352, 4352, 8192, 7, 7,
+            9, 9, true
+        ));
+        // Missing salt (`salt_hi == 0`), mismatched salt, or boundary `4096` (non-exceeding) must reject!
+        assert!(!dory2_c2_chunk_fork_admit_1720_ir(
+            true, 2, 0, 2, 2, true, 128, 128, 4, 4, true, true, true, 4096, 4352, 4352, 8192, 0, 0,
+            0, 0, true
+        ));
+        assert!(!dory2_c2_chunk_fork_admit_1720_ir(
+            true, 2, 0, 2, 2, true, 128, 128, 4, 4, true, true, true, 4096, 4096, 4096, 8192, 7, 7,
+            9, 9, true
+        ));
+    }
+
+    #[test]
+    fn test_dory2_gpu_wave3_1706_json_subset_and_1720_c2_fork_0ulp() {
+        use super::{DORY2_TOK_IM_END, DORY2_VOCAB};
+        use crate::generated_spec::{
+            DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT, DORY2_JSON_MASK_WORDS_1706_SSOT,
+        };
+        use crate::grammar::AllowBitset;
+        use crate::prefix_park_tiered::masked_argmax_dory2_cpu_1454;
+
+        let Ok(gguf_path) = std::env::var("DORY2_GGUF_PATH") else {
+            return;
+        };
+        if !Path::new(&gguf_path).exists() {
+            return;
+        }
+
+        // Part A (`#1706`): Synthetic 16-row GPU subset masked argmax torture (`±0.0`, subnormal,
+        // `±inf`, `NaN`, ties, empty mask, short vocab, and sentinel preservation on rows `1/7/15`)
+        // + boundary-length (`511/512/513`, `2047/2048/2049`) GQA `gqa_part_o` borrow `0-ULP`!
+        {
+            let mut eng =
+                LoopGdpGqaEngine::load_from_path(Path::new(&gguf_path), 4096).expect("load dory2");
+            eng.set_num_loops(4).expect("set K=4");
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.init_slots(16).expect("init_slots(16)");
+
+            let b = 16usize;
+            // Rows 1, 7, 15 are UNSELECTED sentinels (`0` in `row_mask_r`)!
+            let row_mask_r: u32 = 0xFFFF & !((1 << 1) | (1 << 7) | (1 << 15));
+            let sentinels: Vec<u32> = (0..16).map(|r| 90_000 + r as u32).collect();
+            let mut host_logits = vec![-10.0_f32; b * DORY2_VOCAB];
+            let mut packed_masks = Vec::new();
+            let mut expected_ids = sentinels.clone();
+
+            for (row, exp_id) in expected_ids.iter_mut().enumerate().take(b) {
+                if ((row_mask_r >> row) & 1) == 0 {
+                    continue;
+                }
+                let base = row * DORY2_VOCAB;
+                let mut bs = if row == 12 {
+                    // Short vocab (`n_vocab = 1000`): put high logit at 5000 (must be ignored!).
+                    host_logits[base + 5000] = 999.0;
+                    host_logits[base + 777] = 42.0;
+                    let mut short_bs = AllowBitset::new_empty(1000);
+                    short_bs.allow(100);
+                    short_bs.allow(777);
+                    short_bs
+                } else {
+                    AllowBitset::new_empty(DORY2_VOCAB)
+                };
+                match row {
+                    0 => {
+                        // -0.0 vs +0.0 tie -> lowest token ID (17) wins!
+                        host_logits[base + 17] = -0.0;
+                        host_logits[base + 2049] = 0.0;
+                        bs.allow(17);
+                        bs.allow(2049);
+                    }
+                    2 => {
+                        // Subnormal beats negative finite!
+                        host_logits[base + 333] = f32::from_bits(1);
+                        host_logits[base + 10] = -1e-30;
+                        bs.allow(10);
+                        bs.allow(333);
+                    }
+                    3 => {
+                        // +inf tie -> lowest token ID (4099) wins; NaN at 5 ignored!
+                        host_logits[base + 5] = f32::NAN;
+                        host_logits[base + 4099] = f32::INFINITY;
+                        host_logits[base + 99999] = f32::INFINITY;
+                        bs.allow(5);
+                        bs.allow(4099);
+                        bs.allow(99999);
+                    }
+                    4 => {
+                        // Empty mask -> fallback `DORY2_TOK_IM_END`!
+                    }
+                    5 => {
+                        // All allowed entries are NaN or -inf -> fallback `DORY2_TOK_IM_END`!
+                        host_logits[base + 88] = f32::NAN;
+                        host_logits[base + 50000] = f32::NEG_INFINITY;
+                        bs.allow(88);
+                        bs.allow(50000);
+                    }
+                    12 => {}
+                    _ => {
+                        let win = (row * 8191 + 123) % DORY2_VOCAB;
+                        let lose = (win + 1024) % DORY2_VOCAB;
+                        host_logits[base + win] = 12.5;
+                        host_logits[base + lose] = 12.5; // tie -> min(win, lose)
+                        bs.allow(win);
+                        bs.allow(lose);
+                    }
+                }
+                *exp_id = masked_argmax_dory2_cpu_1454(
+                    &host_logits[base..base + DORY2_VOCAB],
+                    &bs,
+                    DORY2_TOK_IM_END,
+                );
+                let mut words = [0u32; DORY2_JSON_MASK_WORDS_1706_SSOT];
+                let src = bs.as_u32_slice();
+                let copy_n = src.len().min(DORY2_JSON_MASK_WORDS_1706_SSOT);
+                words[..copy_n].copy_from_slice(&src[..copy_n]);
+                packed_masks.extend_from_slice(&words);
+            }
+            let got = eng
+                .run_subset_masked_argmax_on_host_logits_1706(
+                    b,
+                    row_mask_r,
+                    &host_logits,
+                    &packed_masks,
+                    &sentinels,
+                )
+                .expect("subset masked argmax torture");
+            assert_eq!(got, expected_ids, "synthetic subset masked argmax mismatch");
+
+            // Verify real boundary lengths `511/512/513` and `2047/2048/2049` borrowing `gqa_part_o`
+            // neither corrupt `logits_buf` nor trigger extra graph captures!
+            let boundary_lens = [511usize, 512, 513, 2047, 2048, 2049];
+            let mut cur_toks = Vec::with_capacity(boundary_lens.len());
+            let slots: Vec<usize> = (0..boundary_lens.len()).collect();
+            for (s, &len) in boundary_lens.iter().enumerate() {
+                let ids: Vec<u32> = (0..len)
+                    .map(|i| ((i * 13 + s * 7) % 1000 + 100) as u32)
+                    .collect();
+                let (t0, _) = eng
+                    .prefill_slot(s, &ids, 4, Dory2KvMode::PerLoop, false)
+                    .expect("boundary prefill");
+                cur_toks.push(t0);
+            }
+            let mut allow_even = AllowBitset::new_empty(DORY2_VOCAB);
+            for id in (10..5000).step_by(2) {
+                allow_even.allow(id);
+            }
+            let r_sub: u32 = 0b0010_1101; // rows 0, 2, 3, 5 masked; rows 1, 4 unmasked!
+            let m_sub = r_sub.count_ones() as usize;
+            let mut packed_sub = Vec::with_capacity(m_sub * DORY2_JSON_MASK_WORDS_1706_SSOT);
+            for _ in 0..m_sub {
+                packed_sub.extend_from_slice(allow_even.as_u32_slice());
+            }
+            let (gpu_ids, applied) = eng
+                .decode_batch_slots_with_json_masks_1706(
+                    &slots,
+                    &cur_toks,
+                    4,
+                    Dory2KvMode::PerLoop,
+                    r_sub,
+                    &packed_sub,
+                )
+                .expect("boundary decode with json masks");
+            assert!(applied);
+            let graphs_after_1 = eng.multislot_decode_graph_count();
+            for (row, &got_gpu_id) in gpu_ids.iter().enumerate().take(boundary_lens.len()) {
+                let row_logits = eng.read_logits_row(row).expect("read row logits");
+                if ((r_sub >> row) & 1) != 0 {
+                    let cpu_id =
+                        masked_argmax_dory2_cpu_1454(&row_logits, &allow_even, DORY2_TOK_IM_END);
+                    assert_eq!(got_gpu_id, cpu_id, "boundary row {row} masked mismatch");
+                }
+            }
+            // Second step at `512/513/514` & `2048/2049/2050` with a DIFFERENT `R` mask -> 0 graph re-captures!
+            let r_sub2: u32 = 0b0001_0010;
+            let mut packed_sub2 = Vec::with_capacity(2 * DORY2_JSON_MASK_WORDS_1706_SSOT);
+            for _ in 0..2 {
+                packed_sub2.extend_from_slice(allow_even.as_u32_slice());
+            }
+            let (_, applied2) = eng
+                .decode_batch_slots_with_json_masks_1706(
+                    &slots,
+                    &gpu_ids,
+                    4,
+                    Dory2KvMode::PerLoop,
+                    r_sub2,
+                    &packed_sub2,
+                )
+                .expect("boundary decode step 2");
+            assert!(applied2);
+            assert_eq!(
+                eng.multislot_decode_graph_count(),
+                graphs_after_1,
+                "changing R mask must cause 0 CUDA Graph re-captures!"
+            );
+        }
+
+        // Part B (`#1720`): `C = 2` `4,096`-token chunk-0 fork `100% 0-ULP` boundary state, KV,
+        // logits, decode trajectory, reverse slot order `(1, 0)`, mid-copy failure, and cancel/reuse!
+        {
+            let mut eng =
+                LoopGdpGqaEngine::load_from_path(Path::new(&gguf_path), 8192).expect("load 8k");
+            eng.set_num_loops(4).expect("set K=4");
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            assert_eq!(eng.effective_prefill_chunk(), 4096);
+
+            let prefix_4k: Vec<u32> = (0..4096)
+                .map(|i| ((i * 31 + 17) % 2000 + 200) as u32)
+                .collect();
+            let mut prompt_a = prefix_4k.clone();
+            prompt_a.extend((0..256).map(|i| ((i * 7 + 500) % 1500 + 300) as u32));
+            let mut prompt_b = prefix_4k.clone();
+            prompt_b.extend((0..256).map(|i| ((i * 11 + 900) % 1500 + 400) as u32));
+
+            // Ground-truth independent `A` references (`4096` boundary + full `prompt_a` + full `prompt_b`)
+            eng.init_slots(2).expect("init_slots(2)");
+            let _ = eng
+                .prefill_slot(0, &prefix_4k, 4, Dory2KvMode::PerLoop, false)
+                .expect("ref 4k");
+            let (ref_gdp_4k, ref_conv_4k, ref_k_4k, ref_v_4k) = eng
+                .dump_slot_state_and_kv_prefix_1720(0, 4096)
+                .expect("dump ref 4k");
+
+            let (ref_tok_a0, ref_logits_a0) = eng
+                .prefill_slot(0, &prompt_a, 4, Dory2KvMode::PerLoop, true)
+                .expect("ref a");
+            let (ref_tok_b0, ref_logits_b0) = eng
+                .prefill_slot(1, &prompt_b, 4, Dory2KvMode::PerLoop, true)
+                .expect("ref b");
+            let ref_step1 = eng
+                .decode_batch_slots(&[0, 1], &[ref_tok_a0, ref_tok_b0], 4, Dory2KvMode::PerLoop)
+                .expect("ref step 1");
+            let ref_logits_a1 = eng.read_logits_row(0).expect("ref logits a1");
+            let ref_logits_b1 = eng.read_logits_row(1).expect("ref logits b1");
+
+            // Test BOTH `(0, 1)` AND reverse slot order `(1, 0)`!
+            for &(sa, sb) in &[(0usize, 1usize), (1usize, 0usize)] {
+                eng.reset_fork_stats_1720();
+                let (fk_tok_a0, fk_logits_a0, gen_opt) = eng
+                    .prefill_leader_and_fork_chunk0_1720(
+                        sa,
+                        sb,
+                        &prompt_a,
+                        4096,
+                        4,
+                        Dory2KvMode::PerLoop,
+                        true,
+                    )
+                    .expect("fork leader");
+                let gen = gen_opt.expect("fork gen must succeed");
+                assert_eq!(fk_tok_a0, ref_tok_a0);
+                assert_eq!(
+                    fk_logits_a0
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    ref_logits_a0
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    "leader first logits 0-ULP mismatch for ({sa},{sb})"
+                );
+
+                // Verify `sb` holds exact `0-ULP` 4,096-token boundary GDP, Conv, K, and V!
+                let (got_gdp_4k, got_conv_4k, got_k_4k, got_v_4k) = eng
+                    .dump_slot_state_and_kv_prefix_1720(sb, 4096)
+                    .expect("dump forked 4k");
+                assert_eq!(
+                    got_gdp_4k, ref_gdp_4k,
+                    "forked GDP 4K boundary 0-ULP mismatch ({sa},{sb})"
+                );
+                assert_eq!(
+                    got_conv_4k, ref_conv_4k,
+                    "forked Conv 4K boundary 0-ULP mismatch ({sa},{sb})"
+                );
+                assert_eq!(
+                    got_k_4k, ref_k_4k,
+                    "forked K 4K boundary 0-ULP mismatch ({sa},{sb})"
+                );
+                assert_eq!(
+                    got_v_4k, ref_v_4k,
+                    "forked V 4K boundary 0-ULP mismatch ({sa},{sb})"
+                );
+
+                // Step leader `sa` 1 decode step BEFORE resuming follower `sb` (matching scheduler law!),
+                // OR test resuming `sb` directly on `(1, 0)`: let's step `[sa, sb]` together right after resume
+                // so we compare step-1 FP32 logits `0-ULP` against `ref_logits_a1` & `ref_logits_b1`!
+                let (fk_tok_b0, fk_logits_b0) = eng
+                    .prefill_forked_follower_tail_1720(
+                        sb,
+                        gen,
+                        &prompt_b,
+                        4096,
+                        4,
+                        Dory2KvMode::PerLoop,
+                        true,
+                    )
+                    .expect("resume follower");
+                assert_eq!(fk_tok_b0, ref_tok_b0);
+                assert_eq!(
+                    fk_logits_b0
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    ref_logits_b0
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    "follower first logits 0-ULP mismatch for ({sa},{sb})"
+                );
+
+                let st = eng.fork_stats_1720();
+                assert_eq!(st.forks_completed, 1);
+                assert_eq!(st.forks_resumed, 1);
+                assert_eq!(st.actual_chunks_executed, 3);
+                assert_eq!(st.actual_tokens_prefilled, 4608);
+                assert_eq!(st.last_dtod_bytes, DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT);
+
+                let step1 = eng
+                    .decode_batch_slots(&[sa, sb], &[fk_tok_a0, fk_tok_b0], 4, Dory2KvMode::PerLoop)
+                    .expect("forked step 1");
+                assert_eq!(step1, ref_step1);
+                let fk_logits_a1 = eng.read_logits_row(0).expect("fk logits a1");
+                let fk_logits_b1 = eng.read_logits_row(1).expect("fk logits b1");
+                assert_eq!(
+                    fk_logits_a1.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                    ref_logits_a1
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    "leader step-1 logits 0-ULP mismatch ({sa},{sb})"
+                );
+                assert_eq!(
+                    fk_logits_b1.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
+                    ref_logits_b1
+                        .iter()
+                        .map(|f| f.to_bits())
+                        .collect::<Vec<_>>(),
+                    "follower step-1 logits 0-ULP mismatch ({sa},{sb})"
+                );
+            }
+
+            // Test mid-copy failure injection + cancellation invalidation + clean slot reuse!
+            eng.set_inject_fork_copy_error_1720(true);
+            let (err_tok_a, _, err_gen_opt) = eng
+                .prefill_leader_and_fork_chunk0_1720(
+                    0,
+                    1,
+                    &prompt_a,
+                    4096,
+                    4,
+                    Dory2KvMode::PerLoop,
+                    false,
+                )
+                .expect("mid-copy fault must let leader finish cleanly");
+            assert!(err_gen_opt.is_none());
+            assert_eq!(err_tok_a, ref_tok_a0);
+            let (fallback_tok_b, _) = eng
+                .prefill_forked_follower_tail_1720(
+                    1,
+                    999_999,
+                    &prompt_b,
+                    4096,
+                    4,
+                    Dory2KvMode::PerLoop,
+                    false,
+                )
+                .expect("invalidated follower must fall back to full prefill_slot");
+            assert_eq!(fallback_tok_b, ref_tok_b0);
         }
     }
 }

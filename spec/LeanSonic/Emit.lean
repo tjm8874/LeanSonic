@@ -164,6 +164,7 @@ import LeanSonic.Proofs.ModelBlueprint
 import LeanSonic.Proofs.QsaInt8ExactSelect1567
 import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
 import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
+import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1087,6 +1088,19 @@ private def emitRustSpecPart2 : List String :=
     , "pub const NC_DSA_MS_PASS1_THREADS_1702_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass1Threads1702 ++ ";"
     , "pub const NC_DSA_MS_PASS2_THREADS_1702_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass2Threads1702 ++ ";"
     , "pub const NC_MOE_DEDUP_5WARP_THREADS_1724_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpThreads1724 ++ ";"
+    , "pub const DORY2_GDP6_IMMA_CTA_TOTAL_1714_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gdp6ImmaCtaTotal1714 ++ ";"
+    , "pub const DORY2_GQA3_IMMA_CTA_TOTAL_1714_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gqa3ImmaCtaTotal1714 ++ ";"
+    , "pub const DORY2_JSON_MASK_WORDS_1706_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonMaskWords1706 ++ ";"
+    , "pub const DORY2_JSON_MASK_ROW_BYTES_1706_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonMaskRowBytes1706 ++ ";"
+    , "pub const DORY2_JSON_MASK_MAX_BYTES_1706_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonMaskMaxBytes1706 ++ ";"
+    , "pub const DORY2_JSON_STAGE1_KEYS_OFF_BYTES_1706_SSOT: u64 = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1KeysOffBytes1706 ++ ";"
+    , "pub const DORY2_JSON_STAGE1_IDS_OFF_BYTES_1706_SSOT: u64 = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1IdsOffBytes1706 ++ ";"
+    , "pub const DORY2_JSON_BORROW_TOTAL_BYTES_1706_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonBorrowTotalBytes1706 ++ ";"
+    , "pub const DORY2_JSON_STAGE1_CHUNKS_1706_SSOT: u32 = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1Chunks1706 ++ ";"
+    , "pub const DORY2_JSON_STAGE1_THREADS_1706_SSOT: u32 = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1Threads1706 ++ ";"
+    , "pub const DORY2_JSON_STAGE2_THREADS_1706_SSOT: u32 = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage2Threads1706 ++ ";"
+    , "pub const DORY2_FORK_CHUNK_TOKENS_1720_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2ForkChunkTokens1720 ++ ";"
+    , "pub const DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2ForkTotalDtoDBytes4k1720 ++ ";"
     , "pub const NC_TEKKEN_TOK_UNK_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokUnk1285 ++ ";"
     , "pub const NC_TEKKEN_TOK_BOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokBos1285 ++ ";"
     , "pub const NC_TEKKEN_TOK_EOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokEos1285 ++ ";"
@@ -3157,6 +3171,11 @@ def emitCudaHeader : String :=
     , "static constexpr int kNcMoeDedup5WarpThreads1724    = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpThreads1724 ++ ";"
     , "static constexpr int kNcMoeDedup5WarpWarps1724      = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpWarps1724 ++ ";"
     , "static constexpr int kNcMoeDedup5WarpSentinel1724   = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpSentinel1724 ++ ";"
+    , "static constexpr int kDory2ImmaMaxB1714             = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2ImmaMaxB1714 ++ ";"
+    , "static constexpr int kDory2ImmaWarps1714            = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2ImmaWarps1714 ++ ";"
+    , "static constexpr int kDory2Gdp6ImmaCtaTotal1714     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gdp6ImmaCtaTotal1714 ++ ";"
+    , "static constexpr int kDory2Gqa3ImmaCtaTotal1714     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gqa3ImmaCtaTotal1714 ++ ";"
+    , "static constexpr int kDory2JsonStage1Chunks1706     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1Chunks1706 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
@@ -4165,6 +4184,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694.selfSsotAudit32_33_1668_1694Fns ++
         LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.hardeningAndSsot34_1717_1718_1721Fns ++
         LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.nemoChonkWave2_1702_1715_1716_1724Fns ++
+        LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Wave3_1706_1714_1720Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

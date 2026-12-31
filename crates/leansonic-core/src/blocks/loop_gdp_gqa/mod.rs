@@ -72,6 +72,7 @@ pub use crate::gguf_tokenizer::{
     DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL, DORY2_TOK_TOOL_CALL_END,
 };
 pub use batch_c::{Dory2BatchCStats, Dory2SpecStats};
+pub use multislot::Dory2ForkStats1720;
 pub use prefix_cache::{
     masked_argmax_dory2_cpu_1454, Dory2Input14Checkpoint, Dory2LiveKvStats, Dory2PrefixCache,
     Dory2PrefixSnapshot,
@@ -261,6 +262,8 @@ pub struct LoopGdpGqaEngine {
     catchup_graphs: HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     rollback_graphs: HashMap<(usize, usize, bool), CapturedGraphExec>,
     pub(crate) multislot_pool: Option<multislot::Dory2MultiSlotPool>,
+    pub(crate) use_ms_imma_1714: bool,
+    pub(crate) use_ms_json_gpu_1706: bool,
 }
 
 // SAFETY: `LoopGdpGqaEngine` owns CUDA device handles (`CUmodule`, `CUfunction`, `DeviceBuf`)
@@ -1026,6 +1029,12 @@ impl LoopGdpGqaEngine {
             catchup_graphs: HashMap::new(),
             rollback_graphs: HashMap::new(),
             multislot_pool: None,
+            use_ms_imma_1714: std::env::var("LEANSONIC_DORY2_MS_IMMA_1714")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true),
+            use_ms_json_gpu_1706: std::env::var("LEANSONIC_DORY2_MS_JSON_GPU_1706")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true),
             ctx,
             fns,
             tokenizer,
@@ -1091,6 +1100,44 @@ impl LoopGdpGqaEngine {
 
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
+    }
+
+    #[inline]
+    pub fn effective_prefill_chunk(&self) -> usize {
+        self.effective_prefill_chunk
+    }
+
+    #[inline]
+    pub fn is_fp8_prefill_enabled(&self) -> bool {
+        self.use_fp8_prefill
+    }
+
+    #[inline]
+    pub fn is_wy_gdp_enabled(&self) -> bool {
+        self.use_wy_gdp
+    }
+
+    #[inline]
+    pub fn use_ms_imma_1714(&self) -> bool {
+        self.use_ms_imma_1714
+    }
+
+    pub fn set_use_ms_imma_1714(&mut self, enable: bool) {
+        if self.use_ms_imma_1714 != enable {
+            self.use_ms_imma_1714 = enable;
+            if let Some(ref mut pool) = self.multislot_pool {
+                pool.decode_graphs.clear();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn use_ms_json_gpu_1706(&self) -> bool {
+        self.use_ms_json_gpu_1706
+    }
+
+    pub fn set_use_ms_json_gpu_1706(&mut self, enable: bool) {
+        self.use_ms_json_gpu_1706 = enable;
     }
 
     pub fn current_pos(&self) -> usize {

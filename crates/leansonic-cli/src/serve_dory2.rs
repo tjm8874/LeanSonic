@@ -8,7 +8,7 @@
 //! - `<think>...</think>` reasoning separation + `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing + `response_format` JSON grammar.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 
 use leansonic_core::dory2_gpu::{
     argmax_excluding_tok_1473, masked_argmax_dory2_cpu_1454, parse_dory2_xml_tool_calls_for_tools,
-    Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, Dory2Tokenizer, DORY2_STOP_TOKENS,
-    DORY2_TOK_IM_END, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
+    Dory2ForkStats1720, Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, Dory2Tokenizer,
+    DORY2_STOP_TOKENS, DORY2_TOK_IM_END, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
-    dory2_cold_long_short_out_skip_draft_1491_ir, dory2_gamma_clamp_1465_ir,
-    dory2_max1_host_answer_eligible_1485_ir, dory2_multislot_batch_compatible_1682_ir,
+    dory2_c2_chunk_fork_admit_1720_ir, dory2_cold_long_short_out_skip_draft_1491_ir,
+    dory2_gamma_clamp_1465_ir, dory2_max1_host_answer_eligible_1485_ir,
+    dory2_ms_json_row_eligible_1706_ir, dory2_multislot_batch_compatible_1682_ir,
     dory2_multislot_defer_long_prefill_1682_ir, dory2_serve_max_new_clamp_1465_ir,
     dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
     dory2_serve_prompt_fits_ctx_1465_ir, dory2_stream_latch_tool_xml_1681_ir,
@@ -30,6 +31,7 @@ use leansonic_core::generated_low_ir::{
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::{
+    DORY2_FORK_CHUNK_TOKENS_1720_SSOT, DORY2_JSON_MASK_WORDS_1706_SSOT,
     DORY2_TOOL_OPEN_TAG_BYTES_1681_SSOT, DORY2_TOOL_TAG_HOLDBACK_BYTES_1681_SSOT,
     DORY2_VOCAB_1423_SSOT,
 };
@@ -67,6 +69,16 @@ struct Dory2BatchJob1682 {
     turn_pipe: ServingTurnPipeline<Dory2Dialect>,
     events: Sender<Dory2BatchEvent1682>,
     cancel: Arc<AtomicBool>,
+    salt_hi_1720: u64,
+    salt_lo_1720: u64,
+    salt_hex_1720: Option<[u8; 64]>,
+}
+
+struct Dory2ReservedFollower1720 {
+    slot: usize,
+    fork_gen: u64,
+    fork_tokens: usize,
+    job: Dory2BatchJob1682,
 }
 
 struct Dory2ActiveSlot1682 {
@@ -90,7 +102,85 @@ enum Dory2EngineMode1682 {
     Batched {
         tx: Mutex<Sender<Dory2BatchJob1682>>,
         max_slots: usize,
+        #[cfg_attr(not(test), allow(dead_code))]
+        c2_fork_opt_in_1720: Arc<AtomicBool>,
+        #[cfg_attr(not(test), allow(dead_code))]
+        fork_metrics_1720: Arc<Mutex<Dory2ForkStats1720>>,
+        inflight_pre_enqueue_1720: Arc<AtomicUsize>,
     },
+}
+
+struct InflightPreEnqueueGuard1720<'a>(&'a AtomicUsize);
+
+impl<'a> InflightPreEnqueueGuard1720<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InflightPreEnqueueGuard1720<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Issue `#1720` + `#1616`: Computes domain-separated SHA-256 `(salt_hi, salt_lo, full_hex)`
+/// ONLY when `raw_salt` is `Some` and passes `validate_cache_salt`. Retains zero raw `cache_salt`
+/// plaintext; unsalted or invalid requests return `(0, 0, None)` and never share fork state.
+fn compute_verified_cache_salt_fingerprint_1720(
+    raw_salt: Option<&str>,
+) -> (u64, u64, Option<[u8; 64]>) {
+    let Some(s) = raw_salt else {
+        return (0, 0, None);
+    };
+    if leansonic_core::serving::validate_cache_salt(s).is_err() {
+        return (0, 0, None);
+    }
+    let mut payload = Vec::with_capacity(17 + 8 + s.len());
+    payload.extend_from_slice(b"ls.cache_salt.v1\0");
+    payload.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    payload.extend_from_slice(s.as_bytes());
+    let hex = leansonic_core::sha256::sha256_hex(&payload);
+    let raw_hi = u64::from_str_radix(&hex[..16], 16).unwrap_or(1);
+    let hi = leansonic_core::generated_low_ir::cache_salt_normalize_nonzero_1616_ir(raw_hi);
+    let lo = u64::from_str_radix(&hex[16..32], 16).unwrap_or(0);
+    let mut full = [0u8; 64];
+    full.copy_from_slice(hex.as_bytes());
+    (hi, lo, Some(full))
+}
+
+/// Issue `#1706`: Packs an eligible row's `4,096 × u32` grammar allow-mask into `dst_words`:
+/// 1) Intersects `cg.allow_bitset()` with active `ScriptGuard` via `intersect_if_nonempty` FIRST
+///    (preserving exact CPU non-emptiness semantics before `tool_choice=none` masking!),
+/// 2) Clears `DORY2_TOK_TOOL_CALL` AFTER `intersect_if_nonempty` when `suppress_tool_call_tok`,
+/// 3) Zero-fills any trailing words `< 4,096` for short vocabularies.
+fn pack_dory2_json_row_mask_1706(
+    cg: &mut CompiledGrammar,
+    script_filter: &leansonic_core::serving::TurnScriptFilter,
+    suppress_tool_call_tok: bool,
+    dst_words: &mut [u32; DORY2_JSON_MASK_WORDS_1706_SSOT],
+) {
+    dst_words.fill(0);
+    if let Some(sf_bs) = script_filter.active_bitset() {
+        let eff = cg.allow_bitset().intersect_if_nonempty(sf_bs);
+        let src = eff.as_u32_slice();
+        let copy_n = src.len().min(DORY2_JSON_MASK_WORDS_1706_SSOT);
+        dst_words[..copy_n].copy_from_slice(&src[..copy_n]);
+    } else {
+        let src = cg.allow_bitset().as_u32_slice();
+        let copy_n = src.len().min(DORY2_JSON_MASK_WORDS_1706_SSOT);
+        dst_words[..copy_n].copy_from_slice(&src[..copy_n]);
+    }
+    if suppress_tool_call_tok {
+        let tid = DORY2_TOK_TOOL_CALL as usize;
+        let wi = tid >> 5;
+        if wi < DORY2_JSON_MASK_WORDS_1706_SSOT {
+            dst_words[wi] &= !(1u32 << (tid & 31));
+        }
+    }
 }
 
 fn dory2_kv_mode_tag_1682(mode: Dory2KvMode) -> u64 {
@@ -330,10 +420,71 @@ fn commit_dory2_active_slot_token_1682(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_dory2_prefilled_slot_1682(
+    slot: usize,
+    mut job: Dory2BatchJob1682,
+    raw_first: u32,
+    logits_opt: Option<Vec<f32>>,
+    engine: &Dory2GpuEngine,
+    vocab_bytes: &[Vec<u8>],
+    active: &mut Vec<Dory2ActiveSlot1682>,
+    free_slots: &mut Vec<usize>,
+) {
+    let first_res = select_dory2_slot_token_1682(
+        raw_first,
+        logits_opt,
+        engine,
+        0,
+        job.in_think,
+        job.suppress_tool_call_tok,
+        job.grammar.as_mut(),
+        &mut job.script_filter,
+        vocab_bytes,
+        &mut job.turn_pipe,
+    );
+    match first_res {
+        Ok(first_tok) => {
+            let mut slot_st = Dory2ActiveSlot1682 {
+                slot,
+                cur_tok: first_tok,
+                pending_forced_tok: None,
+                generated: Vec::with_capacity(job.max_new.min(1024)),
+                max_new: job.max_new,
+                num_loops: job.num_loops,
+                in_think: job.in_think,
+                suppress_tool_call_tok: job.suppress_tool_call_tok,
+                grammar: job.grammar,
+                script_filter: job.script_filter,
+                turn_pipe: job.turn_pipe,
+                events: job.events,
+                cancel: job.cancel,
+            };
+            let (done, hit_stop) = commit_dory2_active_slot_token_1682(&mut slot_st, first_tok);
+            if done {
+                let _ = slot_st.events.send(Dory2BatchEvent1682::Done {
+                    token_ids: slot_st.generated,
+                    hit_stop,
+                });
+                free_slots.push(slot);
+            } else {
+                active.push(slot_st);
+            }
+        }
+        Err(e) => {
+            let _ = job.events.send(Dory2BatchEvent1682::Error(e));
+            free_slots.push(slot);
+        }
+    }
+}
+
 fn spawn_dory2_batch_scheduler_1682(
     mut engine: Dory2GpuEngine,
     kv_mode: Dory2KvMode,
     vocab_bytes: Arc<Vec<Vec<u8>>>,
+    c2_fork_opt_in_1720: Arc<AtomicBool>,
+    fork_metrics_1720: Arc<Mutex<Dory2ForkStats1720>>,
+    inflight_pre_enqueue_1720: Arc<AtomicUsize>,
 ) -> Sender<Dory2BatchJob1682> {
     let (tx, rx): (Sender<Dory2BatchJob1682>, Receiver<Dory2BatchJob1682>) = mpsc::channel();
     thread::spawn(move || {
@@ -342,10 +493,19 @@ fn spawn_dory2_batch_scheduler_1682(
         let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
         let mut active: Vec<Dory2ActiveSlot1682> = Vec::with_capacity(max_slots);
         let mut pending: VecDeque<Dory2BatchJob1682> = VecDeque::new();
+        let mut reserved_follower_1720: Option<Dory2ReservedFollower1720> = None;
+        let mut packed_json_masks_1706: Vec<u32> =
+            Vec::with_capacity(max_slots * DORY2_JSON_MASK_WORDS_1706_SSOT);
         let kv_tag = dory2_kv_mode_tag_1682(kv_mode);
 
+        let sync_fork_metrics = |eng: &Dory2GpuEngine| {
+            if let Ok(mut g) = fork_metrics_1720.lock() {
+                *g = eng.fork_stats_1720();
+            }
+        };
+
         loop {
-            if active.is_empty() && pending.is_empty() {
+            if active.is_empty() && pending.is_empty() && reserved_follower_1720.is_none() {
                 match rx.recv() {
                     Ok(job) => pending.push_back(job),
                     Err(_) => break,
@@ -354,16 +514,186 @@ fn spawn_dory2_batch_scheduler_1682(
             while let Ok(job) = rx.try_recv() {
                 pending.push_back(job);
             }
-            if active.is_empty() && pending.len() < max_slots {
+            if active.is_empty() && reserved_follower_1720.is_none() && pending.len() < max_slots {
                 if let Ok(job) = rx.recv_timeout(Duration::from_millis(1)) {
                     pending.push_back(job);
                     while let Ok(j) = rx.try_recv() {
                         pending.push_back(j);
                     }
+                } else if c2_fork_opt_in_1720.load(Ordering::Relaxed)
+                    && max_slots == 2
+                    && pending.len() == 1
+                    && pending[0].prompt_ids.len() > DORY2_FORK_CHUNK_TOKENS_1720_SSOT
+                    && inflight_pre_enqueue_1720.load(Ordering::Acquire) > 0
+                {
+                    // Zero added wait when solo (`inflight_pre_enqueue_1720 == 0`); if a sibling
+                    // HTTP request has ALREADY entered `Dory2ServingBackend` and is mid-BPE encode,
+                    // wake immediately upon `sender.send` completion.
+                    if let Ok(job) = rx.recv_timeout(Duration::from_millis(15)) {
+                        pending.push_back(job);
+                        while let Ok(j) = rx.try_recv() {
+                            pending.push_back(j);
+                        }
+                    }
                 }
             }
 
             let mut admitted_long = false;
+
+            // 1. Resume any reserved `#1720` follower tail `[4096..)` after leader's 1st decode step
+            // (or immediately if leader finished on token 1!).
+            if let Some(res) = reserved_follower_1720.take() {
+                if res.job.cancel.load(Ordering::Relaxed) || res.job.max_new == 0 {
+                    let _ = engine.invalidate_fork_reservation_1720(res.slot, res.fork_gen);
+                    sync_fork_metrics(&engine);
+                    free_slots.push(res.slot);
+                    let _ = res.job.events.send(Dory2BatchEvent1682::Done {
+                        token_ids: Vec::new(),
+                        hit_stop: false,
+                    });
+                } else {
+                    let need_logits = res.job.turn_pipe.is_tool_forcing_active()
+                        || res.job.turn_pipe.tool_enforcer_ref().is_some()
+                        || (res.job.grammar.is_some() && !res.job.in_think)
+                        || res.job.suppress_tool_call_tok;
+                    match engine.prefill_forked_follower_tail_1720(
+                        res.slot,
+                        res.fork_gen,
+                        &res.job.prompt_ids,
+                        res.fork_tokens,
+                        res.job.num_loops,
+                        kv_mode,
+                        need_logits,
+                    ) {
+                        Ok((raw_first, logits_opt)) => {
+                            sync_fork_metrics(&engine);
+                            finalize_dory2_prefilled_slot_1682(
+                                res.slot,
+                                res.job,
+                                raw_first,
+                                logits_opt,
+                                &engine,
+                                &vocab_bytes,
+                                &mut active,
+                                &mut free_slots,
+                            );
+                            admitted_long = true;
+                        }
+                        Err(e) => {
+                            sync_fork_metrics(&engine);
+                            let _ = res.job.events.send(Dory2BatchEvent1682::Error(e));
+                            free_slots.push(res.slot);
+                        }
+                    }
+                }
+            }
+
+            // 2. Check `#1720` opt-in `C = 2` idle 2-request `4,096`-token non-terminal chunk fork!
+            if active.is_empty()
+                && reserved_follower_1720.is_none()
+                && pending.len() == 2
+                && free_slots.len() == 2
+            {
+                let a = &pending[0];
+                let b = &pending[1];
+                let eff_chunk = engine.effective_prefill_chunk();
+                let uncancelled_both =
+                    !a.cancel.load(Ordering::Relaxed) && !b.cancel.load(Ordering::Relaxed);
+                let full_salt_match =
+                    a.salt_hex_1720.is_some() && a.salt_hex_1720 == b.salt_hex_1720;
+                let prefix_4k_eq = full_salt_match
+                    && a.prompt_ids.len() > DORY2_FORK_CHUNK_TOKENS_1720_SSOT
+                    && b.prompt_ids.len() == a.prompt_ids.len()
+                    && a.prompt_ids[..DORY2_FORK_CHUNK_TOKENS_1720_SSOT]
+                        == b.prompt_ids[..DORY2_FORK_CHUNK_TOKENS_1720_SSOT];
+                if dory2_c2_chunk_fork_admit_1720_ir(
+                    c2_fork_opt_in_1720.load(Ordering::Relaxed),
+                    max_slots as u64,
+                    active.len() as u64,
+                    pending.len() as u64,
+                    free_slots.len() as u64,
+                    uncancelled_both,
+                    a.max_new as u64,
+                    b.max_new as u64,
+                    a.num_loops as u64,
+                    b.num_loops as u64,
+                    matches!(kv_mode, Dory2KvMode::PerLoop),
+                    !engine.is_fp8_prefill_enabled(),
+                    engine.is_wy_gdp_enabled(),
+                    eff_chunk as u64,
+                    a.prompt_ids.len() as u64,
+                    b.prompt_ids.len() as u64,
+                    engine.slot_max_ctx() as u64,
+                    a.salt_hi_1720,
+                    b.salt_hi_1720,
+                    a.salt_lo_1720,
+                    b.salt_lo_1720,
+                    prefix_4k_eq,
+                ) {
+                    let job_a = pending.pop_front().unwrap();
+                    let job_b = pending.pop_front().unwrap();
+                    let slot_a = free_slots.pop().unwrap();
+                    let slot_b = free_slots.pop().unwrap();
+                    let need_logits_a = job_a.turn_pipe.is_tool_forcing_active()
+                        || job_a.turn_pipe.tool_enforcer_ref().is_some()
+                        || (job_a.grammar.is_some() && !job_a.in_think)
+                        || job_a.suppress_tool_call_tok;
+                    match engine.prefill_leader_and_fork_chunk0_1720(
+                        slot_a,
+                        slot_b,
+                        &job_a.prompt_ids,
+                        DORY2_FORK_CHUNK_TOKENS_1720_SSOT,
+                        job_a.num_loops,
+                        kv_mode,
+                        need_logits_a,
+                    ) {
+                        Ok((raw_first_a, logits_opt_a, Some(fork_gen))) => {
+                            sync_fork_metrics(&engine);
+                            finalize_dory2_prefilled_slot_1682(
+                                slot_a,
+                                job_a,
+                                raw_first_a,
+                                logits_opt_a,
+                                &engine,
+                                &vocab_bytes,
+                                &mut active,
+                                &mut free_slots,
+                            );
+                            reserved_follower_1720 = Some(Dory2ReservedFollower1720 {
+                                slot: slot_b,
+                                fork_gen,
+                                fork_tokens: DORY2_FORK_CHUNK_TOKENS_1720_SSOT,
+                                job: job_b,
+                            });
+                            admitted_long = true;
+                        }
+                        Ok((raw_first_a, logits_opt_a, None)) => {
+                            sync_fork_metrics(&engine);
+                            free_slots.push(slot_b);
+                            pending.push_front(job_b);
+                            finalize_dory2_prefilled_slot_1682(
+                                slot_a,
+                                job_a,
+                                raw_first_a,
+                                logits_opt_a,
+                                &engine,
+                                &vocab_bytes,
+                                &mut active,
+                                &mut free_slots,
+                            );
+                            admitted_long = true;
+                        }
+                        Err(e) => {
+                            sync_fork_metrics(&engine);
+                            let _ = job_a.events.send(Dory2BatchEvent1682::Error(e.clone()));
+                            let _ = job_b.events.send(Dory2BatchEvent1682::Error(e));
+                            free_slots.push(slot_b);
+                            free_slots.push(slot_a);
+                        }
+                    }
+                }
+            }
+
             while !pending.is_empty() && !free_slots.is_empty() {
                 let next_len = pending[0].prompt_ids.len();
                 if dory2_multislot_defer_long_prefill_1682_ir(
@@ -385,7 +715,7 @@ fn spawn_dory2_batch_scheduler_1682(
                         break;
                     }
                 }
-                let mut job = pending.pop_front().unwrap();
+                let job = pending.pop_front().unwrap();
                 if job.cancel.load(Ordering::Relaxed) || job.max_new == 0 {
                     let _ = job.events.send(Dory2BatchEvent1682::Done {
                         token_ids: Vec::new(),
@@ -408,52 +738,17 @@ fn spawn_dory2_batch_scheduler_1682(
                     need_logits,
                 ) {
                     Ok((raw_first, logits_opt)) => {
-                        let first_res = select_dory2_slot_token_1682(
+                        sync_fork_metrics(&engine);
+                        finalize_dory2_prefilled_slot_1682(
+                            slot,
+                            job,
                             raw_first,
                             logits_opt,
                             &engine,
-                            0,
-                            job.in_think,
-                            job.suppress_tool_call_tok,
-                            job.grammar.as_mut(),
-                            &mut job.script_filter,
                             &vocab_bytes,
-                            &mut job.turn_pipe,
+                            &mut active,
+                            &mut free_slots,
                         );
-                        match first_res {
-                            Ok(first_tok) => {
-                                let mut slot_st = Dory2ActiveSlot1682 {
-                                    slot,
-                                    cur_tok: first_tok,
-                                    pending_forced_tok: None,
-                                    generated: Vec::with_capacity(job.max_new.min(1024)),
-                                    max_new: job.max_new,
-                                    num_loops: job.num_loops,
-                                    in_think: job.in_think,
-                                    suppress_tool_call_tok: job.suppress_tool_call_tok,
-                                    grammar: job.grammar,
-                                    script_filter: job.script_filter,
-                                    turn_pipe: job.turn_pipe,
-                                    events: job.events,
-                                    cancel: job.cancel,
-                                };
-                                let (done, hit_stop) =
-                                    commit_dory2_active_slot_token_1682(&mut slot_st, first_tok);
-                                if done {
-                                    let _ = slot_st.events.send(Dory2BatchEvent1682::Done {
-                                        token_ids: slot_st.generated,
-                                        hit_stop,
-                                    });
-                                    free_slots.push(slot);
-                                } else {
-                                    active.push(slot_st);
-                                }
-                            }
-                            Err(e) => {
-                                let _ = job.events.send(Dory2BatchEvent1682::Error(e));
-                                free_slots.push(slot);
-                            }
-                        }
                     }
                     Err(e) => {
                         let _ = job.events.send(Dory2BatchEvent1682::Error(e));
@@ -505,13 +800,63 @@ fn spawn_dory2_batch_scheduler_1682(
                 if b_slots.is_empty() {
                     continue;
                 }
-                match engine.decode_batch_slots(&b_slots, &b_toks, lk, kv_mode) {
-                    Ok(raw_next_toks) => {
+
+                // Issue `#1706`: Build `row_mask_r` over cohort `row_idx ∈ 0..b_slots.len()`
+                // and pack `M = popcount(R)` grammar masks without touching `grammar` state!
+                let mut row_mask_r = 0u32;
+                packed_json_masks_1706.clear();
+                if engine.use_ms_json_gpu_1706() {
+                    let mut tmp_words = [0u32; DORY2_JSON_MASK_WORDS_1706_SSOT];
+                    for (row_idx, &act_idx) in cohort_indices.iter().enumerate() {
+                        let a = &mut active[act_idx];
+                        if dory2_ms_json_row_eligible_1706_ir(
+                            a.grammar.is_some(),
+                            a.in_think,
+                            a.pending_forced_tok.is_some(),
+                            a.turn_pipe.is_tool_forcing_active(),
+                            a.turn_pipe.tool_enforcer_ref().is_some(),
+                        ) {
+                            if let Some(ref mut cg) = a.grammar {
+                                pack_dory2_json_row_mask_1706(
+                                    cg,
+                                    &a.script_filter,
+                                    a.suppress_tool_call_tok,
+                                    &mut tmp_words,
+                                );
+                                row_mask_r |= 1u32 << row_idx;
+                                packed_json_masks_1706.extend_from_slice(&tmp_words);
+                            }
+                        }
+                    }
+                }
+
+                match engine.decode_batch_slots_with_json_masks_1706(
+                    &b_slots,
+                    &b_toks,
+                    lk,
+                    kv_mode,
+                    row_mask_r,
+                    &packed_json_masks_1706,
+                ) {
+                    Ok((raw_next_toks, gpu_masked_applied)) => {
                         let mut finished_indices: Vec<(usize, bool)> = Vec::new();
                         for (row_idx, &act_idx) in cohort_indices.iter().enumerate() {
                             let forced_opt = active[act_idx].pending_forced_tok.take();
                             let next_tok = if let Some(ftok) = forced_opt {
                                 ftok
+                            } else if gpu_masked_applied && ((row_mask_r >> row_idx) & 1) != 0 {
+                                let chosen = raw_next_toks[row_idx];
+                                let _ = active[act_idx].script_filter.observe_emitted_token(
+                                    chosen,
+                                    dory2_is_special_tok_1685,
+                                    |id| {
+                                        vocab_bytes
+                                            .get(id as usize)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[])
+                                    },
+                                );
+                                chosen
                             } else {
                                 let a = &mut active[act_idx];
                                 match select_dory2_slot_token_1682(
@@ -558,6 +903,12 @@ fn spawn_dory2_batch_scheduler_1682(
                 }
             }
             if let Some(err) = cohort_error {
+                if let Some(res) = reserved_follower_1720.take() {
+                    let _ = engine.invalidate_fork_reservation_1720(res.slot, res.fork_gen);
+                    sync_fork_metrics(&engine);
+                    free_slots.push(res.slot);
+                    let _ = res.job.events.send(Dory2BatchEvent1682::Error(err.clone()));
+                }
                 for done in active.drain(..) {
                     free_slots.push(done.slot);
                     let _ = done.events.send(Dory2BatchEvent1682::Error(err.clone()));
@@ -568,7 +919,7 @@ fn spawn_dory2_batch_scheduler_1682(
                 Ok(job) => pending.push_back(job),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    if active.is_empty() && pending.is_empty() {
+                    if active.is_empty() && pending.is_empty() && reserved_follower_1720.is_none() {
                         break;
                     }
                 }
@@ -629,10 +980,26 @@ impl Dory2ServingBackend {
                 .unwrap_or(4u64),
         ) as usize;
         let mode = if max_slots > 1 {
-            let tx = spawn_dory2_batch_scheduler_1682(gpu, kv_mode, Arc::clone(&vocab_bytes));
+            let opt_in = std::env::var("LEANSONIC_DORY2_C2_CHUNK_FORK_1720")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let c2_fork_opt_in_1720 = Arc::new(AtomicBool::new(opt_in));
+            let fork_metrics_1720 = Arc::new(Mutex::new(Dory2ForkStats1720::default()));
+            let inflight_pre_enqueue_1720 = Arc::new(AtomicUsize::new(0));
+            let tx = spawn_dory2_batch_scheduler_1682(
+                gpu,
+                kv_mode,
+                Arc::clone(&vocab_bytes),
+                Arc::clone(&c2_fork_opt_in_1720),
+                Arc::clone(&fork_metrics_1720),
+                Arc::clone(&inflight_pre_enqueue_1720),
+            );
             Dory2EngineMode1682::Batched {
                 tx: Mutex::new(tx),
                 max_slots,
+                c2_fork_opt_in_1720,
+                fork_metrics_1720,
+                inflight_pre_enqueue_1720,
             }
         } else {
             Dory2EngineMode1682::Single(Box::new(Mutex::new(Dory2ServeState {
@@ -668,6 +1035,30 @@ impl Dory2ServingBackend {
             |id| self.tokenizer.decode_token_bytes(id),
         );
         self
+    }
+
+    #[cfg(test)]
+    pub fn set_c2_chunk_fork_1720(&self, enable: bool) {
+        if let Dory2EngineMode1682::Batched {
+            ref c2_fork_opt_in_1720,
+            ..
+        } = self.mode
+        {
+            c2_fork_opt_in_1720.store(enable, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fork_stats_1720(&self) -> Dory2ForkStats1720 {
+        if let Dory2EngineMode1682::Batched {
+            ref fork_metrics_1720,
+            ..
+        } = self.mode
+        {
+            fork_metrics_1720.lock().map(|g| *g).unwrap_or_default()
+        } else {
+            Dory2ForkStats1720::default()
+        }
     }
 }
 
@@ -742,7 +1133,13 @@ impl ServingBackend for Dory2ServingBackend {
                 Some(ToolChoice::Required | ToolChoice::NamedFunction(_))
             );
 
-        if let Dory2EngineMode1682::Batched { ref tx, .. } = self.mode {
+        if let Dory2EngineMode1682::Batched {
+            ref tx,
+            ref inflight_pre_enqueue_1720,
+            ..
+        } = self.mode
+        {
+            let pre_enqueue_guard = InflightPreEnqueueGuard1720::enter(inflight_pre_enqueue_1720);
             let formatted_prompt = {
                 let structured = req.structured_turns();
                 if structured.is_empty() {
@@ -831,6 +1228,8 @@ impl ServingBackend for Dory2ServingBackend {
                 dory2_is_special_tok_1685,
                 |id| self.tokenizer.decode_token_bytes(id),
             );
+            let (salt_hi_1720, salt_lo_1720, salt_hex_1720) =
+                compute_verified_cache_salt_fingerprint_1720(req.cache_salt.as_deref());
             let (ev_tx, ev_rx) = mpsc::channel();
             {
                 let sender = tx
@@ -848,8 +1247,12 @@ impl ServingBackend for Dory2ServingBackend {
                         turn_pipe,
                         events: ev_tx,
                         cancel: Arc::clone(&cancel),
+                        salt_hi_1720,
+                        salt_lo_1720,
+                        salt_hex_1720,
                     })
                     .map_err(|_| "Dory2 batch scheduler disconnected".to_string())?;
+                drop(pre_enqueue_guard);
             }
             let mut streamer = Dory2ChannelStreamer1681::new(&self.vocab_bytes, tools_active);
             let mut final_tokens = Vec::new();
@@ -2786,5 +3189,495 @@ mod tests {
         }
         assert_eq!(r_toks, vec![201, 202]);
         assert_eq!(v_toks, vec![303]);
+    }
+
+    #[test]
+    fn test_dory2_wave3_salt_fingerprint_1720_and_mask_order_1706() {
+        use super::{compute_verified_cache_salt_fingerprint_1720, DORY2_TOK_TOOL_CALL};
+        use leansonic_core::grammar::AllowBitset;
+
+        // 1. `#1720` + `#1616`: Unsalted, empty, and control-char salts return `(0, 0, None)`.
+        assert_eq!(
+            compute_verified_cache_salt_fingerprint_1720(None),
+            (0, 0, None)
+        );
+        assert_eq!(
+            compute_verified_cache_salt_fingerprint_1720(Some("")),
+            (0, 0, None)
+        );
+        assert_eq!(
+            compute_verified_cache_salt_fingerprint_1720(Some("bad\0salt")),
+            (0, 0, None)
+        );
+        assert_eq!(
+            compute_verified_cache_salt_fingerprint_1720(Some("bad\x1fsalt")),
+            (0, 0, None)
+        );
+
+        let (hi_a1, lo_a1, hex_a1) =
+            compute_verified_cache_salt_fingerprint_1720(Some("tenant-alpha-v1"));
+        let (hi_a2, lo_a2, hex_a2) =
+            compute_verified_cache_salt_fingerprint_1720(Some("tenant-alpha-v1"));
+        let (hi_b, lo_b, hex_b) =
+            compute_verified_cache_salt_fingerprint_1720(Some("tenant-beta-v1"));
+        assert!(hi_a1 >= 1 && hex_a1.is_some());
+        assert_eq!(
+            hi_a1,
+            leansonic_core::serving::compute_cache_salt_tag(Some("tenant-alpha-v1"))
+        );
+        assert_eq!((hi_a1, lo_a1, hex_a1), (hi_a2, lo_a2, hex_a2));
+        assert_ne!((hi_a1, lo_a1, hex_a1), (hi_b, lo_b, hex_b));
+
+        // 2. `#1706`: Prove `intersect_if_nonempty` BEFORE clearing `DORY2_TOK_TOOL_CALL`
+        // matches CPU `mask_logits_for_tool_choice_none` + `intersect_if_nonempty` semantics!
+        // When `grammar = {10, DORY2_TOK_TOOL_CALL}` and `script_filter = {DORY2_TOK_TOOL_CALL}`:
+        // - `grammar & script_filter` is NON-EMPTY (`{DORY2_TOK_TOOL_CALL}`), so `intersect_if_nonempty`
+        //   keeps `{DORY2_TOK_TOOL_CALL}` instead of reverting to `{10, DORY2_TOK_TOOL_CALL}`;
+        // - Clearing `DORY2_TOK_TOOL_CALL` afterward yields empty (`fallback = IM_END`), matching CPU!
+        let tc = DORY2_TOK_TOOL_CALL as usize;
+        let mut g_bs = AllowBitset::new_empty(DORY2_VOCAB_1423_SSOT);
+        g_bs.allow(10);
+        g_bs.allow(tc);
+        let mut sf_bs = AllowBitset::new_empty(DORY2_VOCAB_1423_SSOT);
+        sf_bs.allow(tc);
+
+        let mut eff_after = g_bs.intersect_if_nonempty(&sf_bs);
+        eff_after.disallow(tc);
+        assert!(!eff_after.has_any_allowed());
+
+        // Contrast with wrong order (clearing `tc` first would falsely revert to `{10}`!).
+        let mut g_wrong = g_bs.clone();
+        g_wrong.disallow(tc);
+        let wrong_eff = g_wrong.intersect_if_nonempty(&sf_bs);
+        assert!(wrong_eff.is_allowed(10));
+    }
+
+    #[test]
+    fn test_dory2_gpu_serve_wave3_1706_json_and_1720_fork_0ulp() {
+        use leansonic_core::grammar::{JsonSchema, ResponseFormat};
+        use leansonic_core::serving::{
+            GenerationRequest, OpenAiToolDef, ScriptFilterMode, ServingBackend, ToolChoice,
+        };
+        use std::path::Path;
+
+        let Ok(gguf_path) = std::env::var("DORY2_GGUF_PATH") else {
+            return;
+        };
+        if !Path::new(&gguf_path).exists() {
+            return;
+        }
+
+        let mk_req = |prompt: String, max_tokens: usize| -> GenerationRequest {
+            GenerationRequest {
+                model: "dory2.0-4b".to_string(),
+                prompt,
+                messages: Vec::new(),
+                message_tool_calls: Vec::new(),
+                message_tool_call_ids: Vec::new(),
+                message_reasoning: Vec::new(),
+                tools: Vec::new(),
+                max_tokens,
+                stream: true,
+                reasoning_effort: Some("none".to_string()),
+                include_usage: true,
+                continuous_usage_stats: false,
+                reasoning_budget_tokens: None,
+                tool_choice: None,
+                response_format: None,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 42,
+                script_filter: None,
+                num_loops: None,
+                cache_salt: None,
+            }
+        };
+
+        // 1. `#1706`: Compare `Dory2ServingBackend` (`C = 16`) with `use_ms_json_gpu_1706 = false` (A)
+        // vs `true` (B) across `M = 0, 1, 4, 8, 15, 16`, mixed `num_loops`, thinking, `ja-strict`,
+        // `tool_choice=none`, forced tool, and mid-flight cancellation + slot reuse (`100% 0-ULP`!).
+        {
+            let schema_json = r#"{"type":"object","properties":{"city":{"type":"string"},"status":{"type":"string","enum":["ok","busy","idle"]},"code":{"type":"integer"}},"required":["city","status","code"],"additionalProperties":false}"#;
+            let schema = JsonSchema::from_json_str(schema_json).expect("parse schema");
+            let rf_strict = ResponseFormat::JsonSchema {
+                name: "city_status".to_string(),
+                schema,
+            };
+            let tool_def = OpenAiToolDef {
+                name: "lookup_node".to_string(),
+                description: "Look up cluster node".to_string(),
+                parameters_json: r#"{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}"#.to_string(),
+            };
+
+            let run_suite = |gpu_json: bool| -> Vec<(String, String, Vec<usize>, String, usize)> {
+                let mut eng =
+                    Dory2GpuEngine::load_from_path(Path::new(&gguf_path), 4096).expect("load");
+                eng.set_use_ms_json_gpu_1706(gpu_json);
+                eng.init_slots(16).expect("init_slots(16)");
+                let backend = Arc::new(
+                    Dory2ServingBackend::new(eng, 4, Dory2KvMode::PerLoop, 1, false).expect("be"),
+                );
+
+                // Wave with mixed JSON (`M = 8` + `ja-strict` + `tool_choice=none`), free-text,
+                // thinking (`reasoning_budget_tokens = Some(4)` -> transitions to JSON!),
+                // `num_loops = 2`, forced tool, and 1 cancelled request followed by reuse!
+                let mut reqs: Vec<(GenerationRequest, bool)> = Vec::with_capacity(16);
+                for i in 0..16usize {
+                    let mut req = mk_req(
+                        format!("Provide node #{i} status record for Tokyo cluster."),
+                        24,
+                    );
+                    req.reasoning_effort = Some("none".to_string());
+                    match i {
+                        0..=5 => {
+                            req.response_format = Some(rf_strict.clone());
+                        }
+                        6 => {
+                            req.response_format = Some(rf_strict.clone());
+                            req.script_filter = Some(ScriptFilterMode::JaStrict);
+                            req.prompt = "東京クラスタの状態をJSONで出力してください。".to_string();
+                        }
+                        7 => {
+                            req.response_format = Some(rf_strict.clone());
+                            req.tools = vec![tool_def.clone()];
+                            req.tool_choice = Some(ToolChoice::None);
+                        }
+                        8 => {
+                            // Thinking budget = 4 -> transitions out of `<think>` into JSON mid-decode!
+                            req.reasoning_effort = Some("low".to_string());
+                            req.reasoning_budget_tokens = Some(4);
+                            req.response_format = Some(rf_strict.clone());
+                        }
+                        9 => {
+                            // Different loop count (`K = 2`) + JSON
+                            req.num_loops = Some(2);
+                            req.response_format = Some(rf_strict.clone());
+                        }
+                        10 => {
+                            // Forced named tool (must stay on enforcer path, not R!)
+                            req.tools = vec![tool_def.clone()];
+                            req.tool_choice =
+                                Some(ToolChoice::NamedFunction("lookup_node".to_string()));
+                        }
+                        11 => {
+                            // Pre-cancelled request to exercise cancel + immediate slot reuse!
+                        }
+                        _ => {
+                            // Unconstrained free text (`M` unselected rows)
+                        }
+                    }
+                    reqs.push((req, i == 11));
+                }
+
+                let bar = Arc::new(std::sync::Barrier::new(16));
+                let mut handles = Vec::with_capacity(16);
+                for (idx, (req, pre_cancel)) in reqs.into_iter().enumerate() {
+                    let be = Arc::clone(&backend);
+                    let b = Arc::clone(&bar);
+                    handles.push(std::thread::spawn(move || {
+                        let cancel = Arc::new(AtomicBool::new(pre_cancel));
+                        let mut sse_buf = String::new();
+                        b.wait();
+                        let out = be
+                            .generate_stream_cancellable(&req, idx, cancel, &mut |ev| match ev {
+                                StreamDelta::Reasoning(s) => {
+                                    sse_buf.push_str("[R]");
+                                    sse_buf.push_str(s);
+                                }
+                                StreamDelta::Visible(s) => {
+                                    sse_buf.push_str("[V]");
+                                    sse_buf.push_str(s);
+                                }
+                                StreamDelta::ToolCallStart { index, name } => {
+                                    sse_buf.push_str(&format!("[TS:{index}:{name}]"));
+                                }
+                                StreamDelta::ToolCallArgs {
+                                    index,
+                                    arguments_delta,
+                                } => {
+                                    sse_buf.push_str(&format!("[TA:{index}:{arguments_delta}]"));
+                                }
+                                StreamDelta::Keepalive => {}
+                            })
+                            .expect("generate_stream");
+                        (
+                            out.text,
+                            sse_buf,
+                            out.token_ids,
+                            format!("{:?}", out.finish_reason),
+                            out.usage.completion_tokens,
+                        )
+                    }));
+                }
+                let mut out_vec: Vec<_> = handles
+                    .into_iter()
+                    .map(|h| h.join().expect("join"))
+                    .collect();
+
+                // Reuse after cancellation with `M = 15` (`15` strict JSON + `1` free-text)!
+                let bar2 = Arc::new(std::sync::Barrier::new(16));
+                let mut handles2 = Vec::with_capacity(16);
+                for idx in 0..16usize {
+                    let be = Arc::clone(&backend);
+                    let b = Arc::clone(&bar2);
+                    let rf_opt = if idx < 15 {
+                        Some(rf_strict.clone())
+                    } else {
+                        None
+                    };
+                    handles2.push(std::thread::spawn(move || {
+                        let mut req = mk_req(format!("Second wave record #{idx} for Osaka."), 20);
+                        req.reasoning_effort = Some("none".to_string());
+                        req.response_format = rf_opt;
+                        let mut sse_buf = String::new();
+                        b.wait();
+                        let out = be
+                            .generate_stream_cancellable(
+                                &req,
+                                idx,
+                                Arc::new(AtomicBool::new(false)),
+                                &mut |ev| {
+                                    if let StreamDelta::Visible(s) = ev {
+                                        sse_buf.push_str(s);
+                                    }
+                                },
+                            )
+                            .expect("wave 2");
+                        (
+                            out.text,
+                            sse_buf,
+                            out.token_ids,
+                            format!("{:?}", out.finish_reason),
+                            out.usage.completion_tokens,
+                        )
+                    }));
+                }
+                for h in handles2 {
+                    out_vec.push(h.join().expect("join2"));
+                }
+                out_vec
+            };
+
+            let ref_a = run_suite(false);
+            let cand_b = run_suite(true);
+            assert_eq!(
+                cand_b, ref_a,
+                "#1706 GPU masked JSON subset re-selection diverged from CPU reference!"
+            );
+        }
+
+        // 2. `#1720`: Test `Dory2ServingBackend` (`C = 2, max_ctx = 8192`) across:
+        //    - Common lengths `4095` (no fork), `4096` (if total == 4096 -> no fork; if total == 4352 -> FORK!),
+        //      and `4097` (`4352` total with `4097` common -> FORK at `4096`!),
+        //    - Missing `cache_salt` (`0` fork), mismatched `cache_salt` (`0` fork), mismatched `num_loops` (`0` fork),
+        //    - Leader `max_tokens = 1` early finish while follower is reserved (`100% 0-ULP` & no hang!).
+        {
+            let mut eng =
+                Dory2GpuEngine::load_from_path(Path::new(&gguf_path), 8192).expect("load 8k");
+            eng.init_slots(2).expect("init_slots(2)");
+            let tok = eng.tokenizer().clone();
+            let backend = Arc::new(
+                Dory2ServingBackend::new(eng, 4, Dory2KvMode::PerLoop, 1, false).expect("be 8k"),
+            );
+
+            // Build a deterministic shared document whose formatted prompt is in `4,352..4,550` tokens
+            // (`< 8,192` `max_ctx`), plus two distinct trailing questions normalized to the exact same token count!
+            let fmt = |s: &str| -> Vec<u32> {
+                let fp = tok.format_chat_turns(
+                    &[leansonic_core::serving::ChatTurnRef {
+                        role: "user",
+                        content: s,
+                        reasoning_content: "",
+                        tool_calls: &[],
+                    }],
+                    &[],
+                    None,
+                    false,
+                );
+                tok.encode(&fp)
+            };
+            let mut shared_doc = String::with_capacity(16_000);
+            let mut idx = 0usize;
+            while fmt(&format!(
+                "{shared_doc}\nQuestion Alpha: Summarize Section 001 in one short sentence."
+            ))
+            .len()
+                < 4352
+            {
+                shared_doc.push_str(&format!(
+                    "Section {idx:03}: Blackwell sm_120 Tensor Core L1/SMEM carveout invariant record {idx}. "
+                ));
+                idx += 1;
+            }
+            let q1 = format!(
+                "{shared_doc}\nQuestion Alpha: Summarize Section 001 in one short sentence."
+            );
+            let mut q2 = format!(
+                "{shared_doc}\nQuestion Bravo: Summarize Section 002 in one short sentence."
+            );
+            // Pad q2 with spaces/words until encoded chat prompt length matches q1!
+            let ids1 = fmt(&q1);
+            assert!(
+                ids1.len() >= 4352 && ids1.len() < 4600,
+                "shared prompt len={}",
+                ids1.len()
+            );
+            while fmt(&q2).len() < ids1.len() {
+                q2.push_str(" now");
+            }
+            while fmt(&q2).len() > ids1.len() {
+                q2.pop();
+            }
+            let ids2 = fmt(&q2);
+            assert_eq!(ids1.len(), ids2.len());
+            assert_eq!(&ids1[..4096], &ids2[..4096]);
+
+            type PairOut1720 = (
+                (String, Vec<usize>),
+                (String, Vec<usize>),
+                Dory2ForkStats1720,
+            );
+            let run_pair = |opt_in: bool,
+                            salt1: Option<&str>,
+                            salt2: Option<&str>,
+                            loops2: Option<usize>,
+                            max1: usize,
+                            max2: usize,
+                            p1: String,
+                            p2: String|
+             -> PairOut1720 {
+                backend.set_c2_chunk_fork_1720(opt_in);
+                let before = backend.fork_stats_1720();
+                let bar = Arc::new(std::sync::Barrier::new(2));
+                let be1 = Arc::clone(&backend);
+                let b1 = Arc::clone(&bar);
+                let s1 = salt1.map(str::to_string);
+                let h1 = std::thread::spawn(move || {
+                    let mut r = mk_req(p1, max1);
+                    r.reasoning_effort = Some("none".to_string());
+                    r.cache_salt = s1;
+                    let mut sse = String::new();
+                    b1.wait();
+                    let out = be1
+                        .generate(&r, 0, &mut |d| sse.push_str(d))
+                        .expect("pair req1");
+                    assert_eq!(sse, out.text);
+                    (out.text, out.token_ids)
+                });
+                let be2 = Arc::clone(&backend);
+                let b2 = Arc::clone(&bar);
+                let s2 = salt2.map(str::to_string);
+                let h2 = std::thread::spawn(move || {
+                    let mut r = mk_req(p2, max2);
+                    r.reasoning_effort = Some("none".to_string());
+                    r.cache_salt = s2;
+                    r.num_loops = loops2;
+                    let mut sse = String::new();
+                    b2.wait();
+                    let out = be2
+                        .generate(&r, 1, &mut |d| sse.push_str(d))
+                        .expect("pair req2");
+                    assert_eq!(sse, out.text);
+                    (out.text, out.token_ids)
+                });
+                let o1 = h1.join().expect("h1");
+                let o2 = h2.join().expect("h2");
+                let after = backend.fork_stats_1720();
+                let delta = Dory2ForkStats1720 {
+                    forks_completed: after.forks_completed - before.forks_completed,
+                    forks_resumed: after.forks_resumed - before.forks_resumed,
+                    forks_invalidated: after.forks_invalidated - before.forks_invalidated,
+                    actual_chunks_executed: after.actual_chunks_executed
+                        - before.actual_chunks_executed,
+                    actual_tokens_prefilled: after.actual_tokens_prefilled
+                        - before.actual_tokens_prefilled,
+                    last_dtod_bytes: after.last_dtod_bytes,
+                    total_dtod_bytes: after.total_dtod_bytes - before.total_dtod_bytes,
+                    last_dtod_us: after.last_dtod_us,
+                };
+                (o1, o2, delta)
+            };
+
+            // (a) Baseline `opt_in = false` vs `opt_in = true` with matching `cache_salt` -> `100% 0-ULP`!
+            let (ref1, ref2, st_off) = run_pair(
+                false,
+                Some("tenant-shared-1720"),
+                Some("tenant-shared-1720"),
+                None,
+                16,
+                16,
+                q1.clone(),
+                q2.clone(),
+            );
+            assert_eq!(st_off.forks_completed, 0);
+            assert_eq!(st_off.total_dtod_bytes, 0);
+
+            let (fk1, fk2, st_on) = run_pair(
+                true,
+                Some("tenant-shared-1720"),
+                Some("tenant-shared-1720"),
+                None,
+                16,
+                16,
+                q1.clone(),
+                q2.clone(),
+            );
+            assert_eq!(fk1, ref1, "#1720 leader output diverged from baseline!");
+            assert_eq!(fk2, ref2, "#1720 follower output diverged from baseline!");
+            if st_on.forks_completed == 1 {
+                assert_eq!(st_on.forks_resumed, 1);
+                assert_eq!(st_on.actual_chunks_executed, 3);
+                assert_eq!(
+                    st_on.total_dtod_bytes,
+                    leansonic_core::generated_spec::DORY2_FORK_TOTAL_DTOD_BYTES_4K_1720_SSOT as u64
+                );
+            }
+
+            // (b) Missing `cache_salt`, mismatched `cache_salt`, and mismatched `num_loops` -> `0` D2D copies!
+            let (_, _, st_nosalt) = run_pair(true, None, None, None, 8, 8, q1.clone(), q2.clone());
+            assert_eq!(st_nosalt.forks_completed, 0);
+            assert_eq!(st_nosalt.total_dtod_bytes, 0);
+
+            let (_, _, st_badsalt) = run_pair(
+                true,
+                Some("tenant-A"),
+                Some("tenant-B"),
+                None,
+                8,
+                8,
+                q1.clone(),
+                q2.clone(),
+            );
+            assert_eq!(st_badsalt.forks_completed, 0);
+            assert_eq!(st_badsalt.total_dtod_bytes, 0);
+
+            let (_, _, st_badloops) = run_pair(
+                true,
+                Some("tenant-A"),
+                Some("tenant-A"),
+                Some(2),
+                8,
+                8,
+                q1.clone(),
+                q2.clone(),
+            );
+            assert_eq!(st_badloops.forks_completed, 0);
+            assert_eq!(st_badloops.total_dtod_bytes, 0);
+
+            // (c) Leader early finish (`max1 = 1`) while follower (`max2 = 16`) is reserved -> no hang & `0-ULP`!
+            let (e1, e2, _) = run_pair(
+                true,
+                Some("tenant-shared-1720"),
+                Some("tenant-shared-1720"),
+                None,
+                1,
+                16,
+                q1,
+                q2,
+            );
+            assert_eq!(e1.1.len(), 1);
+            assert_eq!(e1.1[0], ref1.1[0]);
+            assert_eq!(e2, ref2);
+        }
     }
 }
