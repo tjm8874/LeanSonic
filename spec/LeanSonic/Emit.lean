@@ -162,6 +162,7 @@ import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Proofs.ModelOptSynthesis
 import LeanSonic.Proofs.ModelBlueprint
 import LeanSonic.Proofs.QsaInt8ExactSelect1567
+import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2614,6 +2615,20 @@ private def emitRustSpecPart3 : List String :=
     , "pub const DORY2_TOOL_OPEN_TAG_LIT_1668_SSOT: &[u8] = b\"<tool_call>\";"
     , "pub const CUDA_NVRTC_MISSING_HINT_1694_SSOT: &str = \"Hint: set LEANSONIC_CUBIN_PATH=/path/to/sm120a.cubin to skip runtime JIT, or set LEANSONIC_NVRTC_PATH=/path/to/libnvrtc.so.13 (with libnvrtc-builtins.so.13.0 alongside it).\";"
     , ""
+    , "// Issues `#1717`, `#1718`, `#1721`: Self-SSOT % Audit #34, Grammar/JSON Finite-Float & ScriptGuard Split-UTF-8 SSOT"
+    , "pub const SHARED_CUDA_HEADER_COUNT_1717_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.sharedCudaHeaderCount1717 ++ ";"
+    , "pub const INLINE_CUDA_EXTRA_CAP_BYTES_1717_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.inlineCudaExtraCapBytes1717 ++ ";"
+    , "pub const UTF8_PENDING_MAX_BYTES_1721_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.utf8PendingMaxBytes1721 ++ ";"
+    , "pub const Q38_MTP_WEIGHT_PREFIX_1717_SSOT: &str = \""
+      ++ LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.q38MtpWeightPrefix1717 ++ "\";"
+    , "pub const DSPARK_MARKOV_FUSED_WEIGHT_1717_SSOT: &str = \""
+      ++ LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.dsparkMarkovFusedWeight1717 ++ "\";"
+    , "pub const Q4_DENSE_QUANT_CACHE_MAGIC_1717_SSOT: &[u8; 8] = b\""
+      ++ LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.q4DenseQuantCacheMagic1717 ++ "\";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -2653,6 +2668,14 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kCertHeadBf16TcMaxM1602 = " ++ toString LeanSonic.Proofs.CertifiedHeadBf16Tc1602.certHeadBf16TcMaxM1602 ++ "u;"
     , "static constexpr uint32_t kCertHeadBf16TcMaxSmemXVec4_1615 = " ++ toString LeanSonic.Proofs.SelfSsotAudit29_1615.certHeadBf16TcMaxSmemXVec4_1615 ++ "u;"
     , "static constexpr uint32_t kNvfp4E2m1MagBits1615[8] = {0x00000000u, 0x3F000000u, 0x3F800000u, 0x3FC00000u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40C00000u};"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits0_1615 = 0x00000000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits1_1615 = 0x3F000000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits2_1615 = 0x3F800000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits3_1615 = 0x3FC00000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits4_1615 = 0x40000000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits5_1615 = 0x40400000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits6_1615 = 0x40800000u;"
+    , "static constexpr uint32_t kNvfp4E2m1MagBits7_1615 = 0x40C00000u;"
     , "static constexpr uint32_t kQ4QsaFusedI8TileKeys1598 = " ++ toString LeanSonic.Proofs.QsaFusedVerify1598.q4QsaFusedI8TileKeys1598 ++ "u;"
     , "static constexpr uint32_t kQ4QsaFusedXorMask1598 = " ++ toString LeanSonic.Proofs.QsaFusedVerify1598.q4QsaFusedXorMask1598 ++ "u;"
     , ""
@@ -3109,6 +3132,11 @@ def emitCudaHeader : String :=
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
     , "static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers1680 == 8 && kNcMoeDedupMaxGroupK1680 == 3 && kNcMoeDedupMaxGroupsB16_1680 == 160 && kNcNvfp4B16SmemTileSb1680 == 32, \"#1680 NemoChonk Multi-Slot SSOT\");"
+    , ""
+    , "// Issue `#1717`: Self-SSOT % Audit #34 Unified Shared CUDA Feature & SM120 Blockscale Preprocessor SSOT"
+    , "#define LS_SSOT_FEATURE_ENABLE_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotFeatureEnable1717
+    , "#define LS_SSOT_SM120_BLOCKSCALE_ON_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotSm120BlockscaleOn1717
+    , "#define LS_SSOT_SM120_BLOCKSCALE_OFF_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotSm120BlockscaleOff1717
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -4106,6 +4134,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.step4GpuAndSpecOpt1671_1696Fns ++
         LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiUnsafeContracts1686Fns ++
         LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694.selfSsotAudit32_33_1668_1694Fns ++
+        LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.hardeningAndSsot34_1717_1718_1721Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

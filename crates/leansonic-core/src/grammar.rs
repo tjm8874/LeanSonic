@@ -20,14 +20,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::generated_low_ir::{
-    grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
-    grammar_idx_in_bounds_1153_ir, grammar_lit_union_1byte_hoist_eligible_1671_ir,
-    grammar_lit_union_bsearch_eligible_1574_ir, grammar_lit_union_second_byte_eligible_1574_ir,
-    grammar_nonzero_len_1153_ir, grammar_num_direct_eligible_1584_ir,
-    grammar_num_step_is_delegate_1584_ir, grammar_num_step_is_local_1584_ir,
-    grammar_opt_fields_close_allowed_1595_ir, grammar_opt_fields_direct_eligible_1595_ir,
-    grammar_opt_fields_key_first_byte_1595_ir, grammar_reached_limit_1153_ir,
-    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
+    grammar_byte_is_json_escape_1717_ir, grammar_byte_is_printable_1153_ir,
+    grammar_byte_is_unescaped_string_safe_1717_ir, grammar_eq_u64_1153_ir,
+    grammar_exceeds_limit_1153_ir, grammar_idx_in_bounds_1153_ir,
+    grammar_lit_union_1byte_hoist_eligible_1671_ir, grammar_lit_union_bsearch_eligible_1574_ir,
+    grammar_lit_union_second_byte_eligible_1574_ir, grammar_nonzero_len_1153_ir,
+    grammar_num_direct_eligible_1584_ir, grammar_num_step_is_delegate_1584_ir,
+    grammar_num_step_is_local_1584_ir, grammar_opt_fields_close_allowed_1595_ir,
+    grammar_opt_fields_direct_eligible_1595_ir, grammar_opt_fields_key_first_byte_1595_ir,
+    grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
+    grammar_schema_depth_exceeded_1238_ir, grammar_token_admissible_1718_ir,
     grammar_within_limit_1153_ir, rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
 };
 
@@ -2046,6 +2048,28 @@ pub struct SharedGrammarVocab {
 }
 
 impl SharedGrammarVocab {
+    /// Constructs `SharedGrammarVocab` while blanking out every special/control/EOS token ID
+    /// via Lean 4 `LowRustIR` `grammar_token_admissible_1718_ir` (`Issue #1718`, clean-room
+    /// inspired by `kindlingai/tessera` PR `#5218`, MIT License).
+    pub fn from_vocab_with_special_mask<'a>(
+        vocab_len: usize,
+        is_special: impl Fn(u32) -> bool,
+        is_eos: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> Self {
+        let mut vocab_bytes = Vec::with_capacity(vocab_len);
+        for id in 0..vocab_len {
+            let tid = id as u32;
+            let raw = decode_bytes(tid);
+            if grammar_token_admissible_1718_ir(is_special(tid), is_eos(tid), raw.len() as u64) {
+                vocab_bytes.push(raw.to_vec());
+            } else {
+                vocab_bytes.push(Vec::new());
+            }
+        }
+        Self::from_vocab_bytes(vocab_bytes)
+    }
+
     pub fn from_vocab_bytes(vocab_bytes: Vec<Vec<u8>>) -> Self {
         let mut first_byte_buckets = vec![Vec::new(); 256];
         let mut string_body_safe_mask = AllowBitset::new_empty(vocab_bytes.len());
@@ -2079,7 +2103,7 @@ impl SharedGrammarVocab {
                         }
                     }
                 }
-                if matches!(b0, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                if grammar_byte_is_json_escape_1717_ir(b0 as u64) {
                     let tail = &bytes[1..];
                     if !grammar_nonzero_len_1153_ir(tail.len() as u64) {
                         string_body_escaped_always_mask.allow(tid);
@@ -2105,7 +2129,10 @@ impl SharedGrammarVocab {
                     }
                 }
                 if grammar_byte_is_printable_1153_ir(b0 as u64) {
-                    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                    if bytes
+                        .iter()
+                        .all(|&b| grammar_byte_is_unescaped_string_safe_1717_ir(b as u64))
+                    {
                         string_body_safe_mask.allow(tid);
                         string_body_stay_mask.allow(tid);
                         string_body_always_mask.allow(tid);

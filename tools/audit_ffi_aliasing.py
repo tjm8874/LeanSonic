@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 LeanSonic Gate 2 — Complete Rust ⇄ CUDA Driver FFI Safety & Pointer Provenance Auditor
-(`#1318`, `#1370`, `#1488`, `#1686`)
+(`#1318`, `#1370`, `#1488`, `#1686`, `#1722`)
 ======================================================================================
 Clean-room static audit enforcing that:
   1. Every `cuMemcpyHtoD*` / `cuMemcpyDtoH*` call site in `cuda_ffi.rs` passes a `(ptr, len)`
@@ -14,7 +14,9 @@ Clean-room static audit enforcing that:
      `cuMemAddressReserve`, `cuMemMap`, `cuLaunchKernel`, `cuLaunchKernelEx`) — whether
      invoked directly or via an `Option`-unwrapped function-pointer binding — executes the
      matching Lean-SSOT `checked_*_ffi_*` precondition guard in its enclosing function (#1686,
-     `KaPilot` `arXiv:2607.21957`).
+     `KaPilot` `arXiv:2607.21957`), AND every `cuMemsetD32Async` call passes the exact live
+     `(d_ptr, n_elems)` pair returned by `checked_memset_d32_ffi_args` without intervening
+     reassignment, shadowing, or count mutation (#1722).
   3. `crates/leansonic-core/src/ffi_borrow.rs` delegates all Tree Borrows permission codes,
      non-aliasing / reborrow decisions, and CUDA Driver boundary predicates to Lean-generated
      `generated_spec.rs` and `generated_low_ir.rs` (`*_1318_ir` & `cuda_ffi_*_1686_ir`).
@@ -67,7 +69,7 @@ RE_IDENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 RE_GUARD_TUPLE_BIND = re.compile(
     r'\blet\s*\(\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*='
-    r'[^;]*?\b(checked_host_(?:ro|rw)_ffi_ptr)\s*\(',
+    r'[^;]*?\b(checked_host_(?:ro|rw)_ffi_ptr|checked_memset_d32_ffi_args)\s*\(',
     re.DOTALL,
 )
 
@@ -291,11 +293,50 @@ def _active_guarded_pairs(prefix: str) -> dict[tuple[str, str], str]:
     return live
 
 
+def _verify_memset_d32_live_pair_1722(
+    label: str,
+    src: str,
+    call_start: int,
+    open_paren_idx: int,
+    prefix: str,
+    call_desc: str,
+) -> list[str]:
+    """Issue #1722: enforce that `cuMemsetD32Async(dst_ptr, ui, elem_count, stream)` passes
+    the exact live `(d_ptr, n_elems)` identifier pair returned by `checked_memset_d32_ffi_args`
+    with zero post-guard shadowing, reassignment, or expression substitution."""
+    line_no = src[:call_start].count("\n") + 1
+    args = _extract_balanced_call_args(src, open_paren_idx)
+    if args is None:
+        return [f"{label}:{line_no}: could not parse arguments for `{call_desc}` (#1722)"]
+    if len(args) != 4:
+        return [
+            f"{label}:{line_no}: unexpected arity {len(args)} for `{call_desc}` "
+            f"(expected 4, #1722)"
+        ]
+    dst_arg, count_arg = args[0], args[2]
+    if not RE_IDENT.match(dst_arg) or not RE_IDENT.match(count_arg):
+        return [
+            f"{label}:{line_no}: `{call_desc}` passes non-identifier `(dst, count)` "
+            f"(dst=`{dst_arg}`, count=`{count_arg}`); must bind `(d_ptr, n_elems)` via "
+            f"`checked_memset_d32_ffi_args` (#1722)"
+        ]
+    live_pairs = _active_guarded_pairs(prefix)
+    bound_guard = live_pairs.get((dst_arg, count_arg))
+    if bound_guard != "checked_memset_d32_ffi_args":
+        return [
+            f"{label}:{line_no}: `{call_desc}` passes unverified, shadowed, or mismatched "
+            f"`(dst, count)` (`{dst_arg}`, `{count_arg}`; bound_guard={bound_guard!r}, expected "
+            f"`checked_memset_d32_ffi_args`) (#1722)"
+        ]
+    return []
+
+
 def _audit_extended_driver_calls_1686(label: str, src: str) -> list[str]:
-    """Issue #1686 (`KaPilot` `arXiv:2607.21957`): verify every direct or Option-aliased call
-    to `cuMemset*`, `cuMemcpyDtoD*`, `cuMemcpyBatch*`, `cuMemHostRegister*`,
+    """Issue #1686 (`KaPilot` `arXiv:2607.21957`) & Issue #1722: verify every direct or
+    Option-aliased call to `cuMemset*`, `cuMemcpyDtoD*`, `cuMemcpyBatch*`, `cuMemHostRegister*`,
     `cuMemAddressReserve`, `cuMemMap`, and `cuLaunchKernel*` is preceded in its enclosing
-    function by the matching Lean-SSOT `checked_*_ffi_*` guard."""
+    function by the matching Lean-SSOT `checked_*_ffi_*` guard, and `cuMemsetD32Async` binds
+    and passes its exact live `(d_ptr, n_elems)` pair."""
     violations: list[str] = []
 
     # 1. Direct `(*.cuApi)(...)` or `cuApi(...)` invocations.
@@ -309,6 +350,13 @@ def _audit_extended_driver_calls_1686(label: str, src: str) -> list[str]:
                 f"{label}:{line_no}: `{api_name}` invoked without preceding Lean-SSOT "
                 f"`{expected_guard}(...)` boundary guard in enclosing function (#1686)"
             )
+            continue
+        if api_name == "cuMemsetD32Async":
+            violations.extend(
+                _verify_memset_d32_live_pair_1722(
+                    label, src, m.start(), m.end() - 1, prefix, api_name
+                )
+            )
 
     # 2. Aliased function-pointer bindings (`let f = ctx.api.cuLaunchKernelEx...` / `if let Some(f) = ...`).
     for bm in RE_EXTENDED_ALIAS_BIND_1686.finditer(src):
@@ -321,12 +369,25 @@ def _audit_extended_driver_calls_1686(label: str, src: str) -> list[str]:
         search_region = src[bm.end() : body_end]
         for cm in re.finditer(rf'\b{re.escape(alias_var)}\s*\(', search_region):
             abs_call_pos = bm.end() + cm.start()
+            abs_open_paren = bm.end() + cm.end() - 1
             line_no = src[:abs_call_pos].count("\n") + 1
             prefix = src[body_start:abs_call_pos]
             if re.search(rf'\b{re.escape(expected_guard)}\s*\(', prefix) is None:
                 violations.append(
                     f"{label}:{line_no}: aliased `{api_name}` (`{alias_var}(...)`) invoked without "
                     f"preceding Lean-SSOT `{expected_guard}(...)` boundary guard (#1686)"
+                )
+                continue
+            if api_name == "cuMemsetD32Async":
+                violations.extend(
+                    _verify_memset_d32_live_pair_1722(
+                        label,
+                        src,
+                        abs_call_pos,
+                        abs_open_paren,
+                        prefix,
+                        f"{api_name} via {alias_var}",
+                    )
                 )
     return violations
 
@@ -475,6 +536,8 @@ def run_self_test() -> int:
     pub fn ext_ok(&self, f: CUfunction, s: CUstream, params: &mut [*mut c_void]) -> Result<(), String> {
         let (d, n) = crate::ffi_borrow::checked_memset_d8_ffi_args(0x1000, 64, "d8")?;
         unsafe { check_cu((self.ctx.api.cuMemsetD8Async)(d, 0, n, s), "cuMemsetD8Async")?; }
+        let (d32, n32) = crate::ffi_borrow::checked_memset_d32_ffi_args(0x1000, 16, "d32")?;
+        unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(d32, 0x7FC0_0000, n32, s), "cuMemsetD32Async")?; }
         let (dd, ss, nb) = crate::ffi_borrow::checked_dtod_ffi_args(0x1000, 0x2000, 64, "dtod")?;
         unsafe { check_cu((self.ctx.api.cuMemcpyDtoDAsync_v2)(dd, ss, nb, s), "dtod")?; }
         let (va, sz, h) = crate::ffi_borrow::checked_vmm_map_ffi_args(0x20_0000, 0x20_0000, 0x20_0000, 1, "map")?;
@@ -576,6 +639,54 @@ def run_self_test() -> int:
             """
             pub fn bad(&self, p: CUdeviceptr, s: CUstream) -> Result<(), String> {
                 unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(p, 0, 16, s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "memset_d32_mutated_count_expr_1722",
+            """
+            pub fn bad(&self, p: CUdeviceptr, cnt: usize, s: CUstream) -> Result<(), String> {
+                let (d_ptr, n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(p, cnt, "d32a")?;
+                unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(d_ptr, 0, n_elems.saturating_sub(1), s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "memset_d32_raw_count_var_1722",
+            """
+            pub fn bad(&self, p: CUdeviceptr, cnt: usize, s: CUstream) -> Result<(), String> {
+                let (d_ptr, _n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(p, cnt, "d32a")?;
+                unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(d_ptr, 0, cnt, s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "memset_d32_reassigned_count_1722",
+            """
+            pub fn bad(&self, p: CUdeviceptr, cnt: usize, s: CUstream) -> Result<(), String> {
+                let (d_ptr, mut n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(p, cnt, "d32a")?;
+                n_elems = 0;
+                unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(d_ptr, 0, n_elems, s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "memset_d32_shadowed_ptr_1722",
+            """
+            pub fn bad(&self, p: CUdeviceptr, cnt: usize, s: CUstream) -> Result<(), String> {
+                let (d_ptr, n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(p, cnt, "d32a")?;
+                let d_ptr = p + 4;
+                unsafe { check_cu((self.ctx.api.cuMemsetD32Async)(d_ptr, 0, n_elems, s), "d32a") }
+            }
+            """,
+        ),
+        (
+            "memset_d32_aliased_mutated_count_1722",
+            """
+            pub fn bad(&self, p: CUdeviceptr, cnt: usize, s: CUstream) -> Result<(), String> {
+                let (d_ptr, n_elems) = crate::ffi_borrow::checked_memset_d32_ffi_args(p, cnt, "d32a")?;
+                let f = self.ctx.api.cuMemsetD32Async;
+                unsafe { check_cu(f(d_ptr, 0, n_elems - 1, s), "d32a") }
             }
             """,
         ),

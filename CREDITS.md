@@ -366,6 +366,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `qwen38_suffix_drafter::SuffixDrafter` and per-slot `Q4SlotSuffixBank` (`spec_curvek.rs` /
     `qwen4_mtp.rs`), backed by Lean 4 bounds & `0-ULP` equivalence proofs (`SpecVerify.lean`);
     zero external code copied.
+  - Fail-closed RFC 8259 non-finite JSON float (`1e400` -> `Inf`) rejection at JSON parse, OpenAI
+    HTTP request validation, and JSON value serialization boundaries (`jesdga95/basalt#5561`,
+    `MIT License` — Issue `#1718`): clean-room Lean 4 `LowRustIR` `json_float_admissible_1718_ir`
+    proof (`HardeningAndSsot34_1717_1718_1721.lean`) and shared Rust checks in `config.rs`,
+    `opt_strategy.rs`, `serving/mod.rs`, and `gguf_tokenizer.rs`; zero external code copied.
 
 ## Tessera (`kindlingai/tessera`)
 
@@ -412,6 +417,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     2-pass zero-3rd-read + 64-elem/warp register bitonic `q4_pf_qsa_select_top512_fast` (`-9.1%`
     kernel time on `64K` prefill, plus Pass-1 `aligned4` fix); scalar 2q Sparse Verify audited
     and reverted per Gate-4 ABBA; zero external code copied.
+  - Shared `SharedGrammarVocab` special/control/EOS token exclusion across Tekken (`Mistral-5-Nano`)
+    and GGUF (`Dory2.0-4B`) structured-output grammar indexing (`kindlingai/tessera#5218`,
+    `MIT License` — Issue `#1718`): clean-room Lean 4 `LowRustIR` `grammar_token_admissible_1718_ir`
+    proof (`HardeningAndSsot34_1717_1718_1721.lean`) and unified
+    `SharedGrammarVocab::from_vocab_with_special_mask` constructor in `grammar.rs`; zero external
+    code copied.
 
 ## Strata
 
@@ -2091,3 +2102,6 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
 
 - **Complete CUDA Driver FFI Unsafe Boundary Safety Contracts (`KaPilot`, Minghua Wang, Yuxi Ling, Mingzhi Gao, Yuwei Liu, Lin Huang, `arXiv:2607.21957`, Jul 2026, CC BY 4.0) & NaN-Sentinel OOB / Non-Contiguous Strided GPU Verification Harness (`robust-kbench`, Robert Tjarko Lange et al., `arXiv:2509.14279`, Sep 2025; `SakanaAI/robust-kbench`, Apache-2.0 License; LeanSonic `#1686`):**
   Clean-room adaptation of unsafe Rust/FFI pointer provenance and boundary safety precondition contracts (`memsetD8`, `memsetD32`, `dtoD`, `batchMemcpy`, `hostRegister`, `vmmMap`, `launchKernel`) and sentinel-poisoned (`0x7FC01686` IEEE-754 quiet NaN / `0xDEADBEEF`) head, inter-row gap, and tail OOB guard margins with non-contiguous strided `0-ULP` parity and `cuEventSynchronize` timing-integrity verification. LeanSonic's Lean 4 formal proofs (`spec/LeanSonic/Proofs/CudaFfiUnsafeContracts.lean`), `LowRustIR` wrappers (`crates/leansonic-core/src/{ffi_borrow.rs,cuda_ffi.rs}`), static mutation-killing auditor (`tools/audit_ffi_aliasing.py`), and sentinel/strided GPU harness (`crates/leansonic-core/src/gpu_sentinel_harness.rs`) were authored completely from scratch; zero external code was copied.
+
+- **Metamorphic Whitespace/Comment Representation Invariance for Expanded-PTX Cluster DSM Synchronization Verification (Enea Raffaele Ilario Papaleo, Luca Guglielmo, Giovanni Denaro, *Metamorphic Testing of Transpilers via Mutation Consistency of Programs*, `arXiv:2607.29247`, Jul 2026, arXiv non-exclusive distribution license; LeanSonic `#1723`):**
+  Clean-room application of representation-invariant metamorphic testing across newline, single-line space, `//` line-comment, and `/* ... */` block-comment PTX statement layouts against `spec/LeanSonic/Proofs/ClusterSyncContracts.lean::clusterTraceSafe` (`2,202` allowed / `598` rejected exhaustive `1..=4` DSM sequences). LeanSonic's lexical PTX comment/statement extractor and DSM trace auditor (`tools/ptx_cfg_sync_audit.py`) were authored completely from scratch; zero paper-accompanying code was used.

@@ -1730,10 +1730,12 @@ mod tests {
         );
 
         // 3. Strict JSON Schema Decode: 0-ULP Parity + N=12 Interleaved ABBA (CPU 512 KiB D2H vs GPU Solo Graph 4 B D2H)
-        let pieces: Vec<Vec<u8>> = (0..DORY2_VOCAB as u32)
-            .map(|id| eng.tokenizer().decode(&[id]).into_bytes())
-            .collect();
-        let gvocab = SharedGrammarVocab::from_vocab_bytes(pieces);
+        let gvocab = SharedGrammarVocab::from_vocab_with_special_mask(
+            DORY2_VOCAB,
+            |id| eng.tokenizer().is_special_token(id),
+            |id| crate::generated_low_ir::dory2_tok_is_stop_1465_ir(id as u64),
+            |id| eng.tokenizer().decode_token_bytes(id),
+        );
         let rf = ResponseFormat::JsonSchema {
             name: "city_weather".to_string(),
             schema: crate::grammar::JsonSchema::from_json_str(
@@ -4051,10 +4053,12 @@ mod tests {
         // 2 & 3. Issues `#1484` (Sparse Q8 LM Head) & `#1480` (Grammar Batch Verify)
         // ------------------------------------------------------------------
         if mode == "all" || mode == "1484" || mode == "1480" || mode == "sanitizer" {
-            let vocab_bytes: Vec<Vec<u8>> = (0..DORY2_VOCAB_1423_SSOT as u32)
-                .map(|tid| eng.tokenizer().decode(&[tid]).into_bytes())
-                .collect();
-            let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+            let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_with_special_mask(
+                DORY2_VOCAB_1423_SSOT,
+                |tid| eng.tokenizer().is_special_token(tid),
+                |tid| crate::generated_low_ir::dory2_tok_is_stop_1465_ir(tid as u64),
+                |tid| eng.tokenizer().decode_token_bytes(tid),
+            ));
 
             let schema_records = r#"{
                 "type": "object",
@@ -5343,11 +5347,12 @@ mod tests {
 
         // Build SharedGrammarVocab for `#1484` sparse LM head regression check
         let vocab_size = eng.tokenizer().vocab_size().min(DORY2_VOCAB_1423_SSOT);
-        let mut vocab_bytes = Vec::with_capacity(vocab_size);
-        for id in 0..vocab_size {
-            vocab_bytes.push(eng.tokenizer().decode_token_bytes(id as u32).to_vec());
-        }
-        let gvocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let gvocab = Arc::new(SharedGrammarVocab::from_vocab_with_special_mask(
+            vocab_size,
+            |id| eng.tokenizer().is_special_token(id),
+            |id| crate::generated_low_ir::dory2_tok_is_stop_1465_ir(id as u64),
+            |id| eng.tokenizer().decode_token_bytes(id),
+        ));
         let schema_str = r#"{"type":"object","properties":{"city":{"type":"string","enum":["Tokyo","Osaka","Kyoto"]},"temp_c":{"type":"integer"},"ok":{"type":"boolean"}},"required":["city","temp_c","ok"],"additionalProperties":false}"#;
         let json_prompt = make_len(
             &eng,
@@ -6132,10 +6137,12 @@ mod tests {
             vram_init as f64 / (1024.0 * 1024.0 * 1024.0)
         );
 
-        let vocab_bytes: Vec<Vec<u8>> = (0..DORY2_VOCAB_1423_SSOT as u32)
-            .map(|tid| eng.tokenizer().decode(&[tid]).into_bytes())
-            .collect();
-        let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let shared_vocab = Arc::new(SharedGrammarVocab::from_vocab_with_special_mask(
+            DORY2_VOCAB_1423_SSOT,
+            |tid| eng.tokenizer().is_special_token(tid),
+            |tid| crate::generated_low_ir::dory2_tok_is_stop_1465_ir(tid as u64),
+            |tid| eng.tokenizer().decode_token_bytes(tid),
+        ));
 
         let schema_records = r#"{
             "type": "object",

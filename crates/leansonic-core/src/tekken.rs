@@ -233,6 +233,11 @@ impl TekkenTokenizer {
         self.decoder.len()
     }
 
+    #[inline]
+    pub fn is_special_token(&self, id: u32) -> bool {
+        id < self.num_special || self.special_ids.values().any(|&sid| sid == id)
+    }
+
     pub fn decode_token_bytes(&self, id: u32) -> &[u8] {
         self.decoder
             .get(id as usize)

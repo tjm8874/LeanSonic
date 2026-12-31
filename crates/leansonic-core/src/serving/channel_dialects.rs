@@ -3212,3 +3212,241 @@ impl QwenChannelDecoder {
         }
     }
 }
+
+// ============================================================================
+// Shared Tekken (`Mistral-5-Nano` / `NemoChonk`) Channel Dialect & Grammar Helpers (`#1717`)
+// ============================================================================
+
+/// Issue `#1422` / `#1717`: Sparse-tile 128 B fused NVFP4 projection + argmax toggle
+/// (`0` = Arm A `#1406`, `1` = Arm B `#1422`, `2` = Arm C `#1406` + table-build control).
+pub fn nc_grammar_nvfp4_sparse_tile_mode(is_offloaded: bool) -> u8 {
+    match std::env::var("LEANSONIC_NC_GRAMMAR_NVFP4_SPARSE_TILE").as_deref() {
+        Ok("1") | Ok("true") | Ok("b") | Ok("B") => 1,
+        Ok("2") | Ok("c") | Ok("C") => 2,
+        Ok("0") | Ok("false") | Ok("a") | Ok("A") => 0,
+        _ => {
+            if is_offloaded {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Issue `#1406` / `#1717`: Count active 2-row NVFP4 GEMV pairs (`P`) and completely empty
+/// 16-row CTAs from a packed `AllowBitset` (`8,192 × u32`) in a single linear pass over 32 KiB.
+#[inline]
+pub fn count_nvfp4_masked_pairs_and_empty_ctas(words: &[u32]) -> (usize, usize) {
+    let mut active_pairs = 0usize;
+    let mut empty_ctas = 0usize;
+    for &w in words {
+        active_pairs += ((w | (w >> 1)) & 0x5555_5555u32).count_ones() as usize;
+        if (w & 0xFFFFu32) == 0 {
+            empty_ctas += 1;
+        }
+        if (w >> 16) == 0 {
+            empty_ctas += 1;
+        }
+    }
+    (active_pairs, empty_ctas)
+}
+
+/// JSON string body escaper for Tekken tool calls backed by `nc_tekken_json_ctrl_escape_1387_ir`.
+pub fn push_tekken_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if nc_tekken_json_ctrl_escape_1387_ir(c as u64) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// Token-ID-only Tekken v15 channel & tool-call decoder (`#1367`, `#1483`, `#1717`) backed by
+/// Lean 4 `LowRustIR` (`nc_channel_next_state_1367_ir`, `tekken_is_tool_calls_marker_1717_ir`,
+/// `tekken_is_tool_args_transition_1717_ir`, `serving_tool_call_name_allowed_1483_ir`).
+pub struct TekkenChannelDecoder {
+    pub state: u64,
+    pub tools_active: bool,
+    pub declared_tools: Option<Vec<String>>,
+    pub tok_tool_calls: u32,
+    pub tok_args: u32,
+    pub reasoning_ids: Vec<u32>,
+    pub visible_ids: Vec<u32>,
+    pub think_utf8: Vec<u8>,
+    pub vis_utf8: Vec<u8>,
+    pub cur_tool_name: Vec<u8>,
+    pub cur_tool_args: Vec<u8>,
+    pub live_streamer: crate::serving::JsonLiveToolStreamer,
+    pub tool_calls_json: Vec<String>,
+}
+
+impl TekkenChannelDecoder {
+    pub fn new(tools_active: bool, tok_tool_calls: u32, tok_args: u32) -> Self {
+        Self {
+            state: NC_CH_VISIBLE_1367_SSOT,
+            tools_active,
+            declared_tools: None,
+            tok_tool_calls,
+            tok_args,
+            reasoning_ids: Vec::new(),
+            visible_ids: Vec::new(),
+            think_utf8: Vec::new(),
+            vis_utf8: Vec::new(),
+            cur_tool_name: Vec::new(),
+            cur_tool_args: Vec::new(),
+            live_streamer: crate::serving::JsonLiveToolStreamer::new(),
+            tool_calls_json: Vec::new(),
+        }
+    }
+
+    /// Construct with the request's declared OpenAI tools so unoffered tool names are rejected
+    /// fail-closed via Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir` (`#1483`).
+    pub fn new_with_tools(
+        tools_active: bool,
+        tok_tool_calls: u32,
+        tok_args: u32,
+        tools: &[OpenAiToolDef],
+    ) -> Self {
+        let mut dec = Self::new(tools_active, tok_tool_calls, tok_args);
+        dec.declared_tools = Some(tools.iter().map(|t| t.name.clone()).collect());
+        dec
+    }
+
+    #[inline]
+    pub fn in_reasoning(&self) -> bool {
+        self.state == NC_CH_REASONING_1367_SSOT
+    }
+
+    pub fn flush_current_tool_call(&mut self) {
+        let name_str = String::from_utf8_lossy(&self.cur_tool_name);
+        let name = name_str.trim();
+        let args_str = String::from_utf8_lossy(&self.cur_tool_args);
+        let args_trimmed = args_str.trim();
+        let args_val = if !nc_tekken_text_nonempty_1387_ir(args_trimmed.len() as u64) {
+            "{}"
+        } else {
+            args_trimmed
+        };
+        let args_valid_json_obj = matches!(parse_json(args_val), Ok(JsonVal::Object(_)));
+        let is_declared = match &self.declared_tools {
+            Some(declared) => declared.iter().any(|t| t == name),
+            None => true,
+        };
+        let name_allowed = serving_tool_call_name_allowed_1483_ir(self.tools_active, is_declared);
+        if name_allowed && nc_tool_call_args_accept_1389_ir(!name.is_empty(), args_valid_json_obj) {
+            let mut obj = String::with_capacity(name.len() + args_val.len() + 32);
+            obj.push_str("{\"name\":\"");
+            push_tekken_json_escaped(&mut obj, name);
+            obj.push_str("\",\"arguments\":\"");
+            push_tekken_json_escaped(&mut obj, args_val);
+            obj.push_str("\"}");
+            self.tool_calls_json.push(obj);
+        }
+        self.cur_tool_name.clear();
+        self.cur_tool_args.clear();
+    }
+
+    pub fn push_tok(
+        &mut self,
+        tok_id: u32,
+        tok_ref: &crate::tekken::TekkenTokenizer,
+        out_gen: &mut Vec<u32>,
+        on_ev: &mut dyn FnMut(StreamDelta<'_>),
+    ) {
+        out_gen.push(tok_id);
+        let next_state = nc_channel_next_state_1367_ir(
+            self.state,
+            tok_id as u64,
+            self.tok_tool_calls as u64,
+            self.tok_args as u64,
+            self.tools_active,
+        );
+        if tok_id == NC_TEKKEN_TOK_THINK_SSOT {
+            crate::serving::flush_utf8_stream(&mut self.vis_utf8, |s| {
+                on_ev(StreamDelta::Visible(s))
+            });
+            self.state = next_state;
+            return;
+        }
+        if tok_id == NC_TEKKEN_TOK_THINK_END_SSOT {
+            crate::serving::flush_utf8_stream(&mut self.think_utf8, |s| {
+                on_ev(StreamDelta::Reasoning(s))
+            });
+            self.state = next_state;
+            return;
+        }
+        if tekken_is_tool_calls_marker_1717_ir(
+            self.tools_active,
+            tok_id as u64,
+            self.tok_tool_calls as u64,
+        ) {
+            crate::serving::flush_utf8_stream(&mut self.vis_utf8, |s| {
+                on_ev(StreamDelta::Visible(s))
+            });
+            crate::serving::flush_utf8_stream(&mut self.think_utf8, |s| {
+                on_ev(StreamDelta::Reasoning(s))
+            });
+            self.live_streamer.close_call(&mut *on_ev);
+            self.flush_current_tool_call();
+            self.state = next_state;
+            return;
+        }
+        if tekken_is_tool_args_transition_1717_ir(
+            self.state,
+            tok_id as u64,
+            self.tok_args as u64,
+            NC_CH_TOOL_NAME_1367_SSOT,
+        ) {
+            let name_str = String::from_utf8_lossy(&self.cur_tool_name);
+            let name = name_str.trim();
+            let is_declared = match &self.declared_tools {
+                Some(declared) => declared.iter().any(|t| t == name),
+                None => true,
+            };
+            if serving_tool_call_name_allowed_1483_ir(self.tools_active, is_declared)
+                && !name.is_empty()
+            {
+                self.live_streamer.open_call(name, &mut *on_ev);
+            }
+            self.state = next_state;
+            return;
+        }
+        let raw = tok_ref.decode_token_bytes(tok_id);
+        if self.state == NC_CH_REASONING_1367_SSOT {
+            self.reasoning_ids.push(tok_id);
+            self.think_utf8.extend_from_slice(raw);
+            crate::serving::flush_utf8_stream(&mut self.think_utf8, |s| {
+                on_ev(StreamDelta::Reasoning(s))
+            });
+        } else if self.state == NC_CH_TOOL_NAME_1367_SSOT {
+            self.cur_tool_name.extend_from_slice(raw);
+        } else if self.state == NC_CH_TOOL_ARGS_1367_SSOT {
+            self.cur_tool_args.extend_from_slice(raw);
+            self.live_streamer.push_args_bytes(raw, &mut *on_ev);
+        } else {
+            self.visible_ids.push(tok_id);
+            self.vis_utf8.extend_from_slice(raw);
+            crate::serving::flush_utf8_stream(&mut self.vis_utf8, |s| {
+                on_ev(StreamDelta::Visible(s))
+            });
+        }
+    }
+
+    pub fn finish(&mut self, on_ev: &mut dyn FnMut(StreamDelta<'_>)) {
+        crate::serving::flush_utf8_stream(&mut self.think_utf8, |s| {
+            on_ev(StreamDelta::Reasoning(s))
+        });
+        crate::serving::flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
+        self.live_streamer.close_call(&mut |ev| on_ev(ev));
+        self.flush_current_tool_call();
+    }
+}

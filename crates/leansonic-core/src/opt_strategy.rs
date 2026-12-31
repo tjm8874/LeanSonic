@@ -1265,9 +1265,13 @@ impl<'a> JsonParser<'a> {
         if let Ok(u) = s.parse::<u64>() {
             return Ok(JsonVal::U64(u));
         }
-        s.parse::<f64>()
-            .map(JsonVal::Num)
-            .map_err(|_| format!("invalid JSON number `{s}`"))
+        let val = s
+            .parse::<f64>()
+            .map_err(|_| format!("invalid JSON number `{s}`"))?;
+        if !crate::generated_low_ir::json_float_admissible_1718_ir(val.is_finite(), false) {
+            return Err(format!("non-finite JSON number `{s}`"));
+        }
+        Ok(JsonVal::Num(val))
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {

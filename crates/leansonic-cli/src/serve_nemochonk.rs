@@ -18,16 +18,14 @@ use leansonic_core::generated_low_ir::{
     nc_serve_budget_check_active_1387_ir, nc_serve_grammar_cand_valid_1387_ir,
     nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
     nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
-    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
-    nc_tekken_text_nonempty_1387_ir, nc_tool_force_mode0_eligible_1513_ir,
-    park_on_opening_divergence_1651_ir, serving_tool_choice_none_mask_active_1443_ir,
-    serving_tools_allow_call_1443_ir,
+    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_text_nonempty_1387_ir,
+    nc_tool_force_mode0_eligible_1513_ir, park_on_opening_divergence_1651_ir,
+    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
-    NC_CH_TOOL_ARGS_1367_SSOT, NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
-    NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT, NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
-    NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
+    NC_CH_VISIBLE_1367_SSOT, NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT,
+    NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
     PARK_OPENING_DIVERGENCE_CAP_1651_SSOT,
 };
 use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
@@ -39,7 +37,10 @@ use leansonic_core::nemochonk_gpu::{
     build_sparse_tile_table_1422, NcPrefixCopyMode, NemoChonkFullSessionSnapshot,
     NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
 };
-use leansonic_core::serving::channel_dialects::TekkenDialect;
+use leansonic_core::serving::channel_dialects::{
+    count_nvfp4_masked_pairs_and_empty_ctas, nc_grammar_nvfp4_sparse_tile_mode,
+    TekkenChannelDecoder as NcChannelDecoder, TekkenDialect,
+};
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend,
     ServingTurnPipeline, StreamDelta, ToolChoice,
@@ -174,55 +175,9 @@ fn nc_grammar_nvfp4_masked_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Issue `#1422`: Sparse-tile 128 B fused NVFP4 projection + argmax toggle (`0` = Arm A `#1406`,
-/// `1` = Arm B `#1422`, `2` = Arm C `#1406` + table-build control).
-///
-/// Per dual-GPU `N=12` ABBA (`docs/benchmarks/nc_1422_sparse_tile_nvfp4_20261223.md`):
-/// - Resident (`!is_offloaded`, e.g. `RTX PRO 5000 72 GB`): **Default ON (`1`)** — clears every bar
-///   (`long_enum_array` E2E `+0.78%` [`12/12`], selection `-54.9%` [`12/12`], `0-ULP` `AA/BB/AB/AC`).
-/// - Offloaded (`is_offloaded`, e.g. `RTX PRO 4500 32 GB`): **Opt-in (`0`)** — selection `-44.2%`
-///   (`11/12`) & E2E `+0.43%`, but Clock-LFU cold-expert jitter lowers E2E win rate to `8/12 < 10/12`.
-fn nc_grammar_nvfp4_sparse_tile_mode(is_offloaded: bool) -> u8 {
-    match std::env::var("LEANSONIC_NC_GRAMMAR_NVFP4_SPARSE_TILE").as_deref() {
-        Ok("1") | Ok("true") | Ok("b") | Ok("B") => 1,
-        Ok("2") | Ok("c") | Ok("C") => 2,
-        Ok("0") | Ok("false") | Ok("a") | Ok("A") => 0,
-        _ => {
-            if is_offloaded {
-                0
-            } else {
-                1
-            }
-        }
-    }
-}
-
-/// Issue `#1406`: Count active 2-row NVFP4 GEMV pairs (`P`) and completely empty 16-row CTAs
-/// from a packed `AllowBitset` (`8,192 × u32`) in a single linear pass over 32 KiB.
-#[inline]
-fn count_nvfp4_masked_pairs_and_empty_ctas(words: &[u32]) -> (usize, usize) {
-    let mut active_pairs = 0usize;
-    let mut empty_ctas = 0usize;
-    for &w in words {
-        active_pairs += ((w | (w >> 1)) & 0x5555_5555u32).count_ones() as usize;
-        if (w & 0xFFFFu32) == 0 {
-            empty_ctas += 1;
-        }
-        if (w >> 16) == 0 {
-            empty_ctas += 1;
-        }
-    }
-    (active_pairs, empty_ctas)
-}
-
 #[inline]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     leansonic_core::serving::common_prefix_len(a, b)
-}
-
-/// UTF-8 safe streaming flush helper for Tekken token byte chunks (`#1527` shared serving core).
-fn flush_utf8_stream<F: FnMut(&str)>(buf: &mut Vec<u8>, emit: F) {
-    leansonic_core::serving::flush_utf8_stream(buf, emit);
 }
 
 /// Masked greedy argmax over FP32 logits `[NC_VOCAB]` using an already-fetched `AllowBitset`.
@@ -631,12 +586,13 @@ impl NemoChonkServingBackend {
         default_effort: String,
         spec_enabled: bool,
     ) -> Self {
-        let vocab_size = tok.vocab_size();
-        let mut vocab_bytes: Vec<Vec<u8>> = Vec::with_capacity(vocab_size);
-        for id in 0..vocab_size.min(NC_VOCAB_SSOT) {
-            vocab_bytes.push(tok.decode_token_bytes(id as u32).to_vec());
-        }
-        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let vocab_size = tok.vocab_size().min(NC_VOCAB_SSOT);
+        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_with_special_mask(
+            vocab_size,
+            |id| tok.is_special_token(id),
+            |id| id == TOK_EOS,
+            |id| tok.decode_token_bytes(id),
+        ));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
         let max_slots = gpu.max_slots();
@@ -692,193 +648,6 @@ impl NemoChonkServingBackend {
             )
         };
         (ids, effort)
-    }
-}
-
-/// Token-ID-only Tekken v15 channel & tool-call decoder (`#1367`) backed by Lean 4 `LowRustIR`
-/// `nc_channel_next_state_1367_ir` & `nc_finish_reason_tool_calls_1367_ir`.
-struct NcChannelDecoder {
-    state: u64,
-    tools_active: bool,
-    declared_tools: Option<Vec<String>>,
-    tok_tool_calls: u32,
-    tok_args: u32,
-    reasoning_ids: Vec<u32>,
-    visible_ids: Vec<u32>,
-    think_utf8: Vec<u8>,
-    vis_utf8: Vec<u8>,
-    cur_tool_name: Vec<u8>,
-    cur_tool_args: Vec<u8>,
-    live_streamer: leansonic_core::serving::JsonLiveToolStreamer,
-    tool_calls_json: Vec<String>,
-}
-
-impl NcChannelDecoder {
-    fn new(tools_active: bool, tok_tool_calls: u32, tok_args: u32) -> Self {
-        Self {
-            state: NC_CH_VISIBLE_1367_SSOT,
-            tools_active,
-            declared_tools: None,
-            tok_tool_calls,
-            tok_args,
-            reasoning_ids: Vec::new(),
-            visible_ids: Vec::new(),
-            think_utf8: Vec::new(),
-            vis_utf8: Vec::new(),
-            cur_tool_name: Vec::new(),
-            cur_tool_args: Vec::new(),
-            live_streamer: leansonic_core::serving::JsonLiveToolStreamer::new(),
-            tool_calls_json: Vec::new(),
-        }
-    }
-
-    /// Construct with the request's declared OpenAI tools so unoffered tool names are rejected
-    /// fail-closed via Lean 4 `LowRustIR` `serving_tool_call_name_allowed_1483_ir` (`#1483`).
-    fn new_with_tools(
-        tools_active: bool,
-        tok_tool_calls: u32,
-        tok_args: u32,
-        tools: &[leansonic_core::serving::OpenAiToolDef],
-    ) -> Self {
-        let mut dec = Self::new(tools_active, tok_tool_calls, tok_args);
-        dec.declared_tools = Some(tools.iter().map(|t| t.name.clone()).collect());
-        dec
-    }
-
-    #[inline]
-    fn in_reasoning(&self) -> bool {
-        self.state == NC_CH_REASONING_1367_SSOT
-    }
-
-    fn flush_current_tool_call(&mut self) {
-        let name_str = String::from_utf8_lossy(&self.cur_tool_name);
-        let name = name_str.trim();
-        let args_str = String::from_utf8_lossy(&self.cur_tool_args);
-        let args_trimmed = args_str.trim();
-        let args_val = if !nc_tekken_text_nonempty_1387_ir(args_trimmed.len() as u64) {
-            "{}"
-        } else {
-            args_trimmed
-        };
-        let args_valid_json_obj = matches!(
-            leansonic_core::config::parse_json(args_val),
-            Ok(leansonic_core::config::JsonVal::Object(_))
-        );
-        let is_declared = match &self.declared_tools {
-            Some(declared) => declared.iter().any(|t| t == name),
-            None => true,
-        };
-        let name_allowed = leansonic_core::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
-            self.tools_active,
-            is_declared,
-        );
-        if name_allowed
-            && leansonic_core::generated_low_ir::nc_tool_call_args_accept_1389_ir(
-                !name.is_empty(),
-                args_valid_json_obj,
-            )
-        {
-            let mut obj = String::with_capacity(name.len() + args_val.len() + 32);
-            obj.push_str("{\"name\":\"");
-            push_nc_json_escaped(&mut obj, name);
-            obj.push_str("\",\"arguments\":\"");
-            push_nc_json_escaped(&mut obj, args_val);
-            obj.push_str("\"}");
-            self.tool_calls_json.push(obj);
-        }
-        self.cur_tool_name.clear();
-        self.cur_tool_args.clear();
-    }
-
-    fn push_tok(
-        &mut self,
-        tok_id: u32,
-        tok_ref: &TekkenTokenizer,
-        out_gen: &mut Vec<u32>,
-        on_ev: &mut dyn FnMut(StreamDelta<'_>),
-    ) {
-        out_gen.push(tok_id);
-        let next_state = nc_channel_next_state_1367_ir(
-            self.state,
-            tok_id as u64,
-            self.tok_tool_calls as u64,
-            self.tok_args as u64,
-            self.tools_active,
-        );
-        if tok_id == NC_TEKKEN_TOK_THINK_SSOT {
-            flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
-            self.state = next_state;
-            return;
-        }
-        if tok_id == NC_TEKKEN_TOK_THINK_END_SSOT {
-            flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
-            self.state = next_state;
-            return;
-        }
-        if self.tools_active && tok_id == self.tok_tool_calls {
-            flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
-            flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
-            self.live_streamer.close_call(&mut *on_ev);
-            self.flush_current_tool_call();
-            self.state = next_state;
-            return;
-        }
-        if self.state == NC_CH_TOOL_NAME_1367_SSOT && tok_id == self.tok_args {
-            let name_str = String::from_utf8_lossy(&self.cur_tool_name);
-            let name = name_str.trim();
-            let is_declared = match &self.declared_tools {
-                Some(declared) => declared.iter().any(|t| t == name),
-                None => true,
-            };
-            if leansonic_core::generated_low_ir::serving_tool_call_name_allowed_1483_ir(
-                self.tools_active,
-                is_declared,
-            ) && !name.is_empty()
-            {
-                self.live_streamer.open_call(name, &mut *on_ev);
-            }
-            self.state = next_state;
-            return;
-        }
-        let raw = tok_ref.decode_token_bytes(tok_id);
-        if self.state == NC_CH_REASONING_1367_SSOT {
-            self.reasoning_ids.push(tok_id);
-            self.think_utf8.extend_from_slice(raw);
-            flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
-        } else if self.state == NC_CH_TOOL_NAME_1367_SSOT {
-            self.cur_tool_name.extend_from_slice(raw);
-        } else if self.state == NC_CH_TOOL_ARGS_1367_SSOT {
-            self.cur_tool_args.extend_from_slice(raw);
-            self.live_streamer.push_args_bytes(raw, &mut *on_ev);
-        } else {
-            self.visible_ids.push(tok_id);
-            self.vis_utf8.extend_from_slice(raw);
-            flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
-        }
-    }
-
-    fn finish(&mut self, on_ev: &mut dyn FnMut(StreamDelta<'_>)) {
-        flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
-        flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
-        self.live_streamer.close_call(&mut |ev| on_ev(ev));
-        self.flush_current_tool_call();
-    }
-}
-
-fn push_nc_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if nc_tekken_json_ctrl_escape_1387_ir(c as u64) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
     }
 }
 
@@ -2816,10 +2585,12 @@ mod tests {
             .unwrap_or(6);
 
         let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
-        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
-            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
-            .collect();
-        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let gvocab = SharedGrammarVocab::from_vocab_with_special_mask(
+            tok.vocab_size(),
+            |id| tok.is_special_token(id),
+            |id| id == TOK_EOS,
+            |id| tok.decode_token_bytes(id),
+        );
         let mut gpu =
             NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
         eprintln!(
@@ -3272,10 +3043,12 @@ mod tests {
             .unwrap_or(6);
 
         let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
-        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
-            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
-            .collect();
-        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let gvocab = SharedGrammarVocab::from_vocab_with_special_mask(
+            tok.vocab_size(),
+            |id| tok.is_special_token(id),
+            |id| id == TOK_EOS,
+            |id| tok.decode_token_bytes(id),
+        );
         let mut gpu =
             NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
         eprintln!(
@@ -3602,10 +3375,12 @@ mod tests {
             .unwrap_or(6);
 
         let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
-        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
-            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
-            .collect();
-        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let gvocab = SharedGrammarVocab::from_vocab_with_special_mask(
+            tok.vocab_size(),
+            |id| tok.is_special_token(id),
+            |id| id == TOK_EOS,
+            |id| tok.decode_token_bytes(id),
+        );
         let mut gpu =
             NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
         assert!(
@@ -5065,10 +4840,12 @@ mod tests {
         let w_filter = std::env::var("NC_1422_FILTER").unwrap_or_default();
 
         let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
-        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
-            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
-            .collect();
-        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let gvocab = SharedGrammarVocab::from_vocab_with_special_mask(
+            tok.vocab_size(),
+            |id| tok.is_special_token(id),
+            |id| id == TOK_EOS,
+            |id| tok.decode_token_bytes(id),
+        );
         let mut gpu =
             NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
         assert!(

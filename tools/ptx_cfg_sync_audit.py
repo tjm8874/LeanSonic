@@ -135,6 +135,7 @@ RE_LOCAL_SHARED_CTA_WRITE = re.compile(
 RE_CLUSTER_ARRIVE = re.compile(r"\bbarrier\.cluster\.arrive\b")
 RE_CLUSTER_WAIT = re.compile(r"\bbarrier\.cluster\.wait\b")
 RE_DSM_BUF_REUSE_TAG = re.compile(r"//\s*@dsm_buf_reuse\b")
+DSM_BUF_REUSE_STMT_TOKEN = "__dsm_buf_reuse_1573;"
 
 PTX_SCALAR_BYTES = {
     "b8": 1, "u8": 1, "s8": 1,
@@ -144,9 +145,69 @@ PTX_SCALAR_BYTES = {
 }
 
 
+def _strip_comments_lex_1723(src: str, preserve_dsm_reuse: bool = False) -> str:
+    """Single-pass lexical PTX comment stripper (`#1723`).
+
+    Distinguishes `//` line comments, `/* ... */` single/multi-line block comments,
+    and double-quoted strings in exact left-to-right lexical order (so `// /*` does
+    not start a block comment and `/* // */` does not swallow the rest of the line).
+    When `preserve_dsm_reuse=True`, genuine `// @dsm_buf_reuse` line annotations are
+    lowered to `DSM_BUF_REUSE_STMT_TOKEN` (`;`-terminated) at their exact position,
+    while commented-out PTX instructions inside `//` or `/* ... */` are stripped.
+    """
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = src[i + 1]
+            if nxt == "/":
+                nl = src.find("\n", i + 2)
+                end = n if nl < 0 else nl
+                comment_span = src[i:end]
+                if preserve_dsm_reuse and RE_DSM_BUF_REUSE_TAG.match(comment_span):
+                    out.append(f" {DSM_BUF_REUSE_STMT_TOKEN} ")
+                else:
+                    out.append(" ")
+                if nl >= 0:
+                    out.append("\n")
+                    i = nl + 1
+                else:
+                    i = n
+                continue
+            if nxt == "*":
+                end = src.find("*/", i + 2)
+                if end < 0:
+                    if "\n" in src[i + 2 :]:
+                        out.append("\n")
+                    else:
+                        out.append(" ")
+                    i = n
+                else:
+                    out.append("\n" if "\n" in src[i + 2 : end] else " ")
+                    i = end + 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strip_comments(src: str) -> str:
-    s = RE_PTX_BLOCK_COMMENT.sub("", src)
-    return RE_PTX_COMMENT_LINE.sub("", s)
+    return _strip_comments_lex_1723(src, preserve_dsm_reuse=False)
 
 
 def _norm_pred_reg(pred_tok: str) -> str:
@@ -188,11 +249,25 @@ class PtxCfgAnalysis:
     # Exact SplitCert data per divergent block: (meet_block, visT, visF)
     cta_splits: dict[int, tuple[int | None, set[int], set[int]]]
     lane_splits: dict[int, tuple[int | None, set[int], set[int]]]
+    # Ordered `;`-terminated statements (including `DSM_BUF_REUSE_STMT_TOKEN`, `#1723`)
+    dsm_stmts: list[str] = field(default_factory=list)
 
 
-def _parse_ptx_statements(raw_body: str) -> list[str]:
-    """Extract normalized PTX instructions & labels from an `.entry` body."""
-    body = _strip_comments(raw_body)
+_PTX_DECL_PREFIXES = (
+    ".reg",
+    ".param",
+    ".shared",
+    ".local",
+    ".const",
+    ".global",
+    ".loc",
+    ".pragma",
+    ".file",
+)
+
+
+def _split_ptx_body_statements_1723(body: str) -> list[str]:
+    """Split comment-stripped `.entry` body into ordered PTX labels & `;`-terminated statements (`#1723`)."""
     brace = body.find("{")
     if brace >= 0:
         body = body[brace + 1 :]
@@ -200,15 +275,72 @@ def _parse_ptx_statements(raw_body: str) -> list[str]:
     if end_brace >= 0:
         body = body[:end_brace]
 
+    raw_units: list[str] = []
+    cur: list[str] = []
+    in_str = False
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(body[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ("{", "}") and not "".join(cur).strip():
+            cur.clear()
+            i += 1
+            continue
+        if ch == "\n":
+            probe = "".join(cur).strip()
+            if probe.startswith((".loc", ".file")):
+                cur.clear()
+                i += 1
+                continue
+            while True:
+                m_lbl = RE_PTX_LABEL.match(probe)
+                if not m_lbl:
+                    break
+                lbl, rest = m_lbl.group(1), m_lbl.group(2).strip()
+                raw_units.append(f"{lbl}:")
+                probe = rest
+                if not probe:
+                    break
+            cur = [probe + " "] if probe else []
+            i += 1
+            continue
+        if ch == ";":
+            stmt = " ".join("".join(cur).split())
+            cur.clear()
+            if stmt:
+                raw_units.append(f"{stmt};")
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+
+    tail = " ".join("".join(cur).split())
+    if tail:
+        raw_units.append(tail)
+
     stmts: list[str] = []
-    for raw_line in body.splitlines():
-        line = raw_line.strip()
+    for unit in raw_units:
+        line = unit.strip()
         if not line or line in ("{", "}"):
             continue
-        # Skip declarations / directives
-        if line.startswith((".reg", ".param", ".shared", ".local", ".loc", ".pragma", ".file")):
+        if line.endswith(":") and not line.endswith("::"):
+            stmts.append(line)
             continue
-        # Handle label prefix possibly sharing a line with an instruction
         while True:
             m_lbl = RE_PTX_LABEL.match(line)
             if not m_lbl:
@@ -218,9 +350,20 @@ def _parse_ptx_statements(raw_body: str) -> list[str]:
             line = rest
             if not line:
                 break
-        if line and line not in ("{", "}"):
-            stmts.append(line)
+        while line.startswith(("{", "}")):
+            line = line[1:].strip()
+        if not line or line in ("{", "}"):
+            continue
+        if line.startswith(_PTX_DECL_PREFIXES):
+            continue
+        stmts.append(line)
     return stmts
+
+
+def _parse_ptx_statements(raw_body: str, preserve_dsm_reuse: bool = False) -> list[str]:
+    """Extract normalized PTX instructions & labels from an `.entry` body (`#1327`, `#1723`)."""
+    body = _strip_comments_lex_1723(raw_body, preserve_dsm_reuse=preserve_dsm_reuse)
+    return _split_ptx_body_statements_1723(body)
 
 
 _PTX_BASE_TID_REGS = frozenset({"%tid", "%tid.x", "%tid.y", "%tid.z", "%laneid"})
@@ -779,7 +922,8 @@ def _run_split_assign_meet(
 
 
 def analyze_ptx_cfg_1327(raw_body: str) -> PtxCfgAnalysis:
-    stmts = _parse_ptx_statements(raw_body)
+    dsm_stmts = _parse_ptx_statements(raw_body, preserve_dsm_reuse=True)
+    stmts = [s for s in dsm_stmts if s != DSM_BUF_REUSE_STMT_TOKEN]
     blocks = _build_ptx_cfg_blocks(stmts)
     tid_in, elect_in, tid_out, lane_out, warp_out, elect_out = _compute_flow_sensitive_taint(blocks)
     ipdom = _compute_post_dominators(blocks)
@@ -797,6 +941,7 @@ def analyze_ptx_cfg_1327(raw_body: str) -> PtxCfgAnalysis:
         lane_uniform_blocks=lane_uniform,
         cta_splits=cta_splits,
         lane_splits=lane_splits,
+        dsm_stmts=dsm_stmts,
     )
 
 
@@ -1167,11 +1312,13 @@ def audit_ptx_atomic_scope_1326(loc: str, raw_body: str) -> list[str]:
     return violations
 
 
-def audit_ptx_cluster_dsm_sync_1573(loc: str, raw_body: str) -> list[str]:
+def audit_ptx_cluster_dsm_sync_1573(
+    loc: str, raw_body: str, analysis: PtxCfgAnalysis | None = None
+) -> list[str]:
     """Audit inter-SM narrow PTX fence (`sync_restrict::shared::cta.cluster`) scope &
-    DSM buffer reuse contracts (`#1573`, mirroring `ClusterSyncContracts.lean`)."""
+    DSM buffer reuse contracts (`#1573`, `#1723`, mirroring `ClusterSyncContracts.lean`)."""
     violations: list[str] = []
-    # Fast path: only engage when the entry uses cluster DSM primitives or cluster barriers/fences.
+    # Fast path: only engage when the entry mentions cluster DSM primitives or barriers/fences.
     if not (
         RE_CLUSTER_NARROW_FENCE.search(raw_body)
         or RE_REMOTE_DSM_WRITE.search(raw_body)
@@ -1180,22 +1327,25 @@ def audit_ptx_cluster_dsm_sync_1573(loc: str, raw_body: str) -> list[str]:
     ):
         return violations
 
+    stmts = (
+        analysis.dsm_stmts
+        if (analysis is not None and analysis.dsm_stmts)
+        else _parse_ptx_statements(raw_body, preserve_dsm_reuse=True)
+    )
+
     pending_remote_dsm_write = False
     dsm_buffer_in_flight = False
     saw_narrow_fence_with_remote = False
 
-    for raw_line in raw_body.splitlines():
-        has_reuse_tag = bool(RE_DSM_BUF_REUSE_TAG.search(raw_line))
-        code = RE_PTX_COMMENT_LINE.sub("", raw_line).strip()
-
-        if has_reuse_tag:
+    for code in stmts:
+        if code == DSM_BUF_REUSE_STMT_TOKEN:
             if dsm_buffer_in_flight:
                 violations.append(
                     f"{loc}: DSM buffer reuse before consumer `barrier.cluster.wait` completion ack (#1573)"
                 )
             continue
 
-        if not code:
+        if not code or code.endswith(":"):
             continue
 
         if RE_REMOTE_DSM_WRITE.search(code):
@@ -1238,7 +1388,7 @@ def audit_ptx_cluster_dsm_sync_1573(loc: str, raw_body: str) -> list[str]:
 
 def audit_ptx_entry_1326_1327(loc: str, raw_body: str) -> list[str]:
     """Run all `#1326` (sync/proxy/PDL/mbarrier/atomic), `#1327` (PTX CFG uniformity),
-    and `#1573` (cluster narrow fence & DSM buffer reuse) audits."""
+    and `#1573`/`#1723` (cluster narrow fence & DSM buffer reuse) audits."""
     analysis = analyze_ptx_cfg_1327(raw_body)
     violations: list[str] = []
     violations.extend(audit_ptx_pdl_wait_1326(loc, raw_body))
@@ -1246,7 +1396,7 @@ def audit_ptx_entry_1326_1327(loc: str, raw_body: str) -> list[str]:
     violations.extend(audit_ptx_mbar_election_1326(loc, raw_body, analysis))
     violations.extend(audit_ptx_atomic_scope_1326(loc, raw_body))
     violations.extend(audit_ptx_cfg_uniformity_1327(loc, raw_body, analysis))
-    violations.extend(audit_ptx_cluster_dsm_sync_1573(loc, raw_body))
+    violations.extend(audit_ptx_cluster_dsm_sync_1573(loc, raw_body, analysis))
     return violations
 
 
@@ -1859,8 +2009,117 @@ def run_self_test_1326_1327() -> int:
         print("[FAIL] #1327 256-block divergent barrier mutant was NOT caught!", file=sys.stderr)
         return 1
 
+    # Issue #1723: Exhaustive 2,800-sequence metamorphic parity vs `ClusterSyncContracts.lean::clusterTraceSafe`
+    # across 1-per-line, single-line space-joined, `// ...` line-commented, and `/* ... */` block-commented forms,
+    # plus comment-only contrast fixtures.
+    dsm_ops: list[tuple[str, str]] = [
+        ("remote_w", "st.shared::cluster.u32 [%rd0], %r0;"),
+        ("local_w", "st.shared::cta.u32 [%rd0], %r0;"),
+        ("remote_r", "ld.shared::cluster.u32 %r1, [%rd0];"),
+        ("arrive", "barrier.cluster.arrive;"),
+        ("wait", "barrier.cluster.wait;"),
+        ("full_f", "fence.release.cluster;"),
+        ("narrow_f", "fence.release.sync_restrict::shared::cta.cluster;"),
+    ]
+
+    def _lean_cluster_trace_safe(seq: tuple[int, ...]) -> bool:
+        pending_remote = False
+        in_flight = False
+        for idx in seq:
+            kind = dsm_ops[idx][0]
+            if kind == "local_w":
+                if in_flight:
+                    return False
+            elif kind == "remote_w":
+                if in_flight:
+                    return False
+                pending_remote = True
+            elif kind == "remote_r":
+                pass
+            elif kind == "full_f":
+                pending_remote = False
+            elif kind == "narrow_f":
+                pass
+            elif kind == "arrive":
+                if pending_remote:
+                    return False
+                in_flight = True
+            elif kind == "wait":
+                in_flight = False
+        return True
+
+    seps = [
+        "\n",
+        " ",
+        "\n/* fence.release.cluster; */\n",
+        "\n/* barrier.cluster.arrive; */\n",
+        "\n/*\n  barrier.cluster.wait;\n*/\n",
+        "\n/* st.shared::cluster.u32 [%rd0], %r0; */\n",
+        "\n// fence.release.cluster;\n",
+    ]
+    allowed_cnt = 0
+    rejected_cnt = 0
+
+    def _iter_seqs_1_to_4():
+        for a in range(7):
+            yield (a,)
+            for b in range(7):
+                yield (a, b)
+                for c in range(7):
+                    yield (a, b, c)
+                    for d in range(7):
+                        yield (a, b, c, d)
+
+    for seq in _iter_seqs_1_to_4():
+        lean_ok = _lean_cluster_trace_safe(seq)
+        if lean_ok:
+            allowed_cnt += 1
+        else:
+            rejected_cnt += 1
+        ins = [dsm_ops[i][1] for i in seq]
+        for sep in seps:
+            ptx_src = ".visible .entry test_1723() {\n" + sep.join(ins) + "\nret;\n}"
+            py_ok = len(audit_ptx_entry_1326_1327("test_1723.ptx", ptx_src)) == 0
+            if py_ok != lean_ok:
+                print(
+                    f"[FAIL] #1723 metamorphic DSM drift on seq={[dsm_ops[i][0] for i in seq]} "
+                    f"sep={sep!r}: python_ok={py_ok} != lean_ok={lean_ok}",
+                    file=sys.stderr,
+                )
+                return 1
+
+    if (allowed_cnt, rejected_cnt) != (2202, 598):
+        print(
+            f"[FAIL] #1723 unexpected Lean partition counts: {(allowed_cnt, rejected_cnt)} != (2202, 598)",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Contrast tests: real sync instruction vs comment-only sync instruction + `@dsm_buf_reuse` preservation
+    contrast_clean = (
+        ".visible .entry k_clean_comment_1723() {\n"
+        "/* st.shared::cluster.u32 [%rd0], %r0; */\n"
+        "/* barrier.cluster.arrive; */\n"
+        "st.shared::cluster.u32 [%rd0], %r0; fence.release.cluster; barrier.cluster.arrive; "
+        "barrier.cluster.wait; // @dsm_buf_reuse\n"
+        "ret;\n}"
+    )
+    if audit_ptx_entry_1326_1327("k_clean_comment_1723.ptx", contrast_clean):
+        print("[FAIL] #1723 clean comment/inline contrast fixture failed!", file=sys.stderr)
+        return 1
+    contrast_bad_reuse = (
+        ".visible .entry k_bad_reuse_inline_1723() {\n"
+        "st.shared::cta.u32 [s_buf], %r0; fence.release.sync_restrict::shared::cta.cluster; "
+        "barrier.cluster.arrive; /* barrier.cluster.wait; */ // @dsm_buf_reuse\n"
+        "ret;\n}"
+    )
+    if not audit_ptx_entry_1326_1327("k_bad_reuse_inline_1723.ptx", contrast_bad_reuse):
+        print("[FAIL] #1723 inline block-commented wait before @dsm_buf_reuse was NOT caught!", file=sys.stderr)
+        return 1
+
     print(
-        f"[PASS] Blackwell PTX sync contracts & CFG uniformity self-test (#1326, #1327): "
-        f"{len(clean_cases) + 1} clean (incl. 256-block CFG) + {len(mutants) + 1} mutants verified (100% kill rate)."
+        f"[PASS] Blackwell PTX sync contracts & CFG uniformity self-test (#1326, #1327, #1723): "
+        f"{len(clean_cases) + 1} clean + {len(mutants) + 1} mutants + 2,800x{len(seps)} DSM metamorphic traces "
+        f"({allowed_cnt} allow / {rejected_cnt} reject == Lean) verified (100% kill rate)."
     )
     return 0

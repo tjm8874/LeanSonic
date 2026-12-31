@@ -763,7 +763,7 @@ pub fn quantize_bf16_matrix(
     })
 }
 
-const CACHE_MAGIC: &[u8; 8] = b"LSQ4DQC2";
+const CACHE_MAGIC: &[u8; 8] = crate::generated_spec::Q4_DENSE_QUANT_CACHE_MAGIC_1717_SSOT;
 
 fn compute_checkpoint_quant_fingerprint(
     model_dir: &Path,

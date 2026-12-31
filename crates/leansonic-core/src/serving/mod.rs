@@ -1439,43 +1439,59 @@ pub fn is_valid_rfc8259_json(s: &str) -> bool {
             false
         }
         fn parse_number(&mut self) -> bool {
-            // RFC 8259 Section 6: [ minus ] int [ frac ] [ exp ]
+            // RFC 8259 Section 6: [ minus ] int [ frac ] [ exp ] (`#1717` Lean LowRustIR guards)
             if self.pos < self.b.len() && self.b[self.pos] == b'-' {
                 self.pos += 1;
             }
             if self.pos >= self.b.len() {
                 return false;
             }
-            match self.b[self.pos] {
-                b'0' => {
+            if self.b[self.pos] == b'0' {
+                self.pos += 1;
+            } else if crate::generated_low_ir::json_rfc8259_nonzero_digit_1717_ir(
+                self.b[self.pos] as u64,
+            ) {
+                self.pos += 1;
+                while self.pos < self.b.len()
+                    && crate::generated_low_ir::json_rfc8259_digit_1717_ir(self.b[self.pos] as u64)
+                {
                     self.pos += 1;
                 }
-                b'1'..=b'9' => {
-                    self.pos += 1;
-                    while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
-                        self.pos += 1;
-                    }
-                }
-                _ => return false,
+            } else {
+                return false;
             }
             if self.pos < self.b.len() && self.b[self.pos] == b'.' {
                 self.pos += 1;
-                if self.pos >= self.b.len() || !self.b[self.pos].is_ascii_digit() {
+                if self.pos >= self.b.len()
+                    || !crate::generated_low_ir::json_rfc8259_digit_1717_ir(self.b[self.pos] as u64)
+                {
                     return false;
                 }
-                while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                while self.pos < self.b.len()
+                    && crate::generated_low_ir::json_rfc8259_digit_1717_ir(self.b[self.pos] as u64)
+                {
                     self.pos += 1;
                 }
             }
-            if self.pos < self.b.len() && matches!(self.b[self.pos], b'e' | b'E') {
+            if self.pos < self.b.len()
+                && crate::generated_low_ir::json_rfc8259_exp_marker_1717_ir(self.b[self.pos] as u64)
+            {
                 self.pos += 1;
-                if self.pos < self.b.len() && matches!(self.b[self.pos], b'+' | b'-') {
+                if self.pos < self.b.len()
+                    && crate::generated_low_ir::json_rfc8259_sign_byte_1717_ir(
+                        self.b[self.pos] as u64,
+                    )
+                {
                     self.pos += 1;
                 }
-                if self.pos >= self.b.len() || !self.b[self.pos].is_ascii_digit() {
+                if self.pos >= self.b.len()
+                    || !crate::generated_low_ir::json_rfc8259_digit_1717_ir(self.b[self.pos] as u64)
+                {
                     return false;
                 }
-                while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                while self.pos < self.b.len()
+                    && crate::generated_low_ir::json_rfc8259_digit_1717_ir(self.b[self.pos] as u64)
+                {
                     self.pos += 1;
                 }
             }
@@ -3408,8 +3424,45 @@ pub fn extract_json_f32(body: &str, key: &str) -> Option<f32> {
     if tok.is_empty() {
         None
     } else {
-        tok.parse().ok()
+        tok.parse::<f32>().ok().filter(|v| {
+            crate::generated_low_ir::json_float_admissible_1718_ir(v.is_finite(), false)
+        })
     }
+}
+
+fn extract_validated_top_level_json_f32_1718(
+    body: &str,
+    key: &str,
+    default_val: f32,
+    err_msg: &'static str,
+) -> Result<f32, &'static str> {
+    let Some(val_pos) = find_top_level_json_key_value_start(body, key) else {
+        return Ok(default_val);
+    };
+    let rest = &body[val_pos..];
+    let is_delim = |b: Option<u8>| match b {
+        None => true,
+        Some(c) => c.is_ascii_whitespace() || c == b',' || c == b'}',
+    };
+    if let Some(after_null) = rest.strip_prefix("null") {
+        if is_delim(after_null.as_bytes().first().copied()) {
+            return Ok(default_val);
+        }
+        return Err(err_msg);
+    }
+    let tok_len = rest
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        .count();
+    if tok_len == 0 || !is_delim(rest.as_bytes().get(tok_len).copied()) {
+        return Err(err_msg);
+    }
+    let val = rest[..tok_len].parse::<f32>().map_err(|_| err_msg)?;
+    if !crate::generated_low_ir::json_float_admissible_1718_ir(val.is_finite(), false) {
+        return Err(err_msg);
+    }
+    Ok(val)
 }
 
 pub fn extract_json_bool(body: &str, key: &str) -> Option<bool> {
@@ -4209,8 +4262,24 @@ pub fn parse_openai_generation_request(
         None
     };
 
-    let temperature = extract_json_f32(body, "temperature").unwrap_or(0.0);
-    let top_p = extract_json_f32(body, "top_p").unwrap_or(1.0);
+    let temperature = extract_validated_top_level_json_f32_1718(
+        body,
+        "temperature",
+        0.0,
+        "invalid or non-finite `temperature` in OpenAI JSON request",
+    )?;
+    let top_p = extract_validated_top_level_json_f32_1718(
+        body,
+        "top_p",
+        1.0,
+        "invalid or non-finite `top_p` in OpenAI JSON request",
+    )?;
+    let _min_p = extract_validated_top_level_json_f32_1718(
+        body,
+        "min_p",
+        0.0,
+        "invalid or non-finite `min_p` in OpenAI JSON request",
+    )?;
     let seed = extract_json_u64(body, "seed").unwrap_or(42);
     let script_filter = if let Some(raw_sf) = extract_json_string(body, "script_filter") {
         Some(ScriptFilterMode::parse(&raw_sf).map_err(|_| "invalid `script_filter` mode")?)

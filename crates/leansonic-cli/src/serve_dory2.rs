@@ -612,8 +612,13 @@ impl Dory2ServingBackend {
         for id in 0..vocab_size {
             raw_vocab_bytes.push(tokenizer.decode_token_bytes(id as u32).to_vec());
         }
-        let vocab_bytes = Arc::new(raw_vocab_bytes.clone());
-        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(raw_vocab_bytes));
+        let vocab_bytes = Arc::new(raw_vocab_bytes);
+        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_with_special_mask(
+            vocab_size,
+            |id| tokenizer.is_special_token(id),
+            |id| leansonic_core::generated_low_ir::dory2_tok_is_stop_1465_ir(id as u64),
+            |id| tokenizer.decode_token_bytes(id),
+        ));
         let device_name = gpu.device_name().to_string();
         let max_ctx = gpu.max_ctx();
         let max_slots = gpu.max_slots();

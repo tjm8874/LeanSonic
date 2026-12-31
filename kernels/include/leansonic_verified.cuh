@@ -28,6 +28,14 @@ static constexpr uint32_t kCertHeadBf16TcQ5Max1602 = 31u;
 static constexpr uint32_t kCertHeadBf16TcMaxM1602 = 16u;
 static constexpr uint32_t kCertHeadBf16TcMaxSmemXVec4_1615 = 1024u;
 static constexpr uint32_t kNvfp4E2m1MagBits1615[8] = {0x00000000u, 0x3F000000u, 0x3F800000u, 0x3FC00000u, 0x40000000u, 0x40400000u, 0x40800000u, 0x40C00000u};
+static constexpr uint32_t kNvfp4E2m1MagBits0_1615 = 0x00000000u;
+static constexpr uint32_t kNvfp4E2m1MagBits1_1615 = 0x3F000000u;
+static constexpr uint32_t kNvfp4E2m1MagBits2_1615 = 0x3F800000u;
+static constexpr uint32_t kNvfp4E2m1MagBits3_1615 = 0x3FC00000u;
+static constexpr uint32_t kNvfp4E2m1MagBits4_1615 = 0x40000000u;
+static constexpr uint32_t kNvfp4E2m1MagBits5_1615 = 0x40400000u;
+static constexpr uint32_t kNvfp4E2m1MagBits6_1615 = 0x40800000u;
+static constexpr uint32_t kNvfp4E2m1MagBits7_1615 = 0x40C00000u;
 static constexpr uint32_t kQ4QsaFusedI8TileKeys1598 = 16u;
 static constexpr uint32_t kQ4QsaFusedXorMask1598 = 7u;
 
@@ -456,6 +464,11 @@ static constexpr int kNcMoeDedupMaxGroupK1680       = 3;
 static constexpr int kNcMoeDedupMaxGroupsB16_1680   = 160;
 static constexpr int kNcNvfp4B16SmemTileSb1680      = 32;
 static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers1680 == 8 && kNcMoeDedupMaxGroupK1680 == 3 && kNcMoeDedupMaxGroupsB16_1680 == 160 && kNcNvfp4B16SmemTileSb1680 == 32, "#1680 NemoChonk Multi-Slot SSOT");
+
+// Issue `#1717`: Self-SSOT % Audit #34 Unified Shared CUDA Feature & SM120 Blockscale Preprocessor SSOT
+#define LS_SSOT_FEATURE_ENABLE_1717 1
+#define LS_SSOT_SM120_BLOCKSCALE_ON_1717 1
+#define LS_SSOT_SM120_BLOCKSCALE_OFF_1717 0
 
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");

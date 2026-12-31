@@ -81,7 +81,7 @@ macro_rules! kargs {
     };
 }
 
-pub const MTP: &str = "language_model.mtp";
+pub const MTP: &str = crate::generated_spec::Q38_MTP_WEIGHT_PREFIX_1717_SSOT;
 
 struct Q4 {
     w: DeviceBuf,

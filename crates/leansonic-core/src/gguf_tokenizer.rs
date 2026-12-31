@@ -64,6 +64,7 @@ pub struct Dory2Tokenizer {
     token_to_id: HashMap<String, u32>,
     merges: HashMap<(String, String), u32>,
     specials: Vec<(String, u32)>,
+    special_mask: Vec<bool>,
     byte_to_char: [char; 256],
 }
 
@@ -73,6 +74,7 @@ impl Dory2Tokenizer {
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut id_to_bytes = Vec::with_capacity(tokens.len());
         let mut specials = Vec::new();
+        let mut special_mask = Vec::with_capacity(tokens.len());
         for (idx, tok) in tokens.iter().enumerate() {
             let id = idx as u32;
             token_to_id.insert(tok.clone(), id);
@@ -83,7 +85,10 @@ impl Dory2Tokenizer {
                     || tok.starts_with("<tool_")
                     || tok.starts_with("</tool_")
                     || tok == "<s>"
-                    || tok == "</s>");
+                    || tok == "</s>"
+                    || tok == "<unk>"
+                    || tok == "<pad>");
+            special_mask.push(is_special);
             if is_special {
                 specials.push((tok.clone(), id));
                 id_to_bytes.push(tok.as_bytes().to_vec());
@@ -116,12 +121,18 @@ impl Dory2Tokenizer {
             token_to_id,
             merges,
             specials,
+            special_mask,
             byte_to_char,
         }
     }
 
     pub fn vocab_size(&self) -> usize {
         self.id_to_token.len()
+    }
+
+    #[inline]
+    pub fn is_special_token(&self, id: u32) -> bool {
+        self.special_mask.get(id as usize).copied().unwrap_or(false)
     }
 
     pub fn decode_token_bytes(&self, id: u32) -> &[u8] {
@@ -470,7 +481,9 @@ fn format_json_val(v: &crate::config::JsonVal) -> String {
         crate::config::JsonVal::Bool(b) => b.to_string(),
         crate::config::JsonVal::Int(n) => format!("{n}"),
         crate::config::JsonVal::Float(n) => {
-            if n.fract() == 0.0 && n.abs() < 1e15 {
+            if !crate::generated_low_ir::json_float_admissible_1718_ir(n.is_finite(), false) {
+                "null".to_string()
+            } else if n.fract() == 0.0 && n.abs() < 1e15 {
                 format!("{}", *n as i64)
             } else {
                 format!("{n}")

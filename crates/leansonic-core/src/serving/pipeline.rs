@@ -969,6 +969,8 @@ pub struct ScriptGuardState {
     last_hit_pos: [Option<usize>; SCRIPT_KIND_COUNT],
     unlocked_scripts: [bool; SCRIPT_KIND_COUNT],
     permanently_unlocked: bool,
+    pending_utf8: [u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+    pending_utf8_len: u8,
 }
 
 impl ScriptGuardState {
@@ -1013,7 +1015,14 @@ impl ScriptGuardState {
             last_hit_pos: [None; SCRIPT_KIND_COUNT],
             unlocked_scripts: [false; SCRIPT_KIND_COUNT],
             permanently_unlocked: false,
+            pending_utf8: [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+            pending_utf8_len: 0,
         }
+    }
+
+    #[inline]
+    pub fn pending_utf8_slice(&self) -> &[u8] {
+        &self.pending_utf8[..self.pending_utf8_len as usize]
     }
 
     #[inline]
@@ -1065,6 +1074,22 @@ impl ScriptGuardState {
     /// - In non-strict modes for cross-script foreign families (`Hangul`, `Cyrillic`, `Arabic`, ...):
     ///   permanently unlocks if requested twice within `SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS` (`16`).
     pub fn observe_candidate_hit(&mut self, token_bytes: &[u8]) -> bool {
+        self.observe_candidate_hit_bytes(token_bytes)
+    }
+
+    /// Variant of [`Self::observe_candidate_hit`] that prepends any buffered incomplete UTF-8
+    /// prefix (`#1721`) before checking cross-script unlock eligibility (`#614` / `#1685`).
+    pub fn observe_candidate_hit_with_pending(&mut self, token_bytes: &[u8]) -> bool {
+        if self.pending_utf8_len == 0 {
+            return self.observe_candidate_hit_bytes(token_bytes);
+        }
+        let mut combined = Vec::with_capacity(self.pending_utf8_len as usize + token_bytes.len());
+        combined.extend_from_slice(self.pending_utf8_slice());
+        combined.extend_from_slice(token_bytes);
+        self.observe_candidate_hit_bytes(&combined)
+    }
+
+    fn observe_candidate_hit_bytes(&mut self, token_bytes: &[u8]) -> bool {
         if !script_guard_can_observe_hit_1129_ir(self.active_for_prompt, self.permanently_unlocked)
         {
             return false;
@@ -1159,6 +1184,19 @@ impl ScriptGuardState {
                 }
             }
         }
+        // Advance pending incomplete UTF-8 state across raw streaming bytes (`#1721`).
+        let prev_pbuf = self.pending_utf8;
+        let prev_plen = self.pending_utf8_len;
+        let (_, next_pbuf, next_plen) = eval_utf8_stream_with_pending_1721(
+            self.target_variant,
+            false,
+            self.pending_utf8,
+            self.pending_utf8_len,
+            bytes,
+        );
+        self.pending_utf8 = next_pbuf;
+        self.pending_utf8_len = next_plen;
+
         // Commit a 3+ fence or single inline backtick immediately at token boundary (`#1129`).
         if script_guard_should_commit_run_1129_ir(
             self.run_len as u64,
@@ -1167,7 +1205,9 @@ impl ScriptGuardState {
         ) {
             self.flush_run();
         }
-        self.is_mask_active() != before
+        (self.is_mask_active() != before)
+            || (self.pending_utf8_len != prev_plen)
+            || (self.pending_utf8 != prev_pbuf)
     }
 
     /// Apply `bitset` to `logits` in-place when active and locked; exact `0-ULP` identity when off/unlocked.
@@ -1179,17 +1219,131 @@ impl ScriptGuardState {
     }
 }
 
-/// Precompute a vocabulary `AllowBitset` for any `CjkHanVariant` (`#1685`, `0` external deps).
-/// Returns `(bitset, disallowed_count)`.
-pub fn build_cjk_variant_allow_bitset<'a>(
+/// Streaming RFC 3629 UTF-8 prefix & scalar validator backed by Lean 4 `LowRustIR` (`#1721`):
+/// - Holds incomplete valid multi-byte UTF-8 prefixes (`1..=3` bytes) in `pending_buf`,
+/// - Evaluates every completed Unicode scalar against `is_allowed_cjk_variant_char(variant, ch)`,
+/// - Rejects orphan continuation starters / overlong / surrogate sequences when `mask_active`.
+pub fn eval_utf8_stream_with_pending_1721(
+    variant: CjkHanVariant,
+    mask_active: bool,
+    pending_buf: [u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+    pending_len: u8,
+    bytes: &[u8],
+) -> (
+    bool,
+    [u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+    u8,
+) {
+    let mut buf = pending_buf;
+    let mut len =
+        (pending_len as usize).min(crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT);
+    for &b in bytes {
+        if len == 0 {
+            let exp = crate::generated_low_ir::utf8_lead_expected_len_1721_ir(b as u64) as usize;
+            if exp == 0 {
+                if !crate::generated_low_ir::script_guard_utf8_step_allow_1721_ir(
+                    mask_active,
+                    false,
+                    false,
+                    false,
+                ) {
+                    return (
+                        false,
+                        [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+                        0,
+                    );
+                }
+            } else if exp == 1 {
+                let char_ok = is_allowed_cjk_variant_char(variant, b as char);
+                if !crate::generated_low_ir::script_guard_utf8_step_allow_1721_ir(
+                    mask_active,
+                    true,
+                    char_ok,
+                    true,
+                ) {
+                    return (
+                        false,
+                        [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+                        0,
+                    );
+                }
+            } else {
+                buf[0] = b;
+                len = 1;
+            }
+        } else {
+            let exp =
+                crate::generated_low_ir::utf8_lead_expected_len_1721_ir(buf[0] as u64) as usize;
+            let cont_ok = crate::generated_low_ir::utf8_valid_cont_step_1721_ir(
+                buf[0] as u64,
+                len as u64,
+                b as u64,
+            );
+            if !cont_ok {
+                if !crate::generated_low_ir::script_guard_utf8_step_allow_1721_ir(
+                    mask_active,
+                    false,
+                    false,
+                    false,
+                ) {
+                    return (
+                        false,
+                        [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+                        0,
+                    );
+                }
+                buf = [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT];
+                len = 0;
+                let retry_exp =
+                    crate::generated_low_ir::utf8_lead_expected_len_1721_ir(b as u64) as usize;
+                if retry_exp > 1 {
+                    buf[0] = b;
+                    len = 1;
+                }
+            } else if len + 1 < exp {
+                buf[len] = b;
+                len += 1;
+            } else {
+                let mut full = [0u8; 4];
+                full[..len].copy_from_slice(&buf[..len]);
+                full[len] = b;
+                buf = [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT];
+                len = 0;
+                let ch = std::str::from_utf8(&full[..exp])
+                    .ok()
+                    .and_then(|s| s.chars().next());
+                let char_ok = ch.is_some_and(|c| is_allowed_cjk_variant_char(variant, c));
+                if !crate::generated_low_ir::script_guard_utf8_step_allow_1721_ir(
+                    mask_active,
+                    ch.is_some(),
+                    char_ok,
+                    ch.is_some(),
+                ) {
+                    return (
+                        false,
+                        [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+                        0,
+                    );
+                }
+            }
+        }
+    }
+    (true, buf, len as u8)
+}
+
+type ContTokenList1721 = Vec<(u32, Box<[u8]>)>;
+type CachedVariantEntry1721 = (Arc<AllowBitset>, usize, Arc<ContTokenList1721>);
+
+fn build_cjk_variant_allow_bitset_and_cont_1721<'a>(
     variant: CjkHanVariant,
     n_vocab: usize,
     is_special: impl Fn(u32) -> bool,
     decode_bytes: impl Fn(u32) -> &'a [u8],
-) -> (AllowBitset, usize) {
+) -> (AllowBitset, usize, ContTokenList1721) {
     let mut bitset = AllowBitset::new_all(n_vocab);
+    let mut cont_tokens = Vec::new();
     if variant == CjkHanVariant::None {
-        return (bitset, 0);
+        return (bitset, 0, cont_tokens);
     }
     let mut disallowed = 0usize;
     for id in 0..n_vocab {
@@ -1198,14 +1352,38 @@ pub fn build_cjk_variant_allow_bitset<'a>(
             continue;
         }
         let raw = decode_bytes(tid);
-        if let Ok(s) = std::str::from_utf8(raw) {
-            if !s.chars().all(|ch| is_allowed_cjk_variant_char(variant, ch)) {
-                bitset.disallow(id);
-                disallowed += 1;
-            }
+        if raw
+            .first()
+            .is_some_and(|&b0| crate::generated_low_ir::utf8_is_cont_byte_1721_ir(b0 as u64))
+        {
+            cont_tokens.push((tid, Box::from(raw)));
+        }
+        let (admissible, _, _) = eval_utf8_stream_with_pending_1721(
+            variant,
+            true,
+            [0u8; crate::generated_spec::UTF8_PENDING_MAX_BYTES_1721_SSOT],
+            0,
+            raw,
+        );
+        if !admissible {
+            bitset.disallow(id);
+            disallowed += 1;
         }
     }
-    (bitset, disallowed)
+    (bitset, disallowed, cont_tokens)
+}
+
+/// Precompute a vocabulary `AllowBitset` for any `CjkHanVariant` (`#1685`, `#1721`, `0` external deps).
+/// Returns `(bitset, disallowed_count)`.
+pub fn build_cjk_variant_allow_bitset<'a>(
+    variant: CjkHanVariant,
+    n_vocab: usize,
+    is_special: impl Fn(u32) -> bool,
+    decode_bytes: impl Fn(u32) -> &'a [u8],
+) -> (AllowBitset, usize) {
+    let (bs, dis, _) =
+        build_cjk_variant_allow_bitset_and_cont_1721(variant, n_vocab, is_special, decode_bytes);
+    (bs, dis)
 }
 
 /// Precompute a vocabulary `AllowBitset` for `--script-filter ja` (`0` external deps).
@@ -1218,15 +1396,15 @@ pub fn build_japanese_script_allow_bitset<'a>(
     build_cjk_variant_allow_bitset(CjkHanVariant::Ja, n_vocab, is_special, decode_bytes)
 }
 
-/// Lazy thread-safe per-vocabulary `AllowBitset` cache for all 3 symmetric CJK variants (`#1685`).
+/// Lazy thread-safe per-vocabulary `AllowBitset` cache for all 3 symmetric CJK variants (`#1685`, `#1721`).
 ///
 /// Allocates `0 B` when `--script-filter off` and no per-request `"script_filter"` is sent,
 /// while supporting both upfront startup prewarming and `< 2 ms` on-demand per-request caching.
 #[derive(Default)]
 pub struct CjkScriptBitsetCache {
-    ja: OnceLock<(Arc<AllowBitset>, usize)>,
-    zh_hans: OnceLock<(Arc<AllowBitset>, usize)>,
-    zh_hant: OnceLock<(Arc<AllowBitset>, usize)>,
+    ja: OnceLock<CachedVariantEntry1721>,
+    zh_hans: OnceLock<CachedVariantEntry1721>,
+    zh_hant: OnceLock<CachedVariantEntry1721>,
 }
 
 impl CjkScriptBitsetCache {
@@ -1238,6 +1416,31 @@ impl CjkScriptBitsetCache {
         }
     }
 
+    fn get_or_init_full_1721<'a>(
+        &self,
+        variant: CjkHanVariant,
+        n_vocab: usize,
+        is_special: impl Fn(u32) -> bool,
+        decode_bytes: impl Fn(u32) -> &'a [u8],
+    ) -> Option<CachedVariantEntry1721> {
+        let cell = match variant {
+            CjkHanVariant::None => return None,
+            CjkHanVariant::Ja => &self.ja,
+            CjkHanVariant::ZhHans => &self.zh_hans,
+            CjkHanVariant::ZhHant => &self.zh_hant,
+        };
+        let (bs, dis, cont) = cell.get_or_init(|| {
+            let (b, d, c) = build_cjk_variant_allow_bitset_and_cont_1721(
+                variant,
+                n_vocab,
+                is_special,
+                decode_bytes,
+            );
+            (Arc::new(b), d, Arc::new(c))
+        });
+        Some((Arc::clone(bs), *dis, Arc::clone(cont)))
+    }
+
     pub fn get_or_init_with_count<'a>(
         &self,
         variant: CjkHanVariant,
@@ -1245,17 +1448,8 @@ impl CjkScriptBitsetCache {
         is_special: impl Fn(u32) -> bool,
         decode_bytes: impl Fn(u32) -> &'a [u8],
     ) -> Option<(Arc<AllowBitset>, usize)> {
-        let cell = match variant {
-            CjkHanVariant::None => return None,
-            CjkHanVariant::Ja => &self.ja,
-            CjkHanVariant::ZhHans => &self.zh_hans,
-            CjkHanVariant::ZhHant => &self.zh_hant,
-        };
-        let (bs, dis) = cell.get_or_init(|| {
-            let (b, d) = build_cjk_variant_allow_bitset(variant, n_vocab, is_special, decode_bytes);
-            (Arc::new(b), d)
-        });
-        Some((Arc::clone(bs), *dis))
+        self.get_or_init_full_1721(variant, n_vocab, is_special, decode_bytes)
+            .map(|(bs, dis, _)| (bs, dis))
     }
 
     pub fn prewarm_for_mode<'a>(
@@ -1323,6 +1517,8 @@ pub type RowScriptFilterMut1685<'a, E, R> =
 pub struct TurnScriptFilter {
     pub guard: ScriptGuardState,
     pub bitset: Option<Arc<AllowBitset>>,
+    cont_tokens: Option<Arc<ContTokenList1721>>,
+    pending_bitset: Option<AllowBitset>,
 }
 
 impl TurnScriptFilter {
@@ -1333,6 +1529,8 @@ impl TurnScriptFilter {
                 CjkHanVariant::None,
             ),
             bitset: None,
+            cont_tokens: None,
+            pending_bitset: None,
         }
     }
 
@@ -1349,10 +1547,21 @@ impl TurnScriptFilter {
             return Self::disabled();
         }
         let guard = ScriptGuardState::for_request(eff_mode, req);
-        let bitset = cache
-            .get_or_init_with_count(guard.target_variant(), n_vocab, is_special, decode_bytes)
-            .map(|(bs, _)| bs);
-        Self { guard, bitset }
+        let (bitset, cont_tokens) = match cache.get_or_init_full_1721(
+            guard.target_variant(),
+            n_vocab,
+            is_special,
+            decode_bytes,
+        ) {
+            Some((bs, _, cont)) => (Some(bs), Some(cont)),
+            None => (None, None),
+        };
+        Self {
+            guard,
+            bitset,
+            cont_tokens,
+            pending_bitset: None,
+        }
     }
 
     pub fn for_prompt<'a>(
@@ -1367,16 +1576,14 @@ impl TurnScriptFilter {
             return (Self::disabled(), 0);
         }
         let guard = ScriptGuardState::new(mode, prompt_text);
-        match cache.get_or_init_with_count(
-            guard.target_variant(),
-            n_vocab,
-            is_special,
-            decode_bytes,
-        ) {
-            Some((bs, dis)) => (
+        match cache.get_or_init_full_1721(guard.target_variant(), n_vocab, is_special, decode_bytes)
+        {
+            Some((bs, dis, cont)) => (
                 Self {
                     guard,
                     bitset: Some(bs),
+                    cont_tokens: Some(cont),
+                    pending_bitset: None,
                 },
                 dis,
             ),
@@ -1384,10 +1591,39 @@ impl TurnScriptFilter {
                 Self {
                     guard,
                     bitset: None,
+                    cont_tokens: None,
+                    pending_bitset: None,
                 },
                 0,
             ),
         }
+    }
+
+    #[inline]
+    fn refresh_pending_bitset(&mut self) {
+        if !self.guard.is_mask_active() || self.guard.pending_utf8_len == 0 {
+            self.pending_bitset = None;
+            return;
+        }
+        let Some(ref base_bs) = self.bitset else {
+            self.pending_bitset = None;
+            return;
+        };
+        let mut dyn_bs = AllowBitset::new_empty(base_bs.n_vocab());
+        let mut any_ok = false;
+        if let Some(ref conts) = self.cont_tokens {
+            let variant = self.guard.target_variant();
+            let pbuf = self.guard.pending_utf8;
+            let plen = self.guard.pending_utf8_len;
+            for &(tid, ref raw) in conts.iter() {
+                let (ok, _, _) = eval_utf8_stream_with_pending_1721(variant, true, pbuf, plen, raw);
+                if ok {
+                    dyn_bs.allow(tid as usize);
+                    any_ok = true;
+                }
+            }
+        }
+        self.pending_bitset = if any_ok { Some(dyn_bs) } else { None };
     }
 
     #[inline]
@@ -1403,13 +1639,13 @@ impl TurnScriptFilter {
     #[inline]
     pub fn active_bitset(&self) -> Option<&AllowBitset> {
         if self.guard.is_mask_active() {
-            self.bitset.as_deref()
+            self.pending_bitset.as_ref().or(self.bitset.as_deref())
         } else {
             None
         }
     }
 
-    /// Observe an already-selected token's bytes and return `true` if `is_mask_active()` changed.
+    /// Observe an already-selected token's bytes and return `true` if `active_bitset()` changed.
     #[inline]
     pub fn observe_emitted_token<'a>(
         &mut self,
@@ -1420,12 +1656,15 @@ impl TurnScriptFilter {
         if !self.is_enabled() || is_special(tok) {
             return false;
         }
-        self.guard.observe_bytes(decode_bytes(tok))
+        let changed = self.guard.observe_bytes(decode_bytes(tok));
+        self.refresh_pending_bitset();
+        changed
     }
 
     /// Validates `cand_tok` via `masked_argmax_subset_fast_accept_1685` (`~1 ns`, `0 B` D2H on
-    /// allowed tokens), lazily invoking `fetch_logits` ONLY when `is_mask_active()` holds and
-    /// `cand_tok` is disallowed, then advances fence/inline-code tracking on the chosen token.
+    /// allowed tokens) and `#1721` split-UTF-8 prefix accumulation, lazily invoking `fetch_logits`
+    /// ONLY when `is_mask_active()` holds and `cand_tok` (or its completed UTF-8 character) is
+    /// disallowed, then advances fence/inline-code & pending-UTF-8 tracking on the chosen token.
     pub fn filter_and_observe_token<'a, F>(
         &mut self,
         cand_tok: u32,
@@ -1437,7 +1676,7 @@ impl TurnScriptFilter {
     where
         F: FnOnce() -> Result<Vec<f32>, String>,
     {
-        let Some(ref bs) = self.bitset else {
+        let Some(ref base_bs) = self.bitset else {
             return Ok(cand_tok);
         };
         if is_special(cand_tok) {
@@ -1445,23 +1684,44 @@ impl TurnScriptFilter {
         }
         if !self.guard.is_mask_active() {
             let _ = self.guard.observe_bytes(decode_bytes(cand_tok));
+            self.refresh_pending_bitset();
             return Ok(cand_tok);
         }
-        if bs.is_allowed(cand_tok as usize) {
-            let _ = self.guard.observe_bytes(decode_bytes(cand_tok));
-            return Ok(cand_tok);
+        if self.guard.pending_utf8_len == 0 {
+            if base_bs.is_allowed(cand_tok as usize) {
+                let _ = self.guard.observe_bytes(decode_bytes(cand_tok));
+                self.refresh_pending_bitset();
+                return Ok(cand_tok);
+            }
+        } else {
+            let cand_bytes = decode_bytes(cand_tok);
+            let (ok, _, _) = eval_utf8_stream_with_pending_1721(
+                self.guard.target_variant(),
+                true,
+                self.guard.pending_utf8,
+                self.guard.pending_utf8_len,
+                cand_bytes,
+            );
+            if ok {
+                let _ = self.guard.observe_bytes(cand_bytes);
+                self.refresh_pending_bitset();
+                return Ok(cand_tok);
+            }
         }
         let cand_bytes = decode_bytes(cand_tok);
-        let unlocked = self.guard.observe_candidate_hit(cand_bytes);
+        let unlocked = self.guard.observe_candidate_hit_with_pending(cand_bytes);
         if unlocked || !self.guard.is_mask_active() {
             let _ = self.guard.observe_bytes(cand_bytes);
+            self.refresh_pending_bitset();
             return Ok(cand_tok);
         }
         let logits = fetch_logits()?;
-        let chosen = crate::serving::masked_argmax_with_allow_or(&logits, bs, fallback_id);
+        let eff_bs = self.pending_bitset.as_ref().unwrap_or(base_bs.as_ref());
+        let chosen = crate::serving::masked_argmax_with_allow_or(&logits, eff_bs, fallback_id);
         if !is_special(chosen) {
             let _ = self.guard.observe_bytes(decode_bytes(chosen));
         }
+        self.refresh_pending_bitset();
         Ok(chosen)
     }
 }
@@ -2196,5 +2456,158 @@ mod tests {
             )
             .unwrap();
         assert_eq!(picked_hant, 3);
+    }
+
+    #[test]
+    fn red_green_1721_strict_script_guard_blocks_split_utf8_and_preserves_allowed_and_code() {
+        // 1. Exact `#1721` 6-token split-UTF-8 reproducer across `ja-strict`, `zh-hans-strict`, `zh-hant-strict`
+        for (mode, forbidden) in [
+            (ScriptFilterMode::JaStrict, "汉"),
+            (ScriptFilterMode::ZhHansStrict, "漢"),
+            (ScriptFilterMode::ZhHantStrict, "汉"),
+        ] {
+            let b = forbidden.as_bytes();
+            let vocab: [&[u8]; 6] = [b, &b[..1], &b[1..], &b[..2], &b[2..], b"A"];
+            let dec = |id: u32| vocab[id as usize];
+            for ids in [vec![0u32], vec![1, 2], vec![3, 4]] {
+                let (mut f, _) = TurnScriptFilter::for_prompt(
+                    mode,
+                    "abc",
+                    &CjkScriptBitsetCache::new(),
+                    vocab.len(),
+                    |_| false,
+                    dec,
+                );
+                let mut out = Vec::new();
+                for id in &ids {
+                    assert!(f.is_mask_active());
+                    let t = f
+                        .filter_and_observe_token(
+                            *id,
+                            5,
+                            |_| false,
+                            dec,
+                            || Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+                        )
+                        .unwrap();
+                    out.extend_from_slice(dec(t));
+                }
+                let rendered = String::from_utf8_lossy(&out);
+                assert!(
+                    !rendered.contains(forbidden),
+                    "mode={mode:?} split={ids:?} leaked forbidden char `{forbidden}` in `{rendered}`"
+                );
+                assert!(f.is_mask_active());
+            }
+        }
+
+        // 2. Partition invariance for ALLOWED characters & real byte-completion re-selection:
+        //    - Allowed `"漢"` (`[0xE6, 0xBC, 0xA2]`) in `JaStrict` produces `"漢"` across `[0]`,
+        //      `[1,2]`, `[3,4]`, and `[1,5,6]` (`1+1+1`) with ZERO `fetch_logits` calls!
+        //    - Forbidden `"汉"` (`[0xE6, 0xB1, 0x89]`) split as `[7, 8]` (`[0xE6, 0xB1]` + `[0x89]`)
+        //      when allowed continuation `[0x97]` (`"汗"` `[0xE6, 0xB1, 0x97]`) is in vocab
+        //      cleanly completes valid UTF-8 Japanese Kanji `"汗"`!
+        let allowed_b = "漢".as_bytes(); // [E6, BC, A2]
+        let forbid_b = "汉".as_bytes(); // [E6, B1, 89]
+        let sweat_b = "汗".as_bytes(); // [E6, B1, 97]
+        let vocab2: [&[u8]; 11] = [
+            allowed_b,        // 0: "漢"
+            &allowed_b[..1],  // 1: [E6]
+            &allowed_b[1..],  // 2: [BC, A2]
+            &allowed_b[..2],  // 3: [E6, BC]
+            &allowed_b[2..],  // 4: [A2]
+            &allowed_b[1..2], // 5: [BC]
+            &allowed_b[2..3], // 6: [A2]
+            &forbid_b[..2],   // 7: [E6, B1]
+            &forbid_b[2..],   // 8: [89] (completes forbidden "汉")
+            &sweat_b[2..],    // 9: [97] (completes allowed "汗")
+            b"`",             // 10: inline code backtick
+        ];
+        let dec2 = |id: u32| vocab2[id as usize];
+        let cache2 = CjkScriptBitsetCache::new();
+        for ids in [vec![0u32], vec![1, 2], vec![3, 4], vec![1, 5, 6]] {
+            let (mut f, _) = TurnScriptFilter::for_prompt(
+                ScriptFilterMode::JaStrict,
+                "日本語",
+                &cache2,
+                vocab2.len(),
+                |_| false,
+                dec2,
+            );
+            let mut out = Vec::new();
+            for id in ids {
+                let t = f
+                    .filter_and_observe_token(
+                        id,
+                        0,
+                        |_| false,
+                        dec2,
+                        || Err("allowed split UTF-8 must NOT fetch logits".to_string()),
+                    )
+                    .unwrap();
+                out.extend_from_slice(dec2(t));
+            }
+            assert_eq!(std::str::from_utf8(&out).unwrap(), "漢");
+        }
+
+        // `[0xE6, 0xB1]` + rejected `[0x89]` re-selects `[0x97]` -> valid UTF-8 `"汗"`!
+        {
+            let (mut f, _) = TurnScriptFilter::for_prompt(
+                ScriptFilterMode::JaStrict,
+                "日本語",
+                &cache2,
+                vocab2.len(),
+                |_| false,
+                dec2,
+            );
+            let mut out = Vec::new();
+            let t0 = f
+                .filter_and_observe_token(
+                    7,
+                    0,
+                    |_| false,
+                    dec2,
+                    || Err("prefix [E6, B1] should hold without fetching logits".to_string()),
+                )
+                .unwrap();
+            out.extend_from_slice(dec2(t0));
+            // Give forbidden `[89]` logit 9.0, unrelated `"漢"` logit 100.0, and valid continuation `[97]` logit 5.0:
+            let mut logits = vec![0.0f32; vocab2.len()];
+            logits[0] = 100.0; // non-continuation must not corrupt pending UTF-8 when valid continuation exists!
+            logits[8] = 9.0; // completes forbidden "汉"
+            logits[9] = 5.0; // completes allowed "汗"
+            let t1 = f
+                .filter_and_observe_token(8, 0, |_| false, dec2, || Ok(logits))
+                .unwrap();
+            out.extend_from_slice(dec2(t1));
+            assert_eq!(std::str::from_utf8(&out).unwrap(), "汗");
+        }
+
+        // 3. Inline code span `` `汉` `` with split UTF-8 preserves `"汉"` identically to unsplit:
+        {
+            let (mut f, _) = TurnScriptFilter::for_prompt(
+                ScriptFilterMode::JaStrict,
+                "日本語",
+                &cache2,
+                vocab2.len(),
+                |_| false,
+                dec2,
+            );
+            let mut out = Vec::new();
+            for id in [10u32, 7, 8, 10] {
+                let t = f
+                    .filter_and_observe_token(
+                        id,
+                        0,
+                        |_| false,
+                        dec2,
+                        || Err("code span split UTF-8 must NOT fetch logits".to_string()),
+                    )
+                    .unwrap();
+                out.extend_from_slice(dec2(t));
+            }
+            assert_eq!(std::str::from_utf8(&out).unwrap(), "`汉`");
+            assert!(f.is_mask_active());
+        }
     }
 }

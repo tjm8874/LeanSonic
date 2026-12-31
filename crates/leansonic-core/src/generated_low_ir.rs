@@ -13353,6 +13353,118 @@ pub const fn nvme_verify_worker_can_acquire_1694_ir(active_workers: u64, max_wor
     ((active_workers) < (max_workers))
 }
 
+/// SSOT #1718: admits a token into SharedGrammarVocab byte buckets iff !is_special && !is_eos && byte_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_token_admissible_1718_ir(is_special: bool, is_eos: bool, byte_len: u64) -> bool {
+    ((!(is_special)) && ((!(is_eos)) && ((0u64) < (byte_len))))
+}
+
+/// SSOT #1718: RFC 8259 JSON float admissibility guard rejecting Inf/-Inf/NaN when allow_non_finite is false.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_float_admissible_1718_ir(is_finite: bool, allow_non_finite: bool) -> bool {
+    (is_finite || allow_non_finite)
+}
+
+/// SSOT #1721: RFC 3629 UTF-8 lead byte expected scalar byte length (1..=4, or 0 if invalid starter).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf8_lead_expected_len_1721_ir(b0: u64) -> u64 {
+    (if ((b0) <= (127u64)) { 1u64 } else { (if (((194u64) <= (b0)) && ((b0) <= (223u64))) { 2u64 } else { (if (((224u64) <= (b0)) && ((b0) <= (239u64))) { 3u64 } else { (if (((240u64) <= (b0)) && ((b0) <= (244u64))) { 4u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1721: true iff byte b lies in the RFC 3629 continuation range 0x80..=0xBF.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf8_is_cont_byte_1721_ir(b: u64) -> bool {
+    (((128u64) <= (b)) && ((b) <= (191u64)))
+}
+
+/// SSOT #1721: RFC 3629 continuation step validator (enforcing non-overlong E0/F0, non-surrogate ED, and <=10FFFF F4 bounds).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf8_valid_cont_step_1721_ir(b0: u64, cur_len: u64, next_b: u64) -> bool {
+    ({ let exp_len: u64 = (if ((b0) <= (127u64)) { 1u64 } else { (if (((194u64) <= (b0)) && ((b0) <= (223u64))) { 2u64 } else { (if (((224u64) <= (b0)) && ((b0) <= (239u64))) { 3u64 } else { (if (((240u64) <= (b0)) && ((b0) <= (244u64))) { 4u64 } else { 0u64 }) }) }) }); ((((128u64) <= (next_b)) && ((next_b) <= (191u64))) && ((((1u64) <= (cur_len)) && ((cur_len) < (exp_len))) && (if ((cur_len) == (1u64)) { ((((b0) != (224u64)) || ((160u64) <= (next_b))) && ((((b0) != (237u64)) || ((next_b) <= (159u64))) && ((((b0) != (240u64)) || ((144u64) <= (next_b))) && (((b0) != (244u64)) || ((next_b) <= (143u64)))))) } else { true }))) })
+}
+
+/// SSOT #1721: ScriptGuard streaming UTF-8 token step decision (holds valid incomplete prefixes and enforces char_allowed at completion).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_utf8_step_allow_1721_ir(mask_active: bool, char_completed: bool, char_allowed: bool, prefix_valid: bool) -> bool {
+    ((!(mask_active)) || (prefix_valid && ((!(char_completed)) || char_allowed)))
+}
+
+/// SSOT #1717: true iff byte b is one of the 8 single-byte RFC 8259 JSON string escapes (", \, /, b, f, n, r, t).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_byte_is_json_escape_1717_ir(b: u64) -> bool {
+    (((b) == (34u64)) || (((b) == (92u64)) || (((b) == (47u64)) || (((b) == (98u64)) || (((b) == (102u64)) || (((b) == (110u64)) || (((b) == (114u64)) || ((b) == (116u64)))))))))
+}
+
+/// SSOT #1717: true iff byte b >= 0x20 and is neither quote (0x22) nor backslash (0x5C).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_byte_is_unescaped_string_safe_1717_ir(b: u64) -> bool {
+    (((32u64) <= (b)) && (((b) != (34u64)) && ((b) != (92u64))))
+}
+
+/// SSOT #1717: RFC 8259 ASCII decimal digit check ('0'..='9').
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_rfc8259_digit_1717_ir(b: u64) -> bool {
+    (((48u64) <= (b)) && ((b) <= (57u64)))
+}
+
+/// SSOT #1717: RFC 8259 leading non-zero decimal digit check ('1'..='9').
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_rfc8259_nonzero_digit_1717_ir(b: u64) -> bool {
+    (((49u64) <= (b)) && ((b) <= (57u64)))
+}
+
+/// SSOT #1717: RFC 8259 exponent marker check ('e' or 'E').
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_rfc8259_exp_marker_1717_ir(b: u64) -> bool {
+    (((b) == (101u64)) || ((b) == (69u64)))
+}
+
+/// SSOT #1717: RFC 8259 exponent sign check ('+' or '-').
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_rfc8259_sign_byte_1717_ir(b: u64) -> bool {
+    (((b) == (43u64)) || ((b) == (45u64)))
+}
+
+/// SSOT #1717: shared Tekken channel [TOOL_CALLS] marker trigger predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tekken_is_tool_calls_marker_1717_ir(tools_active: bool, tok_id: u64, tok_tool_calls: u64) -> bool {
+    (tools_active && ((tok_id) == (tok_tool_calls)))
+}
+
+/// SSOT #1717: shared Tekken channel [ARGS] transition predicate from TOOL_NAME to TOOL_ARGS.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tekken_is_tool_args_transition_1717_ir(state: u64, tok_id: u64, tok_args: u64, ch_tool_name: u64) -> bool {
+    (((state) == (ch_tool_name)) && ((tok_id) == (tok_args)))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

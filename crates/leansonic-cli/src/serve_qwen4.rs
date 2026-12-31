@@ -584,17 +584,13 @@ impl Qwen4BatchServingBackend {
         let stats_bg = Arc::clone(&yield_stats);
         let tok = Arc::new(tok);
         let tok_bg = Arc::clone(&tok);
-        let vocab_bytes: Vec<Vec<u8>> = (0..leansonic_core::qwen4_gpu::Q4_VOCAB as u32)
-            .map(|id| {
-                if tok.is_special_token(id) {
-                    Vec::new()
-                } else {
-                    tok.decode_token_bytes(id).to_vec()
-                }
-            })
-            .collect();
         let grammar_vocab =
-            leansonic_core::grammar::SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+            leansonic_core::grammar::SharedGrammarVocab::from_vocab_with_special_mask(
+                leansonic_core::qwen4_gpu::Q4_VOCAB,
+                |id| tok.is_special_token(id),
+                |_| false,
+                |id| tok.decode_token_bytes(id),
+            );
         thread::spawn(move || {
             let _ = qwen4_scheduler(
                 gpu,
