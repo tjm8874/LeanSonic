@@ -13,5 +13,5 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "include/leansonic_verified.cuh"
-#define LS_DF2_ENABLE_INKLING2 1
+#define LS_DF2_ENABLE_INKLING2 LS_SSOT_FEATURE_ENABLE_1717
 #include "include/common/dflash2_common.cuh"

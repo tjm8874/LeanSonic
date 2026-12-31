@@ -157,7 +157,7 @@ fn load_rnn_proj<L: DsparkWeightLoader>(
     st: &MappedSafeTensors,
     loader: &L,
 ) -> Result<(Vec<u8>, PlanarQ8Gpu), String> {
-    const FUSED: &str = "markov_head.rnn_proj.weight";
+    const FUSED: &str = crate::generated_spec::DSPARK_MARKOV_FUSED_WEIGHT_1717_SSOT;
     let mut j01 = Vec::with_capacity(RNN_ROWS * RNN_J01_COLS * 4);
     if let Some(jctx) = loader.load_native_q8(
         ctx,

@@ -744,9 +744,13 @@ impl<'a> JsonParser<'a> {
         let tok = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("invalid number"))?;
         if is_float {
-            tok.parse::<f64>()
-                .map(JsonVal::Float)
-                .map_err(|_| self.err(format!("invalid float `{tok}`")))
+            let val = tok
+                .parse::<f64>()
+                .map_err(|_| self.err(format!("invalid float `{tok}`")))?;
+            if !crate::generated_low_ir::json_float_admissible_1718_ir(val.is_finite(), false) {
+                return Err(self.err(format!("non-finite float `{tok}`")));
+            }
+            Ok(JsonVal::Float(val))
         } else {
             tok.parse::<i64>()
                 .map(JsonVal::Int)

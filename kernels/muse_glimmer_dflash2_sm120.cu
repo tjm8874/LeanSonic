@@ -13,5 +13,5 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "include/leansonic_verified.cuh"
-#define LS_DF2_ENABLE_MUSE_GLIMMER 1
+#define LS_DF2_ENABLE_MUSE_GLIMMER LS_SSOT_FEATURE_ENABLE_1717
 #include "blocks/spec/dflash2_sm120.cuh"

@@ -2044,3 +2044,11 @@ pub const EPISODIC_LOG_FILE_NAME_1668_SSOT: &str = "episodes.lser";
 pub const SERVING_THINK_CLOSE_TAG_1668_SSOT: &[u8] = b"</think>";
 pub const DORY2_TOOL_OPEN_TAG_LIT_1668_SSOT: &[u8] = b"<tool_call>";
 pub const CUDA_NVRTC_MISSING_HINT_1694_SSOT: &str = "Hint: set LEANSONIC_CUBIN_PATH=/path/to/sm120a.cubin to skip runtime JIT, or set LEANSONIC_NVRTC_PATH=/path/to/libnvrtc.so.13 (with libnvrtc-builtins.so.13.0 alongside it).";
+
+// Issues `#1717`, `#1718`, `#1721`: Self-SSOT % Audit #34, Grammar/JSON Finite-Float & ScriptGuard Split-UTF-8 SSOT
+pub const SHARED_CUDA_HEADER_COUNT_1717_SSOT: usize = 31;
+pub const INLINE_CUDA_EXTRA_CAP_BYTES_1717_SSOT: usize = 32768;
+pub const UTF8_PENDING_MAX_BYTES_1721_SSOT: usize = 3;
+pub const Q38_MTP_WEIGHT_PREFIX_1717_SSOT: &str = "language_model.mtp";
+pub const DSPARK_MARKOV_FUSED_WEIGHT_1717_SSOT: &str = "markov_head.rnn_proj.weight";
+pub const Q4_DENSE_QUANT_CACHE_MAGIC_1717_SSOT: &[u8; 8] = b"LSQ4DQC2";

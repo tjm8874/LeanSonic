@@ -14,5 +14,5 @@ typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
 #include "leansonic_verified.cuh"
-#define LS_CERT_HEAD_ENABLE_NEMOCHONK 1
+#define LS_CERT_HEAD_ENABLE_NEMOCHONK LS_SSOT_FEATURE_ENABLE_1717
 #include "common/cert_head_common.cuh"

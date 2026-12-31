@@ -8,55 +8,14 @@
 
 use std::collections::HashSet;
 
-const VERIFIED_CUH: &str = include_str!("../../../kernels/include/leansonic_verified.cuh");
-const CERTIFIED_HEAD_CUH: &str = include_str!("../../../kernels/include/certified_head_sm120.cuh");
-const COMMON_WARP_PDL_CUH: &str = include_str!("../../../kernels/include/common/warp_pdl.cuh");
-const COMMON_ROPE_DEKKER_CUH: &str =
-    include_str!("../../../kernels/include/common/rope_dekker.cuh");
-const COMMON_ARGMAX_RANK_KEY_CUH: &str =
-    include_str!("../../../kernels/include/common/argmax_rank_key.cuh");
-const COMMON_RMSNORM_CUH: &str = include_str!("../../../kernels/include/common/rmsnorm_common.cuh");
-const COMMON_CERT_HEAD_CUH: &str =
-    include_str!("../../../kernels/include/common/cert_head_common.cuh");
-const COMMON_CERT_HEAD_BF16TC_CUH: &str =
-    include_str!("../../../kernels/include/common/cert_head_bf16tc_sm80.cuh");
-const COMMON_DFLASH2_CUH: &str = include_str!("../../../kernels/include/common/dflash2_common.cuh");
-const COMMON_BOUNDED_KV_CUH: &str =
-    include_str!("../../../kernels/include/common/bounded_kv_merge.cuh");
-const BLOCK_GDN_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/gdn_sm120.cuh");
-const BLOCK_GDN_WY_KERNELS_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/mixer/gdn_wy_kernels_sm120.cuh");
-const BLOCK_GDN_QSA_PREFILL_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/mixer/gdn_qsa_prefill_sm120.cuh");
-const BLOCK_GDP_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/gdp_sm120.cuh");
-const BLOCK_QSA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/qsa_sm120.cuh");
-const BLOCK_QSA_KERNELS_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/mixer/qsa_kernels_sm120.cuh");
-const BLOCK_QSA_INDEX_NVFP4_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/mixer/qsa_index_nvfp4_sm120.cuh");
-const BLOCK_DSA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/dsa_sm120.cuh");
-const BLOCK_SWA_SM120_CUH: &str = include_str!("../../../kernels/blocks/mixer/swa_sm120.cuh");
-const BLOCK_GQA_FULL_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/mixer/gqa_full_sm120.cuh");
-const BLOCK_ROUTED_MOE_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/ffn/routed_moe_sm120.cuh");
-const BLOCK_ROUTED_MOE_NVFP4_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/ffn/routed_moe_nvfp4_sm120.cuh");
-const BLOCK_ROUTED_MOE_W8A8_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/ffn/routed_moe_w8a8_sm120.cuh");
-const BLOCK_MXFP8_Z24_PREFILL_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/ffn/mxfp8_z24_prefill_sm120.cuh");
-const BLOCK_DENSE_SWIGLU_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/ffn/dense_swiglu_sm120.cuh");
-const BLOCK_HC_SM120_CUH: &str = include_str!("../../../kernels/blocks/residual/hc_sm120.cuh");
-const BLOCK_WIDE_RES_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/residual/wide_res_sm120.cuh");
-const BLOCK_LOOP_SM120_CUH: &str = include_str!("../../../kernels/blocks/residual/loop_sm120.cuh");
-const BLOCK_LOOP_LORA_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/residual/loop_lora_sm120.cuh");
-const BLOCK_DFLASH2_SM120_CUH: &str =
-    include_str!("../../../kernels/blocks/spec/dflash2_sm120.cuh");
-const BLOCK_MTP_SM120_CUH: &str = include_str!("../../../kernels/blocks/spec/mtp_sm120.cuh");
+use crate::generated_spec::{
+    INLINE_CUDA_EXTRA_CAP_BYTES_1717_SSOT, SHARED_CUDA_HEADER_COUNT_1717_SSOT,
+};
+
+/// Canonical count of shared CUDA headers bundled into NVRTC (`#1527`, `#1717`).
+pub const SHARED_CUDA_HEADER_COUNT_1717: usize = SHARED_CUDA_HEADER_COUNT_1717_SSOT;
+/// Pre-allocated extra output capacity (`32 KiB`) for recursive NVRTC header expansion (`#1717`).
+pub const INLINE_CUDA_EXTRA_CAP_BYTES_1717: usize = INLINE_CUDA_EXTRA_CAP_BYTES_1717_SSOT;
 
 fn strip_rtc_boilerplate(header: &str) -> String {
     let mut out = String::with_capacity(header.len());
@@ -76,135 +35,154 @@ fn strip_rtc_boilerplate(header: &str) -> String {
 
 fn lookup_header(raw_path: &str) -> Option<(&'static str, &'static str)> {
     match raw_path {
-        "leansonic_verified.cuh" | "include/leansonic_verified.cuh" => {
-            Some(("leansonic_verified.cuh", VERIFIED_CUH))
-        }
-        "certified_head_sm120.cuh" | "include/certified_head_sm120.cuh" => {
-            Some(("certified_head_sm120.cuh", CERTIFIED_HEAD_CUH))
-        }
-        "warp_pdl.cuh" | "common/warp_pdl.cuh" | "include/common/warp_pdl.cuh" => {
-            Some(("common/warp_pdl.cuh", COMMON_WARP_PDL_CUH))
-        }
-        "rope_dekker.cuh" | "common/rope_dekker.cuh" | "include/common/rope_dekker.cuh" => {
-            Some(("common/rope_dekker.cuh", COMMON_ROPE_DEKKER_CUH))
-        }
+        "leansonic_verified.cuh" | "include/leansonic_verified.cuh" => Some((
+            "leansonic_verified.cuh",
+            include_str!("../../../kernels/include/leansonic_verified.cuh"),
+        )),
+        "certified_head_sm120.cuh" | "include/certified_head_sm120.cuh" => Some((
+            "certified_head_sm120.cuh",
+            include_str!("../../../kernels/include/certified_head_sm120.cuh"),
+        )),
+        "warp_pdl.cuh" | "common/warp_pdl.cuh" | "include/common/warp_pdl.cuh" => Some((
+            "common/warp_pdl.cuh",
+            include_str!("../../../kernels/include/common/warp_pdl.cuh"),
+        )),
+        "rope_dekker.cuh" | "common/rope_dekker.cuh" | "include/common/rope_dekker.cuh" => Some((
+            "common/rope_dekker.cuh",
+            include_str!("../../../kernels/include/common/rope_dekker.cuh"),
+        )),
         "argmax_rank_key.cuh"
         | "common/argmax_rank_key.cuh"
-        | "include/common/argmax_rank_key.cuh" => {
-            Some(("common/argmax_rank_key.cuh", COMMON_ARGMAX_RANK_KEY_CUH))
-        }
+        | "include/common/argmax_rank_key.cuh" => Some((
+            "common/argmax_rank_key.cuh",
+            include_str!("../../../kernels/include/common/argmax_rank_key.cuh"),
+        )),
         "rmsnorm_common.cuh"
         | "common/rmsnorm_common.cuh"
-        | "include/common/rmsnorm_common.cuh" => {
-            Some(("common/rmsnorm_common.cuh", COMMON_RMSNORM_CUH))
-        }
+        | "include/common/rmsnorm_common.cuh" => Some((
+            "common/rmsnorm_common.cuh",
+            include_str!("../../../kernels/include/common/rmsnorm_common.cuh"),
+        )),
         "cert_head_common.cuh"
         | "common/cert_head_common.cuh"
-        | "include/common/cert_head_common.cuh" => {
-            Some(("common/cert_head_common.cuh", COMMON_CERT_HEAD_CUH))
-        }
+        | "include/common/cert_head_common.cuh" => Some((
+            "common/cert_head_common.cuh",
+            include_str!("../../../kernels/include/common/cert_head_common.cuh"),
+        )),
         "cert_head_bf16tc_sm80.cuh"
         | "common/cert_head_bf16tc_sm80.cuh"
         | "include/common/cert_head_bf16tc_sm80.cuh" => Some((
             "common/cert_head_bf16tc_sm80.cuh",
-            COMMON_CERT_HEAD_BF16TC_CUH,
+            include_str!("../../../kernels/include/common/cert_head_bf16tc_sm80.cuh"),
         )),
         "dflash2_common.cuh"
         | "common/dflash2_common.cuh"
-        | "include/common/dflash2_common.cuh" => {
-            Some(("common/dflash2_common.cuh", COMMON_DFLASH2_CUH))
-        }
+        | "include/common/dflash2_common.cuh" => Some((
+            "common/dflash2_common.cuh",
+            include_str!("../../../kernels/include/common/dflash2_common.cuh"),
+        )),
         "bounded_kv_merge.cuh"
         | "common/bounded_kv_merge.cuh"
-        | "include/common/bounded_kv_merge.cuh" => {
-            Some(("common/bounded_kv_merge.cuh", COMMON_BOUNDED_KV_CUH))
-        }
-        "blocks/mixer/gdn_sm120.cuh" | "../blocks/mixer/gdn_sm120.cuh" => {
-            Some(("blocks/mixer/gdn_sm120.cuh", BLOCK_GDN_SM120_CUH))
-        }
+        | "include/common/bounded_kv_merge.cuh" => Some((
+            "common/bounded_kv_merge.cuh",
+            include_str!("../../../kernels/include/common/bounded_kv_merge.cuh"),
+        )),
+        "blocks/mixer/gdn_sm120.cuh" | "../blocks/mixer/gdn_sm120.cuh" => Some((
+            "blocks/mixer/gdn_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/gdn_sm120.cuh"),
+        )),
         "blocks/mixer/gdn_wy_kernels_sm120.cuh" | "../blocks/mixer/gdn_wy_kernels_sm120.cuh" => {
             Some((
                 "blocks/mixer/gdn_wy_kernels_sm120.cuh",
-                BLOCK_GDN_WY_KERNELS_SM120_CUH,
+                include_str!("../../../kernels/blocks/mixer/gdn_wy_kernels_sm120.cuh"),
             ))
         }
         "blocks/mixer/gdn_qsa_prefill_sm120.cuh" | "../blocks/mixer/gdn_qsa_prefill_sm120.cuh" => {
             Some((
                 "blocks/mixer/gdn_qsa_prefill_sm120.cuh",
-                BLOCK_GDN_QSA_PREFILL_SM120_CUH,
+                include_str!("../../../kernels/blocks/mixer/gdn_qsa_prefill_sm120.cuh"),
             ))
         }
-        "blocks/mixer/gdp_sm120.cuh" | "../blocks/mixer/gdp_sm120.cuh" => {
-            Some(("blocks/mixer/gdp_sm120.cuh", BLOCK_GDP_SM120_CUH))
-        }
-        "blocks/mixer/qsa_sm120.cuh" | "../blocks/mixer/qsa_sm120.cuh" => {
-            Some(("blocks/mixer/qsa_sm120.cuh", BLOCK_QSA_SM120_CUH))
-        }
+        "blocks/mixer/gdp_sm120.cuh" | "../blocks/mixer/gdp_sm120.cuh" => Some((
+            "blocks/mixer/gdp_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/gdp_sm120.cuh"),
+        )),
+        "blocks/mixer/qsa_sm120.cuh" | "../blocks/mixer/qsa_sm120.cuh" => Some((
+            "blocks/mixer/qsa_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/qsa_sm120.cuh"),
+        )),
         "blocks/mixer/qsa_kernels_sm120.cuh" | "../blocks/mixer/qsa_kernels_sm120.cuh" => Some((
             "blocks/mixer/qsa_kernels_sm120.cuh",
-            BLOCK_QSA_KERNELS_SM120_CUH,
+            include_str!("../../../kernels/blocks/mixer/qsa_kernels_sm120.cuh"),
         )),
         "blocks/mixer/qsa_index_nvfp4_sm120.cuh" | "../blocks/mixer/qsa_index_nvfp4_sm120.cuh" => {
             Some((
                 "blocks/mixer/qsa_index_nvfp4_sm120.cuh",
-                BLOCK_QSA_INDEX_NVFP4_SM120_CUH,
+                include_str!("../../../kernels/blocks/mixer/qsa_index_nvfp4_sm120.cuh"),
             ))
         }
-        "blocks/mixer/dsa_sm120.cuh" | "../blocks/mixer/dsa_sm120.cuh" => {
-            Some(("blocks/mixer/dsa_sm120.cuh", BLOCK_DSA_SM120_CUH))
-        }
-        "blocks/mixer/swa_sm120.cuh" | "../blocks/mixer/swa_sm120.cuh" => {
-            Some(("blocks/mixer/swa_sm120.cuh", BLOCK_SWA_SM120_CUH))
-        }
-        "blocks/mixer/gqa_full_sm120.cuh" | "../blocks/mixer/gqa_full_sm120.cuh" => {
-            Some(("blocks/mixer/gqa_full_sm120.cuh", BLOCK_GQA_FULL_SM120_CUH))
-        }
+        "blocks/mixer/dsa_sm120.cuh" | "../blocks/mixer/dsa_sm120.cuh" => Some((
+            "blocks/mixer/dsa_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/dsa_sm120.cuh"),
+        )),
+        "blocks/mixer/swa_sm120.cuh" | "../blocks/mixer/swa_sm120.cuh" => Some((
+            "blocks/mixer/swa_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/swa_sm120.cuh"),
+        )),
+        "blocks/mixer/gqa_full_sm120.cuh" | "../blocks/mixer/gqa_full_sm120.cuh" => Some((
+            "blocks/mixer/gqa_full_sm120.cuh",
+            include_str!("../../../kernels/blocks/mixer/gqa_full_sm120.cuh"),
+        )),
         "blocks/ffn/routed_moe_sm120.cuh" | "../blocks/ffn/routed_moe_sm120.cuh" => Some((
             "blocks/ffn/routed_moe_sm120.cuh",
-            BLOCK_ROUTED_MOE_SM120_CUH,
+            include_str!("../../../kernels/blocks/ffn/routed_moe_sm120.cuh"),
         )),
         "blocks/ffn/routed_moe_nvfp4_sm120.cuh" | "../blocks/ffn/routed_moe_nvfp4_sm120.cuh" => {
             Some((
                 "blocks/ffn/routed_moe_nvfp4_sm120.cuh",
-                BLOCK_ROUTED_MOE_NVFP4_SM120_CUH,
+                include_str!("../../../kernels/blocks/ffn/routed_moe_nvfp4_sm120.cuh"),
             ))
         }
         "blocks/ffn/routed_moe_w8a8_sm120.cuh" | "../blocks/ffn/routed_moe_w8a8_sm120.cuh" => {
             Some((
                 "blocks/ffn/routed_moe_w8a8_sm120.cuh",
-                BLOCK_ROUTED_MOE_W8A8_SM120_CUH,
+                include_str!("../../../kernels/blocks/ffn/routed_moe_w8a8_sm120.cuh"),
             ))
         }
         "blocks/ffn/mxfp8_z24_prefill_sm120.cuh" | "../blocks/ffn/mxfp8_z24_prefill_sm120.cuh" => {
             Some((
                 "blocks/ffn/mxfp8_z24_prefill_sm120.cuh",
-                BLOCK_MXFP8_Z24_PREFILL_SM120_CUH,
+                include_str!("../../../kernels/blocks/ffn/mxfp8_z24_prefill_sm120.cuh"),
             ))
         }
         "blocks/ffn/dense_swiglu_sm120.cuh" | "../blocks/ffn/dense_swiglu_sm120.cuh" => Some((
             "blocks/ffn/dense_swiglu_sm120.cuh",
-            BLOCK_DENSE_SWIGLU_SM120_CUH,
+            include_str!("../../../kernels/blocks/ffn/dense_swiglu_sm120.cuh"),
         )),
-        "blocks/residual/hc_sm120.cuh" | "../blocks/residual/hc_sm120.cuh" => {
-            Some(("blocks/residual/hc_sm120.cuh", BLOCK_HC_SM120_CUH))
-        }
+        "blocks/residual/hc_sm120.cuh" | "../blocks/residual/hc_sm120.cuh" => Some((
+            "blocks/residual/hc_sm120.cuh",
+            include_str!("../../../kernels/blocks/residual/hc_sm120.cuh"),
+        )),
         "blocks/residual/wide_res_sm120.cuh" | "../blocks/residual/wide_res_sm120.cuh" => Some((
             "blocks/residual/wide_res_sm120.cuh",
-            BLOCK_WIDE_RES_SM120_CUH,
+            include_str!("../../../kernels/blocks/residual/wide_res_sm120.cuh"),
         )),
-        "blocks/residual/loop_sm120.cuh" | "../blocks/residual/loop_sm120.cuh" => {
-            Some(("blocks/residual/loop_sm120.cuh", BLOCK_LOOP_SM120_CUH))
-        }
+        "blocks/residual/loop_sm120.cuh" | "../blocks/residual/loop_sm120.cuh" => Some((
+            "blocks/residual/loop_sm120.cuh",
+            include_str!("../../../kernels/blocks/residual/loop_sm120.cuh"),
+        )),
         "blocks/residual/loop_lora_sm120.cuh" | "../blocks/residual/loop_lora_sm120.cuh" => Some((
             "blocks/residual/loop_lora_sm120.cuh",
-            BLOCK_LOOP_LORA_SM120_CUH,
+            include_str!("../../../kernels/blocks/residual/loop_lora_sm120.cuh"),
         )),
-        "blocks/spec/dflash2_sm120.cuh" | "../blocks/spec/dflash2_sm120.cuh" => {
-            Some(("blocks/spec/dflash2_sm120.cuh", BLOCK_DFLASH2_SM120_CUH))
-        }
-        "blocks/spec/mtp_sm120.cuh" | "../blocks/spec/mtp_sm120.cuh" => {
-            Some(("blocks/spec/mtp_sm120.cuh", BLOCK_MTP_SM120_CUH))
-        }
+        "blocks/spec/dflash2_sm120.cuh" | "../blocks/spec/dflash2_sm120.cuh" => Some((
+            "blocks/spec/dflash2_sm120.cuh",
+            include_str!("../../../kernels/blocks/spec/dflash2_sm120.cuh"),
+        )),
+        "blocks/spec/mtp_sm120.cuh" | "../blocks/spec/mtp_sm120.cuh" => Some((
+            "blocks/spec/mtp_sm120.cuh",
+            include_str!("../../../kernels/blocks/spec/mtp_sm120.cuh"),
+        )),
         _ => None,
     }
 }
@@ -355,7 +333,7 @@ pub fn inline_common_cuda(src: &str) -> String {
     if src.contains("namespace leansonic::verified") {
         seen.insert("leansonic_verified.cuh");
     }
-    let mut out = String::with_capacity(src.len() + 32_768);
+    let mut out = String::with_capacity(src.len() + INLINE_CUDA_EXTRA_CAP_BYTES_1717);
     expand_recursive(src, &mut seen, &mut defined, &mut out);
     out
 }

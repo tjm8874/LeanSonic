@@ -42,6 +42,7 @@ mod grammar_numeric_direct_1584;
 mod grammar_optional_fields_1595;
 mod grammar_shared_object_fields_1630;
 mod hardening_1545_1546;
+mod hardening_and_ssot34_1717_1718_1721;
 mod incremental_disk_repark_1617;
 mod incremental_tool_stream_1583;
 mod kraken_bitvec_bf16_1533;
