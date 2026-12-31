@@ -460,6 +460,16 @@ static_assert(kDory2MaxSeqSlots1682 == 16 && kDory2TargetGdpSlots1682 == 56 && k
 static constexpr int kNcMaxSeqSlots1680             = 16;
 static constexpr int kNcGdpLayers1680               = 32;
 static constexpr int kNcDsaLayers1680               = 8;
+static constexpr int kNcMoeDedupMaxGroupsB32_1716   = 320;
+static constexpr uint32_t kNcMoeDedupPairBitsB32_1716  = 9u;
+static constexpr uint32_t kNcMoeDedupPairMaskB32_1716  = 511u;
+static constexpr uint32_t kNcMoeDedupCountShiftB32_1716 = 27u;
+static constexpr uint32_t kNcMoeDedupLow27MaskB32_1716 = 134217727u;
+static constexpr int kNcDsaMsMaxCtx1702             = 4096;
+static constexpr int kNcDsaMsPass1KeysPerCta1702    = 256;
+static constexpr int kNcMoeDedup5WarpThreads1724    = 160;
+static constexpr int kNcMoeDedup5WarpWarps1724      = 5;
+static constexpr int kNcMoeDedup5WarpSentinel1724   = 512;
 static constexpr int kNcMoeDedupMaxGroupK1680       = 3;
 static constexpr int kNcMoeDedupMaxGroupsB16_1680   = 160;
 static constexpr int kNcNvfp4B16SmemTileSb1680      = 32;

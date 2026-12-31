@@ -163,6 +163,7 @@ import LeanSonic.Proofs.ModelOptSynthesis
 import LeanSonic.Proofs.ModelBlueprint
 import LeanSonic.Proofs.QsaInt8ExactSelect1567
 import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
+import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1068,6 +1069,24 @@ private def emitRustSpecPart2 : List String :=
     , "pub const NC_CPU_ACCUM_RING_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncCpuAccumRingSlots1285 ++ ";"
     , "pub const NC_CPU_ACCUM_SLOT_FLOATS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncCpuAccumSlotFloats1285 ++ ";"
     , "pub const NC_CPU_ACCUM_SLOT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncCpuAccumSlotBytes1285 ++ ";"
+    , "pub const NC_CPU_MOE_WIDE_MAX_B_1715_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncCpuMoeWideMaxB1715 ++ ";"
+    , "pub const NC_CPU_MOE_WIDE_MAX_EXPERTS_1715_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncCpuMoeWideMaxExperts1715 ++ ";"
+    , "pub const NC_CPU_ACCUM_WIDE_SLOT_FLOATS_1715_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncCpuAccumWideSlotFloats1715 ++ ";"
+    , "pub const NC_CPU_ACCUM_WIDE_SLOT_BYTES_1715_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncCpuAccumWideSlotBytes1715 ++ ";"
+    , "pub const NC_OFFLOAD_B4_DEDUP_MAX_B_1715_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncOffloadB4DedupMaxB1715 ++ ";"
+    , "pub const NC_MOE_DEDUP_MAX_GROUPS_B32_1716_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupMaxGroupsB32_1716 ++ ";"
+    , "pub const NC_MTP_SYNC_INPLACE_CHUNK_1716_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMtpSyncInplaceChunk1716 ++ ";"
+    , "pub const NC_MTP_SYNC_INPLACE_SLICE_BYTES_1716_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMtpSyncInplaceSliceBytes1716 ++ ";"
+    , "pub const NC_DSA_MS_MAX_CTX_1702_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsMaxCtx1702 ++ ";"
+    , "pub const NC_DSA_MS_Q_OFF_BYTES_1702_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsQOffBytes1702 ++ ";"
+    , "pub const NC_DSA_MS_W_OFF_BYTES_1702_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsWOffBytes1702 ++ ";"
+    , "pub const NC_DSA_MS_HIST_OFF_BYTES_1702_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsHistOffBytes1702 ++ ";"
+    , "pub const NC_DSA_MS_SCORES_OFF_BYTES_1702_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsScoresOffBytes1702 ++ ";"
+    , "pub const NC_DSA_MS_BORROW_TOTAL_BYTES_1702_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsBorrowTotalBytes1702 ++ ";"
+    , "pub const NC_DSA_MS_PASS1_KEYS_PER_CTA_1702_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass1KeysPerCta1702 ++ ";"
+    , "pub const NC_DSA_MS_PASS1_THREADS_1702_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass1Threads1702 ++ ";"
+    , "pub const NC_DSA_MS_PASS2_THREADS_1702_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass2Threads1702 ++ ";"
+    , "pub const NC_MOE_DEDUP_5WARP_THREADS_1724_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpThreads1724 ++ ";"
     , "pub const NC_TEKKEN_TOK_UNK_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokUnk1285 ++ ";"
     , "pub const NC_TEKKEN_TOK_BOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokBos1285 ++ ";"
     , "pub const NC_TEKKEN_TOK_EOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenTokEos1285 ++ ";"
@@ -3128,6 +3147,16 @@ def emitCudaHeader : String :=
     , "static constexpr int kNcMaxSeqSlots1680             = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMaxSeqSlots1680 ++ ";"
     , "static constexpr int kNcGdpLayers1680               = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncGdpLayers1680 ++ ";"
     , "static constexpr int kNcDsaLayers1680               = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncDsaLayers1680 ++ ";"
+    , "static constexpr int kNcMoeDedupMaxGroupsB32_1716   = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupMaxGroupsB32_1716 ++ ";"
+    , "static constexpr uint32_t kNcMoeDedupPairBitsB32_1716  = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupPairBitsB32_1716 ++ "u;"
+    , "static constexpr uint32_t kNcMoeDedupPairMaskB32_1716  = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupPairMaskB32_1716 ++ "u;"
+    , "static constexpr uint32_t kNcMoeDedupCountShiftB32_1716 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupCountShiftB32_1716 ++ "u;"
+    , "static constexpr uint32_t kNcMoeDedupLow27MaskB32_1716 = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedupLow27MaskB32_1716 ++ "u;"
+    , "static constexpr int kNcDsaMsMaxCtx1702             = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsMaxCtx1702 ++ ";"
+    , "static constexpr int kNcDsaMsPass1KeysPerCta1702    = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncDsaMsPass1KeysPerCta1702 ++ ";"
+    , "static constexpr int kNcMoeDedup5WarpThreads1724    = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpThreads1724 ++ ";"
+    , "static constexpr int kNcMoeDedup5WarpWarps1724      = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpWarps1724 ++ ";"
+    , "static constexpr int kNcMoeDedup5WarpSentinel1724   = " ++ toString LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.ncMoeDedup5WarpSentinel1724 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
@@ -4135,6 +4164,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.CudaFfiUnsafeContracts.cudaFfiUnsafeContracts1686Fns ++
         LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694.selfSsotAudit32_33_1668_1694Fns ++
         LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.hardeningAndSsot34_1717_1718_1721Fns ++
+        LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.nemoChonkWave2_1702_1715_1716_1724Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

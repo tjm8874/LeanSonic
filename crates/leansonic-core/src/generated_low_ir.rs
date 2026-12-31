@@ -13465,6 +13465,62 @@ pub const fn tekken_is_tool_args_transition_1717_ir(state: u64, tok_id: u64, tok
     (((state) == (ch_tool_name)) && ((tok_id) == (tok_args)))
 }
 
+/// Issue #1715/#1716: enables D2H of top_weights & gate_down for hybrid AVX2 cold-expert MoE across 1 <= b <= 32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_cpu_cold_wide_eligible_1715_ir(cpu_cold_moe: bool, b: u64, has_ptrs: bool) -> bool {
+    (cpu_cold_moe && (((1u64) <= (b)) && (((b) <= (32u64)) && has_ptrs)))
+}
+
+/// Issue #1715/#1716: routes 1 <= b <= 32 offloaded MoE layers through Dual-Bus GPU + AVX2 cold-expert pool.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_route_hybrid_wide_1715_ir(cpu_cold_moe: bool, b: u64, unique_misses: u64, k_pcie: u64, cpu_max_misses: u64) -> bool {
+    (cpu_cold_moe && (((1u64) <= (b)) && (((b) <= (32u64)) && (((unique_misses).saturating_sub(k_pcie)) <= (cpu_max_misses)))))
+}
+
+/// Issue #1715/#1716: dispatches 9-bit MAX_GROUP_K=3 (2 CTAs/SM) deduplicated NVFP4 MoE for 5 <= b <= 32 (resident & offloaded).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_moe_use_group_dedup_b32_1716_ir(b: u64) -> bool {
+    (((5u64) <= (b)) && ((b) <= (32u64)))
+}
+
+/// Issue #1716: unlocks B = 32 wide template/suffix verification on 16 GB offloaded MoE when cpu_cold_moe is active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_pattern_verify_hw_max_b_1716_ir(is_offloaded: bool, cpu_cold_moe: bool, wide_offload_1716: bool, cache_slots_per_layer: u64) -> u64 {
+    (if ((!(is_offloaded)) || (cpu_cold_moe && wide_offload_1716)) { 32u64 } else { ({ let _a = 4u64; let _b = ({ let _a = (match (cache_slots_per_layer).checked_div(10u64) { Some(v) => v, None => 0u64 }); let _b = 16u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }) })
+}
+
+/// Issue #1702 Arm B0: writes single-row Top-2048 directly into topk_b16 + t*8192 without D2D copy.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_ms_direct_topk_b0_1702_ir(mode: u64, kv_int8: bool, b: u64, long_rows: u64) -> bool {
+    (((1u64) <= (mode)) && (kv_int8 && (((1u64) <= (b)) && (((b) <= (16u64)) && ((1u64) <= (long_rows))))))
+}
+
+/// Issue #1702 Arm B1: row-parallel independent-KV INT8 DSA Pass 1 + Pass 2 borrowing 426,240 B of dsa_split_o_b16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_ms_rowpar_eligible_1702_ir(mode: u64, kv_int8: bool, is_offloaded: bool, b: u64, long_rows: u64, max_seq_len: u64, split_o_byte_len: u64, split_o_aligned16: bool) -> bool {
+    (((mode) == (2u64)) && (kv_int8 && ((!(is_offloaded)) && (((2u64) <= (b)) && (((b) <= (16u64)) && (((2u64) <= (long_rows)) && (((long_rows) <= (b)) && (((2049u64) <= (max_seq_len)) && (((max_seq_len) <= (4096u64)) && (((426240u64) <= (split_o_byte_len)) && split_o_aligned16))))))))))
+}
+
+/// Issue #1724: dispatches 5-warp (160-thread) parallel leader-rank MoE group dedup for resident 5 <= b <= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_moe_dedup_5warp_eligible_1724_ir(enabled: bool, is_offloaded: bool, b: u64) -> bool {
+    (enabled && ((!(is_offloaded)) && (((5u64) <= (b)) && ((b) <= (16u64)))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

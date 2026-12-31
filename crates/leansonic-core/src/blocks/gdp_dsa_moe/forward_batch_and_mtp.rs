@@ -920,10 +920,10 @@ impl NemoChonkGpuEngine {
                                             stream,
                                         )?;
                                     }
-                                    if nc_batch_use_gemv_1387_ir(b as u64) {
+                                    if b <= crate::generated_spec::NC_CPU_MOE_WIDE_MAX_B_1715_SSOT {
                                         plan =
                                             rt.resolve_hybrid_or_h2d(off, b, ring_slot, stream)?;
-                                        cpu_dedup_ready = true;
+                                        cpu_dedup_ready = nc_batch_use_gemv_1387_ir(b as u64);
                                     } else {
                                         plan.had_blocking_dma =
                                             rt.resolve_and_enqueue_h2d(off, b, stream)?;
@@ -1199,6 +1199,92 @@ impl NemoChonkGpuEngine {
                                         stream,
                                     )?;
                                 }
+                            }
+                        } else if crate::generated_low_ir::nc_moe_use_group_dedup_b32_1716_ir(
+                            b as u64,
+                        ) {
+                            // Issue `#1716`: `5 <= b <= 32` (resident & offloaded!) 9-bit `MAX_GROUP_K = 3`
+                            // (`24,576 B <= 31,744 B` -> `2 CTAs/SM`) deduplicated NVFP4 MoE (`0-ULP`).
+                            let max_groups = (b * NC_MOE_TOPK) as u32;
+                            {
+                                let mut p_ids = ids_ptr;
+                                let mut p_uid = self.moe_uniq_ids_b32.ptr;
+                                let mut p_upk = self.moe_uniq_packed_b32.ptr;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 4] = [
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_uid as *mut CUdeviceptr).cast(),
+                                    (&mut p_upk as *mut CUdeviceptr).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_group_dedup_b32_1716,
+                                    (1, 1, 1),
+                                    (32, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_w1 = m_ptrs.0;
+                                let mut p_s1 = m_ptrs.1;
+                                let mut p_s2 = m_ptrs.2;
+                                let mut p_gd = self.moe_gate_down.ptr;
+                                let mut p_uid = self.moe_uniq_ids_b32.ptr;
+                                let mut p_upk = self.moe_uniq_packed_b32.ptr;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut args: [*mut c_void; 7] = [
+                                    (&mut p_w1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_gd as *mut CUdeviceptr).cast(),
+                                    (&mut p_uid as *mut CUdeviceptr).cast(),
+                                    (&mut p_upk as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w1_dedup_b32_1716,
+                                    ((NC_MOE_HIDDEN as u32) / 32, max_groups, 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            if nc_offload_dma_wait_lookahead_1387_ir(
+                                m_is_off,
+                                lookahead_fired,
+                                plan.had_blocking_dma,
+                            ) {
+                                if let Some(ref rt) = self.offload_rt {
+                                    rt.wait_w2_on_compute(stream)?;
+                                }
+                            }
+                            {
+                                let mut p_w2 = m_ptrs.3;
+                                let mut p_s1 = m_ptrs.4;
+                                let mut p_s2 = m_ptrs.5;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut p_uid = self.moe_uniq_ids_b32.ptr;
+                                let mut p_upk = self.moe_uniq_packed_b32.ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut p_part = self.moe_w2_part_f32.ptr;
+                                let mut args: [*mut c_void; 8] = [
+                                    (&mut p_w2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                    (&mut p_uid as *mut CUdeviceptr).cast(),
+                                    (&mut p_upk as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                    (&mut p_part as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w2_dedup_b32_1716,
+                                    ((NC_MOE_LATENT as u32) / 16, max_groups, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
                             }
                         } else {
                             {
@@ -2180,7 +2266,7 @@ impl NemoChonkGpuEngine {
             let t_dr = Instant::now();
             let defer_this_step = nc_mtp_should_defer_sync_1349_ir(
                 used_pattern,
-                self.mtp_defer_sync && self.macro_prefill.is_some(),
+                self.mtp_defer_sync,
                 self.pending_mtp_toks.len() as u64,
                 NC_MACRO_SUB_B as u64,
             );
@@ -2545,7 +2631,7 @@ impl NemoChonkGpuEngine {
                 }
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
             } else if nc_wide_suffix_defer_post_mtp_sync_1678_ir(
-                self.wide_suffix_1678 && self.mtp_defer_sync && self.macro_prefill.is_some(),
+                self.wide_suffix_1678 && self.mtp_defer_sync,
                 accepted_drafts as u64,
             ) {
                 // Issue #1678: Native MTP `d = 0` already synced `(h_ptr, cur)` into `mtp_kv_pos`;
