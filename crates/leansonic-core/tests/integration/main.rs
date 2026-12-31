@@ -34,6 +34,7 @@ mod gpu_1658_qwen38_topp_exp_hist;
 mod gpu_1663_qwen4_linear_dmtp;
 mod gpu_1664a_qwen4_hot_expert_pool;
 mod gpu_1664b_qwen4_hybrid_prefill;
+mod gpu_step4_1671_1675_1688_1696;
 mod grammar_eos_dead_end_prop;
 mod grammar_lit_union_1574;
 mod grammar_numeric_direct_1584;

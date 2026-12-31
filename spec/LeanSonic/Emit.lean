@@ -59,6 +59,7 @@ import LeanSonic.Proofs.NemoChonkWideSuffix1678
 import LeanSonic.Proofs.NemoChonkMacroWy1679
 import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Proofs.NemoChonkMultiSlotServing1680
+import LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
@@ -2559,6 +2560,28 @@ private def emitRustSpecPart3 : List String :=
     , "pub const HIVE_STOP_SENTINEL_FILE_1650_SSOT: &str = \"STOP\";"
     , "pub const HIVE_CONTRACT_REV_1498_1650_SSOT: &str = \"leansonic-hive-v1-1498\";"
     , ""
+    , "// Step 4 GPU & Speculative Decode SSOT constants (`#1671`, `#1675`, `#1696`)"
+    , "pub const MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesMaxVal1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesHashSlots1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesMinPeriod1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_MAX_PERIOD_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesMaxPeriod1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_BLOCKS_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesBlocks1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesDraftLen1675 ++ ";"
+    , "pub const MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.mgDecimalSeriesMaxChanging1675 ++ ";"
+    , "pub const Q4_QSA_SCORE_BM32_1696_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.q4QsaScoreBm32_1696 ++ ";"
+    , "pub const Q4_QSA_SCORE_BM128_1696_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.q4QsaScoreBm128_1696 ++ ";"
+    , "pub const Q4_QSA_SCORE_BM128_MIN_Q_1696_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.q4QsaScoreBm128MinQ1696 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -4047,6 +4070,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ToolCallParamGap1566.toolCallParamGap1566Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
+        LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696.step4GpuAndSpecOpt1671_1696Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

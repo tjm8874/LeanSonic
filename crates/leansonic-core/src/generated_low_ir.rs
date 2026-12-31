@@ -13137,6 +13137,70 @@ pub const fn nc_cert_head_effective_max_suspects_1402_ir(m: u64, single_row_cap:
     (if (((m) == (1u64)) && (((16384u64) <= (single_row_cap)) && ((single_row_cap) <= (262144u64)))) { single_row_cap } else { 16384u64 })
 }
 
+/// SSOT #1671: authorize 1-pop parent hoist on non-accepting top LiteralUnion iff mode >= min_mode, !awaiting_ctrl, !is_accepting, n_alts == 1, and rem_len == 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_lit_union_1byte_hoist_eligible_1671_ir(mode: u64, min_mode: u64, awaiting_ctrl: bool, is_accepting: bool, n_alts: u64, rem_len: u64) -> bool {
+    (((min_mode) <= (mode)) && ((!(awaiting_ctrl)) && ((!(is_accepting)) && (((n_alts) == (1u64)) && ((rem_len) == (1u64))))))
+}
+
+/// SSOT #1675: allow 4-period decimal-series B=32 extrapolation iff enabled, greedy, unfiltered, C=1, cooldown==0, no prior partial pattern reject, wide_cap>=32, and committed_len>=128.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_decimal_series_eligible_1675_ir(enabled: bool, is_greedy: bool, has_filter: bool, max_slots: u64, cooldown: u64, prev_used_pattern: bool, prev_full_accept: bool, wide_cap: u64, committed_len: u64) -> bool {
+    (enabled && (is_greedy && ((!(has_filter)) && (((max_slots) == (1u64)) && (((cooldown) == (0u64)) && (((!(prev_used_pattern)) || prev_full_accept) && (((32u64) <= (wide_cap)) && ((128u64) <= (committed_len)))))))))
+}
+
+/// SSOT #1675: certify 4-block period p in 32..=128 with 4*p <= committed_len and 1 <= changing_cols <= min(16, p/4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_decimal_series_period_admissible_1675_ir(period: u64, committed_len: u64, changing_cols: u64) -> bool {
+    (((32u64) <= (period)) && (((period) <= (128u64)) && ((((4u64).saturating_mul(period)) <= (committed_len)) && (((1u64) <= (changing_cols)) && ((changing_cols) <= (({ let _a = 16u64; let _b = ((period) >> 2u32); if _a <= _b { _a } else { _b } })))))))
+}
+
+/// SSOT #1675: checked non-zero signed step guard ensuring next decimal value lies strictly in 0..=999.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_decimal_series_next_in_range_1675_ir(v3: u64, abs_delta: u64, is_neg: bool) -> bool {
+    (((0u64) < (abs_delta)) && (((v3) < (1000u64)) && (if is_neg { ((abs_delta) <= (v3)) } else { (((v3).saturating_add(abs_delta)) < (1000u64)) })))
+}
+
+/// SSOT #1675: computes checked next decimal value in 0..=999 after mg_decimal_series_next_in_range_1675_ir passes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_decimal_series_next_val_1675_ir(v3: u64, abs_delta: u64, is_neg: bool) -> u64 {
+    (if is_neg { (v3).saturating_sub(abs_delta) } else { (v3).saturating_add(abs_delta) })
+}
+
+/// SSOT #1696: select 512-thread BM=128 4x pooled-key-reuse QSA block scorer when mode >= 2 and sb_cnt >= 256 (>= 2 full 128Q tiles).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_score_use_bm128_1696_ir(mode: u64, sb_cnt: u64) -> bool {
+    (((2u64) <= (mode)) && ((256u64) <= (sb_cnt)))
+}
+
+/// SSOT #1696: computes tile-first gridDim.x = max(1, ceil(sb_cnt / BM)) where BM = 128 or 32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_score_tile_first_grid_x_1696_ir(sb_cnt: u64, use_bm128: bool) -> u64 {
+    (if use_bm128 { ({ let _a = 1u64; let _b = (((sb_cnt).saturating_add(127u64)) >> 7u32); if _a >= _b { _a } else { _b } }) } else { ({ let _a = 1u64; let _b = (((sb_cnt).saturating_add(31u64)) >> 5u32); if _a >= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1696: computes L2-aware persistent key-stripe gridDim.y in 1..=65,535 for tile-first QSA block scoring.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_score_tile_first_grid_y_1696_ir(max_n_blocks: u64, sm_count: u64, grid_x: u64, use_bm128: bool) -> u64 {
+    ({ let _a = 65535u64; let _b = ({ let _a = ({ let _a = 1u64; let _b = (((max_n_blocks).saturating_add(31u64)) >> 5u32); if _a >= _b { _a } else { _b } }); let _b = ({ let _a = 1u64; let _b = (match ((({ let _a = 16u64; let _b = sm_count; if _a >= _b { _a } else { _b } })).saturating_mul((if use_bm128 { 1u64 } else { 3u64 }))).checked_div(({ let _a = 1u64; let _b = grid_x; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

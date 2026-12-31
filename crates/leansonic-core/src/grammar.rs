@@ -21,14 +21,14 @@ use std::sync::Arc;
 
 use crate::generated_low_ir::{
     grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
-    grammar_idx_in_bounds_1153_ir, grammar_lit_union_bsearch_eligible_1574_ir,
-    grammar_lit_union_second_byte_eligible_1574_ir, grammar_nonzero_len_1153_ir,
-    grammar_num_direct_eligible_1584_ir, grammar_num_step_is_delegate_1584_ir,
-    grammar_num_step_is_local_1584_ir, grammar_opt_fields_close_allowed_1595_ir,
-    grammar_opt_fields_direct_eligible_1595_ir, grammar_opt_fields_key_first_byte_1595_ir,
-    grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
-    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
-    rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
+    grammar_idx_in_bounds_1153_ir, grammar_lit_union_1byte_hoist_eligible_1671_ir,
+    grammar_lit_union_bsearch_eligible_1574_ir, grammar_lit_union_second_byte_eligible_1574_ir,
+    grammar_nonzero_len_1153_ir, grammar_num_direct_eligible_1584_ir,
+    grammar_num_step_is_delegate_1584_ir, grammar_num_step_is_local_1584_ir,
+    grammar_opt_fields_close_allowed_1595_ir, grammar_opt_fields_direct_eligible_1595_ir,
+    grammar_opt_fields_key_first_byte_1595_ir, grammar_reached_limit_1153_ir,
+    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
+    grammar_within_limit_1153_ir, rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -2347,6 +2347,9 @@ pub struct CompiledGrammar {
     literal_union_bsearch_mode_1574: u8,
     /// `#1574` independent toggle for `unique_allowed_token_in_state` (`0` = legacy, `1` = B, `2` = C).
     literal_union_unique_mode_1574: u8,
+    /// `#1671` single-candidate, 1-remaining-byte `LiteralUnion` parent-hoist mode:
+    /// `0` = legacy Arm A, `1` = `allow_bitset` hoist Arm B, `2` = `allow_bitset` + `unique` Arm C.
+    literal_union_1byte_mode_1671: u8,
     /// `#1584` direct 13-state RFC 8259 numeric mask toggle (`true` = Arm B direct stepping with
     /// normalized Empty/Literal parent hoisted once per mask; `false` = legacy Arm A).
     num_direct_mask_enabled_1584: bool,
@@ -2419,6 +2422,7 @@ impl CompiledGrammar {
             union_mixed_string_body_enabled_1033: true,
             literal_union_bsearch_mode_1574: 2,
             literal_union_unique_mode_1574: 2,
+            literal_union_1byte_mode_1671: 2,
             num_direct_mask_enabled_1584: true,
             num_direct_unique_enabled_1584: true,
             opt_fields_arm_b_enabled_1595: true,
@@ -2483,6 +2487,7 @@ impl CompiledGrammar {
             union_mixed_string_body_enabled_1033: self.union_mixed_string_body_enabled_1033,
             literal_union_bsearch_mode_1574: self.literal_union_bsearch_mode_1574,
             literal_union_unique_mode_1574: self.literal_union_unique_mode_1574,
+            literal_union_1byte_mode_1671: self.literal_union_1byte_mode_1671,
             num_direct_mask_enabled_1584: self.num_direct_mask_enabled_1584,
             num_direct_unique_enabled_1584: self.num_direct_unique_enabled_1584,
             opt_fields_arm_b_enabled_1595: self.opt_fields_arm_b_enabled_1595,
@@ -2572,6 +2577,12 @@ impl CompiledGrammar {
     /// (`0` = legacy, `1` = Arm B, `2` = Arm C).
     pub fn set_literal_union_unique_mode_1574(&mut self, mode: u8) {
         self.literal_union_unique_mode_1574 = mode.min(2);
+    }
+
+    /// Issue `#1671`: Select 1-candidate, 1-remaining-byte `LiteralUnion` parent-hoist mode
+    /// (`0` = legacy Arm A, `1` = `allow_bitset` hoist Arm B, `2` = `allow_bitset` + `unique` Arm C).
+    pub fn set_literal_union_1byte_mode_1671(&mut self, mode: u8) {
+        self.literal_union_1byte_mode_1671 = mode.min(2);
     }
 
     /// Issue `#1584`: Toggle direct 13-state numeric mask fast path (`true` = Arm B, `false` = Arm A).
@@ -2857,6 +2868,121 @@ impl CompiledGrammar {
                     if ok && !on_tid(tid) {
                         return;
                     }
+                }
+            }
+        }
+    }
+
+    /// Issue `#1671` (`Step4GpuAndSpecOpt1671_1696.lean::lit_union_single_byte_split_equiv_1671`):
+    /// When a non-accepting top-level `Frame::LiteralUnion` has `alts.len() == 1` and exactly `1`
+    /// remaining byte `b0`, hoist post-`b0` parent normalization (`pop + normalize + allowed_bytes`)
+    /// at most ONCE per enumeration instead of cloning next-field `Vec<String>` schemas per token.
+    fn prepare_literal_union_1byte_hoist_1671(
+        alts: &[Vec<u8>],
+        pos: usize,
+        mode: u8,
+        min_mode: u8,
+        awaiting_ctrl: bool,
+        is_accepting: bool,
+    ) -> Option<u8> {
+        let rem_len = alts
+            .first()
+            .and_then(|a| a.len().checked_sub(pos))
+            .unwrap_or(0);
+        if !grammar_lit_union_1byte_hoist_eligible_1671_ir(
+            mode as u64,
+            min_mode as u64,
+            awaiting_ctrl,
+            is_accepting,
+            alts.len() as u64,
+            rem_len as u64,
+        ) {
+            return None;
+        }
+        Some(alts[0][pos])
+    }
+
+    fn visit_literal_union_1byte_hoist_allowed_1671(
+        &self,
+        state: &GrammarState,
+        b0: u8,
+        skip_eos: bool,
+        mut on_allowed: impl FnMut(u32) -> bool,
+    ) {
+        let build_parent = || {
+            let mut next_state = state.clone();
+            next_state.stack.pop();
+            next_state.normalize();
+            let next_allowed =
+                next_state.allowed_bytes_with_opt_fields_1595(self.opt_fields_arm_b_enabled_1595);
+            (next_state, next_allowed)
+        };
+        let accept_parent_tail = |next_state: &GrammarState, tail: &[u8]| -> bool {
+            if let Some(Frame::Literal {
+                bytes: plit,
+                pos: ppos,
+            }) = next_state.stack.last()
+            {
+                let prem = &plit[*ppos..];
+                if grammar_within_limit_1153_ir(tail.len() as u64, prem.len() as u64) {
+                    return prem.starts_with(tail);
+                }
+                if !tail.starts_with(prem) {
+                    return false;
+                }
+            }
+            next_state.can_accept_bytes(tail)
+        };
+
+        if let Some(sb) = &self.second_byte_index[b0 as usize] {
+            for &tid in &sb.len1_tids {
+                if skip_eos && self.eos_token_ids.contains(&tid) {
+                    continue;
+                }
+                if !on_allowed(tid) {
+                    return;
+                }
+            }
+            let (next_state, next_allowed) = build_parent();
+            for (wi, &word) in next_allowed.iter().enumerate() {
+                let mut w = word;
+                while grammar_nonzero_len_1153_ir(w) {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b1 = ((wi << 6) + bit) as u8;
+                    for &tid in sb.slice_for_second_byte(b1) {
+                        if skip_eos && self.eos_token_ids.contains(&tid) {
+                            continue;
+                        }
+                        let tail = &self.vocab_bytes[tid as usize][1..];
+                        if accept_parent_tail(&next_state, tail) && !on_allowed(tid) {
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut parent_cache: Option<(GrammarState, [u64; 4])> = None;
+        for &tid in &self.first_byte_buckets[b0 as usize] {
+            if skip_eos && self.eos_token_ids.contains(&tid) {
+                continue;
+            }
+            let bytes = &self.vocab_bytes[tid as usize];
+            if grammar_eq_u64_1153_ir(bytes.len() as u64, 1) {
+                if !on_allowed(tid) {
+                    return;
+                }
+            } else {
+                let (next_state, next_allowed) = parent_cache.get_or_insert_with(build_parent);
+                let tail = &bytes[1..];
+                let b1 = tail[0];
+                if ((next_allowed[(b1 >> 6) as usize] >> (b1 & 63)) & 1) != 0
+                    && accept_parent_tail(next_state, tail)
+                    && !on_allowed(tid)
+                {
+                    return;
                 }
             }
         }
@@ -3542,6 +3668,20 @@ impl CompiledGrammar {
                     },
                 );
                 bs
+            } else if let Some(b0) = Self::prepare_literal_union_1byte_hoist_1671(
+                alts,
+                *pos,
+                self.literal_union_1byte_mode_1671,
+                1,
+                awaiting_control_opener,
+                state.is_accepting(),
+            ) {
+                let mut bs = AllowBitset::new_empty(n_vocab);
+                self.visit_literal_union_1byte_hoist_allowed_1671(state, b0, false, |tid| {
+                    bs.allow(tid as usize);
+                    true
+                });
+                bs
             } else {
                 let mut bs = AllowBitset::new_empty(n_vocab);
                 if state.is_accepting() {
@@ -4021,6 +4161,29 @@ impl CompiledGrammar {
                         true
                     },
                 );
+                return if multiple { None } else { found };
+            }
+            if let Some(b0) = Self::prepare_literal_union_1byte_hoist_1671(
+                alts,
+                *pos,
+                self.literal_union_1byte_mode_1671,
+                2,
+                awaiting_control_opener,
+                state.is_accepting(),
+            ) {
+                let mut found: Option<u32> = None;
+                let mut multiple = false;
+                self.visit_literal_union_1byte_hoist_allowed_1671(state, b0, true, |tid| {
+                    if let Some(prev) = found {
+                        if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
+                            multiple = true;
+                            return false;
+                        }
+                    } else {
+                        found = Some(tid);
+                    }
+                    true
+                });
                 return if multiple { None } else { found };
             }
         }
@@ -6842,5 +7005,196 @@ mod tests {
             cg.allow_bitset().is_allowed(8),
             "EOS allowed at complete JSON"
         );
+    }
+
+    #[test]
+    fn literal_union_1byte_hoist_1671_parity_across_dups_eos_crossing_and_ctrl() {
+        let mut props = Vec::new();
+        for f in 0..3usize {
+            let alts: Vec<String> = (0..16).map(|i| format!("\"air {i:02}\"")).collect();
+            props.push((format!("m{f}"), JsonSchema::Enum(alts), true));
+        }
+        props.push((
+            "num".into(),
+            JsonSchema::Enum(vec!["1".into(), "10".into()]),
+            true,
+        ));
+        let schema = JsonSchema::Object {
+            properties: props,
+            additional_properties: false,
+        };
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),                                         // 0: empty token
+            b"\"".to_vec(),                                       // 1: exact 1-byte quote
+            b"\"".to_vec(),           // 2: duplicate spelling of `"` (blocks unique!)
+            b"\", ".to_vec(),         // 3: quote + comma + space (prefix of next key)
+            b"\", \"m1\": ".to_vec(), // 4: quote + full next key literal
+            b"\", \"m1\": \"air 03\"".to_vec(), // 5: crosses past parent key into next enum!
+            b"\", \"m1\": \"zzz\"".to_vec(), // 6: crosses past parent key into INVALID enum!
+            b"\": ".to_vec(),         // 7: quote + colon (rejected!)
+            b"\"}".to_vec(),          // 8: quote + close brace (only valid on final str field)
+            b"\"\\n".to_vec(),        // 9: quote + backslash
+            vec![b'"', 0xe3, 0x81],   // 10: quote + UTF-8 fragment
+            b"{\"m0\": \"air 07".to_vec(), // 11: advances m0 to 1-alt, 1-byte `"` remaining!
+            b"\", \"m1\": \"air 02\", \"m2\": \"air 09".to_vec(), // 12: advances m2 to 1-byte `"`!
+            b"\", \"num\": ".to_vec(), // 13: advances into `[1, 10]` numeric enum
+            b"1".to_vec(),            // 14: `"1"`
+            b"0}".to_vec(),           // 15: `"0}"` finishing `"10}"`
+            b"}".to_vec(),            // 16: `"}"`
+            b"\", ".to_vec(),         // 17: non-empty EOS sharing allowed bytes (#1609)!
+            b"<eos>".to_vec(),        // 18: standard EOS
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+        let eos_ids = vec![17u32, 18u32];
+        let rf = ResponseFormat::JsonSchema {
+            name: "t1671".into(),
+            schema: schema.clone(),
+        };
+
+        let build_mode = |mode: u8| -> CompiledGrammar {
+            let mut g =
+                CompiledGrammar::from_response_format_shared(&rf, &shared, eos_ids.clone(), 64)
+                    .expect("compile");
+            g.set_literal_union_1byte_mode_1671(mode);
+            g
+        };
+
+        // Step into 1-alt, 1-byte remaining `"` on `m0`, then `m2`, then `[1, 10]` conflict:
+        let mut ga = build_mode(0);
+        let mut gb = build_mode(1);
+        let mut gc = build_mode(2);
+        for tok in [11u32, 12u32, 13u32, 14u32, 15u32] {
+            assert_eq!(
+                gb.allow_bitset(),
+                ga.allow_bitset(),
+                "mask A vs B before {tok}"
+            );
+            assert_eq!(
+                gc.allow_bitset(),
+                ga.allow_bitset(),
+                "mask A vs C before {tok}"
+            );
+            let ua = ga.unique_allowed_token_in_state(ga.state(), false);
+            assert_eq!(
+                gb.unique_allowed_token_in_state(gb.state(), false),
+                ua,
+                "unique A vs B before {tok}"
+            );
+            assert_eq!(
+                gc.unique_allowed_token_in_state(gc.state(), false),
+                ua,
+                "unique A vs C before {tok}"
+            );
+            let fa = ga.clone_state_snapshot().forced_continuation();
+            assert_eq!(
+                gb.clone_state_snapshot().forced_continuation(),
+                fa,
+                "forced A vs B before {tok}"
+            );
+            assert_eq!(
+                gc.clone_state_snapshot().forced_continuation(),
+                fa,
+                "forced A vs C before {tok}"
+            );
+            assert!(ga.advance_token(tok));
+            assert!(gb.advance_token(tok));
+            assert!(gc.advance_token(tok));
+        }
+        assert_eq!(gc.allow_bitset(), ga.allow_bitset());
+        assert_eq!(gc.forced_continuation(), ga.forced_continuation());
+
+        // Control-opener guard: must NOT fire `#1671` while awaiting opener token!
+        let init_st = GrammarState::from_json_schema(schema);
+        let mut ctrl_a = CompiledGrammar::with_shared_vocab(init_st.clone(), &shared, vec![18], 16)
+            .with_control_opener(0, init_st.clone());
+        ctrl_a.set_literal_union_1byte_mode_1671(0);
+        let mut ctrl_c = CompiledGrammar::with_shared_vocab(init_st.clone(), &shared, vec![18], 16)
+            .with_control_opener(0, init_st);
+        ctrl_c.set_literal_union_1byte_mode_1671(2);
+        assert_eq!(ctrl_c.allow_bitset(), ctrl_a.allow_bitset());
+        assert_eq!(ctrl_c.forced_continuation(), ctrl_a.forced_continuation());
+
+        // Unique-ID test when single `"\"` ID exists vs when both `"` and `", ` are allowed:
+        let single_q_vocab: Vec<Vec<u8>> = vec![
+            b"{\"m\": \"a".to_vec(), // 0
+            b"\"".to_vec(),          // 1 (only quote token!)
+            b"}".to_vec(),           // 2
+            b"\"}".to_vec(),         // 3 (also valid -> 2 allowed IDs 1 & 3 -> not unique!)
+        ];
+        let s_schema = JsonSchema::Object {
+            properties: vec![("m".into(), JsonSchema::Enum(vec!["\"ab\"".into()]), true)],
+            additional_properties: false,
+        };
+        let mut u0 = CompiledGrammar::new(
+            GrammarState::from_json_schema(s_schema.clone()),
+            vec![
+                b"{\"m\": \"a".to_vec(),
+                b"b".to_vec(),
+                b"\"".to_vec(),
+                b"}".to_vec(),
+            ],
+            vec![],
+            16,
+        );
+        u0.set_literal_union_1byte_mode_1671(0);
+        let mut u2 = CompiledGrammar::new(
+            GrammarState::from_json_schema(s_schema.clone()),
+            vec![
+                b"{\"m\": \"a".to_vec(),
+                b"b".to_vec(),
+                b"\"".to_vec(),
+                b"}".to_vec(),
+            ],
+            vec![],
+            16,
+        );
+        u2.set_literal_union_1byte_mode_1671(2);
+        assert!(u0.advance_token(0) && u2.advance_token(0));
+        // Remaining is `"b"` (`1` byte `'b'`), and ONLY token `1` (`"b"`) starts with `'b'`!
+        assert_eq!(u0.unique_allowed_token_in_state(u0.state(), false), Some(1));
+        assert_eq!(u2.unique_allowed_token_in_state(u2.state(), false), Some(1));
+        assert_eq!(
+            u0.clone_state_snapshot().forced_continuation(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            u2.clone_state_snapshot().forced_continuation(),
+            vec![1, 2, 3]
+        );
+        assert!(u0.advance_token(1) && u2.advance_token(1));
+        // Remaining is `"` (`1` byte `'"'`), and ONLY token `2` (`"\""`) starts with `'"'`!
+        assert_eq!(u0.unique_allowed_token_in_state(u0.state(), false), Some(2));
+        assert_eq!(u2.unique_allowed_token_in_state(u2.state(), false), Some(2));
+
+        // Now with both `"` (1) and `"}` (3) legal after `"a"` -> `"b"`: must NOT force either!
+        let mut m0 = CompiledGrammar::new(
+            GrammarState::from_json_schema(s_schema.clone()),
+            vec![
+                b"{\"m\": \"ab".to_vec(),
+                single_q_vocab[1].clone(),
+                single_q_vocab[2].clone(),
+                single_q_vocab[3].clone(),
+            ],
+            vec![],
+            16,
+        );
+        m0.set_literal_union_1byte_mode_1671(0);
+        let mut m2 = CompiledGrammar::new(
+            GrammarState::from_json_schema(s_schema),
+            vec![
+                b"{\"m\": \"ab".to_vec(),
+                single_q_vocab[1].clone(),
+                single_q_vocab[2].clone(),
+                single_q_vocab[3].clone(),
+            ],
+            vec![],
+            16,
+        );
+        m2.set_literal_union_1byte_mode_1671(2);
+        assert!(m0.advance_token(0) && m2.advance_token(0));
+        assert_eq!(m0.unique_allowed_token_in_state(m0.state(), false), None);
+        assert_eq!(m2.unique_allowed_token_in_state(m2.state(), false), None);
+        assert_eq!(m2.allow_bitset(), m0.allow_bitset());
+        assert_eq!(m2.forced_continuation(), m0.forced_continuation());
     }
 }

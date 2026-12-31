@@ -207,6 +207,7 @@ pub const QWEN4_KERNEL_LAUNCH_DECLS: &[KernelLaunchDecl] = &[
     KernelLaunchDecl::new("q4_pf_qsa_idx_ring_commit", 0, 0),
     KernelLaunchDecl::new("q4_pf_qsa_norm_rope_kv_write", 1184, 0),
     KernelLaunchDecl::new("q4_pf_qsa_score_blocks_tc", 16384, 0),
+    KernelLaunchDecl::new("q4_pf_qsa_score_blocks_tc_bm128_1696", 16384, 0),
     KernelLaunchDecl::new("q4_pf_qsa_select_top512_cluster_2", 18704, 0),
     KernelLaunchDecl::new("q4_pf_qsa_select_top512_cluster_4", 18704, 0),
     KernelLaunchDecl::new("q4_pf_qsa_select_top512_cluster_8", 18704, 0),

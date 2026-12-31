@@ -206,6 +206,7 @@ pub(crate) struct Q4Kernels {
     pub(crate) pf_qsa_idx_ring_commit: VerifiedCuFunction,
     pub(crate) qsa_score_blocks_decode: VerifiedCuFunction,
     pub(crate) pf_qsa_score_blocks_tc: VerifiedCuFunction,
+    pub(crate) pf_qsa_score_blocks_tc_bm128_1696: VerifiedCuFunction,
     #[allow(dead_code)]
     pub(crate) qsa_select_top512_radix: VerifiedCuFunction,
     /// Issue `#1567` (`QsaInt8ExactSelect1567.lean`): Exact `0-ULP` Two-Pass `INT8-g16` Decode QSA Selector.
@@ -513,6 +514,7 @@ impl Q4Kernels {
             pf_qsa_idx_ring_commit: load("q4_pf_qsa_idx_ring_commit")?,
             qsa_score_blocks_decode: load("q4_qsa_score_blocks_decode")?,
             pf_qsa_score_blocks_tc: load("q4_pf_qsa_score_blocks_tc")?,
+            pf_qsa_score_blocks_tc_bm128_1696: load("q4_pf_qsa_score_blocks_tc_bm128_1696")?,
             qsa_select_top512_radix: {
                 let f = load("q4_qsa_select_top512_radix")?;
                 unsafe {
@@ -1443,6 +1445,8 @@ pub struct Qwen4GpuEngine {
     pub weaver_rb_total: usize,
     pub bevy_enabled: bool,
     pub(crate) bevy_cache: std::cell::RefCell<Option<bevy_scheduler::BevyExpertCache>>,
+    /// Issue `#1696`: QSA prefill block-scoring mode (`1` = Track 1 BM=32 tile-first ldmatrix.x4, `2` = Track 1+2 BM=128).
+    pub qsa_score_mode_1696: u8,
     /// Opt-in per-layer pre-MoE activation & router top-k capture for `collect-calib` (#622).
     /// Always `None` during normal inference (`0%` overhead, `0-ULP` unchanged).
     pub moe_calib_capture: std::cell::RefCell<Option<crate::flist_quant::FlistCalibData>>,
@@ -1518,6 +1522,45 @@ impl Qwen4GpuEngine {
     }
     pub fn bevy_stats(&self) -> Option<BevyStats> {
         self.bevy_cache.borrow().as_ref().map(|bc| bc.stats.clone())
+    }
+
+    /// Issue `#1696`: selects QSA prefill block-scoring mode (`1` = BM=32 tile-first ldmatrix.x4, `2` = BM=128 >= 256Q).
+    pub fn set_qsa_score_mode_1696(&mut self, mode: u8) {
+        self.qsa_score_mode_1696 = mode.clamp(1, 2);
+    }
+
+    /// Issue `#1696`: Lean 4 `LowRustIR` tile-first `(q_tiles, k_stripes)` QSA block-scorer dispatcher.
+    pub(crate) fn launch_pf_qsa_score_blocks_1696(
+        &self,
+        sb_cnt: usize,
+        max_n_blocks: usize,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let use_bm128 = crate::generated_low_ir::q4_qsa_score_use_bm128_1696_ir(
+            self.qsa_score_mode_1696 as u64,
+            sb_cnt as u64,
+        );
+        let gx = crate::generated_low_ir::q4_qsa_score_tile_first_grid_x_1696_ir(
+            sb_cnt as u64,
+            use_bm128,
+        ) as u32;
+        let gy = crate::generated_low_ir::q4_qsa_score_tile_first_grid_y_1696_ir(
+            max_n_blocks as u64,
+            self.sm_count as u64,
+            gx as u64,
+            use_bm128,
+        ) as u32;
+        if use_bm128 {
+            self.launch_pdl(
+                self.fns.pf_qsa_score_blocks_tc_bm128_1696,
+                gx,
+                gy,
+                512,
+                args,
+            )
+        } else {
+            self.launch_pdl(self.fns.pf_qsa_score_blocks_tc, gx, gy, 256, args)
+        }
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

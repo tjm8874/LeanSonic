@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13453,
-  "module_count": 240,
+  "theorem_count": 13481,
+  "module_count": 241,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1571,7 +1571,17 @@
     "HIVE_LEDGER_FILE_1650_SSOT",
     "HIVE_LEDGER_SHA_FILE_1650_SSOT",
     "HIVE_STOP_SENTINEL_FILE_1650_SSOT",
-    "HIVE_CONTRACT_REV_1498_1650_SSOT"
+    "HIVE_CONTRACT_REV_1498_1650_SSOT",
+    "MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT",
+    "MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT",
+    "MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT",
+    "MG_DECIMAL_SERIES_MAX_PERIOD_1675_SSOT",
+    "MG_DECIMAL_SERIES_BLOCKS_1675_SSOT",
+    "MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT",
+    "MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT",
+    "Q4_QSA_SCORE_BM32_1696_SSOT",
+    "Q4_QSA_SCORE_BM128_1696_SSOT",
+    "Q4_QSA_SCORE_BM128_MIN_Q_1696_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",

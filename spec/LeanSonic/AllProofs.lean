@@ -187,4 +187,5 @@ import LeanSonic.Proofs.LowRustIrCodeGenSound1488
 import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.Dory2MultiSlotServing1682
 import LeanSonic.Proofs.NemoChonkMultiSlotServing1680
+import LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696
 import LeanSonic.Export.PlanFfi

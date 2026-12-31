@@ -13,13 +13,19 @@
 //! See `CREDITS.md`.
 
 use crate::generated_low_ir::{
-    nc_wide_suffix_gapped_admit_1678_ir, pattern_cycle_min_match_1297_ir,
-    pattern_extrap_enabled_1297_ir, pattern_next_step_token_1297_ir,
-    pattern_next_step_valid_1297_ir, pattern_verify_window_len_1297_ir,
+    mg_decimal_series_next_in_range_1675_ir, mg_decimal_series_next_val_1675_ir,
+    mg_decimal_series_period_admissible_1675_ir, nc_wide_suffix_gapped_admit_1678_ir,
+    pattern_cycle_min_match_1297_ir, pattern_extrap_enabled_1297_ir,
+    pattern_next_step_token_1297_ir, pattern_next_step_valid_1297_ir,
+    pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
-    MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT, MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT,
-    MG_HYBRID_SEARCH_WINDOW_1662_SSOT, PATTERN_CYCLE_MAX_PERIOD_SSOT, PATTERN_EXTRAP_MAX_LEN_SSOT,
+    MG_DECIMAL_SERIES_BLOCKS_1675_SSOT, MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT,
+    MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT, MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT,
+    MG_DECIMAL_SERIES_MAX_PERIOD_1675_SSOT, MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT,
+    MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT, MG_HYBRID_DIRECT_MIN_MATCH_1662_SSOT,
+    MG_HYBRID_GAPPED_MIN_MATCH_1662_SSOT, MG_HYBRID_SEARCH_WINDOW_1662_SSOT,
+    PATTERN_CYCLE_MAX_PERIOD_SSOT, PATTERN_EXTRAP_MAX_LEN_SSOT,
     PATTERN_PERIODIC_STEP_MAX_PERIOD_SSOT, PATTERN_REPEAT_MIN_RUN_SSOT,
     PATTERN_STEP_MAX_DELTA_SSOT, PATTERN_STEP_MIN_RUN_SSOT,
 };
@@ -1352,4 +1358,319 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn decimal_series_1675_roundtrip_carry_gap_perm_and_random_guards() {
+        let map_id = |v: usize| -> u32 {
+            match v {
+                10 => 580,
+                11 => 825,
+                12 => 738,
+                13 => 974,
+                _ => 10_000 + ((317 * v) % 1000) as u32,
+            }
+        };
+        let mut rev = std::collections::HashMap::new();
+        for v in 0..1000usize {
+            rev.insert(map_id(v), v.to_string().into_bytes());
+        }
+        // Inject a fake leading-zero token and a special token to verify strict rejection.
+        rev.insert(77_777, b"07".to_vec());
+        let tbl = super::DecimalTokenTable1675::from_roundtrip_callbacks(
+            202_048,
+            &[106],
+            |s| {
+                let v: usize = s.parse().ok()?;
+                if v < 1000 && s == v.to_string() {
+                    Some(vec![map_id(v)])
+                } else {
+                    None
+                }
+            },
+            |id| rev.get(&id).cloned().unwrap_or_default(),
+            |id| id == 1 || id == 106,
+        );
+        assert_eq!(tbl.registered_count(), 1000);
+        assert!(tbl.approx_heap_bytes() <= 65_536);
+        assert_eq!(tbl.num_for_id(77_777), None);
+        assert_eq!(tbl.num_for_id(580), Some(10));
+        assert_eq!(tbl.id_for_num(13), Some(974));
+
+        // Build 6 records of 30 tokens (`p = 120` over 4-cycle category + 2-cycle active + `+1, +1, +7` numbers).
+        let build_row = |i: usize| -> Vec<u32> {
+            let mut row: Vec<u32> = (50u32..80u32).collect();
+            row[2] = map_id(i);
+            row[8] = map_id(i);
+            row[12] = 200 + ((i - 1) % 4) as u32;
+            row[16] = map_id(7 * i);
+            row[21] = 300 + (i % 2) as u32;
+            row
+        };
+        let mut stream = Vec::new();
+        for i in 1..=16usize {
+            stream.extend_from_slice(&build_row(i));
+        }
+        let expected_row17 = build_row(17);
+        let expected_row18 = build_row(18);
+        let (p, prop) =
+            super::extrapolate_decimal_series_1675(&stream, &tbl).expect("4-period p=120 match");
+        assert_eq!(p, 120);
+        let mut want31 = expected_row17.clone();
+        want31.push(expected_row18[0]);
+        assert_eq!(&prop[..], &want31[..31]);
+
+        // Carry across 999 -> 1001 (`7 * i` exceeding 999): must fail-closed to `None`!
+        let mut carry_stream = Vec::new();
+        for i in 127..=142usize {
+            carry_stream.extend_from_slice(&build_row(i));
+        }
+        assert!(
+            super::extrapolate_decimal_series_1675(&carry_stream, &tbl).is_none(),
+            "4-digit carry >= 1000 must fail closed"
+        );
+
+        // Missing number gap (`1..=15` then `17` instead of `16`): must reject!
+        let mut gap_stream = Vec::new();
+        for i in 1..=15usize {
+            gap_stream.extend_from_slice(&build_row(i));
+        }
+        gap_stream.extend_from_slice(&build_row(17));
+        assert!(super::extrapolate_decimal_series_1675(&gap_stream, &tbl).is_none());
+
+        // Column permutation on last record: must reject!
+        let mut perm_stream = stream.clone();
+        let n = perm_stream.len();
+        perm_stream.swap(n - 18, n - 14);
+        assert!(super::extrapolate_decimal_series_1675(&perm_stream, &tbl).is_none());
+
+        // Pseudo-random values (`0` false triggers across 512 offsets):
+        let mut rng = 73u64;
+        let mut rand_stream = Vec::with_capacity(640);
+        for _ in 0..640 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rand_stream.push(map_id(((rng >> 32) as usize) % 1000));
+        }
+        for end in 128..=rand_stream.len() {
+            assert!(super::extrapolate_decimal_series_1675(&rand_stream[..end], &tbl).is_none());
+        }
+    }
+}
+
+/// Issue `#1675`: Compact (`~16 KiB <= 64 KiB`, `+0 B` VRAM) host-only `0..=999` canonical
+/// decimal 1-token roundtrip lookup table (`num <-> token_id`).
+#[derive(Debug, Clone)]
+pub struct DecimalTokenTable1675 {
+    num_to_id: Box<[u32; MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT]>,
+    hash_keys: Box<[u32; MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT]>,
+    hash_vals: Box<[u16; MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT]>,
+    registered: u16,
+}
+
+impl DecimalTokenTable1675 {
+    pub fn from_qwen_bpe(
+        tok: &crate::qwen_bpe::QwenBpeTokenizer,
+        vocab_limit: usize,
+        stop_tokens: &[u32],
+    ) -> Self {
+        Self::from_roundtrip_callbacks(
+            vocab_limit,
+            stop_tokens,
+            |s| Some(tok.encode_plain(s)),
+            |id| tok.decode_token_bytes(id).to_vec(),
+            |id| tok.is_special_token(id),
+        )
+    }
+
+    pub fn from_roundtrip_callbacks<E, D, S>(
+        vocab_limit: usize,
+        stop_tokens: &[u32],
+        mut encode_plain: E,
+        mut decode_bytes: D,
+        mut is_special: S,
+    ) -> Self
+    where
+        E: FnMut(&str) -> Option<Vec<u32>>,
+        D: FnMut(u32) -> Vec<u8>,
+        S: FnMut(u32) -> bool,
+    {
+        let mut num_to_id = Box::new([u32::MAX; MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT]);
+        let mut hash_keys = Box::new([u32::MAX; MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT]);
+        let mut hash_vals = Box::new([0u16; MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT]);
+        let mut registered = 0u16;
+        let mask = MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT - 1;
+
+        for val in 0..MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT {
+            let s = val.to_string();
+            let sb = s.as_bytes();
+            if sb.is_empty()
+                || (sb.len() > 1 && sb[0] == b'0')
+                || !sb.iter().all(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            let Some(enc) = encode_plain(&s) else {
+                continue;
+            };
+            if enc.len() != 1 {
+                continue;
+            }
+            let tid = enc[0];
+            if tid == u32::MAX
+                || (tid as usize) >= vocab_limit
+                || is_special(tid)
+                || stop_tokens.contains(&tid)
+            {
+                continue;
+            }
+            if decode_bytes(tid).as_slice() != sb {
+                continue;
+            }
+            // Verify 1-to-1 uniqueness in the open-addressed reverse map.
+            let mut slot = ((tid.wrapping_mul(0x9E37_79B9)) >> 21) as usize & mask;
+            let mut duplicate_id = false;
+            for _ in 0..MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT {
+                let k = hash_keys[slot];
+                if k == u32::MAX {
+                    hash_keys[slot] = tid;
+                    hash_vals[slot] = val as u16;
+                    num_to_id[val] = tid;
+                    registered = registered.saturating_add(1);
+                    break;
+                }
+                if k == tid {
+                    duplicate_id = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if duplicate_id {
+                continue;
+            }
+        }
+
+        Self {
+            num_to_id,
+            hash_keys,
+            hash_vals,
+            registered,
+        }
+    }
+
+    #[inline]
+    pub fn registered_count(&self) -> u16 {
+        self.registered
+    }
+
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> usize {
+        MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT * core::mem::size_of::<u32>()
+            + MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT
+                * (core::mem::size_of::<u32>() + core::mem::size_of::<u16>())
+    }
+
+    #[inline]
+    pub fn id_for_num(&self, val: usize) -> Option<u32> {
+        let tid = *self.num_to_id.get(val)?;
+        (tid != u32::MAX).then_some(tid)
+    }
+
+    #[inline]
+    pub fn num_for_id(&self, tid: u32) -> Option<u16> {
+        if tid == u32::MAX {
+            return None;
+        }
+        let mask = MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT - 1;
+        let mut slot = ((tid.wrapping_mul(0x9E37_79B9)) >> 21) as usize & mask;
+        for _ in 0..MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT {
+            let k = self.hash_keys[slot];
+            if k == tid {
+                return Some(self.hash_vals[slot]);
+            }
+            if k == u32::MAX {
+                return None;
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+}
+
+/// Issue `#1675` (`Step4GpuAndSpecOpt1671_1696.lean`):
+/// Scans ascending 4-block periods `p ∈ 32..=128` over the trailing committed output tokens of the
+/// current turn (`<= 512` IDs, strictly excluding prompt, prior turns, and rejected drafts).
+/// Returns `(period, 31 predicted token IDs)` on the first `p` where every column is either
+/// 4-way invariant or a registered `0..=999` decimal sequence with constant non-zero signed step
+/// (`1 <= changing_cols <= min(16, p / 4)`), and all `31` leading next values round-trip to 1 ID.
+pub fn extrapolate_decimal_series_1675(
+    committed_turn_tokens: &[u32],
+    table: &DecimalTokenTable1675,
+) -> Option<(usize, [u32; MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT])> {
+    if table.registered_count() == 0 {
+        return None;
+    }
+    let n = committed_turn_tokens.len();
+    if n < MG_DECIMAL_SERIES_BLOCKS_1675_SSOT * MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT {
+        return None;
+    }
+    let max_p =
+        (n / MG_DECIMAL_SERIES_BLOCKS_1675_SSOT).min(MG_DECIMAL_SERIES_MAX_PERIOD_1675_SSOT);
+    'period_loop: for p in MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT..=max_p {
+        let max_chg = MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT.min(p / 4);
+        let base = n - MG_DECIMAL_SERIES_BLOCKS_1675_SSOT * p;
+        let b0 = &committed_turn_tokens[base..base + p];
+        let b1 = &committed_turn_tokens[base + p..base + 2 * p];
+        let b2 = &committed_turn_tokens[base + 2 * p..base + 3 * p];
+        let b3 = &committed_turn_tokens[base + 3 * p..n];
+        let mut changing_cols = 0usize;
+        let mut out = [0u32; MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT];
+
+        for col in 0..p {
+            let t0 = b0[col];
+            let t1 = b1[col];
+            let t2 = b2[col];
+            let t3 = b3[col];
+            if t0 == t1 && t1 == t2 && t2 == t3 {
+                if col < MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT {
+                    out[col] = t3;
+                }
+                continue;
+            }
+            changing_cols += 1;
+            if changing_cols > max_chg {
+                continue 'period_loop;
+            }
+            let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                table.num_for_id(t0),
+                table.num_for_id(t1),
+                table.num_for_id(t2),
+                table.num_for_id(t3),
+            ) else {
+                continue 'period_loop;
+            };
+            let d1 = (v1 as i32) - (v0 as i32);
+            let d2 = (v2 as i32) - (v1 as i32);
+            let d3 = (v3 as i32) - (v2 as i32);
+            if d1 == 0 || d1 != d2 || d2 != d3 {
+                continue 'period_loop;
+            }
+            if col < MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT {
+                let abs_d = d1.unsigned_abs() as u64;
+                let is_neg = d1 < 0;
+                if !mg_decimal_series_next_in_range_1675_ir(v3 as u64, abs_d, is_neg) {
+                    continue 'period_loop;
+                }
+                let next_val =
+                    mg_decimal_series_next_val_1675_ir(v3 as u64, abs_d, is_neg) as usize;
+                let Some(next_id) = table.id_for_num(next_val) else {
+                    continue 'period_loop;
+                };
+                out[col] = next_id;
+            }
+        }
+
+        if mg_decimal_series_period_admissible_1675_ir(p as u64, n as u64, changing_cols as u64) {
+            return Some((p, out));
+        }
+    }
+    None
 }

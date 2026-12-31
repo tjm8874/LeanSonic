@@ -1225,4 +1225,38 @@ theorem exact_sum_perm_invariant_1246 {xs ys : List Int} (h : xs.Perm ys) :
   | swap _ _ _ => simp; omega
   | trans _ _ ih1 ih2 => exact ih1.trans ih2
 
+-- ============================================================================
+-- Phase 26 (Issue #1696): Tile-First `ldmatrix.x4` & `BM = 128` 4x Key-Reuse
+-- QSA Block Scorer (`0-ULP`, `STACK: 0`, `64 KiB` SMEM Carveout Preserved)
+-- ============================================================================
+
+/-- Hardware-measured (`cuobjdump --dump-resource-usage` on `sm_120a`) Issue `#1696`
+    zero-spill (`STACK: 0`, `LOCAL: 0`, `STL/LDL: 0`) `BM = 128` (`512` threads = `16` warps ×
+    `2` A-tiles/warp, `110 <= 128` regs, `16,384 B` SMEM) 4x pooled-key-reuse QSA scorer. -/
+def q4V3150QsaIndexer1696Kernels : List KernelResourceSpec := [
+  launch "q4_pf_qsa_score_blocks_tc"            256  64 16384 3 64,
+  launch "q4_pf_qsa_score_blocks_tc_bm128_1696" 512 110 16384 1 64]
+
+/-- **Theorem (`q4_v3150_qsa_indexer_1696_sm120_resources`, Issue #1696)**:
+    Both `#1696` Tile-First `ldmatrix.x4` QSA block-scoring kernels (`BM = 32` at `3 CTAs/SM`
+    and `BM = 128` at `1 CTA/SM`) satisfy `checkSm120Kernel` inside Blackwell's `64 KiB` SMEM
+    carveout (`64 KiB` L1 preserved, `STACK: 0`, `LOCAL: 0`). -/
+theorem q4_v3150_qsa_indexer_1696_sm120_resources :
+    q4V3150QsaIndexer1696Kernels.all checkSm120Kernel = true := by
+  decide
+
+/-- **Theorem (`q4_pf_qsa_score_ldmatrix_x4_bank_free_1696`, Issue #1696)**:
+    For every `ksPair < 4`, `sub < 4` (`lane >> 3`), and distinct rows `r1 < 8`, `r2 < 8` (`r1 ≠ r2`):
+    1. Swizzled `uint4` offset `((ksPair * 4 + sub) ^^^ r1) * 4` stays `< 60` (`+ 4 <= 64` row stride).
+    2. The 8 row pointers of each `ldmatrix.sync.aligned.m8n8.x4.shared.b16` sub-matrix hit
+       8 pairwise-disjoint 4-bank groups `(((ksPair * 4 + sub) ^^^ r) * 4) % 32` (`0` bank conflicts). -/
+theorem q4_pf_qsa_score_ldmatrix_x4_bank_free_1696
+    (ksPair sub : Fin 4) (r1 r2 : Fin 8) :
+    ((ksPair.val * 4 + sub.val) ^^^ r1.val) * 4 + 4 ≤ 64 ∧
+    (r1 ≠ r2 →
+      (((ksPair.val * 4 + sub.val) ^^^ r1.val) * 4) % 32 ≠
+      (((ksPair.val * 4 + sub.val) ^^^ r2.val) * 4) % 32) := by
+  revert ksPair sub r1 r2
+  decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
