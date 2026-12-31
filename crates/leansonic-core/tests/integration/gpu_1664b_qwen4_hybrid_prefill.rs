@@ -244,7 +244,7 @@ fn red_green_1664b_dual_pf_partition_completeness_disjointness_and_vmm_shrink_gr
 fn gpu_1664b_dual_w4a4_bm64_exact_memcheck_and_0ulp() {
     let ctx = CudaContextHandle::init(0).expect("CUDA context");
     let src = leansonic_core::qwen4_gpu::inline_qwen4_cuda(include_str!(
-        "../../../kernels/qwen4_sm120.cu"
+        "../../../../kernels/qwen4_sm120.cu"
     ));
     let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120").expect("compile qwen4_sm120.cu");
     let mut module: CUmodule = core::ptr::null_mut();

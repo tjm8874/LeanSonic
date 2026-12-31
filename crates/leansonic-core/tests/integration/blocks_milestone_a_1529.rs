@@ -39,17 +39,17 @@ fn milestone_a_cuda_block_headers_expand_cleanly_for_nvrtc() {
     assert!(mg_df2.contains("namespace leansonic::blocks::dflash2"));
     assert!(mg_df2.contains("mg_df2_bidir_attn_tc"));
 
-    let q38_gdn = inline_common_cuda(include_str!("../../../kernels/qwen38_gdn_wy_sm120.cu"));
+    let q38_gdn = inline_common_cuda(include_str!("../../../../kernels/qwen38_gdn_wy_sm120.cu"));
     assert!(!q38_gdn.contains("#include \"blocks/"));
     assert!(q38_gdn.contains("namespace leansonic::blocks::gdn"));
 
-    let q38_qsa = inline_common_cuda(include_str!("../../../kernels/qwen38_qsa_sm120.cu"));
+    let q38_qsa = inline_common_cuda(include_str!("../../../../kernels/qwen38_qsa_sm120.cu"));
     assert!(!q38_qsa.contains("#include \"blocks/"));
     assert!(q38_qsa.contains("namespace leansonic::blocks::qsa"));
     assert!(q38_qsa.contains("leansonic::blocks::qsa::qsa_warp_minmax"));
 
     let q4_h1 = inline_common_cuda(include_str!(
-        "../../../kernels/include/qwen4/01_helpers_and_decode.cuh"
+        "../../../../kernels/include/qwen4/01_helpers_and_decode.cuh"
     ));
     assert!(!q4_h1.contains("#include \"blocks/"));
     assert!(q4_h1.contains("namespace leansonic::blocks::gdn"));

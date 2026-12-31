@@ -884,7 +884,7 @@ impl Qwen38GpuEngine {
         };
 
         let basin_kv = if use_basin_kv {
-            let rt = Q38BasinKvRuntime::new(basin_cfg, &layers);
+            let rt = Q38BasinKvRuntime::new(basin_cfg, &layers)?;
             let n_qsa = rt.stores.len();
             let sparse_mib = (n_qsa * kv_cap * Q38_QSA_N_KV * Q38_QSA_HD * 4) / (1024 * 1024);
             let dense_mib = (n_qsa * max_ctx * Q38_QSA_N_KV * Q38_QSA_HD * 4) / (1024 * 1024);

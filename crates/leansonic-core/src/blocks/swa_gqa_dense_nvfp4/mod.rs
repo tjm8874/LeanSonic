@@ -2056,9 +2056,16 @@ impl SwaGqaDenseNvfp4Engine {
         let batch_out_ids_buf = DeviceBuf::alloc_zeroed(&ctx, 16 * DF2_BLOCK * 4)?;
         let full_step_meta = DeviceBuf::alloc_zeroed(&ctx, 8)?;
         let basin_slots = if let Some(cfg) = basin_cfg {
-            vec![(0..MG_FULL_LAYERS)
-                .map(|_| crate::basin_kv::BasinKvHostSlot::new(cfg, MG_KV_HEADS, MG_HEAD_DIM, 0))
-                .collect::<Vec<_>>()]
+            let mut layer_slots = Vec::with_capacity(MG_FULL_LAYERS);
+            for _ in 0..MG_FULL_LAYERS {
+                layer_slots.push(crate::basin_kv::BasinKvHostSlot::try_new(
+                    cfg,
+                    MG_KV_HEADS,
+                    MG_HEAD_DIM,
+                    0,
+                )?);
+            }
+            vec![layer_slots]
         } else {
             Vec::new()
         };

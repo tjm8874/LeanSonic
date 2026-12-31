@@ -316,6 +316,156 @@ def irBasinColdPostAppendFits1638Expr : BoolExpr :=
   .le (.satAdd (.satAdd (.var "post_idx_bytes") (.var "post_cache_bytes")) (.var "post_tail_bytes"))
     (.var "host_budget_bytes")
 
+-- ============================================================================
+-- Issues #1683 & #1684: HostRam SphereIndex Budget Delta & NvmeCold Backing Coherence
+-- ============================================================================
+
+/-- Exact HostRam byte delta for appending `nToks` tokens starting from `pendingCount` partial tail (`#1683`),
+    counting both quantized K/V codes+scales AND newly completed `SphereBlock` index entries. -/
+def basinHostRamAddBytes1683
+    (pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes : Nat) : Nat :=
+  let effBs := Nat.max blockSize 1
+  let newBlocks := (satAdd64 pendingCount nToks) / effBs
+  let codeScaleBytes := satMul64 nToks perTokBytes
+  let idxBytes := satMul64 (satMul64 newBlocks nKv) sphereEntryBytes
+  satAdd64 codeScaleBytes idxBytes
+
+/-- Fail-closed HostRam pre-append budget check including newly completed `SphereBlock` index bytes (`#1683`). -/
+def basinHostRamPostAppendFits1683
+    (usedBytes pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes hostBudgetBytes : Nat) : Bool :=
+  let addBytes :=
+    basinHostRamAddBytes1683 pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes
+  decide (satAdd64 usedBytes addBytes ≤ hostBudgetBytes)
+
+/-- **Theorem 7 (`basin_host_ram_post_append_budget_sound_1683`)**:
+    Whenever `0 < blockSize`, `basinHostRamPostAppendFits1683` returns `true`, and intermediate sums fit in `u64`,
+    post-append HostRam footprint (`used + nToks * perTok + ((pending + nToks) / blockSize) * nKv * sphereEntry`)
+    is `≤ hostBudgetBytes`. -/
+theorem basin_host_ram_post_append_budget_sound_1683
+    (usedBytes pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes hostBudgetBytes : Nat)
+    (hBsPos : 0 < blockSize)
+    (hNoOv :
+      pendingCount + nToks ≤ u64MaxNat ∧
+      ((pendingCount + nToks) / blockSize) * nKv ≤ u64MaxNat ∧
+      usedBytes + nToks * perTokBytes +
+        ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes ≤ u64MaxNat)
+    (hFits :
+      basinHostRamPostAppendFits1683
+        usedBytes pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes hostBudgetBytes = true) :
+    usedBytes + nToks * perTokBytes +
+      ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes ≤ hostBudgetBytes := by
+  rcases hNoOv with ⟨hPend, hKv, hTot⟩
+  unfold basinHostRamPostAppendFits1683 basinHostRamAddBytes1683 satAdd64 satMul64 u64MaxNat at *
+  dsimp only at hFits
+  have hBs : Nat.max blockSize 1 = blockSize := Nat.max_eq_left hBsPos
+  rw [hBs] at hFits
+  have hM1 : Nat.min 18446744073709551615 (pendingCount + nToks) = pendingCount + nToks :=
+    Nat.min_eq_right hPend
+  rw [hM1] at hFits
+  have hM2 : Nat.min 18446744073709551615 (nToks * perTokBytes) = nToks * perTokBytes :=
+    Nat.min_eq_right (by omega)
+  have hM3 :
+      Nat.min 18446744073709551615 (((pendingCount + nToks) / blockSize) * nKv) =
+      ((pendingCount + nToks) / blockSize) * nKv :=
+    Nat.min_eq_right hKv
+  rw [hM2, hM3] at hFits
+  have hM4 :
+      Nat.min 18446744073709551615
+        (((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes) =
+      ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes :=
+    Nat.min_eq_right (by omega)
+  rw [hM4] at hFits
+  have hM5 :
+      Nat.min 18446744073709551615
+        (nToks * perTokBytes +
+          ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes) =
+      nToks * perTokBytes +
+        ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes :=
+    Nat.min_eq_right (by omega)
+  rw [hM5] at hFits
+  have hM6 :
+      Nat.min 18446744073709551615
+        (usedBytes +
+          (nToks * perTokBytes +
+            ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes)) =
+      usedBytes + nToks * perTokBytes +
+        ((pendingCount + nToks) / blockSize) * nKv * sphereEntryBytes := by
+    rw [← Nat.add_assoc]
+    exact Nat.min_eq_right hTot
+  rw [hM6] at hFits
+  exact of_decide_eq_true hFits
+
+/-- **Theorem 8 (`basin_host_ram_q38_boundary_1683`)**:
+    On Qwen3.8 QSA (`bs=32, nKv=2, perTok=1040, sphereEntry=140, budget=1 MiB`), `999` tokens
+    uses `1,047,640 B <= 1,048,576 B` (`true`), whereas `1,000` (`1,048,680 B`, `+104 B`) and
+    `1,008` (`1,057,000 B`, `+8,424 B`) are strictly rejected (`false`). -/
+theorem basin_host_ram_q38_boundary_1683 :
+    basinHostRamAddBytes1683 0 999 32 2 1040 140 = 1047640 ∧
+    basinHostRamPostAppendFits1683 0 0 999 32 2 1040 140 1048576 = true ∧
+    basinHostRamAddBytes1683 0 1000 32 2 1040 140 = 1048680 ∧
+    basinHostRamPostAppendFits1683 0 0 1000 32 2 1040 140 1048576 = false ∧
+    basinHostRamAddBytes1683 0 1008 32 2 1040 140 = 1057000 ∧
+    basinHostRamPostAppendFits1683 0 0 1008 32 2 1040 140 1048576 = false := by
+  decide
+
+/-- Fail-closed tier/backing coherence predicate (`#1684`):
+    An active `NvmeCold` slot MUST possess an initialized cold backing store (`hasColdBacking = true`). -/
+def basinColdTierBackingCoherent1684 (tierIsNvme activeDims hasColdBacking : Bool) : Bool :=
+  !tierIsNvme || !activeDims || hasColdBacking
+
+/-- **Theorem 9 (`basin_cold_missing_backing_rejected_1684`)**:
+    When `tierIsNvme = true` and `activeDims = true`, missing `cold_backing` (`false`) is rejected,
+    preventing silent HostRam block accumulation under an `NvmeCold` configuration. -/
+theorem basin_cold_missing_backing_rejected_1684 (activeDims hasColdBacking : Bool) :
+    basinColdTierBackingCoherent1684 true true false = false ∧
+    basinColdTierBackingCoherent1684 true true true = true ∧
+    basinColdTierBackingCoherent1684 false activeDims hasColdBacking = true := by
+  cases activeDims <;> cases hasColdBacking <;> decide
+
+def irBasinHostRamAddBytes1683Expr : U64Expr :=
+  .letU64 "new_blocks"
+    (.div (.satAdd (.var "pending_count") (.var "n_toks")) (.max (.var "block_size") (.lit 1)))
+    (.satAdd
+      (.satMul (.var "n_toks") (.var "per_tok_bytes"))
+      (.satMul (.satMul (.var "new_blocks") (.var "n_kv")) (.var "sphere_entry_bytes")))
+
+def irBasinHostRamPostAppendFits1683Expr : BoolExpr :=
+  .letU64 "add_bytes" irBasinHostRamAddBytes1683Expr
+    (.le (.satAdd (.var "used_bytes") (.var "add_bytes")) (.var "host_budget_bytes"))
+
+def irBasinColdTierBackingCoherent1684Expr : BoolExpr :=
+  .or (.or (.not (.var "tier_is_nvme")) (.not (.var "active_dims"))) (.var "has_cold_backing")
+
+theorem ir_basin_drift_1683_1684_equiv
+    (usedBytes pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes hostBudgetBytes : Nat)
+    (tierIsNvme activeDims hasColdBacking : Bool) :
+    let env : Env :=
+      { u64Val := fun k =>
+          match k with
+          | "used_bytes" => usedBytes | "pending_count" => pendingCount
+          | "n_toks" => nToks | "block_size" => blockSize | "n_kv" => nKv
+          | "per_tok_bytes" => perTokBytes | "sphere_entry_bytes" => sphereEntryBytes
+          | "host_budget_bytes" => hostBudgetBytes | _ => 0
+        boolVal := fun k =>
+          match k with
+          | "tier_is_nvme" => tierIsNvme | "active_dims" => activeDims
+          | "has_cold_backing" => hasColdBacking | _ => false }
+    evalU64 env irBasinHostRamAddBytes1683Expr =
+      basinHostRamAddBytes1683 pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes ∧
+    evalBool env irBasinHostRamPostAppendFits1683Expr =
+      basinHostRamPostAppendFits1683
+        usedBytes pendingCount nToks blockSize nKv perTokBytes sphereEntryBytes hostBudgetBytes ∧
+    evalBool env irBasinColdTierBackingCoherent1684Expr =
+      basinColdTierBackingCoherent1684 tierIsNvme activeDims hasColdBacking := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [irBasinHostRamAddBytes1683Expr, basinHostRamAddBytes1683, Env.bindU64, evalU64, u64MaxNat]
+  · simp [irBasinHostRamPostAppendFits1683Expr, irBasinHostRamAddBytes1683Expr,
+      basinHostRamPostAppendFits1683, basinHostRamAddBytes1683,
+      Env.bindU64, evalBool, evalU64, u64MaxNat]
+    rfl
+  · cases tierIsNvme <;> cases activeDims <;> cases hasColdBacking <;>
+      simp [irBasinColdTierBackingCoherent1684Expr, basinColdTierBackingCoherent1684, evalBool]
+
 theorem ir_basin_cold_post_append_fits_1638_equiv
     (postIdxBytes postCacheBytes postTailBytes hostBudgetBytes : Nat) :
     evalBool
@@ -402,6 +552,18 @@ def basinKvColdTier1628Fns : List FnDecl :=
       doc := "SSOT #1638: fail-closed post-append Host RAM budget check (SphereIndex + hotCache + partialTail <= budget)."
       params := [("post_idx_bytes", .u64), ("post_cache_bytes", .u64), ("post_tail_bytes", .u64), ("host_budget_bytes", .u64)]
       body := .retBool irBasinColdPostAppendFits1638Expr }
+  , { name := "basin_host_ram_add_bytes_1683_ir"
+      doc := "SSOT #1683: exact HostRam append byte delta including newly completed SphereBlock index entries."
+      params := [("pending_count", .u64), ("n_toks", .u64), ("block_size", .u64), ("n_kv", .u64), ("per_tok_bytes", .u64), ("sphere_entry_bytes", .u64)]
+      body := .retU64 irBasinHostRamAddBytes1683Expr }
+  , { name := "basin_host_ram_post_append_fits_1683_ir"
+      doc := "SSOT #1683: fail-closed HostRam pre-append budget check including newly completed SphereBlock index bytes."
+      params := [("used_bytes", .u64), ("pending_count", .u64), ("n_toks", .u64), ("block_size", .u64), ("n_kv", .u64), ("per_tok_bytes", .u64), ("sphere_entry_bytes", .u64), ("host_budget_bytes", .u64)]
+      body := .retBool irBasinHostRamPostAppendFits1683Expr }
+  , { name := "basin_cold_tier_backing_coherent_1684_ir"
+      doc := "SSOT #1684: fail-closed guard rejecting NvmeCold slots whose cold backing failed to initialize."
+      params := [("tier_is_nvme", .bool), ("active_dims", .bool), ("has_cold_backing", .bool)]
+      body := .retBool irBasinColdTierBackingCoherent1684Expr }
   ]
 
 end LeanSonic.Proofs.BasinKvColdTier1628

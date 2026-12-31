@@ -152,7 +152,7 @@ fn ssot_1442_qwen4_prefill_and_gdn_qsa_guards() {
 
 #[test]
 fn ssot_1442_qwen4_inlined_cuda_includes_verified_cuh_after_nvrtc_typedefs() {
-    let inlined = inline_qwen4_cuda(include_str!("../../../kernels/qwen4_sm120.cu"));
+    let inlined = inline_qwen4_cuda(include_str!("../../../../kernels/qwen4_sm120.cu"));
     assert!(!inlined.contains("#include \"include/"));
     let typedef_pos = inlined
         .find("typedef unsigned int uint32_t;")

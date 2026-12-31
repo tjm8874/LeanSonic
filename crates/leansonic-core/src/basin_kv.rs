@@ -668,6 +668,8 @@ pub struct BasinKvHostSlot {
     authority_mask: Option<AuthorityKvMask>,
     /// Optional opt-in NVMe Cold Tier backing (`#1628`). `None` when `cfg.tier == HostRam`.
     cold: Option<BasinKvColdBacking>,
+    /// Initialization failure captured when `cfg.tier == NvmeCold` could not create its backing file (`#1684`).
+    cold_init_error: Option<String>,
     /// Number of complete blocks already flushed to `cold` (always `0` when `cold.is_none()`).
     cold_flushed_blocks: usize,
 }
@@ -677,7 +679,35 @@ impl BasinKvHostSlot {
         Self::with_cold_dir(cfg, n_kv, head_dim, rope_dim, None)
     }
 
-    /// Construct a `BasinKvHostSlot` with an explicit optional NVMe directory override (`#1628`).
+    /// Fallible constructor that rejects `NvmeCold` initialization errors immediately (`#1684`).
+    pub fn try_new(
+        cfg: BasinKvConfig,
+        n_kv: usize,
+        head_dim: usize,
+        rope_dim: usize,
+    ) -> Result<Self, String> {
+        Self::try_with_cold_dir(cfg, n_kv, head_dim, rope_dim, None)
+    }
+
+    /// Fallible constructor with explicit NVMe directory override (`#1684`).
+    pub fn try_with_cold_dir(
+        cfg: BasinKvConfig,
+        n_kv: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        cold_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        let slot = Self::with_cold_dir(cfg, n_kv, head_dim, rope_dim, cold_dir);
+        if let Some(ref err) = slot.cold_init_error {
+            return Err(err.clone());
+        }
+        Ok(slot)
+    }
+
+    /// Construct a `BasinKvHostSlot` with an explicit optional NVMe directory override (`#1628`, `#1684`).
+    /// If `cfg.tier == NvmeCold` and backing creation fails, records `cold_init_error` so any
+    /// pre-append check fails closed with the exact initialization error rather than silently
+    /// retaining blocks in Host RAM.
     pub fn with_cold_dir(
         mut cfg: BasinKvConfig,
         n_kv: usize,
@@ -691,7 +721,7 @@ impl BasinKvHostSlot {
         cfg.cold_lookahead =
             crate::generated_low_ir::basin_cold_clamp_lookahead_1628_ir(cfg.cold_lookahead as u64)
                 as usize;
-        let cold = if cfg.tier.is_nvme() && n_kv > 0 && head_dim > 0 {
+        let (cold, cold_init_error) = if cfg.tier.is_nvme() && n_kv > 0 && head_dim > 0 {
             let h_bytes = match cfg.host_format {
                 HostKvFormat::Int8 => head_dim,
                 HostKvFormat::WhtInt4 => head_dim / 2,
@@ -699,9 +729,12 @@ impl BasinKvHostSlot {
             let layout = ColdBlockLayout::new(cfg.block_size, n_kv, h_bytes);
             let sink_blocks = cfg.sinks / cfg.block_size;
             let budget_bytes = cfg.cold_ram_cache_mib.saturating_mul(1024 * 1024);
-            BasinKvColdBacking::new(layout, sink_blocks, budget_bytes, cold_dir).ok()
+            match BasinKvColdBacking::new(layout, sink_blocks, budget_bytes, cold_dir) {
+                Ok(b) => (Some(b), None),
+                Err(e) => (None, Some(e)),
+            }
         } else {
-            None
+            (None, None)
         };
         Self {
             cfg,
@@ -718,8 +751,15 @@ impl BasinKvHostSlot {
             pending_count: 0,
             authority_mask: None,
             cold,
+            cold_init_error,
             cold_flushed_blocks: 0,
         }
+    }
+
+    /// Returns the NVMe backing initialization error if `cfg.tier == NvmeCold` failed to open (`#1684`).
+    #[inline]
+    pub fn cold_init_error(&self) -> Option<&str> {
+        self.cold_init_error.as_deref()
     }
 
     /// Borrow the active NVMe Cold Tier backing store (`None` when `HostRam` default tier is active).
@@ -787,18 +827,30 @@ impl BasinKvHostSlot {
         }
     }
 
-    /// Fail-closed pre-append Host RAM budget check (`#1403` HostRam / `#1638` NvmeCold).
+    /// Fail-closed pre-append Host RAM budget & tier coherence check (`#1403` / `#1638` / `#1683` / `#1684`).
     /// Must run before any mutation so a rejected append leaves `total_tokens` and contents intact.
     fn check_append_host_budget(&self, n_toks: usize) -> Result<(), String> {
+        let active_dims = self.n_kv > 0 && self.head_dim > 0;
+        if !crate::generated_low_ir::basin_cold_tier_backing_coherent_1684_ir(
+            self.cfg.tier.is_nvme(),
+            active_dims,
+            self.cold.is_some(),
+        ) {
+            let reason = self
+                .cold_init_error
+                .as_deref()
+                .unwrap_or("NvmeCold backing was not initialized");
+            return Err(format!("BasinKV NvmeCold initialization failed ({reason})"));
+        }
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
         let per_tok_bytes = 2 * per_tok_code_bytes
             + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT;
+        let sphere_entry_bytes =
+            self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT;
         if let Some(ref cold) = self.cold {
             let total_pending = self.pending_count.saturating_add(n_toks);
             let new_blocks = total_pending / self.cfg.block_size;
             let rem_tail_toks = total_pending % self.cfg.block_size;
-            let sphere_entry_bytes =
-                self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT;
             let post_idx_bytes = self
                 .sphere_blocks
                 .len()
@@ -822,16 +874,27 @@ impl BasinKvHostSlot {
                 ));
             }
         } else {
-            let add_bytes = n_toks.saturating_mul(per_tok_bytes);
-            if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
-                self.host_bytes_used() as u64,
-                add_bytes as u64,
+            let used_bytes = self.host_bytes_used();
+            let add_bytes = crate::generated_low_ir::basin_host_ram_add_bytes_1683_ir(
+                self.pending_count as u64,
+                n_toks as u64,
+                self.cfg.block_size as u64,
+                self.n_kv as u64,
+                per_tok_bytes as u64,
+                sphere_entry_bytes as u64,
+            );
+            if !crate::generated_low_ir::basin_host_ram_post_append_fits_1683_ir(
+                used_bytes as u64,
+                self.pending_count as u64,
+                n_toks as u64,
+                self.cfg.block_size as u64,
+                self.n_kv as u64,
+                per_tok_bytes as u64,
+                sphere_entry_bytes as u64,
                 self.cfg.host_budget_bytes as u64,
             ) {
                 return Err(format!(
-                    "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
-                    self.host_bytes_used(),
-                    add_bytes,
+                    "BasinKV host RAM budget exceeded ({used_bytes} + {add_bytes} > {} bytes)",
                     self.cfg.host_budget_bytes
                 ));
             }
