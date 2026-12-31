@@ -191,4 +191,5 @@ import LeanSonic.Proofs.Step4GpuAndSpecOpt1671_1696
 import LeanSonic.Proofs.CudaFfiUnsafeContracts
 import LeanSonic.Proofs.SelfSsotAudit32_33_1668_1694
 import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
+import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
 import LeanSonic.Export.PlanFfi

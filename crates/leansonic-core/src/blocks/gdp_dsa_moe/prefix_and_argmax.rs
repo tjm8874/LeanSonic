@@ -2041,7 +2041,15 @@ impl NemoChonkGpuEngine {
         seq_len: usize,
         stream: CUstream,
     ) -> Result<(CUdeviceptr, i32), String> {
-        self.launch_dsa_indexer_single_impl(kv, dsa, x_ptr, seq_len, true, stream)
+        self.launch_dsa_indexer_single_impl(
+            kv,
+            dsa,
+            x_ptr,
+            seq_len,
+            true,
+            self.idx_topk_dev.ptr,
+            stream,
+        )
     }
 
     pub(crate) unsafe fn launch_dsa_indexer_single_raw(
@@ -2052,9 +2060,32 @@ impl NemoChonkGpuEngine {
         seq_len: usize,
         stream: CUstream,
     ) -> Result<(CUdeviceptr, i32), String> {
-        self.launch_dsa_indexer_single_impl(kv, dsa, x_ptr, seq_len, false, stream)
+        self.launch_dsa_indexer_single_impl(
+            kv,
+            dsa,
+            x_ptr,
+            seq_len,
+            false,
+            self.idx_topk_dev.ptr,
+            stream,
+        )
     }
 
+    /// Issue `#1702` Arm B0: runs single-row INT8 DSA indexer directly into caller-supplied
+    /// `dst_topk_ptr` (`topk_b16 + t * 8192`), eliminating per-row `8,192 B` D2D copy!
+    pub(crate) unsafe fn launch_dsa_indexer_single_to_raw(
+        &self,
+        kv: &NcDsaKvLayer,
+        dsa: &DsaMixerGpu,
+        x_ptr: CUdeviceptr,
+        seq_len: usize,
+        dst_topk_ptr: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<(CUdeviceptr, i32), String> {
+        self.launch_dsa_indexer_single_impl(kv, dsa, x_ptr, seq_len, false, dst_topk_ptr, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn launch_dsa_indexer_single_impl(
         &self,
         kv: &NcDsaKvLayer,
@@ -2062,6 +2093,7 @@ impl NemoChonkGpuEngine {
         x_ptr: CUdeviceptr,
         seq_len: usize,
         is_single_decode: bool,
+        dst_topk_ptr: CUdeviceptr,
         stream: CUstream,
     ) -> Result<(CUdeviceptr, i32), String> {
         {
@@ -2187,13 +2219,13 @@ impl NemoChonkGpuEngine {
             self.launch_dsa_topk2048_dispatch_raw(
                 self.idx_scores.ptr,
                 self.idx_hist_single.ptr,
-                self.idx_topk_dev.ptr,
+                dst_topk_ptr,
                 pos0 as usize,
                 1,
                 self.max_ctx,
                 stream,
             )?;
-            return Ok((self.idx_topk_dev.ptr, NC_DSA_TOPK as i32));
+            return Ok((dst_topk_ptr, NC_DSA_TOPK as i32));
         }
 
         // BF16 exact host sort fallback

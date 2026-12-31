@@ -95,10 +95,9 @@ use crate::generated_spec::{
     NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT, NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT,
     NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT, NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT,
     NC_OUT_PROJ_FULL_LOGITS_1398_SSOT, NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
-    NC_OUT_PROJ_NONE_1398_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
-    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT,
-    NC_WIDE_MAX_FORGET_SSOT, NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT,
+    NC_OUT_PROJ_NONE_1398_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT,
+    NC_TOP_K_SSOT, NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT,
+    NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT, NC_WIDE_SUFFIX_LAZY_SCRATCH_MIN_FREE_BYTES_1678_SSOT,
     NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT, NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT,
 };
 use crate::pattern_extrap::{
@@ -460,6 +459,13 @@ pub(crate) struct NcKernelFns {
     pub(crate) moe_group_dedup_b16_1680: CUfunction,
     pub(crate) moe_nvfp4_w1_dedup_b16_1680: CUfunction,
     pub(crate) moe_nvfp4_w2_dedup_b16_1680: CUfunction,
+    // Wave 2 (`#1702`, `#1715`, `#1716`, `#1724`)
+    pub(crate) moe_group_dedup_b32_1716: CUfunction,
+    pub(crate) moe_nvfp4_w1_dedup_b32_1716: CUfunction,
+    pub(crate) moe_nvfp4_w2_dedup_b32_1716: CUfunction,
+    pub(crate) moe_group_dedup_b16_5warp_1724: CUfunction,
+    pub(crate) dsa_indexer_scores_hist_multislot_int8_1702: CUfunction,
+    pub(crate) dsa_topk2048_select_multislot_1702: CUfunction,
 }
 
 impl NcKernelFns {
@@ -604,6 +610,14 @@ impl NcKernelFns {
             moe_group_dedup_b16_1680: get_fn("nc_moe_group_dedup_b16_1680")?,
             moe_nvfp4_w1_dedup_b16_1680: get_fn("nc_moe_nvfp4_w1_dedup_b16_1680")?,
             moe_nvfp4_w2_dedup_b16_1680: get_fn("nc_moe_nvfp4_w2_dedup_b16_1680")?,
+            moe_group_dedup_b32_1716: get_fn("nc_moe_group_dedup_b32_1716")?,
+            moe_nvfp4_w1_dedup_b32_1716: get_fn("nc_moe_nvfp4_w1_dedup_b32_1716")?,
+            moe_nvfp4_w2_dedup_b32_1716: get_fn("nc_moe_nvfp4_w2_dedup_b32_1716")?,
+            moe_group_dedup_b16_5warp_1724: get_fn("nc_moe_group_dedup_b16_5warp_1724")?,
+            dsa_indexer_scores_hist_multislot_int8_1702: get_fn(
+                "nc_dsa_indexer_scores_hist_multislot_int8_1702",
+            )?,
+            dsa_topk2048_select_multislot_1702: get_fn("nc_dsa_topk2048_select_multislot_1702")?,
         })
     }
 }
@@ -1301,6 +1315,8 @@ pub struct NemoChonkGpuEngine {
     pub(crate) moe_uniq_ids: DeviceBuf,        // [40] I32 (dedup verify MoE B<=4)
     pub(crate) moe_uniq_mask: DeviceBuf,       // [40] U32
     pub(crate) moe_uniq_slots: DeviceBuf,      // [40] U32
+    pub(crate) moe_uniq_ids_b32: DeviceBuf,    // [320] I32 (Issue #1716: B<=32 wide verify dedup)
+    pub(crate) moe_uniq_packed_b32: DeviceBuf, // [320] U32 (Issue #1716: 9-bit MAX_GROUP_K=3 packed)
     pub(crate) logits_f32: DeviceBuf,          // [262144] F32
     pub(crate) argmax_vals: DeviceBuf,         // [256] F32
     pub(crate) argmax_ids: DeviceBuf,          // [256] U32
@@ -1368,6 +1384,10 @@ pub struct NemoChonkGpuEngine {
     pub(crate) macro_prefill: Option<NcMacroPrefillScratch>,
     // Issue #1680: Multi-slot (`C = 2..16`) per-slot GDP/DSA state pool & graph cache
     pub(crate) multislot_pool: Option<multislot::NcMultiSlotPool>,
+    // Wave 2 (`#1702`, `#1716`, `#1724`): load-time cached toggles
+    pub(crate) wide_offload_1716: bool,
+    pub(crate) dsa_ms_idx_mode_1702: u8,
+    pub(crate) moe_dedup_5warp_1724: bool,
 }
 
 unsafe impl Send for NemoChonkGpuEngine {}
@@ -2016,6 +2036,14 @@ impl NemoChonkGpuEngine {
         let moe_uniq_ids = DeviceBuf::alloc_zeroed(&ctx, NC_MTP_MAX_B * NC_MOE_TOPK * 4)?;
         let moe_uniq_mask = DeviceBuf::alloc_zeroed(&ctx, NC_MTP_MAX_B * NC_MOE_TOPK * 4)?;
         let moe_uniq_slots = DeviceBuf::alloc_zeroed(&ctx, NC_MTP_MAX_B * NC_MOE_TOPK * 4)?;
+        let moe_uniq_ids_b32 = DeviceBuf::alloc_zeroed(
+            &ctx,
+            crate::generated_spec::NC_MOE_DEDUP_MAX_GROUPS_B32_1716_SSOT * 4,
+        )?;
+        let moe_uniq_packed_b32 = DeviceBuf::alloc_zeroed(
+            &ctx,
+            crate::generated_spec::NC_MOE_DEDUP_MAX_GROUPS_B32_1716_SSOT * 4,
+        )?;
         let logits_f32 = DeviceBuf::alloc_zeroed(&ctx, NC_VOCAB * 4)?;
         let argmax_vals = DeviceBuf::alloc_zeroed(&ctx, 256 * 4)?;
         let argmax_ids = DeviceBuf::alloc_zeroed(&ctx, 256 * 4)?;
@@ -2052,7 +2080,9 @@ impl NemoChonkGpuEngine {
             None
         };
         let offload_rt = if !nc_offload_all_resident_1387_ir(cache_slots_per_layer as u64) {
-            let max_off_b = (max_elastic_slots / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK);
+            let max_off_b = (max_elastic_slots / NC_MOE_TOPK)
+                .max(crate::generated_spec::NC_CPU_MOE_WIDE_MAX_B_1715_SSOT)
+                .clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK);
             Some(NcOffloadRuntime::new(
                 &ctx,
                 max_off_b,
@@ -2211,6 +2241,8 @@ impl NemoChonkGpuEngine {
             moe_uniq_ids,
             moe_uniq_mask,
             moe_uniq_slots,
+            moe_uniq_ids_b32,
+            moe_uniq_packed_b32,
             logits_f32,
             argmax_vals,
             argmax_ids,
@@ -2303,6 +2335,19 @@ impl NemoChonkGpuEngine {
             mtp_kv_pos: 0,
             macro_prefill: None,
             multislot_pool: None,
+            wide_offload_1716: !matches!(
+                std::env::var("LEANSONIC_NC_16GB_WIDE_1716").as_deref(),
+                Ok("0") | Ok("false")
+            ),
+            dsa_ms_idx_mode_1702: match std::env::var("LEANSONIC_NC_DSA_MS_IDX_1702").as_deref() {
+                Ok("0") | Ok("a") | Ok("A") => 0,
+                Ok("1") | Ok("b0") | Ok("B0") => 1,
+                _ => 2,
+            },
+            moe_dedup_5warp_1724: !matches!(
+                std::env::var("LEANSONIC_NC_DEDUP_5WARP_1724").as_deref(),
+                Ok("0") | Ok("false")
+            ),
         })
     }
 
@@ -2438,6 +2483,19 @@ impl NemoChonkGpuEngine {
                 self.ctx.sync_compute()?;
                 self.mtp_kv_pos =
                     (self.mtp_kv_pos + avail).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+            } else {
+                unsafe {
+                    self.sync_mtp_kv_from_h_batch_inplace(
+                        &self.pending_mtp_h[..avail * row_bytes],
+                        self.pending_mtp_h_is_bf16,
+                        &self.pending_mtp_toks[..avail],
+                        self.mtp_kv_pos,
+                        self.ctx.compute_stream,
+                    )?;
+                }
+                self.ctx.sync_compute()?;
+                self.mtp_kv_pos =
+                    (self.mtp_kv_pos + avail).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
             }
         }
         self.pending_mtp_h.clear();
@@ -2450,15 +2508,45 @@ impl NemoChonkGpuEngine {
     /// clamps by both `NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT` (`16`) and the per-layer expert cache
     /// budget (`cache_slots_per_layer / NC_MOE_TOPK`) so `h_top_ids`/`d_slot_ids` never overflow.
     pub fn pattern_verify_max_b(&self) -> usize {
-        let hw_max = if self.is_offloaded() {
-            (self.cache_slots_per_layer / NC_MOE_TOPK)
-                .clamp(NC_MTP_MAX_B, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT)
-        } else {
-            NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT
-        };
+        let cpu_cold_moe = self.offload_rt.as_ref().is_some_and(|rt| rt.cpu_cold_moe);
+        let hw_max = crate::generated_low_ir::nc_pattern_verify_hw_max_b_1716_ir(
+            self.is_offloaded(),
+            cpu_cold_moe,
+            self.wide_offload_1716,
+            self.cache_slots_per_layer as u64,
+        ) as usize;
         self.pattern_max_b_override
             .map(|v| v.clamp(NC_MTP_MAX_B, hw_max))
             .unwrap_or(hw_max)
+    }
+
+    pub fn set_wide_offload_1716(&mut self, enable: bool) {
+        self.wide_offload_1716 = enable;
+    }
+
+    /// Sets `#1702` multi-slot long-context DSA indexer mode (`0` = Arm A serial+DtoD,
+    /// `1` = Arm B0 direct Top-K, `2` = Arm B1 row-parallel independent-KV Pass 1 + Pass 2).
+    pub fn set_dsa_ms_idx_mode_1702(&mut self, mode: u8) {
+        self.dsa_ms_idx_mode_1702 = mode.min(2);
+    }
+
+    pub fn dsa_ms_idx_mode_1702(&self) -> u8 {
+        self.dsa_ms_idx_mode_1702
+    }
+
+    /// Toggles `#1724` 5-warp (`160`-thread) parallel MoE group dedup and invalidates
+    /// multi-slot CUDA Graphs so no stale graph mixes dedup kernels across ABBA arms.
+    pub fn set_moe_dedup_5warp_1724(&mut self, enable: bool) {
+        if self.moe_dedup_5warp_1724 != enable {
+            self.moe_dedup_5warp_1724 = enable;
+            if let Some(ref mut pool) = self.multislot_pool {
+                pool.decode_graphs.clear();
+            }
+        }
+    }
+
+    pub fn moe_dedup_5warp_1724(&self) -> bool {
+        self.moe_dedup_5warp_1724
     }
 
     pub fn set_mtp_depth(&mut self, depth: usize) {

@@ -16,23 +16,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::generated_low_ir::{nc_cpu_moe_batch_valid_1285_ir, nc_cpu_moe_default_threads_1313_ir};
+use crate::generated_low_ir::nc_cpu_moe_default_threads_1313_ir;
 use crate::generated_spec::{
-    NC_CPU_MOE_MAX_B_SSOT, NC_CPU_MOE_MAX_EXPERTS_SSOT, NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT,
-    NC_CPU_MOE_W1_CHUNK_ROWS_1312_SSOT, NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT,
-    NC_CPU_MOE_W2_CHUNK_ROWS_1312_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
-    NC_TOP_K_SSOT,
+    NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT, NC_CPU_MOE_W1_CHUNK_ROWS_1312_SSOT,
+    NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT, NC_CPU_MOE_W2_CHUNK_ROWS_1312_SSOT,
+    NC_CPU_MOE_WIDE_MAX_B_1715_SSOT, NC_CPU_MOE_WIDE_MAX_EXPERTS_1715_SSOT, NC_EXPERT_HIDDEN_SSOT,
+    NC_EXPERT_LATENT_SSOT, NC_TOP_K_SSOT,
 };
 use crate::moe_offload_lfu::{
     NC_W1_DATA_STRIDE, NC_W1_SCALE_STRIDE, NC_W2_DATA_STRIDE, NC_W2_SCALE_STRIDE,
 };
 
-pub const NC_CPU_MOE_MAX_B: usize = NC_CPU_MOE_MAX_B_SSOT;
-pub const NC_CPU_MOE_MAX_EXPERTS: usize = NC_CPU_MOE_MAX_EXPERTS_SSOT;
+pub const NC_CPU_MOE_MAX_B: usize = NC_CPU_MOE_WIDE_MAX_B_1715_SSOT;
+pub const NC_CPU_MOE_MAX_EXPERTS: usize = NC_CPU_MOE_WIDE_MAX_EXPERTS_1715_SSOT;
 
 #[inline]
 pub fn cpu_moe_batch_in_bounds(b: usize, n_exps: usize) -> bool {
-    nc_cpu_moe_batch_valid_1285_ir(b as u64, n_exps as u64)
+    (1..=NC_CPU_MOE_MAX_B).contains(&b) && n_exps <= NC_CPU_MOE_MAX_EXPERTS
 }
 
 /// `E2M1` 4-bit nibble lookup table (exact `f32` values).
@@ -109,13 +109,24 @@ fn clamped_relu2_16(x: f32) -> f32 {
     c * c
 }
 
-/// One deduplicated cold expert task (shared across 1..=4 speculative tokens!).
-#[derive(Clone, Copy, Debug, Default)]
+/// One deduplicated cold expert task (shared across 1..=32 active/speculative tokens, `#1715`/`#1716`).
+#[derive(Clone, Copy, Debug)]
 pub struct CpuColdExpertTask {
     pub expert_id: usize,
     pub k_act: usize,
     pub active_b: [usize; NC_CPU_MOE_MAX_B],
     pub active_w: [f32; NC_CPU_MOE_MAX_B],
+}
+
+impl Default for CpuColdExpertTask {
+    fn default() -> Self {
+        Self {
+            expert_id: 0,
+            k_act: 0,
+            active_b: [0; NC_CPU_MOE_MAX_B],
+            active_w: [0.0; NC_CPU_MOE_MAX_B],
+        }
+    }
 }
 
 /// Immutable descriptor for one in-flight CPU cold-expert batch job.
@@ -798,55 +809,70 @@ unsafe fn dot_nvfp4_row_avx512_768(
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc = [_mm512_setzero_ps(); NC_CPU_MOE_MAX_B];
-    let k_act = task.k_act;
-    let b0 = task.active_b[0];
-    let b1 = task.active_b[1];
-    let b2 = task.active_b[2];
-    let b3 = task.active_b[3];
+    let k_act = task.k_act.min(NC_CPU_MOE_MAX_B);
+    let mut kb = 0usize;
+    while kb < k_act {
+        let rem = (k_act - kb).min(4);
+        let b0 = task.active_b[kb];
+        let b1 = if rem >= 2 { task.active_b[kb + 1] } else { b0 };
+        let b2 = if rem >= 3 { task.active_b[kb + 2] } else { b0 };
+        let b3 = if rem >= 4 { task.active_b[kb + 3] } else { b0 };
+        let mut v0 = _mm512_setzero_ps();
+        let mut v1 = _mm512_setzero_ps();
+        let mut v2 = _mm512_setzero_ps();
+        let mut v3 = _mm512_setzero_ps();
 
-    for blk in 0..24 {
-        let sc = _mm512_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
-        let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
-        let lo_nib = _mm_and_si128(raw, mask_lo);
-        let hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
-        let w_ev = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo_nib)));
-        let w_od = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi_nib)));
-        let x0 = blk * 16;
+        for blk in 0..24 {
+            let sc = _mm512_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
+            let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
+            let lo_nib = _mm_and_si128(raw, mask_lo);
+            let hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
+            let w_ev = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo_nib)));
+            let w_od = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi_nib)));
+            let x0 = blk * 16;
 
-        let p0 = _mm512_fmadd_ps(
-            w_ev,
-            _mm512_loadu_ps(job.x_even[b0].as_ptr().add(x0)),
-            _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b0].as_ptr().add(x0))),
-        );
-        vacc[0] = _mm512_fmadd_ps(p0, sc, vacc[0]);
-        if k_act >= 2 {
-            let p1 = _mm512_fmadd_ps(
+            let p0 = _mm512_fmadd_ps(
                 w_ev,
-                _mm512_loadu_ps(job.x_even[b1].as_ptr().add(x0)),
-                _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b1].as_ptr().add(x0))),
+                _mm512_loadu_ps(job.x_even[b0].as_ptr().add(x0)),
+                _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b0].as_ptr().add(x0))),
             );
-            vacc[1] = _mm512_fmadd_ps(p1, sc, vacc[1]);
+            v0 = _mm512_fmadd_ps(p0, sc, v0);
+            if rem >= 2 {
+                let p1 = _mm512_fmadd_ps(
+                    w_ev,
+                    _mm512_loadu_ps(job.x_even[b1].as_ptr().add(x0)),
+                    _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b1].as_ptr().add(x0))),
+                );
+                v1 = _mm512_fmadd_ps(p1, sc, v1);
+            }
+            if rem >= 3 {
+                let p2 = _mm512_fmadd_ps(
+                    w_ev,
+                    _mm512_loadu_ps(job.x_even[b2].as_ptr().add(x0)),
+                    _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b2].as_ptr().add(x0))),
+                );
+                v2 = _mm512_fmadd_ps(p2, sc, v2);
+            }
+            if rem >= 4 {
+                let p3 = _mm512_fmadd_ps(
+                    w_ev,
+                    _mm512_loadu_ps(job.x_even[b3].as_ptr().add(x0)),
+                    _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b3].as_ptr().add(x0))),
+                );
+                v3 = _mm512_fmadd_ps(p3, sc, v3);
+            }
         }
-        if k_act >= 3 {
-            let p2 = _mm512_fmadd_ps(
-                w_ev,
-                _mm512_loadu_ps(job.x_even[b2].as_ptr().add(x0)),
-                _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b2].as_ptr().add(x0))),
-            );
-            vacc[2] = _mm512_fmadd_ps(p2, sc, vacc[2]);
+        acc[kb] = _mm512_reduce_add_ps(v0);
+        if rem >= 2 {
+            acc[kb + 1] = _mm512_reduce_add_ps(v1);
         }
-        if k_act >= 4 {
-            let p3 = _mm512_fmadd_ps(
-                w_ev,
-                _mm512_loadu_ps(job.x_even[b3].as_ptr().add(x0)),
-                _mm512_mul_ps(w_od, _mm512_loadu_ps(job.x_odd[b3].as_ptr().add(x0))),
-            );
-            vacc[3] = _mm512_fmadd_ps(p3, sc, vacc[3]);
+        if rem >= 3 {
+            acc[kb + 2] = _mm512_reduce_add_ps(v2);
         }
-    }
-    for k in 0..k_act {
-        acc[k] = _mm512_reduce_add_ps(vacc[k]);
+        if rem >= 4 {
+            acc[kb + 3] = _mm512_reduce_add_ps(v3);
+        }
+        kb += 4;
     }
 }
 
@@ -868,61 +894,80 @@ unsafe fn dot_nvfp4_row_avx512_4096_sparse(
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc = [_mm512_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let k_lim = k_act.min(NC_CPU_MOE_MAX_B);
     let stride = NC_EXPERT_HIDDEN_SSOT / 2;
     let base_e = ei * NC_CPU_MOE_MAX_B * stride;
-    let me_ptr = mid_even.as_ptr().add(base_e);
-    let mo_ptr = mid_odd.as_ptr().add(base_e);
+    let me_base = mid_even.as_ptr().add(base_e);
+    let mo_base = mid_odd.as_ptr().add(base_e);
 
-    for half in 0..2 {
-        let mut mask = if half == 0 { nz_lo } else { nz_hi };
-        let blk_base = half * 64;
-        while mask != 0 {
-            let tz = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let blk = blk_base + tz;
-            let sc = _mm512_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
-            let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
-            let lo_nib = _mm_and_si128(raw, mask_lo);
-            let hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
-            let w_ev = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo_nib)));
-            let w_od = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi_nib)));
-            let x0 = blk * 16;
+    let mut kb = 0usize;
+    while kb < k_lim {
+        let rem = (k_lim - kb).min(4);
+        let me_ptr = me_base.add(kb * stride);
+        let mo_ptr = mo_base.add(kb * stride);
+        let mut v0 = _mm512_setzero_ps();
+        let mut v1 = _mm512_setzero_ps();
+        let mut v2 = _mm512_setzero_ps();
+        let mut v3 = _mm512_setzero_ps();
 
-            let p0 = _mm512_fmadd_ps(
-                w_ev,
-                _mm512_loadu_ps(me_ptr.add(x0)),
-                _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(x0))),
-            );
-            vacc[0] = _mm512_fmadd_ps(p0, sc, vacc[0]);
-            if k_act >= 2 {
-                let p1 = _mm512_fmadd_ps(
+        for half in 0..2 {
+            let mut mask = if half == 0 { nz_lo } else { nz_hi };
+            let blk_base = half * 64;
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let blk = blk_base + tz;
+                let sc = _mm512_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
+                let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
+                let lo_nib = _mm_and_si128(raw, mask_lo);
+                let hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
+                let w_ev = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo_nib)));
+                let w_od = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi_nib)));
+                let x0 = blk * 16;
+
+                let p0 = _mm512_fmadd_ps(
                     w_ev,
-                    _mm512_loadu_ps(me_ptr.add(stride + x0)),
-                    _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(stride + x0))),
+                    _mm512_loadu_ps(me_ptr.add(x0)),
+                    _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(x0))),
                 );
-                vacc[1] = _mm512_fmadd_ps(p1, sc, vacc[1]);
-            }
-            if k_act >= 3 {
-                let p2 = _mm512_fmadd_ps(
-                    w_ev,
-                    _mm512_loadu_ps(me_ptr.add(2 * stride + x0)),
-                    _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(2 * stride + x0))),
-                );
-                vacc[2] = _mm512_fmadd_ps(p2, sc, vacc[2]);
-            }
-            if k_act >= 4 {
-                let p3 = _mm512_fmadd_ps(
-                    w_ev,
-                    _mm512_loadu_ps(me_ptr.add(3 * stride + x0)),
-                    _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(3 * stride + x0))),
-                );
-                vacc[3] = _mm512_fmadd_ps(p3, sc, vacc[3]);
+                v0 = _mm512_fmadd_ps(p0, sc, v0);
+                if rem >= 2 {
+                    let p1 = _mm512_fmadd_ps(
+                        w_ev,
+                        _mm512_loadu_ps(me_ptr.add(stride + x0)),
+                        _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(stride + x0))),
+                    );
+                    v1 = _mm512_fmadd_ps(p1, sc, v1);
+                }
+                if rem >= 3 {
+                    let p2 = _mm512_fmadd_ps(
+                        w_ev,
+                        _mm512_loadu_ps(me_ptr.add(2 * stride + x0)),
+                        _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(2 * stride + x0))),
+                    );
+                    v2 = _mm512_fmadd_ps(p2, sc, v2);
+                }
+                if rem >= 4 {
+                    let p3 = _mm512_fmadd_ps(
+                        w_ev,
+                        _mm512_loadu_ps(me_ptr.add(3 * stride + x0)),
+                        _mm512_mul_ps(w_od, _mm512_loadu_ps(mo_ptr.add(3 * stride + x0))),
+                    );
+                    v3 = _mm512_fmadd_ps(p3, sc, v3);
+                }
             }
         }
-    }
-    for k in 0..k_act {
-        acc[k] = _mm512_reduce_add_ps(vacc[k]);
+        acc[kb] = _mm512_reduce_add_ps(v0);
+        if rem >= 2 {
+            acc[kb + 1] = _mm512_reduce_add_ps(v1);
+        }
+        if rem >= 3 {
+            acc[kb + 2] = _mm512_reduce_add_ps(v2);
+        }
+        if rem >= 4 {
+            acc[kb + 3] = _mm512_reduce_add_ps(v3);
+        }
+        kb += 4;
     }
 }
 
@@ -957,104 +1002,125 @@ unsafe fn dot_nvfp4_2rows_avx2_768(
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc0 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
-    let mut vacc1 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
-    let k_act = task.k_act;
-    let b0 = task.active_b[0];
-    let b1 = task.active_b[1];
-    let b2 = task.active_b[2];
-    let b3 = task.active_b[3];
+    let k_act = task.k_act.min(NC_CPU_MOE_MAX_B);
+    let mut kb = 0usize;
+    while kb < k_act {
+        let rem = (k_act - kb).min(4);
+        let b0 = task.active_b[kb];
+        let b1 = if rem >= 2 { task.active_b[kb + 1] } else { b0 };
+        let b2 = if rem >= 3 { task.active_b[kb + 2] } else { b0 };
+        let b3 = if rem >= 4 { task.active_b[kb + 3] } else { b0 };
+        let mut v00 = _mm256_setzero_ps();
+        let mut v10 = _mm256_setzero_ps();
+        let mut v01 = _mm256_setzero_ps();
+        let mut v11 = _mm256_setzero_ps();
+        let mut v02 = _mm256_setzero_ps();
+        let mut v12 = _mm256_setzero_ps();
+        let mut v03 = _mm256_setzero_ps();
+        let mut v13 = _mm256_setzero_ps();
 
-    for blk in 0..24 {
-        let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
-        let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
-        let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
-        let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
+        for blk in 0..24 {
+            let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
+            let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
+            let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
+            let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
 
-        let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
-        let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
-        let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
-        let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
+            let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
+            let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
+            let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
+            let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
 
-        let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
-        let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
-        let w0_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
-        let w0_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
+            let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
+            let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
+            let w0_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
+            let w0_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
 
-        let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
-        let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
-        let w1_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
-        let w1_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
+            let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
+            let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
+            let w1_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
+            let w1_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
 
-        let x0 = blk * 16;
-        let xe_lo = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0));
-        let xo_lo = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0));
-        let xe_hi = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0 + 8));
-        let xo_hi = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0 + 8));
+            let x0 = blk * 16;
+            let xe_lo = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0));
+            let xo_lo = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0));
+            let xe_hi = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0 + 8));
+            let xo_hi = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0 + 8));
 
-        let p0a = _mm256_add_ps(
-            _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-            _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-        );
-        let p0b = _mm256_add_ps(
-            _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-            _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-        );
-        vacc0[0] = _mm256_fmadd_ps(p0a, sc0, vacc0[0]);
-        vacc1[0] = _mm256_fmadd_ps(p0b, sc1, vacc1[0]);
-
-        if k_act >= 2 {
-            let xe_lo = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0));
-            let xo_lo = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0));
-            let xe_hi = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0 + 8));
-            let xo_hi = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0 + 8));
-            let p1a = _mm256_add_ps(
+            let p0a = _mm256_add_ps(
                 _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
                 _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
             );
-            let p1b = _mm256_add_ps(
+            let p0b = _mm256_add_ps(
                 _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
                 _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
             );
-            vacc0[1] = _mm256_fmadd_ps(p1a, sc0, vacc0[1]);
-            vacc1[1] = _mm256_fmadd_ps(p1b, sc1, vacc1[1]);
+            v00 = _mm256_fmadd_ps(p0a, sc0, v00);
+            v10 = _mm256_fmadd_ps(p0b, sc1, v10);
+
+            if rem >= 2 {
+                let xe_lo = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0));
+                let xo_lo = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0));
+                let xe_hi = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0 + 8));
+                let xo_hi = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0 + 8));
+                let p1a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                );
+                let p1b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                );
+                v01 = _mm256_fmadd_ps(p1a, sc0, v01);
+                v11 = _mm256_fmadd_ps(p1b, sc1, v11);
+            }
+            if rem >= 3 {
+                let xe_lo = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0));
+                let xo_lo = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0));
+                let xe_hi = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0 + 8));
+                let xo_hi = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0 + 8));
+                let p2a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                );
+                let p2b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                );
+                v02 = _mm256_fmadd_ps(p2a, sc0, v02);
+                v12 = _mm256_fmadd_ps(p2b, sc1, v12);
+            }
+            if rem >= 4 {
+                let xe_lo = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0));
+                let xo_lo = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0));
+                let xe_hi = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0 + 8));
+                let xo_hi = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0 + 8));
+                let p3a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                );
+                let p3b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                );
+                v03 = _mm256_fmadd_ps(p3a, sc0, v03);
+                v13 = _mm256_fmadd_ps(p3b, sc1, v13);
+            }
         }
-        if k_act >= 3 {
-            let xe_lo = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0));
-            let xo_lo = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0));
-            let xe_hi = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0 + 8));
-            let xo_hi = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0 + 8));
-            let p2a = _mm256_add_ps(
-                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-            );
-            let p2b = _mm256_add_ps(
-                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-            );
-            vacc0[2] = _mm256_fmadd_ps(p2a, sc0, vacc0[2]);
-            vacc1[2] = _mm256_fmadd_ps(p2b, sc1, vacc1[2]);
+        acc0[kb] = avx2_hsum256_ps(v00);
+        acc1[kb] = avx2_hsum256_ps(v10);
+        if rem >= 2 {
+            acc0[kb + 1] = avx2_hsum256_ps(v01);
+            acc1[kb + 1] = avx2_hsum256_ps(v11);
         }
-        if k_act >= 4 {
-            let xe_lo = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0));
-            let xo_lo = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0));
-            let xe_hi = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0 + 8));
-            let xo_hi = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0 + 8));
-            let p3a = _mm256_add_ps(
-                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-            );
-            let p3b = _mm256_add_ps(
-                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-            );
-            vacc0[3] = _mm256_fmadd_ps(p3a, sc0, vacc0[3]);
-            vacc1[3] = _mm256_fmadd_ps(p3b, sc1, vacc1[3]);
+        if rem >= 3 {
+            acc0[kb + 2] = avx2_hsum256_ps(v02);
+            acc1[kb + 2] = avx2_hsum256_ps(v12);
         }
-    }
-    for k in 0..k_act {
-        acc0[k] = avx2_hsum256_ps(vacc0[k]);
-        acc1[k] = avx2_hsum256_ps(vacc1[k]);
+        if rem >= 4 {
+            acc0[kb + 3] = avx2_hsum256_ps(v03);
+            acc1[kb + 3] = avx2_hsum256_ps(v13);
+        }
+        kb += 4;
     }
 }
 
@@ -1079,109 +1145,138 @@ unsafe fn dot_nvfp4_2rows_avx2_4096_sparse(
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc0 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
-    let mut vacc1 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let k_lim = k_act.min(NC_CPU_MOE_MAX_B);
     let stride = NC_EXPERT_HIDDEN_SSOT / 2;
     let base_e = ei * NC_CPU_MOE_MAX_B * stride;
-    let me_ptr = mid_even.as_ptr().add(base_e);
-    let mo_ptr = mid_odd.as_ptr().add(base_e);
+    let me_base = mid_even.as_ptr().add(base_e);
+    let mo_base = mid_odd.as_ptr().add(base_e);
 
-    for half in 0..2 {
-        let mut mask = if half == 0 { nz_lo } else { nz_hi };
-        let blk_base = half * 64;
-        while mask != 0 {
-            let tz = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let blk = blk_base + tz;
-            let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
-            let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
-            let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
-            let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
+    let mut kb = 0usize;
+    while kb < k_lim {
+        let rem = (k_lim - kb).min(4);
+        let me_ptr = me_base.add(kb * stride);
+        let mo_ptr = mo_base.add(kb * stride);
+        let mut v00 = _mm256_setzero_ps();
+        let mut v10 = _mm256_setzero_ps();
+        let mut v01 = _mm256_setzero_ps();
+        let mut v11 = _mm256_setzero_ps();
+        let mut v02 = _mm256_setzero_ps();
+        let mut v12 = _mm256_setzero_ps();
+        let mut v03 = _mm256_setzero_ps();
+        let mut v13 = _mm256_setzero_ps();
 
-            let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
-            let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
-            let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
-            let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
+        for half in 0..2 {
+            let mut mask = if half == 0 { nz_lo } else { nz_hi };
+            let blk_base = half * 64;
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let blk = blk_base + tz;
+                let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
+                let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
+                let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
+                let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
 
-            let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
-            let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
-            let w0_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
-            let w0_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
+                let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
+                let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
+                let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
+                let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
 
-            let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
-            let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
-            let w1_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
-            let w1_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
+                let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
+                let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
+                let w0_ev_hi =
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
+                let w0_od_hi =
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
 
-            let x0 = blk * 16;
-            let xe_lo = _mm256_loadu_ps(me_ptr.add(x0));
-            let xo_lo = _mm256_loadu_ps(mo_ptr.add(x0));
-            let xe_hi = _mm256_loadu_ps(me_ptr.add(x0 + 8));
-            let xo_hi = _mm256_loadu_ps(mo_ptr.add(x0 + 8));
-            let p0a = _mm256_add_ps(
-                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-            );
-            let p0b = _mm256_add_ps(
-                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-            );
-            vacc0[0] = _mm256_fmadd_ps(p0a, sc0, vacc0[0]);
-            vacc1[0] = _mm256_fmadd_ps(p0b, sc1, vacc1[0]);
+                let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
+                let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
+                let w1_ev_hi =
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
+                let w1_od_hi =
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
 
-            if k_act >= 2 {
-                let xe_lo = _mm256_loadu_ps(me_ptr.add(stride + x0));
-                let xo_lo = _mm256_loadu_ps(mo_ptr.add(stride + x0));
-                let xe_hi = _mm256_loadu_ps(me_ptr.add(stride + x0 + 8));
-                let xo_hi = _mm256_loadu_ps(mo_ptr.add(stride + x0 + 8));
-                let p1a = _mm256_add_ps(
+                let x0 = blk * 16;
+                let xe_lo = _mm256_loadu_ps(me_ptr.add(x0));
+                let xo_lo = _mm256_loadu_ps(mo_ptr.add(x0));
+                let xe_hi = _mm256_loadu_ps(me_ptr.add(x0 + 8));
+                let xo_hi = _mm256_loadu_ps(mo_ptr.add(x0 + 8));
+                let p0a = _mm256_add_ps(
                     _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
                     _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
                 );
-                let p1b = _mm256_add_ps(
+                let p0b = _mm256_add_ps(
                     _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
                     _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
                 );
-                vacc0[1] = _mm256_fmadd_ps(p1a, sc0, vacc0[1]);
-                vacc1[1] = _mm256_fmadd_ps(p1b, sc1, vacc1[1]);
-            }
-            if k_act >= 3 {
-                let xe_lo = _mm256_loadu_ps(me_ptr.add(2 * stride + x0));
-                let xo_lo = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0));
-                let xe_hi = _mm256_loadu_ps(me_ptr.add(2 * stride + x0 + 8));
-                let xo_hi = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0 + 8));
-                let p2a = _mm256_add_ps(
-                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-                );
-                let p2b = _mm256_add_ps(
-                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-                );
-                vacc0[2] = _mm256_fmadd_ps(p2a, sc0, vacc0[2]);
-                vacc1[2] = _mm256_fmadd_ps(p2b, sc1, vacc1[2]);
-            }
-            if k_act >= 4 {
-                let xe_lo = _mm256_loadu_ps(me_ptr.add(3 * stride + x0));
-                let xo_lo = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0));
-                let xe_hi = _mm256_loadu_ps(me_ptr.add(3 * stride + x0 + 8));
-                let xo_hi = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0 + 8));
-                let p3a = _mm256_add_ps(
-                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
-                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
-                );
-                let p3b = _mm256_add_ps(
-                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
-                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
-                );
-                vacc0[3] = _mm256_fmadd_ps(p3a, sc0, vacc0[3]);
-                vacc1[3] = _mm256_fmadd_ps(p3b, sc1, vacc1[3]);
+                v00 = _mm256_fmadd_ps(p0a, sc0, v00);
+                v10 = _mm256_fmadd_ps(p0b, sc1, v10);
+
+                if rem >= 2 {
+                    let xe_lo = _mm256_loadu_ps(me_ptr.add(stride + x0));
+                    let xo_lo = _mm256_loadu_ps(mo_ptr.add(stride + x0));
+                    let xe_hi = _mm256_loadu_ps(me_ptr.add(stride + x0 + 8));
+                    let xo_hi = _mm256_loadu_ps(mo_ptr.add(stride + x0 + 8));
+                    let p1a = _mm256_add_ps(
+                        _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                    );
+                    let p1b = _mm256_add_ps(
+                        _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                    );
+                    v01 = _mm256_fmadd_ps(p1a, sc0, v01);
+                    v11 = _mm256_fmadd_ps(p1b, sc1, v11);
+                }
+                if rem >= 3 {
+                    let xe_lo = _mm256_loadu_ps(me_ptr.add(2 * stride + x0));
+                    let xo_lo = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0));
+                    let xe_hi = _mm256_loadu_ps(me_ptr.add(2 * stride + x0 + 8));
+                    let xo_hi = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0 + 8));
+                    let p2a = _mm256_add_ps(
+                        _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                    );
+                    let p2b = _mm256_add_ps(
+                        _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                    );
+                    v02 = _mm256_fmadd_ps(p2a, sc0, v02);
+                    v12 = _mm256_fmadd_ps(p2b, sc1, v12);
+                }
+                if rem >= 4 {
+                    let xe_lo = _mm256_loadu_ps(me_ptr.add(3 * stride + x0));
+                    let xo_lo = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0));
+                    let xe_hi = _mm256_loadu_ps(me_ptr.add(3 * stride + x0 + 8));
+                    let xo_hi = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0 + 8));
+                    let p3a = _mm256_add_ps(
+                        _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
+                    );
+                    let p3b = _mm256_add_ps(
+                        _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                        _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
+                    );
+                    v03 = _mm256_fmadd_ps(p3a, sc0, v03);
+                    v13 = _mm256_fmadd_ps(p3b, sc1, v13);
+                }
             }
         }
-    }
-    for k in 0..k_act {
-        acc0[k] = avx2_hsum256_ps(vacc0[k]);
-        acc1[k] = avx2_hsum256_ps(vacc1[k]);
+        acc0[kb] = avx2_hsum256_ps(v00);
+        acc1[kb] = avx2_hsum256_ps(v10);
+        if rem >= 2 {
+            acc0[kb + 1] = avx2_hsum256_ps(v01);
+            acc1[kb + 1] = avx2_hsum256_ps(v11);
+        }
+        if rem >= 3 {
+            acc0[kb + 2] = avx2_hsum256_ps(v02);
+            acc1[kb + 2] = avx2_hsum256_ps(v12);
+        }
+        if rem >= 4 {
+            acc0[kb + 3] = avx2_hsum256_ps(v03);
+            acc1[kb + 3] = avx2_hsum256_ps(v13);
+        }
+        kb += 4;
     }
 }
 
@@ -1232,20 +1327,23 @@ mod tests {
             }
         }
 
-        let tasks = [
-            CpuColdExpertTask {
-                expert_id: 0,
-                k_act: 1,
-                active_b: [0, 0, 0, 0],
-                active_w: [0.6, 0.0, 0.0, 0.0],
-            },
-            CpuColdExpertTask {
-                expert_id: 1,
-                k_act: 2,
-                active_b: [0, 1, 0, 0],
-                active_w: [0.4, 0.75, 0.0, 0.0],
-            },
-        ];
+        let mut t0 = CpuColdExpertTask {
+            expert_id: 0,
+            k_act: 1,
+            ..Default::default()
+        };
+        t0.active_b[0] = 0;
+        t0.active_w[0] = 0.6;
+        let mut t1 = CpuColdExpertTask {
+            expert_id: 1,
+            k_act: 2,
+            ..Default::default()
+        };
+        t1.active_b[0] = 0;
+        t1.active_b[1] = 1;
+        t1.active_w[0] = 0.4;
+        t1.active_w[1] = 0.75;
+        let tasks = [t0, t1];
 
         // Reference direct calculation
         let mut expected = vec![0.0f32; b * NC_EXPERT_LATENT_SSOT];
@@ -1336,6 +1434,112 @@ mod tests {
                 fast.to_bits(),
                 exact.to_bits(),
                 "clamped_relu2_16 BF16 mismatch at x={x}: fast={fast} exact={exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_cold_moe_pool_wide_k_act_9_matches_reference_1715() {
+        // Gate-5 regression (`#1715`/`#1716`): verifies 4-wide register-blocked AVX2/AVX-512
+        // accumulation across `b = 12` tokens with `k_act = 9 > 4` active tokens on one cold expert.
+        let n_exp = 1usize;
+        let mut w1_data = vec![0u8; n_exp * NC_W1_DATA_STRIDE];
+        let mut w1_scale = vec![0x38u8; n_exp * NC_W1_SCALE_STRIDE];
+        let w1_scale2 = [0.3125f32];
+        let mut w2_data = vec![0u8; n_exp * NC_W2_DATA_STRIDE];
+        let mut w2_scale = vec![0x38u8; n_exp * NC_W2_SCALE_STRIDE];
+        let w2_scale2 = [0.25f32];
+
+        for (i, b) in w1_data.iter_mut().enumerate() {
+            *b = (((i * 9 + 3) % 16) as u8) | ((((i * 5 + 7) % 16) as u8) << 4);
+        }
+        for (i, b) in w2_data.iter_mut().enumerate() {
+            *b = (((i * 11 + 1) % 16) as u8) | ((((i * 3 + 6) % 16) as u8) << 4);
+        }
+        for (i, s) in w1_scale.iter_mut().enumerate() {
+            *s = [0x34u8, 0x38, 0x3C, 0x40][i % 4];
+        }
+        for (i, s) in w2_scale.iter_mut().enumerate() {
+            *s = [0x30u8, 0x38, 0x3C, 0x40][i % 4];
+        }
+
+        let b = 12usize;
+        let mut gate_down = vec![0.0f32; b * 1280];
+        for bi in 0..b {
+            for d in 0..NC_EXPERT_LATENT_SSOT {
+                gate_down[bi * 1280 + 512 + d] = (((bi * 73 + d * 19) % 31) as f32 - 15.0) * 0.04;
+            }
+        }
+
+        let mut task = CpuColdExpertTask {
+            expert_id: 0,
+            k_act: 9,
+            ..Default::default()
+        };
+        let active_rows = [0usize, 1, 2, 4, 5, 7, 8, 10, 11];
+        for (k, &bi) in active_rows.iter().enumerate() {
+            task.active_b[k] = bi;
+            task.active_w[k] = 0.1 * (k as f32 + 1.0);
+        }
+        let tasks = [task];
+
+        let mut expected = vec![0.0f32; b * NC_EXPERT_LATENT_SSOT];
+        for k in 0..task.k_act {
+            let bi = task.active_b[k];
+            let x = &gate_down[bi * 1280 + 512..bi * 1280 + 512 + NC_EXPERT_LATENT_SSOT];
+            let mut mid = vec![0.0f32; NC_EXPERT_HIDDEN_SSOT];
+            for (r, mid_r) in mid.iter_mut().enumerate().take(NC_EXPERT_HIDDEN_SSOT) {
+                let mut sum = 0.0f32;
+                for blk in 0..24 {
+                    let sc = UE4M3_LUT[w1_scale[r * 24 + blk] as usize];
+                    let mut bs = 0.0f32;
+                    for j in 0..16 {
+                        let byte = w1_data[r * 384 + blk * 16 + j];
+                        bs += E2M1_F32_LUT[(byte & 0x0F) as usize] * x[blk * 32 + j * 2]
+                            + E2M1_F32_LUT[(byte >> 4) as usize] * x[blk * 32 + j * 2 + 1];
+                    }
+                    sum += bs * sc;
+                }
+                *mid_r = clamped_relu2_16(sum * w1_scale2[0]);
+            }
+            for r in 0..NC_EXPERT_LATENT_SSOT {
+                let mut sum = 0.0f32;
+                for blk in 0..128 {
+                    let sc = UE4M3_LUT[w2_scale[r * 128 + blk] as usize];
+                    let mut bs = 0.0f32;
+                    for j in 0..16 {
+                        let byte = w2_data[r * 2048 + blk * 16 + j];
+                        bs += E2M1_F32_LUT[(byte & 0x0F) as usize] * mid[blk * 32 + j * 2]
+                            + E2M1_F32_LUT[(byte >> 4) as usize] * mid[blk * 32 + j * 2 + 1];
+                    }
+                    sum += bs * sc;
+                }
+                expected[bi * NC_EXPERT_LATENT_SSOT + r] += sum * (task.active_w[k] * w2_scale2[0]);
+            }
+        }
+
+        let mut pool = NcCpuMoePool::new(Some(4));
+        let mut actual = vec![0.0f32; b * NC_EXPERT_LATENT_SSOT];
+        unsafe {
+            pool.submit_async(
+                w1_data.as_ptr(),
+                w1_scale.as_ptr(),
+                w1_scale2.as_ptr(),
+                w2_data.as_ptr(),
+                w2_scale.as_ptr(),
+                w2_scale2.as_ptr(),
+                &gate_down,
+                &tasks,
+                b,
+                actual.as_mut_ptr(),
+            );
+        }
+        pool.join_and_help();
+
+        for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-3,
+                "wide k_act=9 CPU cold-MoE mismatch at idx={idx}: actual={a} expected={e}"
             );
         }
     }

@@ -2033,6 +2033,7 @@ extern "C" __global__ void nc_moe_nvfp4_w1_clamped_relu2_batch(
     const int b = blockIdx.z;
     const int slot = blockIdx.y;
     const int eid = top_ids[b * kNcMoeTopK + slot];
+    if (eid < 0) return;
     const int tid = threadIdx.x;
     const int hw = tid >> 4;
     const int lane = tid & 15;
@@ -2081,6 +2082,7 @@ extern "C" __global__ void nc_moe_nvfp4_w2_part_batch(
     const int b = blockIdx.z;
     const int slot = blockIdx.y;
     const int eid = top_ids[b * kNcMoeTopK + slot];
+    if (eid < 0) return;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -8767,5 +8769,732 @@ extern "C" __global__ void __launch_bounds__(256, 2) nc_moe_nvfp4_w2_dedup_b16_1
                 part_f32[base_out + 1] = sum1 * ws;
             }
         }
+    }
+}
+
+// ============================================================================
+// 17. Wave 2 (`#1702`, `#1715`, `#1716`, `#1724`):
+//     - `B <= 32` 9-bit `MAX_GROUP_K = 3` (`2 CTAs/SM`) MoE Dedup (Resident + Offloaded)
+//     - `#1724` 5-Warp (`160`-thread) Leader-Rank Parallel MoE Dedup (`5 <= B <= 16`)
+//     - `#1702` Multi-Slot (`C <= 16`) Independent-KV Row-Parallel INT8 DSA Indexer
+// ============================================================================
+
+// 17.1 Single-warp `O(1)` Direct-Table MoE Expert Group Deduplication for `1 <= B <= 32` (`MAX_GROUP_K = 3`).
+// Encodes each `(b, s)` (`b < 32, s < 10`) in `9` bits `(b << 4) | s` (`< 512`) and `k_act` (`1..3`) at bit 27
+// (`29 <= 32` bits total), skipping offloaded cold CPU slots (`eid < 0`).
+extern "C" __global__ void nc_moe_group_dedup_b32_1716(
+    const int* __restrict__ slot_ids,      // [B * 10] I32 (`-1` => cold CPU expert)
+    int* __restrict__ uniq_ids,            // [B * 10] I32 (`-1` for unused tail)
+    uint32_t* __restrict__ uniq_packed,    // [B * 10] U32
+    int B
+) {
+    constexpr int MAX_G = leansonic::verified::kNcMoeDedupMaxGroupsB32_1716; // 320
+    constexpr int MAX_K = leansonic::verified::kNcMoeDedupMaxGroupK1680;     // 3
+    constexpr uint32_t PAIR_BITS  = leansonic::verified::kNcMoeDedupPairBitsB32_1716;   // 9u
+    constexpr uint32_t CNT_SHIFT  = leansonic::verified::kNcMoeDedupCountShiftB32_1716; // 27u
+    constexpr uint32_t LOW27_MASK = leansonic::verified::kNcMoeDedupLow27MaskB32_1716;  // 0x07FFFFFFu
+    const int lane = threadIdx.x;
+    const int n = B * kNcMoeTopK;
+    if (n <= 0 || n > MAX_G) return;
+
+    __shared__ int s_in[MAX_G];
+    __shared__ int s_ids[MAX_G];
+    __shared__ uint32_t s_pack[MAX_G];
+    __shared__ int16_t s_open_grp[kNcMoeExperts];
+    __shared__ int s_ucnt;
+
+    #pragma unroll
+    for (int base = 0; base < kNcMoeExperts; base += 64) {
+        *reinterpret_cast<uint32_t*>(&s_open_grp[base + lane * 2]) = 0xFFFFFFFFu;
+    }
+    for (int idx = lane; idx < n; idx += 32) {
+        s_in[idx] = slot_ids[idx];
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        int u_cnt = 0;
+        for (int i = 0; i < n; ++i) {
+            const int eid = s_in[i];
+            if (eid < 0 || eid >= kNcMoeExperts) continue;
+            const int b = i / kNcMoeTopK;
+            const int s = i - b * kNcMoeTopK;
+            const uint32_t pair9 = static_cast<uint32_t>((b << 4) | s);
+            int g = static_cast<int>(s_open_grp[eid]);
+            if (g < 0) {
+                g = u_cnt++;
+                s_ids[g] = eid;
+                s_pack[g] = (1u << CNT_SHIFT) | pair9;
+                s_open_grp[eid] = static_cast<int16_t>(g);
+            } else {
+                const uint32_t pack = s_pack[g];
+                const uint32_t k_old = pack >> CNT_SHIFT;
+                const uint32_t k_new = k_old + 1u;
+                s_pack[g] = (pack & LOW27_MASK)
+                    | (pair9 << (k_old * PAIR_BITS))
+                    | (k_new << CNT_SHIFT);
+                if (k_new >= static_cast<uint32_t>(MAX_K)) {
+                    s_open_grp[eid] = -1;
+                }
+            }
+        }
+        s_ucnt = u_cnt;
+    }
+    __syncwarp();
+
+    const int u_cnt = s_ucnt;
+    for (int idx = lane; idx < n; idx += 32) {
+        uniq_ids[idx]    = (idx < u_cnt) ? s_ids[idx] : -1;
+        uniq_packed[idx] = (idx < u_cnt) ? s_pack[idx] : 0u;
+    }
+}
+
+// 17.2 Deduplicated NVFP4 MoE W1 for `B <= 32` (`MAX_GROUP_K = 3`, `9`-bit `(b << 4) | s` pairs, `0-ULP`).
+extern "C" __global__ void nc_moe_nvfp4_w1_dedup_b32_1716(
+    const uint8_t* __restrict__ w1_data,
+    const uint8_t* __restrict__ w1_scale,
+    const float* __restrict__ w1_scale2,
+    const float* __restrict__ gate_down_f32, // [B, 1280] F32
+    const int* __restrict__ uniq_ids,        // [B * 10]
+    const uint32_t* __restrict__ uniq_packed,// [B * 10]
+    uint16_t* __restrict__ mid_f16           // [B, 10, 4096] FP16
+) {
+    constexpr int MAX_K = leansonic::verified::kNcMoeDedupMaxGroupK1680; // 3
+    constexpr uint32_t PAIR_BITS = leansonic::verified::kNcMoeDedupPairBitsB32_1716;
+    constexpr uint32_t PAIR_MASK = leansonic::verified::kNcMoeDedupPairMaskB32_1716;
+    constexpr uint32_t CNT_SHIFT = leansonic::verified::kNcMoeDedupCountShiftB32_1716;
+    const int u = blockIdx.y;
+    const int eid = uniq_ids[u];
+    if (eid < 0) return;
+
+    const uint32_t packed = uniq_packed[u];
+    const int k_act = static_cast<int>((packed >> CNT_SHIFT) & 0x3u);
+    int active_b[MAX_K];
+    int active_s[MAX_K];
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        const uint32_t pb = (packed >> (static_cast<uint32_t>(k) * PAIR_BITS)) & PAIR_MASK;
+        active_b[k] = static_cast<int>(pb >> 4);
+        active_s[k] = static_cast<int>(pb & 0xFu);
+    }
+
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int lane = tid & 15;
+    const int row_base = blockIdx.x * 32 + hw * 4;
+
+    uint2 wv_pre[4];
+    float sc_pre[4];
+    float s2 = 0.0f;
+    if (row_base < kNcMoeHiddenDim) {
+        s2 = w1_scale2[eid];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint64_t ridx = static_cast<uint64_t>(eid) * kNcMoeHiddenDim + (row_base + r);
+            const uint2* w_row = reinterpret_cast<const uint2*>(w1_data + ridx * 384);
+            wv_pre[r] = __ldcs(&w_row[lane]);
+            sc_pre[r] = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w1_scale, static_cast<size_t>(ridx) * 24 + static_cast<size_t>(lane >> 1)));
+        }
+    }
+
+    __shared__ uint4 s_x0[MAX_K][48];
+    __shared__ uint4 s_x1[MAX_K][48];
+    if (tid < 96) {
+        const int sb_s = tid >> 1;
+        const int hi_s = tid & 1;
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            if (k < k_act) {
+                const float4* x4 = reinterpret_cast<const float4*>(
+                    gate_down_f32 + static_cast<size_t>(active_b[k]) * 1280 + kNcMoeExperts);
+                const float4 f0 = x4[tid * 2];
+                const float4 f1 = x4[tid * 2 + 1];
+                uint4 h;
+                h.x = static_cast<uint32_t>(nc_f32_to_f16_rn(f0.x)) | (static_cast<uint32_t>(nc_f32_to_f16_rn(f0.y)) << 16);
+                h.y = static_cast<uint32_t>(nc_f32_to_f16_rn(f0.z)) | (static_cast<uint32_t>(nc_f32_to_f16_rn(f0.w)) << 16);
+                h.z = static_cast<uint32_t>(nc_f32_to_f16_rn(f1.x)) | (static_cast<uint32_t>(nc_f32_to_f16_rn(f1.y)) << 16);
+                h.w = static_cast<uint32_t>(nc_f32_to_f16_rn(f1.z)) | (static_cast<uint32_t>(nc_f32_to_f16_rn(f1.w)) << 16);
+                if (hi_s) {
+                    s_x1[k][sb_s] = h;
+                } else {
+                    s_x0[k][sb_s] = h;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (row_base >= kNcMoeHiddenDim) return;
+
+    float acc[4][MAX_K];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) acc[r][k] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int sb = it * 16 + lane;
+        uint2 nwv[4];
+        float nsc[4];
+        if (it + 1 < 3) {
+            const int nsb = (it + 1) * 16 + lane;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint64_t ridx = static_cast<uint64_t>(eid) * kNcMoeHiddenDim + (row_base + r);
+                const uint2* w_row = reinterpret_cast<const uint2*>(w1_data + ridx * 384);
+                nwv[r] = __ldcs(&w_row[nsb]);
+                nsc[r] = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w1_scale, static_cast<size_t>(ridx) * 24 + static_cast<size_t>(nsb >> 1)));
+            }
+        }
+        uint4 x0_k[MAX_K];
+        uint4 x1_k[MAX_K];
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            if (k < k_act) {
+                x0_k[k] = s_x0[k][sb];
+                x1_k[k] = s_x1[k][sb];
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            uint4 h_lo, h_hi;
+            nc_unpack_e2m1x16_h2_1680(wv_pre[r], h_lo, h_hi);
+            #pragma unroll
+            for (int k = 0; k < MAX_K; ++k) {
+                if (k < k_act) {
+                    acc[r][k] = fmaf(nc_dot16_unpacked_h2_f32_1680(h_lo, h_hi, x0_k[k], x1_k[k]), sc_pre[r], acc[r][k]);
+                }
+            }
+            if (it + 1 < 3) {
+                wv_pre[r] = nwv[r];
+                sc_pre[r] = nsc[r];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        if (k < k_act) {
+            const size_t base_out = (static_cast<size_t>(active_b[k]) * kNcMoeTopK + active_s[k]) * kNcMoeHiddenDim + row_base;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sum = nc_halfwarp_sum(acc[r][k]);
+                if (lane == 0) {
+                    mid_f16[base_out + r] = nc_f32_to_f16_rn(nc_clamped_relu2_16(sum * s2));
+                }
+            }
+        }
+    }
+}
+
+// 17.3 Deduplicated NVFP4 MoE W2 for `B <= 32` (`MAX_GROUP_K = 3`, `24,576 B <= 31,744 B` -> `2 CTAs/SM`, `0-ULP`).
+extern "C" __global__ void __launch_bounds__(256, 2) nc_moe_nvfp4_w2_dedup_b32_1716(
+    const uint8_t* __restrict__ w2_data,
+    const uint8_t* __restrict__ w2_scale,
+    const float* __restrict__ w2_scale2,
+    const uint16_t* __restrict__ mid_f16,     // [B, 10, 4096] FP16
+    const int* __restrict__ uniq_ids,         // [B * 10]
+    const uint32_t* __restrict__ uniq_packed, // [B * 10]
+    const float* __restrict__ top_weights,    // [B, 10]
+    float* __restrict__ part_f32              // [B, 10, 768] F32
+) {
+    constexpr int MAX_K = leansonic::verified::kNcMoeDedupMaxGroupK1680; // 3
+    constexpr uint32_t PAIR_BITS = leansonic::verified::kNcMoeDedupPairBitsB32_1716;
+    constexpr uint32_t PAIR_MASK = leansonic::verified::kNcMoeDedupPairMaskB32_1716;
+    constexpr uint32_t CNT_SHIFT = leansonic::verified::kNcMoeDedupCountShiftB32_1716;
+    const int u = blockIdx.y;
+    const int eid = uniq_ids[u];
+    if (eid < 0) return;
+
+    const uint32_t packed = uniq_packed[u];
+    const int k_act = static_cast<int>((packed >> CNT_SHIFT) & 0x3u);
+    int active_b[MAX_K];
+    int active_s[MAX_K];
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        const uint32_t pb = (packed >> (static_cast<uint32_t>(k) * PAIR_BITS)) & PAIR_MASK;
+        active_b[k] = static_cast<int>(pb >> 4);
+        active_s[k] = static_cast<int>(pb & 0xFu);
+    }
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * 16 + warp * 2;
+
+    uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
+    float sc0 = 0.0f;
+    float sc1 = 0.0f;
+    float s2 = 0.0f;
+    const uint64_t ridx0 = static_cast<uint64_t>(eid) * kNcMoeLatentDim + row0;
+    const uint64_t ridx1 = ridx0 + 1;
+    const uint4* w_row0 = reinterpret_cast<const uint4*>(w2_data + ridx0 * 2048);
+    const uint4* w_row1 = reinterpret_cast<const uint4*>(w2_data + ridx1 * 2048);
+    const size_t s_base0 = static_cast<size_t>(ridx0) * 128;
+    const size_t s_base1 = static_cast<size_t>(ridx1) * 128;
+    if (row0 < kNcMoeLatentDim) {
+        wv0 = __ldcs(&w_row0[lane]);
+        wv1 = __ldcs(&w_row1[lane]);
+        sc0 = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w2_scale, s_base0 + static_cast<size_t>(lane)));
+        sc1 = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w2_scale, s_base1 + static_cast<size_t>(lane)));
+        s2 = w2_scale2[eid];
+    }
+
+    __shared__ uint4 s_mid[MAX_K][4][128];
+    const int c0 = tid & 3;
+    const int b0 = tid >> 2;
+    const int t2 = tid + 256;
+    const int c1 = t2 & 3;
+    const int b1 = t2 >> 2;
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        if (k < k_act) {
+            const uint4* mid_src = reinterpret_cast<const uint4*>(
+                mid_f16 + (static_cast<size_t>(active_b[k]) * kNcMoeTopK + active_s[k]) * kNcMoeHiddenDim);
+            s_mid[k][c0][b0] = mid_src[tid];
+            s_mid[k][c1][b1] = mid_src[t2];
+        }
+    }
+    __syncthreads();
+
+    if (row0 >= kNcMoeLatentDim) return;
+
+    float acc0[MAX_K] = {0.0f, 0.0f, 0.0f};
+    float acc1[MAX_K] = {0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+        const int blk = bi * 32 + lane;
+        uint4 nwv0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 nwv1 = make_uint4(0u, 0u, 0u, 0u);
+        float nsc0 = 0.0f;
+        float nsc1 = 0.0f;
+        if (bi + 1 < 4) {
+            const int nblk = (bi + 1) * 32 + lane;
+            nwv0 = __ldcs(&w_row0[nblk]);
+            nwv1 = __ldcs(&w_row1[nblk]);
+            nsc0 = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w2_scale, s_base0 + static_cast<size_t>(nblk)));
+            nsc1 = nc_ue4m3_to_f32(nc_load_u8_via_u32_1680(w2_scale, s_base1 + static_cast<size_t>(nblk)));
+        }
+
+        uint4 h0_0, h0_1, h0_2, h0_3;
+        nc_unpack_e2m1x16_h2_1680(make_uint2(wv0.x, wv0.y), h0_0, h0_1);
+        nc_unpack_e2m1x16_h2_1680(make_uint2(wv0.z, wv0.w), h0_2, h0_3);
+        uint4 h1_0, h1_1, h1_2, h1_3;
+        nc_unpack_e2m1x16_h2_1680(make_uint2(wv1.x, wv1.y), h1_0, h1_1);
+        nc_unpack_e2m1x16_h2_1680(make_uint2(wv1.z, wv1.w), h1_2, h1_3);
+
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            if (k < k_act) {
+                const uint4 m0 = s_mid[k][0][blk];
+                const uint4 m1 = s_mid[k][1][blk];
+                const uint4 m2 = s_mid[k][2][blk];
+                const uint4 m3 = s_mid[k][3][blk];
+                const float d00 = nc_dot16_unpacked_h2_f32_1680(h0_0, h0_1, m0, m1);
+                const float d01 = nc_dot16_unpacked_h2_f32_1680(h0_2, h0_3, m2, m3);
+                acc0[k] = fmaf(d00 + d01, sc0, acc0[k]);
+                const float d10 = nc_dot16_unpacked_h2_f32_1680(h1_0, h1_1, m0, m1);
+                const float d11 = nc_dot16_unpacked_h2_f32_1680(h1_2, h1_3, m2, m3);
+                acc1[k] = fmaf(d10 + d11, sc1, acc1[k]);
+            }
+        }
+        if (bi + 1 < 4) {
+            wv0 = nwv0;
+            wv1 = nwv1;
+            sc0 = nsc0;
+            sc1 = nsc1;
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        if (k < k_act) {
+            const float sum0 = nc_warp_sum(acc0[k]);
+            const float sum1 = nc_warp_sum(acc1[k]);
+            if (lane == 0) {
+                const int b = active_b[k];
+                const int s = active_s[k];
+                const float ws = top_weights[b * kNcMoeTopK + s] * s2;
+                const size_t base_out = (static_cast<size_t>(b) * kNcMoeTopK + s) * kNcMoeLatentDim + row0;
+                part_f32[base_out]     = sum0 * ws;
+                part_f32[base_out + 1] = sum1 * ws;
+            }
+        }
+    }
+}
+
+// 17.4 Issue `#1724`: 5-Warp (`160`-thread) Parallel Leader-Rank MoE Group Deduplication (`5 <= B <= 16`).
+// Eliminates the 160-step serial `lane == 0` loop in `nc_moe_group_dedup_b16_1680` using `__match_any_sync`
+// + `rank % 3 == 0` `__ballot_sync` leader indexing (`10,260 B <= 31,744 B` SMEM, zero atomics, `0-ULP`
+// bit-identical `(uniq_ids, uniq_packed)` including unused tail `(-1, 0u)` vs `nc_moe_group_dedup_b16_1680`).
+extern "C" __global__ void __launch_bounds__(160, 2) nc_moe_group_dedup_b16_5warp_1724(
+    const int* __restrict__ slot_ids,      // [B * 10] I32
+    int* __restrict__ uniq_ids,            // [B * 10] I32 (-1 for unused tail)
+    uint32_t* __restrict__ uniq_packed,    // [B * 10] U32
+    int B
+) {
+    constexpr int MAX_G    = leansonic::verified::kNcMoeDedupMaxGroupsB16_1680; // 160
+    constexpr int MAX_K    = leansonic::verified::kNcMoeDedupMaxGroupK1680;     // 3
+    constexpr int WARPS    = leansonic::verified::kNcMoeDedup5WarpWarps1724;    // 5
+    constexpr int THREADS  = leansonic::verified::kNcMoeDedup5WarpThreads1724;  // 160
+    constexpr int SENTINEL = leansonic::verified::kNcMoeDedup5WarpSentinel1724; // 512
+
+    const int n = B * kNcMoeTopK;
+    if (n <= 0 || n > MAX_G) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint32_t s_m[WARPS][kNcMoeExperts]; // 10,240 B
+    __shared__ uint32_t s_leaders[WARPS];          // 20 B
+
+    for (int idx = tid; idx < WARPS * kNcMoeExperts; idx += THREADS) {
+        (&s_m[0][0])[idx] = 0u;
+    }
+    const int raw_eid = (tid < n) ? slot_ids[tid] : -1;
+    const bool valid = (raw_eid >= 0 && raw_eid < kNcMoeExperts);
+    const int key = valid ? raw_eid : SENTINEL;
+    __syncthreads();
+
+    const uint32_t match_mask = __match_any_sync(0xFFFFFFFFu, key);
+    const int first_lane = __ffs(static_cast<int>(match_mask)) - 1;
+    if (valid && lane == first_lane) {
+        s_m[warp][key] = match_mask;
+    }
+    __syncthreads();
+
+    bool is_leader = false;
+    if (valid) {
+        const uint32_t lower_mask = (1u << lane) - 1u;
+        int rank = __popc(match_mask & lower_mask);
+        #pragma unroll
+        for (int j = 0; j < WARPS; ++j) {
+            if (j < warp) {
+                rank += __popc(s_m[j][key]);
+            }
+        }
+        is_leader = ((rank % MAX_K) == 0);
+    }
+    const uint32_t leader_mask = __ballot_sync(0xFFFFFFFFu, is_leader);
+    if (lane == 0) {
+        s_leaders[warp] = leader_mask;
+    }
+    __syncthreads();
+
+    int total_leaders = 0;
+    #pragma unroll
+    for (int j = 0; j < WARPS; ++j) {
+        total_leaders += __popc(s_leaders[j]);
+    }
+
+    if (is_leader) {
+        const uint32_t lower_mask = (1u << lane) - 1u;
+        int g = __popc(leader_mask & lower_mask);
+        #pragma unroll
+        for (int j = 0; j < WARPS; ++j) {
+            if (j < warp) {
+                g += __popc(s_leaders[j]);
+            }
+        }
+        uint32_t packed = 0u;
+        uint32_t k_cnt = 0u;
+        #pragma unroll
+        for (int j = 0; j < WARPS; ++j) {
+            if (j >= warp && k_cnt < static_cast<uint32_t>(MAX_K)) {
+                uint32_t t = (j == warp) ? (match_mask & (~0u << lane)) : s_m[j][key];
+                while (t != 0u && k_cnt < static_cast<uint32_t>(MAX_K)) {
+                    const int bit = __ffs(static_cast<int>(t)) - 1;
+                    const int pos = (j << 5) + bit;
+                    const int pb_b = pos / kNcMoeTopK;
+                    const int pb_s = pos - pb_b * kNcMoeTopK;
+                    const uint32_t pair_byte = static_cast<uint32_t>((pb_b << 4) | pb_s);
+                    packed |= (pair_byte << (k_cnt * 8u));
+                    ++k_cnt;
+                    t &= (t - 1u);
+                }
+            }
+        }
+        uniq_ids[g] = key;
+        uniq_packed[g] = packed | (k_cnt << 24);
+    }
+    if (tid >= total_leaders && tid < n) {
+        uniq_ids[tid] = -1;
+        uniq_packed[tid] = 0u;
+    }
+}
+
+// 17.5 Issue `#1702`: Multi-Slot (`C <= 16`) Independent-KV Row-Parallel INT8 DSA Indexer Pass 1.
+// Preserves `0-ULP` instruction-exact `mma.sync.m16n8k16` & head-reduction parity with single-row
+// `nc_dsa_indexer_scores_hist_batch_int8(..., pb = 1)` while reading each row `t`'s physical slot KV
+// `flat = slot_ids[t] * 8 + dsa_idx` in a single `grid = (ceil(max_len / 256), B)` launch (`+0 B` VRAM).
+extern "C" __global__ void nc_dsa_indexer_scores_hist_multislot_int8_1702(
+    const float* __restrict__ q_idx,          // [B, 4, 128] F32
+    const float* __restrict__ w_idx,          // [B, 4] F32
+    const uint64_t* __restrict__ idx_k_ptrs,  // [max_slots * 8] -> int8_t[max_ctx, 128]
+    const uint64_t* __restrict__ iks_ptrs,    // [max_slots * 8] -> float[max_ctx]
+    const int* __restrict__ slot_ids,         // [B] I32
+    const int* __restrict__ slot_pos,         // [B] I32
+    float* __restrict__ scores,               // [B, score_stride] F32
+    uint32_t* __restrict__ hist,              // [B, 2048] U32 (zeroed before launch)
+    int dsa_idx,
+    int B,
+    int score_stride
+) {
+    const int row_t = blockIdx.y;
+    if (row_t >= B) return;
+    const int seq_len = slot_pos[row_t] + 1;
+    if (seq_len <= kNcDsaTopK) return;
+    const int t_cta_base = blockIdx.x * leansonic::verified::kNcDsaMsPass1KeysPerCta1702;
+    if (t_cta_base >= seq_len) return;
+
+    const int slot = slot_ids[row_t];
+    const int flat = slot * leansonic::verified::kNcDsaLayers1680 + dsa_idx;
+    const int8_t* __restrict__ idx_k_i8 = reinterpret_cast<const int8_t*>(idx_k_ptrs[flat]);
+    const float* __restrict__ idx_k_scale = reinterpret_cast<const float*>(iks_ptrs[flat]);
+
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int g = lane >> 2;     // 0..7
+    const int t_lane = lane & 3; // 0..3
+
+    __shared__ uint16_t s_q[16][136];
+    __shared__ uint16_t s_k[32][136];
+    __shared__ float s_w[4];
+    __shared__ float s_ksc[32];
+    __shared__ float s_dots[16][32];
+
+    for (int idx = tid; idx < 16 * 128; idx += 128) {
+        const int row = idx >> 7;
+        const int d = idx & 127;
+        const int qb = row >> 2;
+        const float v = (qb == 0)
+            ? q_idx[(static_cast<size_t>(row_t) * 4 + (row & 3)) * 128 + d]
+            : 0.0f;
+        s_q[row][d] = nc_f32_to_f16_rn(v);
+    }
+    if (tid < 4) {
+        s_w[tid] = w_idx[static_cast<size_t>(row_t) * 4 + tid] * kNcIdxWScale;
+    }
+    __syncthreads();
+
+    for (int sub = 0; sub < 8; ++sub) {
+        const int t_base = t_cta_base + sub * 32;
+        if (t_base >= seq_len) break;
+        const int live_k = min(32, seq_len - t_base);
+
+        if (tid < 32) {
+            s_ksc[tid] = (tid < live_k) ? idx_k_scale[t_base + tid] : 0.0f;
+        }
+        for (int row = warp; row < 32; row += 4) {
+            uint2* dst = reinterpret_cast<uint2*>(&s_k[row][lane * 4]);
+            if (row < live_k) {
+                const int pos = t_base + row;
+                const uint32_t k4 = reinterpret_cast<const uint32_t*>(idx_k_i8 + static_cast<size_t>(pos) * 128)[lane];
+                uint32_t h01, h23;
+                nc_i8x4_to_f16x4(k4, h01, h23);
+                *dst = make_uint2(h01, h23);
+            } else {
+                *dst = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+        const int k_row_base = warp * 8;
+        #pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            unsigned a0, a1, a2, a3, b0, b1;
+            const void* pa = &s_q[lane & 15][ks + ((lane >> 4) * 8)];
+            const void* pb = &s_k[k_row_base + (lane & 7)][ks + (((lane >> 3) & 1) * 8)];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                : "=r"(b0), "=r"(b1)
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        s_dots[g][k_row_base + 2 * t_lane]         = c0;
+        s_dots[g][k_row_base + 2 * t_lane + 1]     = c1;
+        s_dots[g + 8][k_row_base + 2 * t_lane]     = c2;
+        s_dots[g + 8][k_row_base + 2 * t_lane + 1] = c3;
+        __syncthreads();
+
+        if (warp == 0) {
+            const int k_pos = t_base + lane;
+            if (k_pos < seq_len) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float d = s_dots[h][lane];
+                    if (d > 0.0f) tot = fmaf(s_w[h], d, tot);
+                }
+                tot *= s_ksc[lane];
+                scores[static_cast<size_t>(row_t) * score_stride + k_pos] = tot;
+                const uint32_t bin = nc_float_to_sortable_u32(tot) >> 21;
+                atomicAdd(&hist[static_cast<size_t>(row_t) * 2048 + bin], 1u);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// 17.6 Issue `#1702`: Multi-Slot (`C <= 16`) Independent-KV Row-Parallel Top-2048 Select Pass 2.
+// Uses per-row `seq_len = slot_pos[b] + 1`, leaves short rows (`seq_len <= 2048`) untouched, and writes
+// deterministic ascending-tie-break Top-2048 indices directly into `topk_b16[b]` (`grid = B, block = 256`).
+extern "C" __global__ void nc_dsa_topk2048_select_multislot_1702(
+    const float* __restrict__ scores,    // [B, score_stride] F32
+    const uint32_t* __restrict__ hist,   // [B, 2048] U32
+    const int* __restrict__ slot_pos,    // [B] I32
+    int* __restrict__ topk_idx,          // [B, 2048] I32
+    int B,
+    int score_stride
+) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int seq_len = slot_pos[b] + 1;
+    if (seq_len <= kNcDsaTopK) return;
+
+    const int tid = threadIdx.x;
+    int* out_row = topk_idx + static_cast<size_t>(b) * kNcDsaTopK;
+    const uint32_t* hist_row = hist + static_cast<size_t>(b) * 2048;
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_blk_sum[256];
+    uint32_t local_sum = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int bin = 2047 - (tid * 8 + i);
+        const uint32_t c = hist_row[bin];
+        s_hist[bin] = c;
+        local_sum += c;
+    }
+    s_blk_sum[tid] = local_sum;
+    __syncthreads();
+
+    __shared__ uint32_t s_thresh_bin;
+    __shared__ uint32_t s_tie_budget;
+    if (tid == 0) {
+        uint32_t cum = 0u;
+        int tb = 0;
+        for (int g = 0; g < 256; ++g) {
+            const uint32_t gs = s_blk_sum[g];
+            if (cum + gs >= static_cast<uint32_t>(kNcDsaTopK)) {
+                for (int i = 0; i < 8; ++i) {
+                    const int bin = 2047 - (g * 8 + i);
+                    const uint32_t c = s_hist[bin];
+                    if (cum + c >= static_cast<uint32_t>(kNcDsaTopK)) {
+                        tb = bin;
+                        break;
+                    }
+                    cum += c;
+                }
+                break;
+            }
+            cum += gs;
+        }
+        s_thresh_bin = static_cast<uint32_t>(tb);
+        s_tie_budget = static_cast<uint32_t>(kNcDsaTopK) - cum;
+    }
+    __syncthreads();
+
+    const uint32_t tb = s_thresh_bin;
+    const float* score_row = scores + static_cast<size_t>(b) * score_stride;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool aligned16 = (reinterpret_cast<unsigned long long>(score_row) & 15ULL) == 0ULL;
+    const float4* s4 = reinterpret_cast<const float4*>(score_row);
+
+    uint32_t base_strict = 0u;
+    uint32_t base_tie = static_cast<uint32_t>(kNcDsaTopK) - s_tie_budget;
+    const int n_tiles = (seq_len + 1023) >> 10;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const int t0 = (tile << 10) + (tid << 2);
+        uint32_t smask = 0u;
+        uint32_t tmask = 0u;
+        if (aligned16 && t0 + 4 <= seq_len) {
+            const float4 v = s4[t0 >> 2];
+            const float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t bin = nc_float_to_sortable_u32(vals[j]) >> 21;
+                if (bin > tb) {
+                    smask |= (1u << j);
+                } else if (bin == tb) {
+                    tmask |= (1u << j);
+                }
+            }
+        } else if (t0 < seq_len) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t0 + j < seq_len) {
+                    const uint32_t bin = nc_float_to_sortable_u32(score_row[t0 + j]) >> 21;
+                    if (bin > tb) {
+                        smask |= (1u << j);
+                    } else if (bin == tb) {
+                        tmask |= (1u << j);
+                    }
+                }
+            }
+        }
+        const uint32_t sc = static_cast<uint32_t>(__popc(smask));
+        const uint32_t tc = static_cast<uint32_t>(__popc(tmask));
+        uint32_t sw = sc;
+        uint32_t tw = tc;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t us = __shfl_up_sync(0xFFFFFFFFu, sw, off);
+            const uint32_t ut = __shfl_up_sync(0xFFFFFFFFu, tw, off);
+            if (lane >= off) {
+                sw += us;
+                tw += ut;
+            }
+        }
+        const uint32_t s_excl_warp = sw - sc;
+        const uint32_t t_excl_warp = tw - tc;
+        const int db_off = (tile & 1) << 4;
+        if (lane == 31) {
+            s_blk_sum[db_off + warp] = sw;
+            s_blk_sum[db_off + 8 + warp] = tw;
+        }
+        __syncthreads();
+
+        uint32_t s_warp_base = base_strict;
+        uint32_t t_warp_base = base_tie;
+        uint32_t s_tile_tot = 0u;
+        uint32_t t_tile_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t ws = s_blk_sum[db_off + w];
+            const uint32_t wt = s_blk_sum[db_off + 8 + w];
+            if (w < warp) {
+                s_warp_base += ws;
+                t_warp_base += wt;
+            }
+            s_tile_tot += ws;
+            t_tile_tot += wt;
+        }
+        if ((smask | tmask) != 0u) {
+            uint32_t sp = s_warp_base + s_excl_warp;
+            uint32_t tp = t_warp_base + t_excl_warp;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (smask & (1u << j)) {
+                    if (sp < static_cast<uint32_t>(kNcDsaTopK)) out_row[sp] = t0 + j;
+                    ++sp;
+                } else if (tmask & (1u << j)) {
+                    if (tp < static_cast<uint32_t>(kNcDsaTopK)) out_row[tp] = t0 + j;
+                    ++tp;
+                }
+            }
+        }
+        base_strict += s_tile_tot;
+        base_tie += t_tile_tot;
     }
 }
