@@ -1750,6 +1750,33 @@ pub struct StreamingDiskEvictor {
 }
 
 impl StreamingDiskEvictor {
+    /// Issue `#1670`: Creates an owned read-only handle pointing to the same eviction directory
+    /// and process-wide `Sha256WorkerPermit` pool so a background restore worker can verify and
+    /// read `.evict.bin` snapshots without holding `&mut StreamingDiskParkStore`.
+    pub fn spawn_reader_handle_1670(&self, session_ids: &[u64]) -> Self {
+        let mut states = HashMap::with_capacity(session_ids.len());
+        for &sid in session_ids {
+            if let Some(st) = self.states.get(&sid).cloned() {
+                states.insert(sid, st);
+            }
+        }
+        Self {
+            dir: self.dir.clone(),
+            staging_bytes: self.staging_bytes,
+            yield_interval_ms: self.yield_interval_ms,
+            sha256_backend: self.sha256_backend,
+            sha256_verify_threads: self.sha256_verify_threads,
+            pipeline_mode: self.pipeline_mode,
+            evict_overlap_mode: self.evict_overlap_mode,
+            restore_thp_1183: self.restore_thp_1183,
+            states,
+            staging: Vec::new(),
+            last_evict_timings: StreamingEvictTimings::default(),
+            last_restore_timings: Cell::new(StreamingRestoreTimings::default()),
+            permit_pool: self.permit_pool,
+        }
+    }
+
     pub fn open(
         dir: impl AsRef<Path>,
         staging_bytes: usize,
@@ -4343,6 +4370,146 @@ pub struct StreamingDiskParkStore {
     pub incremental_d2h_bytes_saved_1617: u64,
     /// Issue `#1617`: Cumulative CPU SHA-256 input bytes avoided by incremental re-parks.
     pub incremental_sha_bytes_saved_1617: u64,
+    /// Issues `#1695` & `#1670`: Reference-counted bag of `session_id`s currently pinned for an
+    /// admission-time (`#1695`) or background-worker (`#1670`) NVMe restore.
+    pinned_restore_sessions_1695: Vec<u64>,
+    /// Issue `#1670`: Number of background NVMe disk-restore tickets dispatched while active slots ran.
+    pub async_restore_dispatches_1670: u64,
+    /// Issue `#1670`: Number of background NVMe disk-restore tickets finalized with a valid snapshot.
+    pub async_restore_completions_1670: u64,
+    /// Issue `#1670`: Number of background NVMe disk-restore tickets that failed closed (corrupt/IO).
+    pub async_restore_failures_1670: u64,
+    /// Test-only artificial delay (ms) injected into `DiskRestoreTicket1670::execute_blocking`.
+    pub inject_async_restore_delay_ms_1670: u64,
+}
+
+/// Pure-CPU background NVMe restore ticket prepared on the scheduler thread (`< 0.1 ms`) and
+/// executed on a dedicated reader thread without CUDA calls or store locks (`#1670`).
+pub struct DiskRestoreTicket1670 {
+    pub session_id: u64,
+    pub base_session_id: Option<u64>,
+    pub expected_len: usize,
+    pub eff_prompt: Option<Vec<u32>>,
+    pub kv_bytes_len: usize,
+    pub rec_bytes_len: usize,
+    pub retained_disk_bytes: usize,
+    pub expected_host_bytes: usize,
+    delta_meta_1617: Option<IncrementalDeltaMeta1617>,
+    base_kv_rec_lens: Option<(usize, usize)>,
+    restore_strategy: DiskRestoreStrategy,
+    reader: StreamingDiskEvictor,
+    pub test_delay_ms_1670: u64,
+}
+
+/// Completed result returned by [`DiskRestoreTicket1670::execute_blocking`] (`#1670`).
+pub struct DiskRestorePayload1670 {
+    pub session_id: u64,
+    pub base_session_id: Option<u64>,
+    pub expected_len: usize,
+    pub eff_prompt: Option<Vec<u32>>,
+    pub retained_disk_bytes: usize,
+    pub expected_host_bytes: usize,
+    pub outcome: Result<
+        Option<(
+            crate::sticky_slot::ParkedPromptSnapshot,
+            StreamingRestoreTimings,
+        )>,
+        String,
+    >,
+}
+
+impl DiskRestoreTicket1670 {
+    /// Reads `.evict.bin` (plus `#1617` base if delta) and verifies header, chunked SHA-256, and
+    /// strict EOF completely off the GPU scheduler thread (`#1670`).
+    pub fn execute_blocking(mut self) -> DiskRestorePayload1670 {
+        if self.test_delay_ms_1670 > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.test_delay_ms_1670));
+        }
+        let outcome = (|| -> Result<
+            Option<(
+                crate::sticky_slot::ParkedPromptSnapshot,
+                StreamingRestoreTimings,
+            )>,
+            String,
+        > {
+            let pair_opt = match self.restore_strategy {
+                DiskRestoreStrategy::DirectSplitRead => self.reader.restore_stream_bytes_into_pair(
+                    self.session_id,
+                    self.kv_bytes_len,
+                    self.rec_bytes_len,
+                ),
+                DiskRestoreStrategy::LegacyDoubleCopy => {
+                    match self.reader.restore_stream_bytes(self.session_id) {
+                        Ok(Some(raw))
+                            if raw.len() == self.kv_bytes_len.saturating_add(self.rec_bytes_len) =>
+                        {
+                            let t_split = std::time::Instant::now();
+                            let kv_bytes = raw[..self.kv_bytes_len].to_vec();
+                            let recurrent_bytes = raw[self.kv_bytes_len..].to_vec();
+                            let split_ms = t_split.elapsed().as_secs_f64() * 1e3;
+                            let mut tm = self.reader.last_restore_timings();
+                            tm.copy_ms += split_ms;
+                            tm.total_ms += split_ms;
+                            self.reader.last_restore_timings.set(tm);
+                            Ok(Some((kv_bytes, recurrent_bytes)))
+                        }
+                        Ok(_) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+            }?;
+            let Some((raw_kv_bytes, recurrent_bytes)) = pair_opt else {
+                return Ok(None);
+            };
+            let mut tm = self.reader.last_restore_timings();
+            let kv_bytes = if let Some(ref dm) = self.delta_meta_1617 {
+                let Some((base_sid, (base_kv_len, base_rec_len))) =
+                    self.base_session_id.zip(self.base_kv_rec_lens)
+                else {
+                    return Ok(None);
+                };
+                let Some((base_kv, _)) = self.reader.restore_stream_bytes_into_pair(
+                    base_sid,
+                    base_kv_len,
+                    base_rec_len,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let base_tm = self.reader.last_restore_timings();
+                tm.read_ms += base_tm.read_ms;
+                tm.sha_ms += base_tm.sha_ms;
+                tm.total_ms += base_tm.total_ms;
+                let Some(stitched) = StreamingDiskParkStore::stitch_q4kvpk_from_base_and_delta_1617(
+                    &base_kv,
+                    &raw_kv_bytes,
+                    dm,
+                ) else {
+                    return Ok(None);
+                };
+                stitched
+            } else {
+                raw_kv_bytes
+            };
+            Ok(Some((
+                crate::sticky_slot::ParkedPromptSnapshot {
+                    kv_bytes,
+                    recurrent_bytes,
+                },
+                tm,
+            )))
+        })();
+
+        DiskRestorePayload1670 {
+            session_id: self.session_id,
+            base_session_id: self.base_session_id,
+            expected_len: self.expected_len,
+            eff_prompt: self.eff_prompt,
+            retained_disk_bytes: self.retained_disk_bytes,
+            expected_host_bytes: self.expected_host_bytes,
+            outcome,
+        }
+    }
 }
 
 impl StreamingDiskParkStore {
@@ -4402,7 +4569,53 @@ impl StreamingDiskParkStore {
             incremental_parks_1617: 0,
             incremental_d2h_bytes_saved_1617: 0,
             incremental_sha_bytes_saved_1617: 0,
+            pinned_restore_sessions_1695: Vec::new(),
+            async_restore_dispatches_1670: 0,
+            async_restore_completions_1670: 0,
+            async_restore_failures_1670: 0,
+            inject_async_restore_delay_ms_1670: 0,
         })
+    }
+
+    /// Returns `true` if `sid` is currently pinned for an admission-time (`#1695`) or
+    /// background-worker (`#1670`) NVMe restore.
+    #[inline]
+    pub fn is_session_pinned_for_restore_1695(&self, sid: u64) -> bool {
+        self.pinned_restore_sessions_1695.contains(&sid)
+    }
+
+    /// Lean 4 SSOT (`nvme_entry_evictable_1695_ir`) eviction/drop eligibility check protecting
+    /// both `#1617` delta bases and `#1695`/`#1670` pinned restore targets.
+    #[inline]
+    pub fn is_entry_evictable_1695(&self, sid: u64) -> bool {
+        crate::generated_low_ir::nvme_entry_evictable_1695_ir(
+            self.is_session_pinned_as_delta_base_1617(sid),
+            self.is_session_pinned_for_restore_1695(sid),
+        )
+    }
+
+    /// Increments the restore-pin count on `sid` (`#1695`, `#1670`).
+    #[inline]
+    pub fn pin_session_for_restore_1695(&mut self, sid: u64) {
+        self.pinned_restore_sessions_1695.push(sid);
+    }
+
+    /// Decrements one restore-pin instance on `sid` (`#1695`, `#1670`).
+    #[inline]
+    pub fn unpin_session_for_restore_1695(&mut self, sid: u64) {
+        if let Some(pos) = self
+            .pinned_restore_sessions_1695
+            .iter()
+            .position(|&s| s == sid)
+        {
+            self.pinned_restore_sessions_1695.swap_remove(pos);
+        }
+    }
+
+    /// Number of active restore pins currently held (`#1695`, `#1670`).
+    #[inline]
+    pub fn pinned_restore_count_1695(&self) -> usize {
+        self.pinned_restore_sessions_1695.len()
     }
 
     /// Returns `true` if any active incremental delta entry references `sid` as its base (`#1617`).
@@ -4756,7 +4969,7 @@ impl StreamingDiskParkStore {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| !self.is_session_pinned_as_delta_base_1617(e.session_id))
+                    .filter(|(_, e)| self.is_entry_evictable_1695(e.session_id))
                     .min_by_key(|(_, e)| e.last_used_tick)
                     .map(|(i, _)| i),
                 DiskEvictionMode::Value => {
@@ -4764,7 +4977,7 @@ impl StreamingDiskParkStore {
                         .entries
                         .iter()
                         .enumerate()
-                        .filter(|(_, e)| !self.is_session_pinned_as_delta_base_1617(e.session_id))
+                        .filter(|(_, e)| self.is_entry_evictable_1695(e.session_id))
                         .map(|(orig_idx, e)| {
                             (
                                 orig_idx,
@@ -4828,9 +5041,7 @@ impl StreamingDiskParkStore {
                 shared_ckpt,
                 shared_ckpt > 0,
             );
-            if superseded
-                && !self.is_session_pinned_as_delta_base_1617(self.entries[idx].session_id)
-            {
+            if superseded && self.is_entry_evictable_1695(self.entries[idx].session_id) {
                 let removed = self.entries.remove(idx);
                 self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
                 self.superseded_drops = self.superseded_drops.saturating_add(1);
@@ -4974,8 +5185,8 @@ impl StreamingDiskParkStore {
                 let old_rec_bytes = self.entries[pos].rec_bytes_len;
                 let old_sid = self.entries[pos].session_id;
                 let both_pure = self.entries[pos].pure_prefill_verified && pure_prefill_verified;
-                let reclaim_1151_ok =
-                    crate::generated_low_ir::can_reclaim_same_key_overwrite_1151_ir(
+                let reclaim_1151_ok = self.is_entry_evictable_1695(old_sid)
+                    && crate::generated_low_ir::can_reclaim_same_key_overwrite_1151_ir(
                         self.budget.open_read_retained_bytes as u64,
                         self.budget.queued_write_bytes as u64,
                         self.pending_unlinks_1106.len() as u64,
@@ -5104,11 +5315,9 @@ impl StreamingDiskParkStore {
 
         // Remove any prior identical key+tokens entry before reserving new write
         // (no-op if `#1151` already reclaimed `old_Y` above, ensuring zero double-reclaim).
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.key == key && e.tokens == tokens)
-        {
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.key == key && e.tokens == tokens && self.is_entry_evictable_1695(e.session_id)
+        }) {
             let old = self.entries.remove(pos);
             inherited_reuse = old.reuse_count;
             self.remove_entry_classified_1119(old.session_id, old.total_bytes);
@@ -5214,7 +5423,7 @@ impl StreamingDiskParkStore {
                 .enumerate()
                 .filter(|(_, e)| {
                     e.session_id != delta_meta.base_session_id
-                        && !self.is_session_pinned_as_delta_base_1617(e.session_id)
+                        && self.is_entry_evictable_1695(e.session_id)
                 })
                 .min_by_key(|(_, e)| e.last_used_tick)
                 .map(|(i, _)| i);
@@ -5858,6 +6067,256 @@ impl StreamingDiskParkStore {
             },
             eff,
         )))
+    }
+
+    /// Issue `#1695` (`TensorFold#12672`): Resolves the longest `#1059`-eligible NVMe restore
+    /// candidate matching `prompt` and pins its `session_id` (plus `#1617` base `session_id` if
+    /// delta) BEFORE Step 2 `handle_evicted_slot` runs so `evict_lru_for_write` / `drop_superseded`
+    /// cannot unlink the pending restore target when `entries.len() >= 2` or `RamImage -> StreamDisk`
+    /// fallback executes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_pending_restore_target_1695(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+        mut allow_selected: impl FnMut(usize, usize) -> bool,
+    ) -> Option<(u64, Option<u64>)> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.key.model_sha != model_sha
+                || e.key.quant_mode != quant_mode
+                || e.key.loop_adapter_sha != loop_adapter_sha
+                || e.key.loop_passes != loop_passes
+                || !filter(e)
+            {
+                continue;
+            }
+            if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                let len = e.tokens.len();
+                if best.as_ref().is_none_or(|b| len > b.1) {
+                    best = Some((idx, len, prompt.len()));
+                }
+            } else if let Some(d) = dec {
+                let m = crate::sticky_slot::reconcile_respelled_prefix(&e.tokens, prompt, d);
+                if m.held_end == e.tokens.len() && m.prompt_end < prompt.len() {
+                    let eff_len = e.tokens.len() + (prompt.len() - m.prompt_end);
+                    let reuse_len = e.tokens.len();
+                    if best.as_ref().is_none_or(|b| reuse_len > b.1) {
+                        best = Some((idx, reuse_len, eff_len));
+                    }
+                }
+            }
+        }
+        let (idx, reuse_len, eff_len) = best?;
+        if !allow_selected(reuse_len, eff_len) {
+            return None;
+        }
+        let sid = self.entries[idx].session_id;
+        let base_sid = self.entries[idx]
+            .delta_meta_1617
+            .as_ref()
+            .map(|dm| dm.base_session_id);
+        self.pin_session_for_restore_1695(sid);
+        if let Some(bsid) = base_sid {
+            self.pin_session_for_restore_1695(bsid);
+        }
+        Some((sid, base_sid))
+    }
+
+    /// Releases a `(session_id, base_session_id)` pin pair acquired by [`Self::pin_pending_restore_target_1695`].
+    #[inline]
+    pub fn unpin_pending_restore_target_1695(&mut self, token: Option<(u64, Option<u64>)>) {
+        if let Some((sid, base_sid)) = token {
+            self.unpin_session_for_restore_1695(sid);
+            if let Some(bsid) = base_sid {
+                self.unpin_session_for_restore_1695(bsid);
+            }
+        }
+    }
+
+    /// Issue `#1670` (`basalt#5410`) Phase A: Fast (`< 0.1 ms`) scheduler-thread metadata lookup
+    /// selecting the longest `#1059`-eligible NVMe entry, pinning its `session_id` (and `#1617`
+    /// base if delta), reserving `open_read_retained_bytes`, and returning a self-contained
+    /// [`DiskRestoreTicket1670`] for off-thread execution with zero blocking file I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_async_restore_ticket_1670(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+        mut allow_selected: impl FnMut(usize, usize) -> bool,
+    ) -> Option<DiskRestoreTicket1670> {
+        let mut best: Option<(usize, usize, Option<Vec<u32>>)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.key.model_sha != model_sha
+                || e.key.quant_mode != quant_mode
+                || e.key.loop_adapter_sha != loop_adapter_sha
+                || e.key.loop_passes != loop_passes
+                || !filter(e)
+            {
+                continue;
+            }
+            if e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens) {
+                let len = e.tokens.len();
+                if best.as_ref().is_none_or(|b| len > b.1) {
+                    best = Some((idx, len, None));
+                }
+            } else if let Some(d) = dec {
+                let m = crate::sticky_slot::reconcile_respelled_prefix(&e.tokens, prompt, d);
+                if m.held_end == e.tokens.len() && m.prompt_end < prompt.len() {
+                    let mut eff =
+                        Vec::with_capacity(e.tokens.len() + (prompt.len() - m.prompt_end));
+                    eff.extend_from_slice(&e.tokens);
+                    eff.extend_from_slice(&prompt[m.prompt_end..]);
+                    let reuse_len = e.tokens.len();
+                    if best.as_ref().is_none_or(|b| reuse_len > b.1) {
+                        best = Some((idx, reuse_len, Some(eff)));
+                    }
+                }
+            }
+        }
+        let (idx, reuse_len, eff) = best?;
+        let eff_len = eff.as_ref().map_or(prompt.len(), Vec::len);
+        if !allow_selected(reuse_len, eff_len) {
+            self.pre_read_rejects = self.pre_read_rejects.saturating_add(1);
+            self.pre_read_avoided_bytes = self
+                .pre_read_avoided_bytes
+                .saturating_add(self.entries[idx].total_bytes as u64);
+            return None;
+        }
+        let sid = self.entries[idx].session_id;
+        let kv_len = self.entries[idx].kv_bytes_len;
+        let rec_len = self.entries[idx].rec_bytes_len;
+        let mut retained = self.entries[idx].total_bytes;
+        let delta_meta_opt = self.entries[idx].delta_meta_1617.clone();
+
+        let (base_session_id, base_kv_rec_lens, expected_host_bytes) =
+            if let Some(ref dm) = delta_meta_opt {
+                let base_info = self
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.session_id == dm.base_session_id
+                            && e.delta_meta_1617.is_none()
+                            && e.payload_sha256 == dm.base_payload_sha256
+                    })
+                    .map(|e| (e.session_id, e.kv_bytes_len, e.rec_bytes_len, e.total_bytes));
+                let Some((bsid, b_kv_len, b_rec_len, b_tot)) = base_info else {
+                    let bad = self.entries.remove(idx);
+                    self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
+                    self.async_restore_failures_1670 =
+                        self.async_restore_failures_1670.saturating_add(1);
+                    return None;
+                };
+                retained = retained.saturating_add(b_tot);
+                let stitched_host = b_kv_len.saturating_add(kv_len).saturating_add(rec_len);
+                (Some(bsid), Some((b_kv_len, b_rec_len)), stitched_host)
+            } else {
+                (None, None, kv_len.saturating_add(rec_len))
+            };
+
+        self.pin_session_for_restore_1695(sid);
+        if let Some(bsid) = base_session_id {
+            self.pin_session_for_restore_1695(bsid);
+        }
+        self.budget.open_read_retained_bytes = self
+            .budget
+            .open_read_retained_bytes
+            .saturating_add(retained);
+        self.async_restore_dispatches_1670 = self.async_restore_dispatches_1670.saturating_add(1);
+
+        let reader = match base_session_id {
+            Some(bsid) => self.evictor.spawn_reader_handle_1670(&[sid, bsid]),
+            None => self.evictor.spawn_reader_handle_1670(&[sid]),
+        };
+
+        Some(DiskRestoreTicket1670 {
+            session_id: sid,
+            base_session_id,
+            expected_len: reuse_len,
+            eff_prompt: eff,
+            kv_bytes_len: kv_len,
+            rec_bytes_len: rec_len,
+            retained_disk_bytes: retained,
+            expected_host_bytes,
+            delta_meta_1617: delta_meta_opt,
+            base_kv_rec_lens,
+            restore_strategy: self.restore_strategy,
+            reader,
+            test_delay_ms_1670: self.inject_async_restore_delay_ms_1670,
+        })
+    }
+
+    /// Issue `#1670` Phase C: Unpins `payload.session_id` (and base if delta), releases
+    /// `open_read_retained_bytes`, updates LRU/reuse counters on success, and purges corrupt
+    /// entries fail-closed on SHA-256 / IO mismatch.
+    #[allow(clippy::type_complexity)]
+    pub fn finalize_async_restore_1670(
+        &mut self,
+        payload: DiskRestorePayload1670,
+    ) -> Result<
+        Option<(
+            usize,
+            crate::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        String,
+    > {
+        self.budget.open_read_retained_bytes = self
+            .budget
+            .open_read_retained_bytes
+            .saturating_sub(payload.retained_disk_bytes);
+        self.unpin_session_for_restore_1695(payload.session_id);
+        if let Some(bsid) = payload.base_session_id {
+            self.unpin_session_for_restore_1695(bsid);
+        }
+        match payload.outcome {
+            Ok(Some((snap, tm))) => {
+                self.evictor.last_restore_timings.set(tm);
+                self.tick = self.tick.saturating_add(1);
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.session_id == payload.session_id)
+                {
+                    entry.last_used_tick = self.tick;
+                    entry.reuse_count = entry.reuse_count.saturating_add(1);
+                }
+                self.restores = self.restores.saturating_add(1);
+                self.async_restore_completions_1670 =
+                    self.async_restore_completions_1670.saturating_add(1);
+                Ok(Some((payload.expected_len, snap, payload.eff_prompt)))
+            }
+            Ok(None) => {
+                if let Some(pos) = self
+                    .entries
+                    .iter()
+                    .position(|e| e.session_id == payload.session_id)
+                {
+                    if self.is_entry_evictable_1695(payload.session_id) {
+                        let bad = self.entries.remove(pos);
+                        self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
+                    }
+                }
+                self.async_restore_failures_1670 =
+                    self.async_restore_failures_1670.saturating_add(1);
+                Ok(None)
+            }
+            Err(e) => {
+                self.async_restore_failures_1670 =
+                    self.async_restore_failures_1670.saturating_add(1);
+                Err(e)
+            }
+        }
     }
 
     /// Issue `#1097`: Tight-budget NVMe Pop-Before-Park pre-read of single resident snapshot `X`

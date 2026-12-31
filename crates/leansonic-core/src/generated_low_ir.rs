@@ -5825,6 +5825,38 @@ pub const fn disk_victim_better_1131_ir(now_tick: u64, max_idle_age: u64, a_reus
     ({ let idle_a: u64 = (now_tick).saturating_sub(a_last_tick); ({ let idle_b: u64 = (now_tick).saturating_sub(b_last_tick); ({ let num_a: u64 = ((1u64).saturating_add(({ let _a = a_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_a: u64 = ((1u64).saturating_add(({ let _a = idle_a; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let num_b: u64 = ((1u64).saturating_add(({ let _a = b_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_b: u64 = ((1u64).saturating_add(({ let _a = idle_b; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let lhs: u64 = (num_a).saturating_mul(den_b); ({ let rhs: u64 = (num_b).saturating_mul(den_a); (if (((max_idle_age) < (idle_a)) && ((idle_b) <= (max_idle_age))) { true } else { (if (((idle_a) <= (max_idle_age)) && ((max_idle_age) < (idle_b))) { false } else { (if ((lhs) < (rhs)) { true } else { (if ((rhs) < (lhs)) { false } else { (if ((a_last_tick) < (b_last_tick)) { true } else { (if ((b_last_tick) < (a_last_tick)) { false } else { (if ((a_tokens) < (b_tokens)) { true } else { (if ((b_tokens) < (a_tokens)) { false } else { ((a_session_id) < (b_session_id)) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 }
 
+/// Lean #1695 LowRustIR: multi-agent shared-preamble-safe superseded-snapshot predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn is_superseded_tail_snapshot_1695_ir(same_identity: bool, e_len: u64, c_len: u64, lcp_len: u64, e_deepest_shared_ckpt: u64, c_covers_shared_ckpt: bool, e_first_user_turn_end: u64) -> bool {
+    ((if (((((!(same_identity)) || ((e_len) == (0u64))) || ((lcp_len) == (0u64))) || ((e_len) < (lcp_len))) || ((c_len) < (lcp_len))) { false } else { (if (((e_len) < (c_len)) && ((lcp_len) == (e_len))) { true } else { ({ let tail_diff: u64 = (e_len).saturating_sub(lcp_len); ((((((0u64) < (tail_diff)) && ((tail_diff) <= (((e_len) >> 2u32)))) && ((0u64) < (e_deepest_shared_ckpt))) && ((e_deepest_shared_ckpt) <= (lcp_len))) && c_covers_shared_ckpt) }) }) }) && ((((e_len) < (c_len)) && ((lcp_len) == (e_len))) || (((e_first_user_turn_end) == (0u64)) || ((e_first_user_turn_end) <= (lcp_len)))))
+}
+
+/// Lean #1695/#1670 LowRustIR: NVMe entry eviction guard protecting delta bases and pinned pending/async restore targets.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_entry_evictable_1695_ir(is_delta_base: bool, is_pinned_for_restore: bool) -> bool {
+    ((!(is_delta_base)) && (!(is_pinned_for_restore)))
+}
+
+/// Lean #1670 LowRustIR: offloads NVMe disk-park reads off-thread iff >= 1 active decode slot is running.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_offload_disk_restore_async_1670_ir(active_slots: u64, disk_enabled: bool, prefer_disk: bool) -> bool {
+    ((disk_enabled && prefer_disk) && ((0u64) < (active_slots)))
+}
+
+/// Lean #1670 LowRustIR: overflow-free host-RAM park budget check reserving in-flight async NVMe restore bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn park_budget_fits_with_async_holdback_1670_ir(used_bytes: u64, async_holdback_bytes: u64, candidate_bytes: u64, budget_bytes: u64) -> bool {
+    (((used_bytes) <= (budget_bytes)) && (((async_holdback_bytes) <= ((budget_bytes).saturating_sub(used_bytes))) && ((candidate_bytes) <= (((budget_bytes).saturating_sub(used_bytes)).saturating_sub(async_holdback_bytes)))))
+}
+
 /// Lean SSOT #1150: allow #966 drop_superseded + NVMe stream-park iff exact_bytes_known && 0 < incoming_bytes && incoming_bytes <= disk_budget_bytes.
 #[inline]
 #[rustfmt::skip]
@@ -6719,6 +6751,46 @@ pub const fn inkling_channel_emit_target_1172_ir(channel: u64, tok_id: u64) -> u
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn qwen_should_recover_reasoning_tool_calls_1172_ir(text_has_tool_call: bool, text_is_blank: bool, reasoning_ends_with_close_tag: bool, parsed_reasoning_count: u64) -> bool {
     ((!(text_has_tool_call)) && (text_is_blank && (reasoning_ends_with_close_tag && ((0u64) < (parsed_reasoning_count)))))
+}
+
+/// Lean #1669 LowRustIR: schema-aware XML/ATEM primitive coercion guard (`String` never coerced to number/bool).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_schema_should_coerce_primitive_1669_ir(schema_type: u64, raw_matches_declared: bool, raw_is_any_primitive: bool) -> bool {
+    (if ((schema_type) == (1u64)) { false } else { (if ((schema_type) == (0u64)) { raw_is_any_primitive } else { (if (((2u64) <= (schema_type)) && ((schema_type) <= (6u64))) { raw_matches_declared } else { false }) }) })
+}
+
+/// Lean #1669 LowRustIR: deterministic first-concrete-type combiner for JSON Schema `allOf`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_schema_combine_allof_1669_ir(acc_type: u64, branch_type: u64) -> u64 {
+    (if (((1u64) <= (acc_type)) && ((acc_type) <= (6u64))) { acc_type } else { (if (((1u64) <= (branch_type)) && ((branch_type) <= (6u64))) { branch_type } else { 0u64 }) })
+}
+
+/// Lean #1669 LowRustIR: `anyOf`/`oneOf`/`type:[...]` union branch fold ignoring `null` and flagging multi-type ambiguity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_schema_fold_union_branch_1669_ir(acc: u64, branch_type: u64) -> u64 {
+    (if ((branch_type) == (7u64)) { acc } else { (if ((acc) == (8u64)) { 8u64 } else { (if (!((((1u64) <= (branch_type)) && ((branch_type) <= (6u64))))) { 8u64 } else { (if (((acc) == (9u64)) || ((acc) == (branch_type))) { branch_type } else { 8u64 }) }) }) })
+}
+
+/// Lean #1669 LowRustIR: finalizes `anyOf`/`oneOf`/`type:[...]` union fold to concrete type `1..=6` or `0` (`Untyped`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_schema_finalize_union_1669_ir(acc: u64) -> u64 {
+    (if (((1u64) <= (acc)) && ((acc) <= (6u64))) { acc } else { 0u64 })
+}
+
+/// Lean #1669 LowRustIR: cycle-safe visited + bounded step budget guard for iterative `$ref` schema resolution.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_schema_step_budget_allows_1669_ir(steps_used: u64, already_visited: bool) -> bool {
+    ((!(already_visited)) && ((steps_used) < (64u64)))
 }
 
 /// Lean-verified CUDA per-thread stack clamp (0 -> 0 skip, non-zero -> max(n, 128 B); #1170).

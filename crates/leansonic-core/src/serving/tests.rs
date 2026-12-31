@@ -2007,3 +2007,195 @@ fn red_green_1502_tool_choice_allows_spontaneous_thinking_before_forced_tool() {
     assert_eq!(copy, orig);
     assert!(auto_enf.is_satisfied());
 }
+
+#[test]
+fn red_green_schema_aware_tool_param_coercion_and_ref_resolver_1669() {
+    use crate::generated_spec::MG_TOK_MESSAGE_SSOT;
+    use crate::gguf_tokenizer::parse_dory2_xml_tool_calls_for_tools;
+    use crate::serving::channel_dialects::{lookup_tool_param_schema_type, MgChannelDecoder};
+    use crate::serving::{
+        format_openai_tool_call_json_args, format_openai_tool_call_json_args_with_tool,
+        resolve_tool_param_schema_type, OpenAiToolDef, StreamDelta,
+    };
+
+    // Build a deep chain D0 -> D1 -> ... -> D99 -> {"type":"string"} plus cyclic CycleA <-> CycleB.
+    let mut extra_defs = String::new();
+    for i in 0..99 {
+        extra_defs.push_str(&format!("\"D{i}\":{{\"$ref\":\"#/$defs/D{}\"}},", i + 1));
+    }
+    extra_defs.push_str("\"D99\":{\"type\":\"string\"},");
+    extra_defs.push_str("\"CycleA\":{\"$ref\":\"#/$defs/CycleB\"},");
+    extra_defs.push_str("\"CycleB\":{\"$ref\":\"#/$defs/CycleA\"}");
+
+    let schema_json = format!(
+        r##"{{
+            "type": "object",
+            "properties": {{
+                "direct_str": {{"type": "string"}},
+                "ref_ver": {{"$ref": "#/$defs/Ver"}},
+                "nullable_code": {{"anyOf": [{{"$ref": "#/$defs/Code"}}, {{"type": "null"}}]}},
+                "allof_zip": {{"allOf": [{{"description": "postal code"}}, {{"$ref": "#/$defs/Zip"}}]}},
+                "allof_flag": {{"allOf": [{{"$ref": "#/$defs/StrFlag"}}]}},
+                "escaped_ptr": {{"$ref": "#/$defs/a~1b%20c"}},
+                "enum_only_str": {{"enum": ["200", "404"]}},
+                "ref_port": {{"$ref": "#/$defs/Port"}},
+                "ref_enabled": {{"allOf": [{{"$ref": "#/$defs/BoolFlag"}}]}},
+                "ambiguous_union": {{"oneOf": [{{"type": "string"}}, {{"type": "integer"}}]}},
+                "cyclic": {{"$ref": "#/$defs/CycleA"}},
+                "deep100": {{"$ref": "#/$defs/D0"}}
+            }},
+            "$defs": {{
+                "Ver": {{"type": "string", "title": "Ver"}},
+                "Code": {{"type": "string", "enum": ["200", "404"]}},
+                "Zip": {{"type": "string"}},
+                "StrFlag": {{"type": "string"}},
+                "a/b c": {{"type": "string"}},
+                "Port": {{"type": ["integer", "null"]}},
+                "BoolFlag": {{"type": "boolean"}},
+                {extra_defs}
+            }}
+        }}"##
+    );
+
+    let tool = OpenAiToolDef {
+        name: "deploy_cfg".to_string(),
+        description: "Configure deployment".to_string(),
+        parameters_json: schema_json,
+    };
+
+    // 1. Verify schema resolver across direct, $ref, anyOf+null, allOf, RFC 6901 ~1+%20, enum, cycle & budget!
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "direct_str"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "ref_ver"),
+        Some("string")
+    );
+    assert_eq!(
+        lookup_tool_param_schema_type(&tool, "ref_ver").as_deref(),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "nullable_code"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "allof_zip"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "allof_flag"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "escaped_ptr"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "enum_only_str"),
+        Some("string")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "ref_port"),
+        Some("integer")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "ref_enabled"),
+        Some("boolean")
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "ambiguous_union"),
+        None
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "cyclic"),
+        None,
+        "cyclic $ref MUST terminate cleanly as None"
+    );
+    assert_eq!(
+        resolve_tool_param_schema_type(&tool, "deep100"),
+        None,
+        "100-step $ref chain exceeding 64-step budget MUST fail closed without stack overflow"
+    );
+
+    // 2. Red->Green Qwen4/Qwen3.8 XML formatting: untyped legacy coerced "3.10"->3.1, "00123"->123, "200"->200, "true"->true;
+    //    schema-aware MUST preserve all string fields verbatim while coercing integer/boolean fields!
+    let params = vec![
+        ("direct_str".to_string(), "3.10".to_string()),
+        ("ref_ver".to_string(), "3.10".to_string()),
+        ("nullable_code".to_string(), "200".to_string()),
+        ("allof_zip".to_string(), "00123".to_string()),
+        ("allof_flag".to_string(), "true".to_string()),
+        ("escaped_ptr".to_string(), "3.10".to_string()),
+        ("ref_port".to_string(), "8080".to_string()),
+        ("ref_enabled".to_string(), "true".to_string()),
+    ];
+    let untyped_legacy = format_openai_tool_call_json_args(&params);
+    assert!(
+        untyped_legacy.contains("\"ref_ver\":3.1") && untyped_legacy.contains("\"allof_zip\":123"),
+        "untyped fallback witness: {untyped_legacy}"
+    );
+    let schema_formatted = format_openai_tool_call_json_args_with_tool(&params, Some(&tool));
+    assert_eq!(
+        schema_formatted,
+        r#"{"direct_str":"3.10","ref_ver":"3.10","nullable_code":"200","allof_zip":"00123","allof_flag":"true","escaped_ptr":"3.10","ref_port":8080,"ref_enabled":true}"#,
+    );
+
+    // 3. Dory2.0-4B XML `<tool_call>` extractor parity (`gguf_tokenizer.rs`)!
+    let dory2_raw = "<tool_call><function=deploy_cfg>\
+        <parameter=ref_ver>3.10</parameter>\
+        <parameter=nullable_code>200</parameter>\
+        <parameter=allof_zip>00123</parameter>\
+        <parameter=allof_flag>true</parameter>\
+        <parameter=ref_port>8080</parameter>\
+        </function></tool_call>";
+    let (_, dory2_calls) =
+        parse_dory2_xml_tool_calls_for_tools(dory2_raw, std::slice::from_ref(&tool));
+    assert_eq!(dory2_calls.len(), 1);
+    assert!(
+        dory2_calls[0].contains(r#"\"ref_ver\":\"3.10\",\"nullable_code\":\"200\",\"allof_zip\":\"00123\",\"allof_flag\":\"true\",\"ref_port\":8080"#),
+        "Dory2 XML tool call must preserve string schemas verbatim: {}",
+        dory2_calls[0]
+    );
+
+    // 4. Muse-Glimmer ATEM batch + live stream (`stream: true == stream: false`) parity across $ref/allOf/anyOf!
+    let atem_block = "<atem:function_calls><atem:invoke name=\"deploy_cfg\">\
+        <atem:parameter name=\"ref_ver\">3.10</atem:parameter>\
+        <atem:parameter name=\"nullable_code\">200</atem:parameter>\
+        <atem:parameter name=\"allof_zip\">00123</atem:parameter>\
+        <atem:parameter name=\"allof_flag\">true</atem:parameter>\
+        <atem:parameter name=\"ref_port\">8080</atem:parameter>\
+        <atem:parameter name=\"ref_enabled\">true</atem:parameter>\
+        </atem:invoke></atem:function_calls>";
+    let tools_slice = std::slice::from_ref(&tool);
+    let mut dec = MgChannelDecoder::with_tools(tools_slice, None);
+    let mut streamed_args = String::new();
+    dec.push_token_bytes(100, b"assistant to=user", |_| {});
+    dec.push_token_bytes(MG_TOK_MESSAGE_SSOT, b"", |_| {});
+    for b in atem_block.as_bytes().chunks(3) {
+        dec.push_token_bytes(200, b, |ev| {
+            if let StreamDelta::ToolCallArgs {
+                arguments_delta, ..
+            } = ev
+            {
+                streamed_args.push_str(arguments_delta);
+            }
+        });
+    }
+    dec.finish_with_stop(true, |ev| {
+        if let StreamDelta::ToolCallArgs {
+            arguments_delta, ..
+        } = ev
+        {
+            streamed_args.push_str(arguments_delta);
+        }
+    });
+    let expected_atem_args = r#"{"ref_ver":"3.10","nullable_code":"200","allof_zip":"00123","allof_flag":"true","ref_port":8080,"ref_enabled":true}"#;
+    assert_eq!(streamed_args, expected_atem_args);
+    assert_eq!(dec.tool_calls_json.len(), 1);
+    let tc = &dec.tool_calls_json[0];
+    let idx = tc.find("\"arguments\":").expect("arguments field");
+    let non_stream_args = &tc[idx + "\"arguments\":".len()..tc.len() - 1];
+    assert_eq!(non_stream_args, expected_atem_args);
+}

@@ -620,7 +620,10 @@ fn record_and_format_openai_tool_calls_for_tools(
         for (idx, call) in parsed_qwen.into_iter().enumerate() {
             let cid = format!("{req_id}-tc{idx}");
             let name_esc = json_escape(&call.name);
-            let openai_args = format_openai_tool_call_json_args(&call.raw_params);
+            let matched_tool =
+                allowed_tools.and_then(|tools| tools.iter().find(|t| t.name == call.name));
+            let openai_args =
+                super::format_openai_tool_call_json_args_with_tool(&call.raw_params, matched_tool);
             let args_esc = json_escape(&openai_args);
             if include_index {
                 items.push(format!(
@@ -3782,5 +3785,85 @@ mod salt_http_tests {
         assert_eq!(turns[0].role, "system");
         assert!(turns[0].content.contains("lookup_gpu"));
         assert!(turns[0].content.contains("MUST call at least one"));
+    }
+
+    #[test]
+    fn http_record_and_format_tool_calls_preserves_ref_allof_strings_and_turn2_cache_1669() {
+        let tools = vec![OpenAiToolDef {
+            name: "set_release".to_string(),
+            description: "Set release metadata".to_string(),
+            parameters_json: r##"{
+                "type": "object",
+                "properties": {
+                    "version": {"$ref": "#/$defs/Ver"},
+                    "zip": {"allOf": [{"$ref": "#/$defs/Zip"}]},
+                    "code": {"anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]},
+                    "flag": {"type": "string"},
+                    "retries": {"$ref": "#/$defs/Count"}
+                },
+                "$defs": {
+                    "Ver": {"type": "string"},
+                    "Zip": {"type": "string"},
+                    "Code": {"type": "string"},
+                    "Count": {"type": ["integer", "null"]}
+                }
+            }"##
+            .to_string(),
+        }];
+        let out = GenerationOutput {
+            model: "qwen4-35b-a3b".to_string(),
+            text: "<tool_call><function=set_release>\
+                <parameter=version>3.10</parameter>\
+                <parameter=zip>00123</parameter>\
+                <parameter=code>200</parameter>\
+                <parameter=flag>true</parameter>\
+                <parameter=retries>3</parameter>\
+                </function></tool_call>"
+                .to_string(),
+            reasoning_content: String::new(),
+            tool_calls_json: Vec::new(),
+            token_ids: Vec::new(),
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: 1,
+            finish_reason: FinishReason::Stop,
+            usage: OpenAiUsage::new(16, 16),
+            elapsed_ms: 1.0,
+        };
+        let wc = std::sync::Mutex::new(WrittenToolCallCache::new(16));
+        let formatted = record_and_format_openai_tool_calls_for_tools(
+            &wc,
+            "req1669",
+            &out,
+            false,
+            Some(&tools),
+        );
+        let expected_args = r#"{\"version\":\"3.10\",\"zip\":\"00123\",\"code\":\"200\",\"flag\":\"true\",\"retries\":3}"#;
+        assert!(
+            formatted.contains(expected_args),
+            "HTTP tool_calls MUST preserve string-typed $ref/allOf/anyOf params verbatim: {formatted}"
+        );
+
+        // Turn 2 client echo MUST hit `WrittenToolCallCache` (`0-ULP` Turn-1 prefix reuse)!
+        let turn2_body = format!(
+            r#"{{
+                "model": "qwen4-35b-a3b",
+                "messages": [
+                    {{"role": "user", "content": "set release"}},
+                    {{
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{formatted}]
+                    }},
+                    {{"role": "tool", "tool_call_id": "req1669-tc0", "content": "done"}}
+                ],
+                "max_tokens": 16
+            }}"#
+        );
+        let mut req2 =
+            super::parse_openai_generation_request(&turn2_body, "qwen4-35b-a3b").unwrap();
+        assert_eq!(wc.lock().unwrap().apply_to_request(&mut req2), 1);
+        let tc = &req2.message_tool_calls[1][0];
+        assert_eq!(tc.resolved_param_text("version", ""), "3.10");
+        assert_eq!(tc.resolved_param_text("zip", ""), "00123");
     }
 }

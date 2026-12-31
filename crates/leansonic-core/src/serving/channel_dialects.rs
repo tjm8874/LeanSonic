@@ -465,61 +465,17 @@ pub fn resolve_declared_tool_name<'a>(
     }
 }
 
-/// Looks up `properties.<param_name>.type` in a tool's JSON Schema `parameters_json` (`#1310`).
+/// Looks up `properties.<param_name>`'s resolved JSON Schema type (`#1310`, `#1669`),
+/// traversing local RFC 6901 `$ref`, `allOf`, `anyOf`/`oneOf`, `"type": [...]`, and `"enum"`/`"const"`.
+#[inline]
 pub fn lookup_tool_param_schema_type(tool: &OpenAiToolDef, param_name: &str) -> Option<String> {
-    let Ok(JsonVal::Object(root)) = parse_json(&tool.parameters_json) else {
-        return None;
-    };
-    let (_, props_val) = root.into_iter().find(|(k, _)| k == "properties")?;
-    let JsonVal::Object(props) = props_val else {
-        return None;
-    };
-    let (_, p_val) = props.into_iter().find(|(k, _)| k == param_name)?;
-    let JsonVal::Object(p_obj) = p_val else {
-        return None;
-    };
-    let (_, t_val) = p_obj.into_iter().find(|(k, _)| k == "type")?;
-    match t_val {
-        JsonVal::Str(s) => Some(s.to_ascii_lowercase()),
-        _ => None,
-    }
+    super::resolve_tool_param_schema_type(tool, param_name).map(str::to_string)
 }
 
-/// Coerces an ATEM string parameter value to its declared JSON Schema type (`#1310`).
+/// Coerces an ATEM string parameter value to its declared JSON Schema type (`#1310`, `#1669`).
+#[inline]
 pub fn coerce_atem_param_to_json(raw: &str, schema_type: Option<&str>) -> String {
-    let trimmed = raw.trim();
-    match schema_type {
-        Some("integer") => {
-            if trimmed.parse::<i64>().is_ok() {
-                return trimmed.to_string();
-            }
-        }
-        Some("number") => {
-            if trimmed.parse::<f64>().is_ok_and(|v| v.is_finite()) {
-                return trimmed.to_string();
-            }
-        }
-        Some("boolean") => {
-            if trimmed.eq_ignore_ascii_case("true") {
-                return "true".to_string();
-            }
-            if trimmed.eq_ignore_ascii_case("false") {
-                return "false".to_string();
-            }
-        }
-        Some("array") => {
-            if matches!(parse_json(trimmed), Ok(JsonVal::Array(_))) {
-                return trimmed.to_string();
-            }
-        }
-        Some("object") => {
-            if matches!(parse_json(trimmed), Ok(JsonVal::Object(_))) {
-                return trimmed.to_string();
-            }
-        }
-        _ => {}
-    }
-    format!("\"{}\"", json_escape(raw))
+    super::coerce_tool_param_to_json_1669(raw, schema_type)
 }
 
 pub fn find_ascii_ci(haystack: &str, needle_lower: &str, start: usize) -> Option<usize> {

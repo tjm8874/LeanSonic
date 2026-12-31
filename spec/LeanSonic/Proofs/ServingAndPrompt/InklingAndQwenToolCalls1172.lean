@@ -492,13 +492,351 @@ theorem ir_qwen_reasoning_tool_recovery_exact_1172
   cases textHasToolCall <;> cases textIsBlank <;> cases reasoningEndsWithCloseTag <;>
     simp [evalBool, evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat]
 
-def inklingAndQwenToolCalls1172Fns : List FnDecl :=
+def inklingAndQwenToolCalls1172Fns_base : List FnDecl :=
   [ irInklingChannelNextChannel1172Fn
   , irInklingChannelNextInModel1172Fn
   , irInklingChannelNextAnswerComplete1172Fn
   , irInklingChannelNextThinkingViolated1172Fn
   , irInklingChannelEmitTarget1172Fn
   , irQwenShouldRecoverReasoningToolCalls1172Fn
+  ]
+
+-- ============================================================================
+-- Issue #1669 (`Tessera#5088`): Shared Schema-Aware XML/ATEM Tool-Parameter
+-- Coercion & Bounded Iterative `$ref` / `allOf` / `anyOf` / `oneOf` Resolver
+-- ============================================================================
+
+def toolSchemaTypeUntyped1669   : Nat := 0
+def toolSchemaTypeString1669    : Nat := 1
+def toolSchemaTypeInteger1669   : Nat := 2
+def toolSchemaTypeNumber1669    : Nat := 3
+def toolSchemaTypeBoolean1669   : Nat := 4
+def toolSchemaTypeArray1669     : Nat := 5
+def toolSchemaTypeObject1669    : Nat := 6
+def toolSchemaTypeNull1669      : Nat := 7
+def toolSchemaUnionConflict1669 : Nat := 8
+def toolSchemaUnionInit1669     : Nat := 9
+
+/-- Maximum bounded `$ref` / combinator expansion steps (`#1669`). -/
+def maxToolSchemaResolveSteps1669 : Nat := 64
+
+/-- Schema-aware primitive coercion policy (`#1669`):
+    - `String` (`1`) NEVER coerces raw text into a JSON primitive (preserves `"3.10"`, `"00123"`, `"200"`, `"true"`).
+    - `Untyped` (`0`) preserves legacy JSON-primitive formatting (`rawIsAnyPrimitive`).
+    - Declared primitive/container types (`2..=6`) coerce iff `rawMatchesDeclared` holds. -/
+def toolSchemaShouldCoercePrimitive1669
+    (schemaType : Nat) (rawMatchesDeclared rawIsAnyPrimitive : Bool) : Bool :=
+  if schemaType == toolSchemaTypeString1669 then
+    false
+  else if schemaType == toolSchemaTypeUntyped1669 then
+    rawIsAnyPrimitive
+  else if decide (toolSchemaTypeInteger1669 ≤ schemaType) &&
+          decide (schemaType ≤ toolSchemaTypeObject1669) then
+    rawMatchesDeclared
+  else
+    false
+
+/-- `allOf` combinator fold rule (`#1669`): deterministically keeps the first
+    resolved concrete non-null type (`1..=6`). -/
+def toolSchemaCombineAllOf1669 (accType branchType : Nat) : Nat :=
+  if decide (toolSchemaTypeString1669 ≤ accType) &&
+     decide (accType ≤ toolSchemaTypeObject1669) then
+    accType
+  else if decide (toolSchemaTypeString1669 ≤ branchType) &&
+          decide (branchType ≤ toolSchemaTypeObject1669) then
+    branchType
+  else
+    toolSchemaTypeUntyped1669
+
+/-- `anyOf` / `oneOf` / `"type": [...]` union fold step (`#1669`):
+    ignores `"null"` (`7`), records the first concrete type (`1..=6`) from `Init` (`9`),
+    and transitions to `Conflict` (`8`) on heterogeneous types or untyped wildcards. -/
+def toolSchemaFoldUnionBranch1669 (acc branchType : Nat) : Nat :=
+  if branchType == toolSchemaTypeNull1669 then
+    acc
+  else if acc == toolSchemaUnionConflict1669 then
+    toolSchemaUnionConflict1669
+  else if !(decide (toolSchemaTypeString1669 ≤ branchType) &&
+            decide (branchType ≤ toolSchemaTypeObject1669)) then
+    toolSchemaUnionConflict1669
+  else if acc == toolSchemaUnionInit1669 || acc == branchType then
+    branchType
+  else
+    toolSchemaUnionConflict1669
+
+/-- Finalizes union fold state to a concrete type (`1..=6`) or `Untyped` (`0`). -/
+def toolSchemaFinalizeUnion1669 (acc : Nat) : Nat :=
+  if decide (toolSchemaTypeString1669 ≤ acc) &&
+     decide (acc ≤ toolSchemaTypeObject1669) then
+    acc
+  else
+    toolSchemaTypeUntyped1669
+
+/-- Bounded cycle-safe `$ref` / combinator step guard (`#1669`). -/
+def toolSchemaStepBudgetAllows1669 (stepsUsed : Nat) (alreadyVisited : Bool) : Bool :=
+  !alreadyVisited && decide (stepsUsed < maxToolSchemaResolveSteps1669)
+
+/-- **Theorem 12 (`tool_schema_string_never_coerced_to_primitive_1669`, Issue #1669)**:
+    Whenever a tool parameter resolves to `String` (`1` — directly or via `$ref`/`allOf`/`anyOf`),
+    it is NEVER coerced into an unquoted JSON number/boolean/null/object/array. -/
+theorem tool_schema_string_never_coerced_to_primitive_1669
+    (rawMatchesDeclared rawIsAnyPrimitive : Bool) :
+    toolSchemaShouldCoercePrimitive1669
+      toolSchemaTypeString1669 rawMatchesDeclared rawIsAnyPrimitive = false := by
+  rfl
+
+/-- **Theorem 13 (`tool_schema_untyped_and_declared_coercion_1669`, Issue #1669)**:
+    Untyped parameters (`0`) preserve legacy primitive coercion while declared non-string types
+    (`2..=6`) coerce strictly when `rawMatchesDeclared` holds. -/
+theorem tool_schema_untyped_and_declared_coercion_1669
+    (ty : Nat) (rawMatchesDeclared rawIsAnyPrimitive : Bool)
+    (hLo : toolSchemaTypeInteger1669 ≤ ty) (hHi : ty ≤ toolSchemaTypeObject1669) :
+    toolSchemaShouldCoercePrimitive1669
+      toolSchemaTypeUntyped1669 rawMatchesDeclared rawIsAnyPrimitive = rawIsAnyPrimitive ∧
+    toolSchemaShouldCoercePrimitive1669 ty rawMatchesDeclared rawIsAnyPrimitive =
+      rawMatchesDeclared := by
+  constructor
+  · rfl
+  · unfold toolSchemaShouldCoercePrimitive1669 toolSchemaTypeString1669
+      toolSchemaTypeUntyped1669 toolSchemaTypeInteger1669 toolSchemaTypeObject1669 at *
+    have hNe1 : (ty == 1) = false := beq_false_of_ne (by omega)
+    have hNe0 : (ty == 0) = false := beq_false_of_ne (by omega)
+    have hGe2 : decide (2 ≤ ty) = true := decide_eq_true hLo
+    have hLe6 : decide (ty ≤ 6) = true := decide_eq_true hHi
+    simp [hNe1, hNe0, hGe2, hLe6]
+
+/-- **Theorem 14 (`tool_schema_allof_first_typed_deterministic_1669`, Issue #1669)**:
+    `allOf` deterministically preserves the first resolved concrete non-null type and skips
+    leading `Null` / `Untyped` branches. -/
+theorem tool_schema_allof_first_typed_deterministic_1669
+    (first second : Nat)
+    (hLo : toolSchemaTypeString1669 ≤ first) (hHi : first ≤ toolSchemaTypeObject1669) :
+    toolSchemaCombineAllOf1669 first second = first ∧
+    toolSchemaCombineAllOf1669 toolSchemaTypeNull1669 first = first ∧
+    toolSchemaCombineAllOf1669 toolSchemaTypeUntyped1669 first = first := by
+  unfold toolSchemaCombineAllOf1669 toolSchemaTypeString1669 toolSchemaTypeObject1669
+    toolSchemaTypeNull1669 toolSchemaTypeUntyped1669 at *
+  have h1 : decide (1 ≤ first) = true := decide_eq_true hLo
+  have h6 : decide (first ≤ 6) = true := decide_eq_true hHi
+  simp [h1, h6]
+
+/-- **Theorem 15 (`tool_schema_union_nullable_and_conflict_1669`, Issue #1669)**:
+    `anyOf`/`oneOf`/`type:[T,"null"]` resolves `[T, null]` (or `[null, T]`) to `T`, while
+    heterogeneous `[T1, T2]` (`T1 ≠ T2`) resolves to `Untyped` (`0`). -/
+theorem tool_schema_union_nullable_and_conflict_1669
+    (t1 t2 : Nat)
+    (h1Lo : toolSchemaTypeString1669 ≤ t1) (h1Hi : t1 ≤ toolSchemaTypeObject1669)
+    (h2Lo : toolSchemaTypeString1669 ≤ t2) (h2Hi : t2 ≤ toolSchemaTypeObject1669)
+    (hNe : t1 ≠ t2) :
+    toolSchemaFinalizeUnion1669
+      (toolSchemaFoldUnionBranch1669
+        (toolSchemaFoldUnionBranch1669 toolSchemaUnionInit1669 t1)
+        toolSchemaTypeNull1669) = t1 ∧
+    toolSchemaFinalizeUnion1669
+      (toolSchemaFoldUnionBranch1669
+        (toolSchemaFoldUnionBranch1669 toolSchemaUnionInit1669 t1)
+        t2) = toolSchemaTypeUntyped1669 := by
+  unfold toolSchemaFinalizeUnion1669 toolSchemaFoldUnionBranch1669
+    toolSchemaTypeString1669 toolSchemaTypeObject1669 toolSchemaTypeNull1669
+    toolSchemaTypeUntyped1669 toolSchemaUnionInit1669 toolSchemaUnionConflict1669 at *
+  have h1Not7 : (t1 == 7) = false := beq_false_of_ne (by omega)
+  have h2Not7 : (t2 == 7) = false := beq_false_of_ne (by omega)
+  have h1Not8 : (t1 == 8) = false := beq_false_of_ne (by omega)
+  have h1Not9 : (t1 == 9) = false := beq_false_of_ne (by omega)
+  have h1Ge : decide (1 ≤ t1) = true := decide_eq_true h1Lo
+  have h1Le : decide (t1 ≤ 6) = true := decide_eq_true h1Hi
+  have h2Ge : decide (1 ≤ t2) = true := decide_eq_true h2Lo
+  have h2Le : decide (t2 ≤ 6) = true := decide_eq_true h2Hi
+  have hNeBeq : (t1 == t2) = false := beq_false_of_ne hNe
+  simp [h1Not7, h2Not7, h1Not8, h1Not9, h1Ge, h1Le, h2Ge, h2Le, hNeBeq]
+
+/-- **Theorem 16 (`tool_schema_ref_cycle_terminates_1669`, Issue #1669)**:
+    Re-visiting any `$ref` pointer or reaching `maxToolSchemaResolveSteps1669` immediately
+    halts expansion (`false`). -/
+theorem tool_schema_ref_cycle_terminates_1669 (steps : Nat) :
+    toolSchemaStepBudgetAllows1669 steps true = false ∧
+    (maxToolSchemaResolveSteps1669 ≤ steps →
+      toolSchemaStepBudgetAllows1669 steps false = false) := by
+  constructor
+  · simp [toolSchemaStepBudgetAllows1669]
+  · intro hGe
+    unfold toolSchemaStepBudgetAllows1669
+    have hNotLt : decide (steps < maxToolSchemaResolveSteps1669) = false :=
+      decide_eq_false (by omega)
+    simp [hNotLt]
+
+def irToolSchemaShouldCoercePrimitive1669Fn : FnDecl :=
+  { name := "tool_schema_should_coerce_primitive_1669_ir"
+    doc := "Lean #1669 LowRustIR: schema-aware XML/ATEM primitive coercion guard (`String` never coerced to number/bool)."
+    params :=
+      [ ("schema_type", .u64)
+      , ("raw_matches_declared", .bool)
+      , ("raw_is_any_primitive", .bool)
+      ]
+    body := .retBool (
+      .ite (.eq (.var "schema_type") (.lit toolSchemaTypeString1669)) (.lit false)
+      (.ite (.eq (.var "schema_type") (.lit toolSchemaTypeUntyped1669)) (.var "raw_is_any_primitive")
+      (.ite (.and (.le (.lit toolSchemaTypeInteger1669) (.var "schema_type"))
+                  (.le (.var "schema_type") (.lit toolSchemaTypeObject1669)))
+        (.var "raw_matches_declared")
+        (.lit false)))) }
+
+def irToolSchemaCombineAllOf1669Fn : FnDecl :=
+  { name := "tool_schema_combine_allof_1669_ir"
+    doc := "Lean #1669 LowRustIR: deterministic first-concrete-type combiner for JSON Schema `allOf`."
+    params := [ ("acc_type", .u64), ("branch_type", .u64) ]
+    body := .retU64 (
+      .ite (.and (.le (.lit toolSchemaTypeString1669) (.var "acc_type"))
+                 (.le (.var "acc_type") (.lit toolSchemaTypeObject1669)))
+        (.var "acc_type")
+      (.ite (.and (.le (.lit toolSchemaTypeString1669) (.var "branch_type"))
+                  (.le (.var "branch_type") (.lit toolSchemaTypeObject1669)))
+        (.var "branch_type")
+        (.lit toolSchemaTypeUntyped1669))) }
+
+def irToolSchemaFoldUnionBranch1669Fn : FnDecl :=
+  { name := "tool_schema_fold_union_branch_1669_ir"
+    doc := "Lean #1669 LowRustIR: `anyOf`/`oneOf`/`type:[...]` union branch fold ignoring `null` and flagging multi-type ambiguity."
+    params := [ ("acc", .u64), ("branch_type", .u64) ]
+    body := .retU64 (
+      .ite (.eq (.var "branch_type") (.lit toolSchemaTypeNull1669)) (.var "acc")
+      (.ite (.eq (.var "acc") (.lit toolSchemaUnionConflict1669)) (.lit toolSchemaUnionConflict1669)
+      (.ite (.not (.and (.le (.lit toolSchemaTypeString1669) (.var "branch_type"))
+                        (.le (.var "branch_type") (.lit toolSchemaTypeObject1669))))
+        (.lit toolSchemaUnionConflict1669)
+      (.ite (.or (.eq (.var "acc") (.lit toolSchemaUnionInit1669))
+                 (.eq (.var "acc") (.var "branch_type")))
+        (.var "branch_type")
+        (.lit toolSchemaUnionConflict1669))))) }
+
+def irToolSchemaFinalizeUnion1669Fn : FnDecl :=
+  { name := "tool_schema_finalize_union_1669_ir"
+    doc := "Lean #1669 LowRustIR: finalizes `anyOf`/`oneOf`/`type:[...]` union fold to concrete type `1..=6` or `0` (`Untyped`)."
+    params := [ ("acc", .u64) ]
+    body := .retU64 (
+      .ite (.and (.le (.lit toolSchemaTypeString1669) (.var "acc"))
+                 (.le (.var "acc") (.lit toolSchemaTypeObject1669)))
+        (.var "acc")
+        (.lit toolSchemaTypeUntyped1669)) }
+
+def irToolSchemaStepBudgetAllows1669Fn : FnDecl :=
+  { name := "tool_schema_step_budget_allows_1669_ir"
+    doc := "Lean #1669 LowRustIR: cycle-safe visited + bounded step budget guard for iterative `$ref` schema resolution."
+    params := [ ("steps_used", .u64), ("already_visited", .bool) ]
+    body := .retBool (
+      .and (.not (.var "already_visited"))
+           (.lt (.var "steps_used") (.lit maxToolSchemaResolveSteps1669))) }
+
+/-- **Theorem 17a (`ir_tool_schema_coerce_and_budget_1669_exact`, Issue #1669)**:
+    `tool_schema_should_coerce_primitive_1669_ir`, `tool_schema_combine_allof_1669_ir`,
+    `tool_schema_finalize_union_1669_ir`, and `tool_schema_step_budget_allows_1669_ir`
+    match their Lean 4 specifications bit-for-bit. -/
+theorem ir_tool_schema_coerce_and_budget_1669_exact
+    (schemaType acc branch steps : Nat) (m a visited : Bool) :
+    let env : Env :=
+      { u64Val := fun name =>
+          if name == "schema_type" then schemaType
+          else if name == "acc_type" then acc
+          else if name == "acc" then acc
+          else if name == "branch_type" then branch
+          else if name == "steps_used" then steps
+          else 0
+        boolVal := fun name =>
+          if name == "raw_matches_declared" then m
+          else if name == "raw_is_any_primitive" then a
+          else if name == "already_visited" then visited
+          else false }
+    (match irToolSchemaShouldCoercePrimitive1669Fn.body with
+      | .retBool e => evalBool env e = toolSchemaShouldCoercePrimitive1669 schemaType m a
+      | _ => False) ∧
+    (match irToolSchemaCombineAllOf1669Fn.body with
+      | .retU64 e => evalU64 env e = toolSchemaCombineAllOf1669 acc branch
+      | _ => False) ∧
+    (match irToolSchemaFinalizeUnion1669Fn.body with
+      | .retU64 e => evalU64 env e = toolSchemaFinalizeUnion1669 acc
+      | _ => False) ∧
+    (match irToolSchemaStepBudgetAllows1669Fn.body with
+      | .retBool e => evalBool env e = toolSchemaStepBudgetAllows1669 steps visited
+      | _ => False) := by
+  intro env
+  dsimp only [irToolSchemaShouldCoercePrimitive1669Fn, irToolSchemaCombineAllOf1669Fn,
+    irToolSchemaFinalizeUnion1669Fn, irToolSchemaStepBudgetAllows1669Fn,
+    toolSchemaShouldCoercePrimitive1669, toolSchemaCombineAllOf1669,
+    toolSchemaFinalizeUnion1669, toolSchemaStepBudgetAllows1669,
+    toolSchemaTypeUntyped1669, toolSchemaTypeString1669,
+    toolSchemaTypeInteger1669, toolSchemaTypeObject1669, maxToolSchemaResolveSteps1669]
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hMin1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have hMin2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  have hMin6 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 6 = 6 := by decide
+  have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · by_cases h1 : schemaType = 1
+    · subst h1; simp [env, evalBool, evalU64, hMin1]
+    · have h1b : (schemaType == 1) = false := beq_false_of_ne h1
+      by_cases h0 : schemaType = 0
+      · subst h0; simp [env, evalBool, evalU64, hMin0, hMin1]
+      · have h0b : (schemaType == 0) = false := beq_false_of_ne h0
+        by_cases h2 : 2 ≤ schemaType <;> by_cases h6 : schemaType ≤ 6 <;>
+          simp [env, evalBool, evalU64, hMin0, hMin1, hMin2, hMin6, h1, h1b, h0, h0b, h2, h6]
+  · by_cases hA1 : 1 ≤ acc <;> by_cases hA6 : acc ≤ 6 <;>
+      by_cases hB1 : 1 ≤ branch <;> by_cases hB6 : branch ≤ 6 <;>
+      simp [env, evalBool, evalU64, hMin0, hMin1, hMin6, hA1, hA6, hB1, hB6]
+  · by_cases hA1 : 1 ≤ acc <;> by_cases hA6 : acc ≤ 6 <;>
+      simp [env, evalBool, evalU64, hMin0, hMin1, hMin6, hA1, hA6]
+  · cases visited <;> by_cases hLt : steps < 64 <;>
+      simp [env, evalBool, evalU64, hMin64, hLt]
+
+/-- **Theorem 17b (`ir_tool_schema_fold_union_1669_exact`, Issue #1669)**:
+    `tool_schema_fold_union_branch_1669_ir` matches `toolSchemaFoldUnionBranch1669` bit-for-bit. -/
+theorem ir_tool_schema_fold_union_1669_exact (acc branch : Nat) :
+    let env : Env :=
+      { u64Val := fun name =>
+          if name == "acc" then acc else if name == "branch_type" then branch else 0
+        boolVal := fun _ => false }
+    match irToolSchemaFoldUnionBranch1669Fn.body with
+    | .retU64 e => evalU64 env e = toolSchemaFoldUnionBranch1669 acc branch
+    | _ => False := by
+  intro env
+  dsimp only [irToolSchemaFoldUnionBranch1669Fn, toolSchemaFoldUnionBranch1669,
+    toolSchemaTypeString1669, toolSchemaTypeObject1669, toolSchemaTypeNull1669,
+    toolSchemaUnionConflict1669, toolSchemaUnionInit1669]
+  have hMin1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have hMin6 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 6 = 6 := by decide
+  have hMin7 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 7 = 7 := by decide
+  have hMin8 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 8 = 8 := by decide
+  have hMin9 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 9 = 9 := by decide
+  by_cases h7 : branch = 7
+  · subst h7; simp [env, evalBool, evalU64, hMin7]
+  · have h7b : (branch == 7) = false := beq_false_of_ne h7
+    by_cases h8 : acc = 8
+    · subst h8; simp [env, evalBool, evalU64, hMin7, hMin8, h7, h7b]
+    · have h8b : (acc == 8) = false := beq_false_of_ne h8
+      by_cases hB : 1 ≤ branch ∧ branch ≤ 6
+      · rcases hB with ⟨hB1, hB6⟩
+        by_cases h9 : acc = 9
+        · subst h9; simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, hMin9, h7, h7b, hB1, hB6]
+        · have h9b : (acc == 9) = false := beq_false_of_ne h9
+          by_cases hEq : acc = branch
+          · subst hEq
+            simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, hMin9,
+              h7, h7b, h8, h8b, hB1, hB6, h9, h9b]
+          · have hEqb : (acc == branch) = false := beq_false_of_ne hEq
+            simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, hMin9,
+              h7, h7b, h8, h8b, hB1, hB6, h9, h9b, hEq, hEqb]
+      · by_cases hB1 : 1 ≤ branch <;> by_cases hB6 : branch ≤ 6
+        · exact False.elim (hB ⟨hB1, hB6⟩)
+        · simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, h7, h7b, h8, h8b, hB1, hB6]
+        · simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, h7, h7b, h8, h8b, hB1]
+        · simp [env, evalBool, evalU64, hMin1, hMin6, hMin7, hMin8, h7, h7b, h8, h8b, hB1]
+
+def inklingAndQwenToolCalls1172Fns : List FnDecl :=
+  inklingAndQwenToolCalls1172Fns_base ++
+  [ irToolSchemaShouldCoercePrimitive1669Fn
+  , irToolSchemaCombineAllOf1669Fn
+  , irToolSchemaFoldUnionBranch1669Fn
+  , irToolSchemaFinalizeUnion1669Fn
+  , irToolSchemaStepBudgetAllows1669Fn
   ]
 
 end LeanSonic.Proofs.InklingAndQwenToolCalls1172
