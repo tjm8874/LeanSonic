@@ -74,6 +74,12 @@ pub(crate) struct Dory2KernelFns {
     pub(crate) argmax_masked_stage2_1024_1484: CUfunction,
     pub(crate) argmax_masked_batch_stage1_1480: CUfunction,
     pub(crate) argmax_masked_batch_stage2_1480: CUfunction,
+    pub(crate) w8a8_imma_0ulp_bn8_b16_1714_f32: CUfunction,
+    pub(crate) w8a8_imma_0ulp_bn16_b16_1714_f32: CUfunction,
+    pub(crate) w8a8_imma_gdp6_0ulp_b16_1714_f32: CUfunction,
+    pub(crate) w8a8_imma_gqa3_0ulp_b16_1714_f32: CUfunction,
+    pub(crate) argmax_masked_subset_stage1_1706: CUfunction,
+    pub(crate) argmax_masked_subset_stage2_1706: CUfunction,
 }
 
 impl Dory2KernelFns {
@@ -175,6 +181,12 @@ impl Dory2KernelFns {
             argmax_masked_stage2_1024_1484: get("dory2_argmax_masked_stage2_1024_1484")?,
             argmax_masked_batch_stage1_1480: get("dory2_argmax_masked_batch_stage1_1480")?,
             argmax_masked_batch_stage2_1480: get("dory2_argmax_masked_batch_stage2_1480")?,
+            w8a8_imma_0ulp_bn8_b16_1714_f32: get("dory2_w8a8_imma_0ulp_bn8_b16_1714_f32")?,
+            w8a8_imma_0ulp_bn16_b16_1714_f32: get("dory2_w8a8_imma_0ulp_bn16_b16_1714_f32")?,
+            w8a8_imma_gdp6_0ulp_b16_1714_f32: get("dory2_w8a8_imma_gdp6_0ulp_b16_1714_f32")?,
+            w8a8_imma_gqa3_0ulp_b16_1714_f32: get("dory2_w8a8_imma_gqa3_0ulp_b16_1714_f32")?,
+            argmax_masked_subset_stage1_1706: get("dory2_argmax_masked_subset_stage1_1706")?,
+            argmax_masked_subset_stage2_1706: get("dory2_argmax_masked_subset_stage2_1706")?,
         })
     }
 }

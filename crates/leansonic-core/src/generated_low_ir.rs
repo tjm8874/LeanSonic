@@ -13521,6 +13521,54 @@ pub const fn nc_moe_dedup_5warp_eligible_1724_ir(enabled: bool, is_offloaded: bo
     (enabled && ((!(is_offloaded)) && (((5u64) <= (b)) && ((b) <= (16u64)))))
 }
 
+/// Issue #1714: dispatches 0-ULP 8-warp butterfly Split-K W8A8 IMMA.16832 Tensor Core projections for 8 <= b <= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_ms_imma_eligible_1714_ir(enabled: bool, is_bf16: bool, b: u64, k_in: u64) -> bool {
+    (enabled && ((!(is_bf16)) && (((8u64) <= (b)) && (((b) <= (16u64)) && (((32u64) <= (k_in)) && (((match (k_in).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64)))))))
+}
+
+/// Issue #1714: selects BN=16 (2 x m16n8k32 tiles/warp) when n_out >= 1024 and 16-aligned, else BN=8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_ms_imma_use_bn16_1714_ir(n_out: u64) -> bool {
+    (((1024u64) <= (n_out)) && (((match (n_out).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64)))
+}
+
+/// Issue #1706: classifies cohort row_idx as eligible for in-stream GPU masked logit re-selection.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_ms_json_row_eligible_1706_ir(has_grammar: bool, in_think: bool, has_pending_forced: bool, tool_forcing_active: bool, has_tool_enforcer: bool) -> bool {
+    (has_grammar && ((!(in_think)) && ((!(has_pending_forced)) && ((!(tool_forcing_active)) && (!(has_tool_enforcer))))))
+}
+
+/// Issue #1706: guards +0 B VRAM GPU masked re-selection borrowing 278,528 B of gqa_part_o.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_ms_json_gpu_dispatch_eligible_1706_ir(enabled: bool, b: u64, row_mask_r: u64, m_rows: u64, gqa_part_o_bytes: u64, gqa_part_o_aligned16: bool, pinned_bytes: u64) -> bool {
+    (enabled && (((1u64) <= (b)) && (((b) <= (16u64)) && (((1u64) <= (row_mask_r)) && (((row_mask_r) < (65536u64)) && (((1u64) <= (m_rows)) && (((m_rows) <= (b)) && (((278528u64) <= (gqa_part_o_bytes)) && (gqa_part_o_aligned16 && ((262144u64) <= (pinned_bytes)))))))))))
+}
+
+/// Issue #1720: admits opt-in C=2 concurrent 4,096-token non-terminal chunk state fork under #1616 verified cache_salt isolation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_c2_chunk_fork_admit_1720_ir(opt_in: bool, max_slots: u64, active_len: u64, pending_len: u64, free_slots_len: u64, uncancelled_both: bool, max_new_a: u64, max_new_b: u64, loops_a: u64, loops_b: u64, kv_per_loop: bool, bf16_prefill: bool, wy_gdp: bool, eff_chunk: u64, len_a: u64, len_b: u64, slot_max_ctx: u64, salt_hi_a: u64, salt_hi_b: u64, salt_lo_a: u64, salt_lo_b: u64, prefix_4k_eq: bool) -> bool {
+    (opt_in && (((max_slots) == (2u64)) && (((active_len) == (0u64)) && (((pending_len) == (2u64)) && (((free_slots_len) == (2u64)) && (uncancelled_both && (((1u64) <= (max_new_a)) && (((1u64) <= (max_new_b)) && (((loops_a) == (4u64)) && (((loops_b) == (4u64)) && (kv_per_loop && (bf16_prefill && (wy_gdp && (((eff_chunk) == (4096u64)) && (((4096u64) < (len_a)) && (((len_a) == (len_b)) && (((len_a) < (slot_max_ctx)) && (((1u64) <= (salt_hi_a)) && (((salt_hi_a) == (salt_hi_b)) && (((salt_lo_a) == (salt_lo_b)) && prefix_4k_eq))))))))))))))))))))
+}
+
+/// Issue #1720: maps (slot_a, slot_b) inside SlotZeroSwapGuard(slot_a) to extra_slots index holding slot_b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_c2_fork_dest_extra_idx_1720_ir(slot_a: u64, slot_b: u64) -> u64 {
+    (if ((1u64) <= (slot_b)) { (slot_b).saturating_sub(1u64) } else { (slot_a).saturating_sub(1u64) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
