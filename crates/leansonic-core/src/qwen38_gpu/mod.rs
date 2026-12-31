@@ -1982,19 +1982,19 @@ pub(super) struct Q38BasinKvRuntime {
 }
 
 impl Q38BasinKvRuntime {
-    fn new(cfg: crate::basin_kv::BasinKvConfig, layers: &[Qwen38LayerGpu]) -> Self {
+    fn new(cfg: crate::basin_kv::BasinKvConfig, layers: &[Qwen38LayerGpu]) -> Result<Self, String> {
         let mut qsa_slot_of_layer = [None; Q38_BASIN_SLOTS_CAP];
         let mut stores = Vec::new();
         for (l_idx, layer) in layers.iter().enumerate() {
             if matches!(layer.attn, AttentionBranchGpu::Qsa { .. }) {
                 let idx = stores.len();
                 qsa_slot_of_layer[l_idx] = Some(idx);
-                stores.push(crate::basin_kv::BasinKvHostSlot::new(
+                stores.push(crate::basin_kv::BasinKvHostSlot::try_new(
                     cfg,
                     Q38_QSA_N_KV,
                     Q38_QSA_HD,
                     Q38_QSA_ROPE_DIM,
-                ));
+                )?);
             }
         }
         // Disjoint Pass-1 QSA BasinKV slots (`48..64`) for Looped `T=2` core layers `16..32` (`#498`).
@@ -2003,12 +2003,12 @@ impl Q38BasinKvRuntime {
             if matches!(layers[phys].attn, AttentionBranchGpu::Qsa { .. }) {
                 let idx = stores.len();
                 qsa_slot_of_layer[Q38_LAYERS + core_i] = Some(idx);
-                stores.push(crate::basin_kv::BasinKvHostSlot::new(
+                stores.push(crate::basin_kv::BasinKvHostSlot::try_new(
                     cfg,
                     Q38_QSA_N_KV,
                     Q38_QSA_HD,
                     Q38_QSA_ROPE_DIM,
-                ));
+                )?);
             }
         }
         let n_qsa = stores.len();
@@ -2021,7 +2021,7 @@ impl Q38BasinKvRuntime {
         } else {
             None
         };
-        Self {
+        Ok(Self {
             cfg,
             qsa_slot_of_layer,
             stores,
@@ -2033,7 +2033,7 @@ impl Q38BasinKvRuntime {
             sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
             prefetch_sel_blocks: Vec::with_capacity(cfg.sparse_blocks()),
             prefetcher,
-        }
+        })
     }
 
     pub(super) fn set_authority_spans(&mut self, spans: &[crate::basin_kv::RoleSpan]) {

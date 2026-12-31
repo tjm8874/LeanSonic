@@ -147,7 +147,7 @@ fn gpu_1663_memcheck_q4_df2_block_init_and_select_dmtp() {
     let ctx = CudaContextHandle::init(0).expect("init cuda ctx");
     let raw_cu = format!(
         "#define LS_DF2_ENABLE_QWEN4 1\n{}",
-        include_str!("../../../kernels/qwen4_dflash2_sm120.cu")
+        include_str!("../../../../kernels/qwen4_dflash2_sm120.cu")
     );
     let src = inline_common_cuda(&raw_cu);
     let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120").expect("nvrtc qwen4_dflash2");

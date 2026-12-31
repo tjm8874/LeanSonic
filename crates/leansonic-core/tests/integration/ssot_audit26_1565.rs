@@ -56,7 +56,7 @@ fn ssot_1565_abi_and_os_constants_exact() {
 
 #[test]
 fn ssot_1565_nvrtc_inline_common_cuda_resolves_verified_cuh_in_flist_and_common_headers() {
-    let flist_quant = inline_common_cuda(include_str!("../../../kernels/flist_quant_sm120.cu"));
+    let flist_quant = inline_common_cuda(include_str!("../../../../kernels/flist_quant_sm120.cu"));
     assert!(
         flist_quant.contains("kFlistWeylMult1565"),
         "flist_quant_sm120.cu must reference Lean SSOT kFlistWeylMult1565"
@@ -71,13 +71,13 @@ fn ssot_1565_nvrtc_inline_common_cuda_resolves_verified_cuh_in_flist_and_common_
     );
 
     let inkling2_flist =
-        inline_common_cuda(include_str!("../../../kernels/inkling2_flist_sm120.cu"));
+        inline_common_cuda(include_str!("../../../../kernels/inkling2_flist_sm120.cu"));
     assert!(inkling2_flist.contains("kFlistWeylMult1565"));
     assert!(inkling2_flist.contains("namespace leansonic::verified"));
     assert!(!inkling2_flist.contains("#include \"include/leansonic_verified.cuh\""));
 
     let dflash2 = inline_common_cuda(include_str!(
-        "../../../kernels/include/common/dflash2_common.cuh"
+        "../../../../kernels/include/common/dflash2_common.cuh"
     ));
     assert!(dflash2.contains("kQ38DmtpD1565"));
     assert!(dflash2.contains("kQ38DmtpVocab1565"));
@@ -87,7 +87,7 @@ fn ssot_1565_nvrtc_inline_common_cuda_resolves_verified_cuh_in_flist_and_common_
     );
 
     let cert_head = inline_common_cuda(include_str!(
-        "../../../kernels/include/common/cert_head_common.cuh"
+        "../../../../kernels/include/common/cert_head_common.cuh"
     ));
     assert!(cert_head.contains("kCertHeadMmaScaleId1565"));
     assert!(

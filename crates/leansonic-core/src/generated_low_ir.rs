@@ -11673,6 +11673,30 @@ pub const fn basin_cold_post_append_fits_1638_ir(post_idx_bytes: u64, post_cache
     ((((post_idx_bytes).saturating_add(post_cache_bytes)).saturating_add(post_tail_bytes)) <= (host_budget_bytes))
 }
 
+/// SSOT #1683: exact HostRam append byte delta including newly completed SphereBlock index entries.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_host_ram_add_bytes_1683_ir(pending_count: u64, n_toks: u64, block_size: u64, n_kv: u64, per_tok_bytes: u64, sphere_entry_bytes: u64) -> u64 {
+    ({ let new_blocks: u64 = (match ((pending_count).saturating_add(n_toks)).checked_div(({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); ((n_toks).saturating_mul(per_tok_bytes)).saturating_add(((new_blocks).saturating_mul(n_kv)).saturating_mul(sphere_entry_bytes)) })
+}
+
+/// SSOT #1683: fail-closed HostRam pre-append budget check including newly completed SphereBlock index bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_host_ram_post_append_fits_1683_ir(used_bytes: u64, pending_count: u64, n_toks: u64, block_size: u64, n_kv: u64, per_tok_bytes: u64, sphere_entry_bytes: u64, host_budget_bytes: u64) -> bool {
+    ({ let add_bytes: u64 = ({ let new_blocks: u64 = (match ((pending_count).saturating_add(n_toks)).checked_div(({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); ((n_toks).saturating_mul(per_tok_bytes)).saturating_add(((new_blocks).saturating_mul(n_kv)).saturating_mul(sphere_entry_bytes)) }); (((used_bytes).saturating_add(add_bytes)) <= (host_budget_bytes)) })
+}
+
+/// SSOT #1684: fail-closed guard rejecting NvmeCold slots whose cold backing failed to initialize.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cold_tier_backing_coherent_1684_ir(tier_is_nvme: bool, active_dims: bool, has_cold_backing: bool) -> bool {
+    (((!(tier_is_nvme)) || (!(active_dims))) || has_cold_backing)
+}
+
 /// SSOT #1634: canonical LeanSonic <resp_prefix>-tc<digits> non-empty part guard.
 #[inline]
 #[rustfmt::skip]

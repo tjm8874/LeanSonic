@@ -288,7 +288,7 @@ fn red_green_1546_proposal_only_width_restores_exact_0tv_chi_squared_and_kills_r
     // 3. Source-level invariant: `qwen38_mtp.rs` sampled path must gate width with
     //    `proposal_only_max_prob` + `spec_sampled_should_draw_draft_1546_ir` and never read
     //    realized `cur_q_prob` into `policy.mtp_p`.
-    let q38_src = include_str!("../src/qwen38_mtp.rs");
+    let q38_src = include_str!("../../src/qwen38_mtp.rs");
     assert!(q38_src.contains("proposal_only_max_prob(&q_dist)"));
     assert!(q38_src.contains("spec_sampled_should_draw_draft_1546_ir("));
     assert!(!q38_src.contains("cur_q_prob"));

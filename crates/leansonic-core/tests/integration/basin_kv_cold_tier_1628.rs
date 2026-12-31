@@ -917,3 +917,156 @@ fn bench_1628_basinkv_nvme_cold_tier_128k_256k_abba() {
         }
     }
 }
+
+#[test]
+fn red_green_1683_host_ram_budget_accounts_for_new_sphere_index_blocks() {
+    let row_elems = Q38_QSA_N_KV_SSOT * Q38_QSA_HD_SSOT;
+    for use_bf16 in [false, true] {
+        // 1. 999 tokens -> 1,038,960 B codes/scales + 31 * 2 * 140 = 8,680 B SphereIndex = 1,047,640 B <= 1 MiB.
+        let mut c999 = BasinKvConfig::q38_default(true);
+        c999.tier = BasinKvTier::HostRam;
+        c999.host_budget_bytes = 1 << 20;
+        let mut s999 = BasinKvHostSlot::new(
+            c999,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+        );
+        let x999 = vec![0u16; 999 * row_elems];
+        let r999 = if use_bf16 {
+            s999.append_bf16_rows(&x999, &x999, 999)
+        } else {
+            s999.append_f16_rows(&x999, &x999, 999)
+        };
+        assert!(r999.is_ok(), "999 tokens must succeed (bf16={use_bf16})");
+        assert_eq!(s999.host_bytes_used(), 1_047_640);
+        assert!(s999.host_bytes_used() <= c999.host_budget_bytes);
+
+        // 2. 1,000 tokens -> 1,048,680 B (+104 B over 1 MiB) -> MUST fail closed with 0 state mutation!
+        for n_over in [1000usize, 1008usize] {
+            let mut c = BasinKvConfig::q38_default(true);
+            c.tier = BasinKvTier::HostRam;
+            c.host_budget_bytes = 1 << 20;
+            let mut s =
+                BasinKvHostSlot::new(c, Q38_QSA_N_KV_SSOT, Q38_QSA_HD_SSOT, Q38_QSA_ROPE_DIM_SSOT);
+            let x = vec![0u16; n_over * row_elems];
+            let res = if use_bf16 {
+                s.append_bf16_rows(&x, &x, n_over)
+            } else {
+                s.append_f16_rows(&x, &x, n_over)
+            };
+            assert!(
+                res.is_err(),
+                "n_over={n_over} must be rejected under 1 MiB HostRam budget (bf16={use_bf16})"
+            );
+            assert_eq!(s.total_tokens, 0);
+            assert_eq!(s.host_bytes_used(), 0);
+        }
+
+        // 3. Incremental append crossing block boundary (999 accepted, +1 -> 1,000 rejected with 999 intact!).
+        let x1 = vec![f32_to_f16_bits(0.75); row_elems];
+        let mut ref_k = vec![0u16; c999.working_set * row_elems];
+        let mut ref_v = vec![0u16; c999.working_set * row_elems];
+        let ref_eff = if use_bf16 {
+            s999.materialize_working_set_bf16(&[], s999.total_tokens, &mut ref_k, &mut ref_v)
+        } else {
+            s999.materialize_working_set_f16(&[], s999.total_tokens, &mut ref_k, &mut ref_v)
+        };
+        let r_plus1 = if use_bf16 {
+            s999.append_bf16_rows(&x1, &x1, 1)
+        } else {
+            s999.append_f16_rows(&x1, &x1, 1)
+        };
+        assert!(
+            r_plus1.is_err(),
+            "999 + 1 must fail closed (bf16={use_bf16})"
+        );
+        assert_eq!(s999.total_tokens, 999);
+        assert_eq!(s999.host_bytes_used(), 1_047_640);
+        let mut after_k = vec![0u16; c999.working_set * row_elems];
+        let mut after_v = vec![0u16; c999.working_set * row_elems];
+        let after_eff = if use_bf16 {
+            s999.materialize_working_set_bf16(&[], s999.total_tokens, &mut after_k, &mut after_v)
+        } else {
+            s999.materialize_working_set_f16(&[], s999.total_tokens, &mut after_k, &mut after_v)
+        };
+        assert_eq!(after_eff, ref_eff);
+        assert_eq!(after_k[..ref_eff * row_elems], ref_k[..ref_eff * row_elems]);
+        assert_eq!(after_v[..ref_eff * row_elems], ref_v[..ref_eff * row_elems]);
+    }
+}
+
+#[test]
+fn red_green_1684_nvme_cold_init_failure_never_silently_retains_ram_blocks() {
+    let mut base_dir = std::env::temp_dir();
+    base_dir.push(format!("leansonic_test_1684_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&base_dir);
+    let regular_file = base_dir.join("not_a_directory.bin");
+    std::fs::write(&regular_file, b"file-blocking-mkdir").unwrap();
+
+    let row_elems = Q38_QSA_N_KV_SSOT * Q38_QSA_HD_SSOT;
+    let zeros = vec![0u16; 1024 * row_elems];
+
+    for use_bf16 in [false, true] {
+        let mut c = BasinKvConfig::q38_default(true);
+        c.tier = BasinKvTier::NvmeCold;
+        c.cold_ram_cache_mib = 0;
+        c.host_budget_bytes = 10 << 20;
+
+        // Condition 1: Valid writable directory -> cold_backing is Some, append succeeds, only SphereIndex (8,960 B) in RAM.
+        let mut s_ok = BasinKvHostSlot::try_with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&base_dir),
+        )
+        .expect("valid NVMe directory must initialize");
+        assert!(s_ok.cold_backing().is_some());
+        assert!(s_ok.cold_init_error().is_none());
+        let r_ok = if use_bf16 {
+            s_ok.append_bf16_rows(&zeros, &zeros, 1024)
+        } else {
+            s_ok.append_f16_rows(&zeros, &zeros, 1024)
+        };
+        assert!(r_ok.is_ok());
+        assert_eq!(s_ok.host_bytes_used(), 8_960);
+
+        // Condition 2a: Fallible constructor `try_with_cold_dir` fails immediately with reason on regular file path.
+        let try_err = BasinKvHostSlot::try_with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&regular_file),
+        );
+        assert!(
+            try_err.is_err(),
+            "try_with_cold_dir must surface NVMe init error"
+        );
+
+        // Condition 2b: `with_cold_dir` also refuses append fail-closed with 0 bytes retained in RAM!
+        let mut s_bad = BasinKvHostSlot::with_cold_dir(
+            c,
+            Q38_QSA_N_KV_SSOT,
+            Q38_QSA_HD_SSOT,
+            Q38_QSA_ROPE_DIM_SSOT,
+            Some(&regular_file),
+        );
+        assert!(s_bad.cold_backing().is_none());
+        assert!(s_bad.cold_init_error().is_some());
+        let r_bad = if use_bf16 {
+            s_bad.append_bf16_rows(&zeros, &zeros, 1024)
+        } else {
+            s_bad.append_f16_rows(&zeros, &zeros, 1024)
+        };
+        assert!(
+            r_bad.is_err(),
+            "append must fail closed when NvmeCold backing failed to initialize (bf16={use_bf16})"
+        );
+        assert_eq!(s_bad.total_tokens, 0);
+        assert_eq!(s_bad.host_bytes_used(), 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

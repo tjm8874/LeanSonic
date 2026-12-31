@@ -305,7 +305,7 @@ fn red_green_1664a_two_phase_dma_disjoint_and_accepted_only_isolation() {
 fn gpu_1664a_dual_lut_exact_memcheck_and_0ulp_vs_single_tier() {
     let ctx = CudaContextHandle::init(0).expect("CUDA context");
     let src = leansonic_core::qwen4_gpu::inline_qwen4_cuda(include_str!(
-        "../../../kernels/qwen4_sm120.cu"
+        "../../../../kernels/qwen4_sm120.cu"
     ));
     let img = compile_cuda_to_ptx_nvrtc(&src, "compute_120").expect("compile qwen4_sm120.cu");
     let mut module: CUmodule = core::ptr::null_mut();

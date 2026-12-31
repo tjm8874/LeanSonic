@@ -24,7 +24,7 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
     let headers: [(&str, &str, &[&str]); 6] = [
         (
             "01_helpers_and_decode.cuh",
-            include_str!("../../../kernels/include/qwen4/01_helpers_and_decode.cuh"),
+            include_str!("../../../../kernels/include/qwen4/01_helpers_and_decode.cuh"),
             &[
                 "kQ4D1544",
                 "kQ4Vocab1544",
@@ -35,12 +35,12 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         ),
         (
             "02_prefill_dense_gdn_qsa.cuh",
-            include_str!("../../../kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh"),
+            include_str!("../../../../kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh"),
             &["kQ4ZeroU16_1544"],
         ),
         (
             "04_mtp_nvfp4_and_qsa_index.cuh",
-            include_str!("../../../kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh"),
+            include_str!("../../../../kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh"),
             &[
                 "kQ4DownSteps1544",
                 "kQ4MoeStages32_1544",
@@ -50,7 +50,7 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         ),
         (
             "05_spec_verify_and_mask.cuh",
-            include_str!("../../../kernels/include/qwen4/05_spec_verify_and_mask.cuh"),
+            include_str!("../../../../kernels/include/qwen4/05_spec_verify_and_mask.cuh"),
             &[
                 "Q4_CH_SSOT_SM120_BLOCKSCALE_ON_1544",
                 "kQ4ChMaxSuspects1544",
@@ -61,7 +61,7 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         ),
         (
             "06_dense_hc_quant.cuh",
-            include_str!("../../../kernels/include/qwen4/06_dense_hc_quant.cuh"),
+            include_str!("../../../../kernels/include/qwen4/06_dense_hc_quant.cuh"),
             &[
                 "kQ4FmtQ8_1544",
                 "kQ4FmtFp8_1544",
@@ -71,7 +71,7 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         ),
         (
             "09_bounded_kv_merge.cuh",
-            include_str!("../../../kernels/include/qwen4/09_bounded_kv_merge.cuh"),
+            include_str!("../../../../kernels/include/qwen4/09_bounded_kv_merge.cuh"),
             &["Q4_SSOT_BKV_ENABLE_1544"],
         ),
     ];
@@ -86,7 +86,7 @@ fn red_green_1544_qwen4_cuda_headers_use_lean_ssot_and_low_ir_guards() {
         }
     }
 
-    let verified = include_str!("../../../kernels/include/leansonic_verified.cuh");
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh");
     assert!(verified.contains("kQ4Vocab1544 == kQ4ChVTiles16_1544 * 16"));
     assert!(verified.contains("kQ4RadixSmemCap1544 * 4 <= 65536"));
 }
