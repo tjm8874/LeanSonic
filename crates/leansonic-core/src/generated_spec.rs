@@ -583,6 +583,18 @@ pub const QWEN4_CONTROL_TOKEN_IDS: [u32; 33] =
 
 /// SSOT `Inkling-2-Mini` `<|content_invoke_tool_json|>` control token ID (`#1172`).
 pub const TOK_CONTENT_TOOL_JSON_SSOT: u32 = 200005;
+/// SSOT Tool-parameter JSON Schema type tags & bounded `$ref` resolution budget (`#1669`).
+pub const TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT: u64 = 0;
+pub const TOOL_SCHEMA_TYPE_STRING_1669_SSOT: u64 = 1;
+pub const TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT: u64 = 2;
+pub const TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT: u64 = 3;
+pub const TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT: u64 = 4;
+pub const TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT: u64 = 5;
+pub const TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT: u64 = 6;
+pub const TOOL_SCHEMA_TYPE_NULL_1669_SSOT: u64 = 7;
+pub const TOOL_SCHEMA_UNION_CONFLICT_1669_SSOT: u64 = 8;
+pub const TOOL_SCHEMA_UNION_INIT_1669_SSOT: u64 = 9;
+pub const MAX_TOOL_SCHEMA_RESOLVE_STEPS_1669_SSOT: usize = 64;
 
 /// SSOT `Inkling-2-Mini` GPU engine & DFlash 2 constants (`#1208`).
 pub const INK2_D_SSOT: usize = 2304;

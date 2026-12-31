@@ -216,6 +216,13 @@ pub(crate) struct Q4SlotCacheManager {
     /// Issue `#1207`: Opt-in (`LEANSONIC_LIVE_TAIL_ONLY_PREFILL=1`, default OFF) live `1..=2`-token
     /// tail-only prefill reuse through `prefill_slot_chunk_tail_only` (bypassing `forward_token`).
     live_tail_only_prefill_1207: bool,
+    /// Issue `#1670` (`basalt#5410`): When `true` (default), offloads NVMe disk-park reads +
+    /// SHA-256 verification onto a dedicated background reader thread whenever `active_slots >= 1`.
+    pub async_disk_restore_1670_enabled: bool,
+    /// Issue `#1670`: Number of requests offloaded to the background NVMe restore worker.
+    pub async_disk_restore_dispatches_1670: u64,
+    /// Issue `#1670`: Number of offloaded NVMe restores admitted onto a GPU slot (`0-ULP`).
+    pub async_disk_restore_hits_1670: u64,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
@@ -339,6 +346,9 @@ impl Q4SlotCacheManager {
             slot_live_split_1193_provenance_max_b: vec![None; n_slots.max(1)],
             slot_live_split_1193_cold_max_b: vec![None; n_slots.max(1)],
             live_tail_only_prefill_1207,
+            async_disk_restore_1670_enabled: true,
+            async_disk_restore_dispatches_1670: 0,
+            async_disk_restore_hits_1670: 0,
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
@@ -1818,9 +1828,53 @@ impl Q4SlotCacheManager {
             }
         }
 
+        // Issue `#1695` (`TensorFold#12672`): When RAM was not popped (`incoming_parked.is_none()`)
+        // and Step 1b (`#1097`) left the target NVMe snapshot `X` on disk (e.g., `entries.len() >= 2`
+        // or `RamImage -> StreamDisk` fallback), pin `X` across Step 2 `handle_evicted_slot` so
+        // `evict_lru_for_write` / `drop_superseded` can never unlink `X` right before Step 3b!
+        let pending_restore_pin_1695 = if incoming_parked.is_none() {
+            if let Some(ref mut disk) = self.disk_park {
+                let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+                #[cfg(test)]
+                let use_pre_filter_1059 = self.enable_disk_pre_read_filter_1059;
+                #[cfg(not(test))]
+                let use_pre_filter_1059 = true;
+                disk.pin_pending_restore_target_1695(
+                    &self.model_key,
+                    &self.quant_mode,
+                    prompt,
+                    "",
+                    cur_loops,
+                    dec,
+                    |e| e.pure_prefill_verified,
+                    |reuse_len, eff_len| {
+                        !use_pre_filter_1059
+                            || leansonic_core::generated_low_ir::should_restore_nvme_entry_1113_ir(
+                                true,
+                                gdn_is_exact_fp32,
+                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    eff_len as u64,
+                                    reuse_len as u64,
+                                    max_b_pf,
+                                    gdn_is_exact_fp32,
+                                    false,
+                                ),
+                            )
+                    },
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Step 2 — Evicted GPU capture & park (Track 3 `Tessera #2007`: purge checkpoints bound to
         // the evicted/reused slot immediately).
         self.handle_evicted_slot(gpu, slot, evicted, cur_loops);
+        if let Some(ref mut disk) = self.disk_park {
+            disk.unpin_pending_restore_target_1695(pending_restore_pin_1695);
+        }
 
         // Step 3 — Synchronous H2D restore of the popped incoming snapshot; on success recycle
         // its cleared pageable `kv_bytes` buffer (<= min(2 GiB, budget/2, free)) for the next
@@ -2098,6 +2152,324 @@ impl Q4SlotCacheManager {
         self.clear_live_split_1193_provenance(slot);
         self.gdn_store.purge_slot(slot);
         self.slots.release_free(slot);
+    }
+
+    /// Issue `#1670` (`basalt#5410`) Phase A: Checks whether an arriving request should offload
+    /// NVMe disk-park restore onto the background reader thread (`active_slots >= 1`, zero GPU-resident
+    /// hit, and `prefer_disk_1466 == true`). Holds 0 GPU slots while pinning the NVMe session and
+    /// reserving host-RAM holdback on `self.park_pool`.
+    pub fn try_prepare_async_disk_restore_1670(
+        &mut self,
+        gpu: &Qwen4GpuEngine,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        active_slots: usize,
+    ) -> Option<(
+        leansonic_core::nvme_prefix_cache::DiskRestoreTicket1670,
+        usize,
+        bool,
+    )> {
+        if !self.async_disk_restore_1670_enabled || self.disk_park.is_none() || active_slots == 0 {
+            return None;
+        }
+        let max_b_pf = gpu.prefill_max_b() as u64;
+        let cur_loops = gpu.active_loop_passes();
+        let allow_tail_only_1207 = self.live_tail_only_prefill_1207
+            && !gpu.loop_active()
+            && !gpu.bounded_kv_active()
+            && !gpu.has_mtp();
+        let live_prov = &self.slot_live_split_1193_provenance_max_b;
+        let live_hit = self.slots.peek_idle_strict_reuse_len_filtered(
+            prompt,
+            dec,
+            |slot_id, eff_len, reuse_len| {
+                let prov_max_b = live_prov.get(slot_id).copied().flatten();
+                let has_dec = gpu.slot_has_decode_tokens(slot_id);
+                Self::can_reuse_live_zero_ulp_1193(
+                    eff_len, reuse_len, max_b_pf, has_dec, prov_max_b,
+                ) || Self::can_reuse_live_tail_only_1207(
+                    eff_len,
+                    reuse_len,
+                    max_b_pf,
+                    has_dec,
+                    prov_max_b,
+                    allow_tail_only_1207,
+                )
+            },
+        );
+        if live_hit > 0 {
+            return None;
+        }
+        let allow_ckpt = |pos: usize, mode: GdnRestQuantMode| -> bool {
+            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                prompt.len() as u64,
+                pos as u64,
+                max_b_pf,
+                mode == GdnRestQuantMode::ExactFp32,
+                false,
+            )
+        };
+        if self
+            .slots
+            .peek_idle_checkpoint_reuse_len_filtered(prompt, &self.gdn_store, allow_ckpt)
+            > 0
+        {
+            return None;
+        }
+        if self.single_flight_enabled
+            && self
+                .slots
+                .find_active_checkpoint_source_filtered(prompt, &self.gdn_store, allow_ckpt)
+                .is_some()
+        {
+            return None;
+        }
+
+        let (ram_peek_len, _disk_peek_len, prefer_disk) =
+            self.plan_park_tier_before_take_1466(prompt, max_b_pf, cur_loops, dec);
+        if !leansonic_core::generated_low_ir::should_offload_disk_restore_async_1670_ir(
+            active_slots as u64,
+            self.async_disk_restore_1670_enabled && self.disk_park.is_some(),
+            prefer_disk,
+        ) {
+            return None;
+        }
+        let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+        #[cfg(test)]
+        let use_pre_filter_1059 = self.enable_disk_pre_read_filter_1059;
+        #[cfg(not(test))]
+        let use_pre_filter_1059 = true;
+        let ticket = self.disk_park.as_mut()?.prepare_async_restore_ticket_1670(
+            &self.model_key,
+            &self.quant_mode,
+            prompt,
+            "",
+            cur_loops,
+            dec,
+            |e| e.pure_prefill_verified,
+            |reuse_len, eff_len| {
+                !use_pre_filter_1059
+                    || leansonic_core::generated_low_ir::should_restore_nvme_entry_1113_ir(
+                        true,
+                        gdn_is_exact_fp32,
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b_pf,
+                            gdn_is_exact_fp32,
+                            false,
+                        ),
+                    )
+            },
+        )?;
+        self.park_pool
+            .reserve_async_restore_holdback_1670(ticket.expected_host_bytes);
+        self.async_disk_restore_dispatches_1670 =
+            self.async_disk_restore_dispatches_1670.saturating_add(1);
+        Some((ticket, ram_peek_len, prefer_disk))
+    }
+
+    /// Issue `#1670` Phase C1: Finalizes the off-thread [`DiskRestorePayload1670`], immediately
+    /// unpinning the NVMe entry and releasing the ticket's host-RAM holdback.
+    #[allow(clippy::type_complexity)]
+    pub fn finalize_async_disk_restore_payload_1670(
+        &mut self,
+        payload: leansonic_core::nvme_prefix_cache::DiskRestorePayload1670,
+        reserved_holdback_bytes: usize,
+    ) -> Option<(
+        usize,
+        leansonic_core::sticky_slot::ParkedPromptSnapshot,
+        Option<Vec<u32>>,
+    )> {
+        self.park_pool
+            .release_async_restore_holdback_1670(reserved_holdback_bytes);
+        let disk = self.disk_park.as_mut()?;
+        disk.finalize_async_restore_1670(payload).ok().flatten()
+    }
+
+    /// Issue `#1670` Phase C2: Acquires a GPU slot for a completed background disk restore,
+    /// handles any evicted slot, H2D-restores `restored_opt` (`0-ULP`-checked), and falls back
+    /// cleanly to `#1466` Step 3c RAM or cold prefill on corruption/mismatch.
+    #[allow(clippy::type_complexity)]
+    pub fn admit_completed_async_disk_restore_1670(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        restored_opt: Option<(
+            usize,
+            leansonic_core::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        ram_peek_len_1466: usize,
+        prefer_disk_1466: bool,
+    ) -> Result<(usize, usize, Option<Vec<u32>>), String> {
+        let cur_loops = gpu.active_loop_passes();
+        if cur_loops != self.last_loop_passes {
+            for s in 0..self.slots.len() {
+                self.gdn_store.purge_slot(s);
+                if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(s) {
+                    *restored = None;
+                }
+                self.clear_live_split_1193_provenance(s);
+            }
+            self.last_loop_passes = cur_loops;
+        }
+        let max_b_pf = gpu.prefill_max_b() as u64;
+        let allow_tail_only_1207 = self.live_tail_only_prefill_1207
+            && !gpu.loop_active()
+            && !gpu.bounded_kv_active()
+            && !gpu.has_mtp();
+
+        let (acq, evicted, eff_sticky) = if self.idle_multi_filter_1084_enabled {
+            let prov_1193 = &self.slot_live_split_1193_provenance_max_b;
+            self.slots
+                .acquire_with_eviction_info_respelled_filtered(prompt, dec, |sid, el, rl| {
+                    let prov_max_b = prov_1193.get(sid).copied().flatten();
+                    let has_dec = gpu.slot_has_decode_tokens(sid);
+                    gpu.slot_pos(sid) == rl
+                        && (Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                            el, rl, max_b_pf, has_dec, prov_max_b,
+                        ) || Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                            el,
+                            rl,
+                            max_b_pf,
+                            has_dec,
+                            prov_max_b,
+                            allow_tail_only_1207,
+                        ))
+                })
+        } else {
+            self.slots.acquire_with_eviction_info_respelled(prompt, dec)
+        }
+        .ok_or_else(|| "no available Qwen4 slot".to_string())?;
+        let slot = acq.slot_id;
+
+        if let Some((expected_len, snap, eff_disk)) = restored_opt {
+            if acq.reuse_len > expected_len {
+                let eff_len = eff_sticky.as_ref().map_or(prompt.len(), Vec::len);
+                let prov_max_b = self
+                    .slot_live_split_1193_provenance_max_b
+                    .get(slot)
+                    .copied()
+                    .flatten();
+                let has_dec = gpu.slot_has_decode_tokens(slot);
+                let live_ok = Self::can_reuse_live_zero_ulp_1193(
+                    eff_len,
+                    acq.reuse_len,
+                    max_b_pf,
+                    has_dec,
+                    prov_max_b,
+                ) || Self::can_reuse_live_tail_only_1207(
+                    eff_len,
+                    acq.reuse_len,
+                    max_b_pf,
+                    has_dec,
+                    prov_max_b,
+                    allow_tail_only_1207 && eff_sticky.is_none(),
+                );
+                if live_ok && gpu.slot_pos(slot) == acq.reuse_len {
+                    let _ = gpu.audit_dflash2_slot_alignment(slot);
+                    if eff_sticky.is_some() {
+                        self.respell_hits += 1;
+                    }
+                    self.record_slot_anchor_on_acquire(slot, eff_sticky.is_none(), None);
+                    return Ok((slot, acq.reuse_len, eff_sticky));
+                }
+            }
+
+            let snap_bytes = snap.resident_bytes();
+            self.park_pool
+                .reserve_async_restore_holdback_1670(snap_bytes);
+            self.handle_evicted_slot(gpu, slot, evicted, cur_loops);
+            self.park_pool
+                .release_async_restore_holdback_1670(snap_bytes);
+
+            let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+            let eff_len = eff_disk.as_ref().map_or(prompt.len(), Vec::len);
+            let disk_zero_ulp_ok =
+                leansonic_core::generated_low_ir::should_restore_nvme_entry_1113_ir(
+                    true,
+                    gdn_is_exact_fp32,
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        expected_len as u64,
+                        max_b_pf,
+                        gdn_is_exact_fp32,
+                        false,
+                    ),
+                );
+            if disk_zero_ulp_ok {
+                if let Ok(restored_pos) = gpu.restore_slot_snapshot(slot, &snap, self.gdn_mode) {
+                    if restored_pos == expected_len {
+                        self.park_restores += 1;
+                        self.disk_park_restores += 1;
+                        self.async_disk_restore_hits_1670 =
+                            self.async_disk_restore_hits_1670.saturating_add(1);
+                        if eff_disk.is_some() {
+                            self.respell_hits += 1;
+                        }
+                        self.record_slot_anchor_on_acquire(slot, false, None);
+                        return Ok((slot, restored_pos, eff_disk));
+                    }
+                }
+            }
+        } else {
+            self.handle_evicted_slot(gpu, slot, evicted, cur_loops);
+        }
+
+        if leansonic_core::generated_low_ir::should_fallback_ram_after_disk_fail_1466_ir(
+            prefer_disk_1466,
+            false,
+            ram_peek_len_1466 as u64,
+        ) {
+            if let Some((entry, eff_park)) =
+                self.take_ram_candidate_1098_1132(prompt, max_b_pf, cur_loops, dec)
+            {
+                let expected_len = entry.tokens.len();
+                let eff_len = eff_park.as_ref().map_or(prompt.len(), Vec::len);
+                let park_zero_ulp_ok =
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        expected_len as u64,
+                        max_b_pf,
+                        self.gdn_mode == GdnRestQuantMode::ExactFp32,
+                        false,
+                    );
+                if park_zero_ulp_ok {
+                    if let Ok(restored_pos) =
+                        gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode)
+                    {
+                        if restored_pos == expected_len {
+                            self.park_restores += 1;
+                            if eff_park.is_some() {
+                                self.respell_hits += 1;
+                            }
+                            let leansonic_core::sticky_slot::ParkedPromptEntry { snapshot, .. } =
+                                entry;
+                            #[cfg(test)]
+                            if self.enable_spare_kv_reuse {
+                                self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                            }
+                            #[cfg(not(test))]
+                            self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                            self.record_slot_anchor_on_acquire(slot, false, None);
+                            return Ok((slot, restored_pos, eff_park));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.gdn_store.purge_slot(slot);
+        gpu.reset_slot(slot)?;
+        self.record_slot_anchor_on_acquire(slot, false, None);
+        if max_b_pf > 2048 && max_b_pf.is_multiple_of(2048) {
+            if let Some(c) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
+                *c = Some(max_b_pf as usize);
+            }
+        }
+        Ok((slot, 0, None))
     }
 }
 
@@ -2560,6 +2932,117 @@ fn qwen4_scheduler_with_cache(
     let mut slot_static_bs: Vec<Option<leansonic_core::grammar::AllowBitset>> =
         (0..32).map(|_| None).collect();
 
+    // Issue `#1670` (`basalt#5410`): Lazy-spawned background NVMe disk-park restore channel & state.
+    // `C = 1` solo (`active.is_empty()`) never spawns the worker thread (`0%` solo overhead).
+    struct Q4InFlightDiskRestore1670 {
+        restore_id: u64,
+        job: Q4Job,
+        holdback_bytes: usize,
+        ram_peek_len_1466: usize,
+        prefer_disk_1466: bool,
+    }
+    struct Q4CompletedDiskRestore1670 {
+        job: Q4Job,
+        restored_opt: Option<(
+            usize,
+            leansonic_core::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        queued_holdback_bytes: usize,
+        ram_peek_len_1466: usize,
+        prefer_disk_1466: bool,
+    }
+    let (disk_restore_res_tx, disk_restore_res_rx) = std::sync::mpsc::channel::<(
+        u64,
+        leansonic_core::nvme_prefix_cache::DiskRestorePayload1670,
+    )>();
+    let mut disk_restore_req_tx: Option<
+        std::sync::mpsc::Sender<(
+            u64,
+            leansonic_core::nvme_prefix_cache::DiskRestoreTicket1670,
+        )>,
+    > = None;
+    let mut next_disk_restore_id: u64 = 1;
+    let mut in_flight_disk_restores: Vec<Q4InFlightDiskRestore1670> = Vec::new();
+    let mut completed_disk_restores: Vec<Q4CompletedDiskRestore1670> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_offload_wf_disk_restore_1670(
+        wf: Q4WaitingFollower,
+        active_busy_slots: usize,
+        cache: &mut Q4SlotCacheManager,
+        gpu: &Qwen4GpuEngine,
+        tok: &QwenBpeTokenizer,
+        disk_restore_req_tx: &mut Option<
+            std::sync::mpsc::Sender<(
+                u64,
+                leansonic_core::nvme_prefix_cache::DiskRestoreTicket1670,
+            )>,
+        >,
+        disk_restore_res_tx: &std::sync::mpsc::Sender<(
+            u64,
+            leansonic_core::nvme_prefix_cache::DiskRestorePayload1670,
+        )>,
+        next_disk_restore_id: &mut u64,
+        in_flight_disk_restores: &mut Vec<Q4InFlightDiskRestore1670>,
+    ) -> Result<(), Box<Q4WaitingFollower>> {
+        if active_busy_slots > 0 {
+            if let Some((ticket, ram_peek_len_1466, prefer_disk_1466)) = cache
+                .try_prepare_async_disk_restore_1670(
+                    gpu,
+                    &wf.job.prompt,
+                    Some(tok),
+                    active_busy_slots,
+                )
+            {
+                let req_tx = disk_restore_req_tx.get_or_insert_with(|| {
+                    let (tx, worker_rx) = std::sync::mpsc::channel::<(
+                        u64,
+                        leansonic_core::nvme_prefix_cache::DiskRestoreTicket1670,
+                    )>();
+                    let res_tx = disk_restore_res_tx.clone();
+                    std::thread::Builder::new()
+                        .name("q4-nvme-restore-1670".to_string())
+                        .spawn(move || {
+                            while let Ok((rid, tkt)) = worker_rx.recv() {
+                                let payload = tkt.execute_blocking();
+                                if res_tx.send((rid, payload)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .expect("spawn q4-nvme-restore-1670 worker");
+                    tx
+                });
+                let rid = *next_disk_restore_id;
+                *next_disk_restore_id = next_disk_restore_id.wrapping_add(1).max(1);
+                let holdback_bytes = ticket.expected_host_bytes;
+                if req_tx.send((rid, ticket)).is_ok() {
+                    in_flight_disk_restores.push(Q4InFlightDiskRestore1670 {
+                        restore_id: rid,
+                        job: wf.job,
+                        holdback_bytes,
+                        ram_peek_len_1466,
+                        prefer_disk_1466,
+                    });
+                    return Ok(());
+                } else {
+                    let dummy = leansonic_core::nvme_prefix_cache::DiskRestorePayload1670 {
+                        session_id: 0,
+                        base_session_id: None,
+                        expected_len: 0,
+                        eff_prompt: None,
+                        retained_disk_bytes: 0,
+                        expected_host_bytes: holdback_bytes,
+                        outcome: Err("async disk restore worker closed".to_string()),
+                    };
+                    let _ = cache.finalize_async_disk_restore_payload_1670(dummy, holdback_bytes);
+                }
+            }
+        }
+        Err(Box::new(wf))
+    }
+
     loop {
         // Issue #714 + #829: Purge cancelled pending/active slots and disconnected pre-slot
         // followers BEFORE admission so a cancelled leader is immediately replaced on the same tick.
@@ -2609,15 +3092,89 @@ fn qwen4_scheduler_with_cache(
         }
         active = live_active;
 
+        // Issue `#1670` Phase C1: Drain completed background NVMe restores, immediately unpinning
+        // `.evict.bin` entries and releasing ticket RAM holdbacks (even if the client disconnected).
+        while let Ok((done_id, payload)) = disk_restore_res_rx.try_recv() {
+            if let Some(pos) = in_flight_disk_restores
+                .iter()
+                .position(|r| r.restore_id == done_id)
+            {
+                let inflight = in_flight_disk_restores.remove(pos);
+                let restored_opt = cache
+                    .finalize_async_disk_restore_payload_1670(payload, inflight.holdback_bytes);
+                if inflight.job.cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let queued_holdback_bytes = restored_opt
+                    .as_ref()
+                    .map_or(0, |(_, snap, _)| snap.resident_bytes());
+                if queued_holdback_bytes > 0 {
+                    cache
+                        .park_pool
+                        .reserve_async_restore_holdback_1670(queued_holdback_bytes);
+                }
+                completed_disk_restores.push(Q4CompletedDiskRestore1670 {
+                    job: inflight.job,
+                    restored_opt,
+                    queued_holdback_bytes,
+                    ram_peek_len_1466: inflight.ram_peek_len_1466,
+                    prefer_disk_1466: inflight.prefer_disk_1466,
+                });
+            }
+        }
+
+        // Purge any cancelled queued completed restores while releasing their host-RAM holdback.
+        let mut live_completed_restores = Vec::with_capacity(completed_disk_restores.len());
+        for cr in completed_disk_restores.drain(..) {
+            if cr.job.cancel.load(Ordering::Relaxed) {
+                if cr.queued_holdback_bytes > 0 {
+                    cache
+                        .park_pool
+                        .release_async_restore_holdback_1670(cr.queued_holdback_bytes);
+                }
+            } else {
+                live_completed_restores.push(cr);
+            }
+        }
+        completed_disk_restores = live_completed_restores;
+
         // Collect queued incoming requests (block only when completely idle).
         let mut incoming: Vec<Q4Job> = Vec::new();
         if !serve_q4_len_non_zero_1170_ir(active.len() as u64)
             && !serve_q4_len_non_zero_1170_ir(pending.len() as u64)
             && !serve_q4_len_non_zero_1170_ir(waiting_followers.len() as u64)
+            && completed_disk_restores.is_empty()
         {
-            match rx.recv() {
-                Ok(j) => incoming.push(j),
-                Err(_) => return (gpu, cache),
+            if in_flight_disk_restores.is_empty() {
+                match rx.recv() {
+                    Ok(j) => incoming.push(j),
+                    Err(_) => return (gpu, cache),
+                }
+            } else {
+                match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                    Ok(j) => incoming.push(j),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        while !in_flight_disk_restores.is_empty() {
+                            match disk_restore_res_rx.recv() {
+                                Ok((done_id, payload)) => {
+                                    if let Some(pos) = in_flight_disk_restores
+                                        .iter()
+                                        .position(|r| r.restore_id == done_id)
+                                    {
+                                        let inflight = in_flight_disk_restores.remove(pos);
+                                        let _ = cache.finalize_async_disk_restore_payload_1670(
+                                            payload,
+                                            inflight.holdback_bytes,
+                                        );
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        return (gpu, cache);
+                    }
+                }
             }
         }
         while serve_q4_cursor_has_pending_1170_ir(incoming.len() as u64, 256) {
@@ -2925,6 +3482,20 @@ fn qwen4_scheduler_with_cache(
                     }
                 }
             }
+            let wf = match try_offload_wf_disk_restore_1670(
+                wf,
+                active.len() + pending.len(),
+                &mut cache,
+                &gpu,
+                tok.as_ref(),
+                &mut disk_restore_req_tx,
+                &disk_restore_res_tx,
+                &mut next_disk_restore_id,
+                &mut in_flight_disk_restores,
+            ) {
+                Ok(()) => continue,
+                Err(wf_box) => *wf_box,
+            };
             if !cache.slots.has_available() {
                 waiting_followers.push(wf);
                 continue;
@@ -3141,8 +3712,146 @@ fn qwen4_scheduler_with_cache(
                 }
             }
         }
+        // Issue `#1670` Phase C2: Admit completed background NVMe restores onto available GPU slots
+        // before admitting newly arriving followers so finished off-thread reads start immediately.
+        let mut still_waiting_completed = Vec::new();
+        for cr in completed_disk_restores.drain(..) {
+            if cr.job.cancel.load(Ordering::Relaxed) {
+                if cr.queued_holdback_bytes > 0 {
+                    cache
+                        .park_pool
+                        .release_async_restore_holdback_1670(cr.queued_holdback_bytes);
+                }
+                continue;
+            }
+            if !cache.slots.has_available() {
+                still_waiting_completed.push(cr);
+                continue;
+            }
+            if cr.queued_holdback_bytes > 0 {
+                cache
+                    .park_pool
+                    .release_async_restore_holdback_1670(cr.queued_holdback_bytes);
+            }
+            let job = cr.job;
+            match cache.admit_completed_async_disk_restore_1670(
+                &mut gpu,
+                &job.prompt,
+                Some(tok.as_ref()),
+                cr.restored_opt,
+                cr.ram_peek_len_1466,
+                cr.prefer_disk_1466,
+            ) {
+                Ok((slot, mut reuse_len, eff_opt)) => {
+                    let mut job_max_new = job.max_new;
+                    let is_exact_id = eff_opt.is_none();
+                    let eff_prompt = match eff_opt {
+                        Some(eff) => {
+                            if let Some(clamped) =
+                                clamp_respelled_max_new(eff.len(), job_max_new, gpu.max_ctx)
+                            {
+                                job_max_new = clamped;
+                                eff
+                            } else {
+                                cache.gdn_store.purge_slot(slot);
+                                if let Err(e) = gpu.reset_slot(slot) {
+                                    let _ = job.events.send(Q4Event::Error(e));
+                                    cache.release_error(slot);
+                                    continue;
+                                }
+                                reuse_len = 0;
+                                job.prompt
+                            }
+                        }
+                        None => job.prompt,
+                    };
+                    let cached_tokens = OpenAiUsage::finalize_cached_prompt_tokens(
+                        eff_prompt.len(),
+                        reuse_len,
+                        gpu.slot_pos(slot),
+                    );
+                    if serve_q4_len_non_zero_1170_ir(reuse_len as u64)
+                        && serve_q4_u64_eq_1170_ir(cached_tokens as u64, 0)
+                    {
+                        cache.gdn_store.purge_slot(slot);
+                        if let Err(e) = gpu.reset_slot(slot) {
+                            let _ = job.events.send(Q4Event::Error(e));
+                            cache.release_error(slot);
+                            continue;
+                        }
+                        reuse_len = 0;
+                    }
+                    let _ = job.events.send(Q4Event::PromptMeta {
+                        prompt_tokens: eff_prompt.len(),
+                        cached_tokens,
+                    });
+                    let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
+                    let leader_gen = next_leader_gen;
+                    next_leader_gen = next_leader_gen.wrapping_add(1).max(1);
+                    let tail_only_prefill = is_exact_id
+                        && cache.live_tail_only_prefill_1207
+                        && !gpu.loop_active()
+                        && !gpu.bounded_kv_active()
+                        && !gpu.has_mtp()
+                        && reuse_len > 0
+                        && eff_prompt.len() > reuse_len
+                        && eff_prompt.len() - reuse_len <= 2;
+                    if slot < slot_sfs.len() {
+                        slot_sfs[slot] = job
+                            .script_filter
+                            .unwrap_or_else(leansonic_core::serving::TurnScriptFilter::disabled);
+                        slot_static_bs[slot] = job.static_allow_bitset.clone();
+                    }
+                    pending.push(Q4PendingPrefill {
+                        leader_gen,
+                        slot,
+                        prompt: eff_prompt,
+                        initial_cursor: reuse_len,
+                        cursor: reuse_len,
+                        has_yielded: false,
+                        tail_only_prefill,
+                        completed_chunks: reuse_len / chunk_size,
+                        interior_ckpt_pos,
+                        share_ckpt_pos: None,
+                        share_ckpt_pos_stage2: None,
+                        share_ckpt_exact_fp32: false,
+                        share_follower_lens: Vec::new(),
+                        share_stage2_follower_lens: Vec::new(),
+                        wait_rounds: 0,
+                        max_new: job_max_new,
+                        starts_in_thinking: job.starts_in_thinking,
+                        forbid_thinking: job.forbid_thinking,
+                        static_allow_bitset: job.static_allow_bitset,
+                        tool_enforcer: job.tool_enforcer,
+                        grammar: job.grammar,
+                        reasoning_budget_tokens: job.reasoning_budget_tokens,
+                        cancel: job.cancel,
+                        events: job.events,
+                    });
+                }
+                Err(e) => {
+                    let _ = job.events.send(Q4Event::Error(e));
+                }
+            }
+        }
+        completed_disk_restores = still_waiting_completed;
+
         // Any follower that could not safely join an existing group falls back immediately.
         for wf in round_retry_now {
+            let wf = match try_offload_wf_disk_restore_1670(
+                wf,
+                active.len() + pending.len(),
+                &mut cache,
+                &gpu,
+                tok.as_ref(),
+                &mut disk_restore_req_tx,
+                &disk_restore_res_tx,
+                &mut next_disk_restore_id,
+                &mut in_flight_disk_restores,
+            ) {
+                Ok(()) => continue,
+                Err(wf_box) => *wf_box,
+            };
             if !cache.slots.has_available() {
                 waiting_followers.push(wf);
                 continue;
@@ -21352,5 +22061,415 @@ mod qwen4_668_tests {
             close_toks.push(t);
         }
         assert_eq!(close_toks, vec![300, QWEN_TOK_THINK_CLOSE]);
+    }
+
+    #[test]
+    fn red_green_multi_agent_shared_preamble_preserved_1695() {
+        use leansonic_core::generated_low_ir::{
+            is_superseded_tail_snapshot_1695_ir, is_superseded_tail_snapshot_966_ir,
+        };
+        use leansonic_core::generated_spec::{QWEN_TOK_IM_END_SSOT, QWEN_TOK_IM_START_SSOT};
+        use leansonic_core::sticky_slot::{
+            first_post_preamble_turn_end_1695, ParkedPromptSnapshot, PromptParkKey, PromptParkPool,
+        };
+
+        // Build a 13,800-token shared `[system + tools]` ChatML preamble + 3 distinct 1,500-token
+        // agent user tasks (`eLen = 15,300`, `lcp = 13,802`, `tailDiff = 1,498 <= eLen / 4 = 3,825`,
+        // shared checkpoint at `13,312 <= 13,802`).
+        let mut preamble = Vec::with_capacity(13_800);
+        preamble.push(QWEN_TOK_IM_START_SSOT);
+        for i in 0..13_798u32 {
+            preamble.push(1_000 + (i % 50_000));
+        }
+        preamble.push(QWEN_TOK_IM_END_SSOT);
+        assert_eq!(preamble.len(), 13_800);
+
+        let make_agent_tokens = |agent_seed: u32| -> Vec<u32> {
+            let mut v = preamble.clone();
+            v.push(QWEN_TOK_IM_START_SSOT);
+            v.push(88_888); // shared `"user\n"` token
+            for i in 0..1_497u32 {
+                v.push(agent_seed + i);
+            }
+            v.push(QWEN_TOK_IM_END_SSOT);
+            v
+        };
+        let agent_a = make_agent_tokens(100_000);
+        let agent_b = make_agent_tokens(120_000);
+        let agent_c = make_agent_tokens(140_000);
+        assert_eq!(agent_a.len(), 15_300);
+        assert_eq!(first_post_preamble_turn_end_1695(&agent_a), 15_300);
+
+        // Red witness: legacy `#966` predicate misclassified Agent A as superseded by Agent B!
+        assert!(
+            is_superseded_tail_snapshot_966_ir(true, 15_300, 15_300, 13_802, 13_312, true),
+            "pre-fix #966 predicate falsely classified distinct shared-preamble agents as superseded"
+        );
+        assert!(
+            !is_superseded_tail_snapshot_1695_ir(
+                true, 15_300, 15_300, 13_802, 13_312, true, 15_300
+            ),
+            "#1695 predicate MUST preserve distinct agents diverging inside first user turn"
+        );
+
+        // Verify both `PromptParkPool` (RAM) and `StreamingDiskParkStore` (NVMe) preserve all 3 agents!
+        let mut pool = PromptParkPool::new(1024 * 1024);
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_red_green_1695_preamble_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 16 * 1024 * 1024, 1024 * 1024, 100, true)
+                .unwrap();
+
+        let ckpts = [4_096usize, 8_192, 13_312];
+        for (idx, toks) in [&agent_a, &agent_b, &agent_c].iter().enumerate() {
+            let key = PromptParkKey::from_tokens_with_loop("qwen4", "fp16", toks, "", 1);
+            let snap = ParkedPromptSnapshot {
+                kv_bytes: vec![(idx as u8) + 1; 4096],
+                recurrent_bytes: vec![(idx as u8) + 11; 2048],
+            };
+            let mut full = snap.kv_bytes.clone();
+            full.extend_from_slice(&snap.recurrent_bytes);
+            assert!(pool.park_with_checkpoints_and_provenance(
+                key.clone(),
+                (*toks).clone(),
+                snap,
+                &ckpts,
+                true,
+                true,
+            ));
+            store.drop_superseded(&key, toks, &ckpts);
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    key,
+                    (*toks).clone(),
+                    4096,
+                    2048,
+                    &ckpts,
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&full[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            pool.len(),
+            3,
+            "RAM pool must preserve all 3 distinct agents"
+        );
+        assert_eq!(pool.superseded_drops, 0);
+        assert_eq!(
+            store.len(),
+            3,
+            "NVMe store must preserve all 3 distinct agents"
+        );
+        assert_eq!(store.superseded_drops, 0);
+
+        // Same-session Turn-2 tail edit of Agent A (`lcp >= 15,300`) MUST still be reclaimed!
+        let mut agent_a_t2_orig = agent_a.clone();
+        agent_a_t2_orig.extend((0..500u32).map(|i| 160_000 + i));
+        let mut agent_a_t2_edit = agent_a.clone();
+        agent_a_t2_edit.extend((0..520u32).map(|i| 170_000 + i));
+        let ckpts_t2 = [4_096usize, 8_192, 13_312, 15_300];
+        let k_t2_orig =
+            PromptParkKey::from_tokens_with_loop("qwen4", "fp16", &agent_a_t2_orig, "", 1);
+        let k_t2_edit =
+            PromptParkKey::from_tokens_with_loop("qwen4", "fp16", &agent_a_t2_edit, "", 1);
+        assert!(pool.park_with_checkpoints_and_provenance(
+            k_t2_orig,
+            agent_a_t2_orig,
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0x55; 4096],
+                recurrent_bytes: vec![0x66; 2048],
+            },
+            &ckpts_t2,
+            true,
+            true,
+        ));
+        // Strict prefix extension of Agent A reclaimed `agent_a` (`superseded_drops == 1`),
+        // and Turn-2 tail edit reclaims `agent_a_t2_orig` (`superseded_drops == 2`), leaving B & C intact!
+        assert_eq!(pool.superseded_drops, 1);
+        assert!(pool.park_with_checkpoints_and_provenance(
+            k_t2_edit,
+            agent_a_t2_edit,
+            ParkedPromptSnapshot {
+                kv_bytes: vec![0x77; 4096],
+                recurrent_bytes: vec![0x88; 2048],
+            },
+            &ckpts_t2,
+            true,
+            true,
+        ));
+        assert_eq!(pool.superseded_drops, 2);
+        assert_eq!(
+            pool.len(),
+            3,
+            "Agent A updated in place while Agents B & C remain intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_pending_nvme_restore_pinned_against_admission_eviction_1695() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_red_green_1695_pin_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Each entry payload is 8,192 B (`kv=4096 + rec=4096`); budget = 16,384 B fits 2 entries (`X + Z`), NOT 3!
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 16_384, 1024 * 1024, 100, true).unwrap();
+        store.set_eviction_mode(leansonic_core::nvme_prefix_cache::DiskEvictionMode::Lru);
+
+        let x_toks: Vec<u32> = (0..128u32).map(|i| 10_000 + i).collect();
+        let z_toks: Vec<u32> = (0..128u32).map(|i| 20_000 + i).collect();
+        let y_toks: Vec<u32> = (0..128u32).map(|i| 30_000 + i).collect();
+        let mut req_x = x_toks.clone();
+        req_x.extend(10_128..10_256u32);
+
+        let x_kv = vec![0x11u8; 4096];
+        let x_rec = vec![0x22u8; 4096];
+        let z_kv = vec![0x33u8; 4096];
+        let z_rec = vec![0x44u8; 4096];
+        let y_kv = vec![0x55u8; 4096];
+        let y_rec = vec![0x66u8; 4096];
+
+        for (toks, kv, rec) in [(&x_toks, &x_kv, &x_rec), (&z_toks, &z_kv, &z_rec)] {
+            let key = PromptParkKey::from_tokens_with_loop("qwen4", "fp16", toks, "", 1);
+            let mut full = kv.clone();
+            full.extend_from_slice(rec);
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    key,
+                    toks.clone(),
+                    kv.len(),
+                    rec.len(),
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&full[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.len(),
+            2,
+            "X (oldest) and Z must fill the 2-entry NVMe budget"
+        );
+
+        // `X` is the oldest entry AND `entries.len() == 2` (so `#1097` single-entry tight-swap returns `NotEligible`).
+        // Pin pending restore target `X` BEFORE Step 2 streams `Y` to disk!
+        let pin = store.pin_pending_restore_target_1695(
+            "qwen4",
+            "fp16",
+            &req_x,
+            "",
+            1,
+            None,
+            |e| e.pure_prefill_verified,
+            |_, _| true,
+        );
+        assert!(pin.is_some(), "X must be pinned as pending restore target");
+        assert_eq!(store.pinned_restore_count_1695(), 1);
+
+        // Step 2: Stream-parking `Y` MUST evict `Z` (never pinned `X`!) to free 8,192 B.
+        let key_y = PromptParkKey::from_tokens_with_loop("qwen4", "fp16", &y_toks, "", 1);
+        let mut full_y = y_kv.clone();
+        full_y.extend_from_slice(&y_rec);
+        store
+            .stream_park_byte_stream_with_checkpoints_and_purity(
+                key_y,
+                y_toks.clone(),
+                y_kv.len(),
+                y_rec.len(),
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&full_y[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        store.unpin_pending_restore_target_1695(pin);
+        assert_eq!(store.pinned_restore_count_1695(), 0);
+
+        // Step 3b: `X` MUST restore 100% bit-exactly (`0-ULP`)!
+        let restored = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "qwen4",
+                "fp16",
+                &req_x,
+                "",
+                1,
+                None,
+                |e| e.pure_prefill_verified,
+                |_, _| true,
+            )
+            .unwrap()
+            .expect("pinned target X MUST survive Step 2 admission eviction (#1695)");
+        assert_eq!(restored.0, x_toks.len());
+        assert_eq!(restored.1.kv_bytes, x_kv);
+        assert_eq!(restored.1.recurrent_bytes, x_rec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_async_disk_restore_non_blocking_decode_and_cancel_cleanup_1670() {
+        use leansonic_core::generated_low_ir::should_offload_disk_restore_async_1670_ir;
+        use leansonic_core::sticky_slot::{ParkedPromptSnapshot, PromptParkPool};
+
+        assert!(
+            !should_offload_disk_restore_async_1670_ir(0, true, true),
+            "C=1 solo (0 active slots) MUST stay on zero-overhead synchronous path"
+        );
+        assert!(
+            should_offload_disk_restore_async_1670_ir(1, true, true),
+            "C>=2 (active_slots >= 1) MUST offload NVMe disk read off-thread"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_red_green_1670_async_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 32_768, 1024 * 1024, 100, true).unwrap();
+        let mut pool = PromptParkPool::new(16_384);
+
+        let x_toks: Vec<u32> = (0..256u32).map(|i| 40_000 + i).collect();
+        let mut req_x = x_toks.clone();
+        req_x.extend(40_256..40_512u32);
+        let x_kv = vec![0xA5u8; 8192];
+        let x_rec = vec![0x5Au8; 4096];
+        let mut full_x = x_kv.clone();
+        full_x.extend_from_slice(&x_rec);
+        let key_x = PromptParkKey::from_tokens_with_loop("qwen4", "fp16", &x_toks, "", 1);
+        store
+            .stream_park_byte_stream_with_checkpoints_and_purity(
+                key_x,
+                x_toks.clone(),
+                x_kv.len(),
+                x_rec.len(),
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&full_x[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        // 1. Non-blocking background read + active decode window progress + mid-restore pin/holdback protection.
+        store.inject_async_restore_delay_ms_1670 = 120;
+        let t_prep = Instant::now();
+        let ticket = store
+            .prepare_async_restore_ticket_1670(
+                "qwen4",
+                "fp16",
+                &req_x,
+                "",
+                1,
+                None,
+                |e| e.pure_prefill_verified,
+                |_, _| true,
+            )
+            .expect("must prepare async restore ticket");
+        let prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            prep_ms < 25.0,
+            "Phase A ticket prep on scheduler thread must be non-blocking, took {prep_ms:.2} ms"
+        );
+        let holdback = ticket.expected_host_bytes;
+        assert_eq!(holdback, 12_288);
+        pool.reserve_async_restore_holdback_1670(holdback);
+        assert_eq!(store.pinned_restore_count_1695(), 1);
+        assert_eq!(store.budget_state().open_read_retained_bytes, 12_288);
+
+        // Host-RAM holdback prevents a finishing slot from overcommitting `16,384 B` RAM budget!
+        let oversize_key = PromptParkKey::from_tokens_with_loop("qwen4", "fp16", &[1, 2, 3], "", 1);
+        assert!(
+            !pool.park_with_checkpoints_and_provenance(
+                oversize_key,
+                vec![1, 2, 3],
+                ParkedPromptSnapshot {
+                    kv_bytes: vec![0x99; 4096],
+                    recurrent_bytes: vec![0x88; 2048],
+                },
+                &[],
+                true,
+                true,
+            ),
+            "PromptParkPool MUST respect in-flight async restore RAM holdback (12,288 + 6,144 > 16,384)"
+        );
+
+        let bg = std::thread::spawn(move || ticket.execute_blocking());
+        let mut active_decode_ticks = 0usize;
+        while !bg.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            active_decode_ticks += 1;
+        }
+        assert!(
+            active_decode_ticks >= 10,
+            "active decode loop must advance unimpeded while slow disk restore runs (ticks={active_decode_ticks})"
+        );
+        let payload = bg.join().unwrap();
+        pool.release_async_restore_holdback_1670(holdback);
+        let (reuse_len, snap, _) = store
+            .finalize_async_restore_1670(payload)
+            .unwrap()
+            .expect("async restore must succeed bit-exactly");
+        assert_eq!(reuse_len, x_toks.len());
+        assert_eq!(snap.kv_bytes, x_kv);
+        assert_eq!(snap.recurrent_bytes, x_rec);
+        assert_eq!(store.pinned_restore_count_1695(), 0);
+        assert_eq!(store.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(pool.async_restore_holdback_bytes_1670(), 0);
+
+        // 2. SHA-256 corruption / cancel fail-closed unpin & holdback release (`0` leaks).
+        store.inject_async_restore_delay_ms_1670 = 0;
+        let tkt_corrupt = store
+            .prepare_async_restore_ticket_1670(
+                "qwen4",
+                "fp16",
+                &req_x,
+                "",
+                1,
+                None,
+                |e| e.pure_prefill_verified,
+                |_, _| true,
+            )
+            .unwrap();
+        let hb2 = tkt_corrupt.expected_host_bytes;
+        pool.reserve_async_restore_holdback_1670(hb2);
+        // Flip a payload byte on disk while ticket is prepared to trigger SHA-256 failure.
+        let evict_path = dir.join(format!("sess_{:016x}.evict.bin", tkt_corrupt.session_id));
+        let mut raw_file = std::fs::read(&evict_path).unwrap();
+        raw_file[32] ^= 0xFF;
+        std::fs::write(&evict_path, &raw_file).unwrap();
+
+        let bad_payload = tkt_corrupt.execute_blocking();
+        pool.release_async_restore_holdback_1670(hb2);
+        let bad_res = store.finalize_async_restore_1670(bad_payload).unwrap();
+        assert!(bad_res.is_none(), "corrupted .evict.bin MUST fail closed");
+        assert_eq!(store.len(), 0, "corrupted entry MUST be purged cleanly");
+        assert_eq!(store.pinned_restore_count_1695(), 0);
+        assert_eq!(store.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(pool.async_restore_holdback_bytes_1670(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

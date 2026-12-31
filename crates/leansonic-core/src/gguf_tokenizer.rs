@@ -574,24 +574,12 @@ fn parse_dory2_xml_tool_calls_inner(
                     None => !fn_name.is_empty(),
                 };
                 if !fn_name.is_empty() && name_allowed {
-                    let mut args_obj = String::from("{");
-                    for (idx, (pk, pv)) in params.iter().enumerate() {
-                        if idx > 0 {
-                            args_obj.push(',');
-                        }
-                        args_obj
-                            .push_str(&format_json_val(&crate::config::JsonVal::Str(pk.clone())));
-                        args_obj.push(':');
-                        // Preserve typed JSON values (numbers, bools, objects, arrays, null); quote plain strings
-                        if crate::config::parse_json(pv).is_ok() {
-                            args_obj.push_str(pv);
-                        } else {
-                            args_obj.push_str(&format_json_val(&crate::config::JsonVal::Str(
-                                pv.clone(),
-                            )));
-                        }
-                    }
-                    args_obj.push('}');
+                    let matched_tool =
+                        allowed_tools.and_then(|tools| tools.iter().find(|t| t.name == fn_name));
+                    let args_obj = crate::serving::format_openai_tool_call_json_args_with_tool(
+                        &params,
+                        matched_tool,
+                    );
                     let call_json = format!(
                         "{{\"name\":{},\"arguments\":{}}}",
                         format_json_val(&crate::config::JsonVal::Str(fn_name.to_string())),

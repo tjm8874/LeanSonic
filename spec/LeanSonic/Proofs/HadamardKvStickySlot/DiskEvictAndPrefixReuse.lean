@@ -1390,7 +1390,7 @@ def irDiskVictimBetter1131Fn : LeanSonic.Core.LowRustIR.FnDecl :=
       , ("b_reuse", .u64), ("b_tokens", .u64), ("b_mib", .u64), ("b_last_tick", .u64), ("b_session_id", .u64) ]
     body := .retBool irDiskVictimBetter1131Expr }
 
-def diskValueEvict1131Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+def diskValueEvict1131Fns_base : List LeanSonic.Core.LowRustIR.FnDecl :=
   [ irDiskVictimBetter1131Fn ]
 
 /-- **Theorem 5 (`ir_disk_victim_better_1131_exact`, Issue #1131 — Exact LowRustIR Parity)**:
@@ -1456,5 +1456,284 @@ theorem ir_disk_victim_better_1131_exact (nowTick maxIdleAge : Nat) (a b : DiskV
     LeanSonic.Core.LowRustIR.Env.bindU64,
     h1, h1024, h65536, h1M, hAddR, hAddI, hMulNum, hMulDen, hCrossAB, hCrossBA,
     Nat.not_lt]
+
+-- ============================================================================
+-- Issues #1695 & #1670: Multi-Agent Shared-Preamble Non-Clobber (`Strata#12649`),
+-- Pending NVMe Restore Pinning (`TensorFold#12672`), and Non-Blocking Multi-Slot
+-- Disk-Park Restore Beside Active Decode Windows (`basalt#5410`)
+-- ============================================================================
+
+/-- Multi-agent turn-floor-guarded superseded-snapshot predicate (`#1695` / `Strata#12649`).
+    Extends `isSupersededTailSnapshot966` with `eFirstUserTurnEnd` (`0` when no post-system user
+    turn delimiter exists): `<= 25%` checkpoint-covered tail rewrites are permitted ONLY when
+    `eFirstUserTurnEnd == 0` or `eFirstUserTurnEnd ≤ lcpLen` (the two conversations share at
+    least the first user turn rather than diverging right after a shared `[system + tools]`
+    preamble). Strict-prefix extensions (`eLen < cLen ∧ lcpLen == eLen`) remain superseded. -/
+def isSupersededTailSnapshot1695
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) (eFirstUserTurnEnd : Nat) : Bool :=
+  isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt cCoversSharedCkpt &&
+  ((decide (eLen < cLen) && decide (lcpLen = eLen)) ||
+   decide (eFirstUserTurnEnd = 0) ||
+   decide (eFirstUserTurnEnd ≤ lcpLen))
+
+/-- **Theorem (`shared_system_preamble_diverging_agents_never_superseded_1695`, Issue #1695)**:
+    Distinct agents sharing a long `[system + tools]` preamble (`>= 75%` of `eLen`) that diverge
+    before `eFirstUserTurnEnd` (`lcpLen < eFirstUserTurnEnd` and `lcpLen < eLen`) MUST NEVER
+    clobber each other's parked snapshots (`result = false`). -/
+theorem shared_system_preamble_diverging_agents_never_superseded_1695
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) (eFirstUserTurnEnd : Nat)
+    (hUserPos : 0 < eFirstUserTurnEnd)
+    (hDivBeforeUserEnd : lcpLen < eFirstUserTurnEnd)
+    (hNotStrictPrefix : lcpLen < eLen) :
+    isSupersededTailSnapshot1695 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+      cCoversSharedCkpt eFirstUserTurnEnd = false := by
+  unfold isSupersededTailSnapshot1695
+  have hNeLen : decide (lcpLen = eLen) = false := decide_eq_false (by omega)
+  have hNeZero : decide (eFirstUserTurnEnd = 0) = false := decide_eq_false (by omega)
+  have hNotLe : decide (eFirstUserTurnEnd ≤ lcpLen) = false := decide_eq_false (by omega)
+  simp [hNeLen, hNeZero, hNotLe]
+
+/-- **Theorem (`superseded_1695_zero_floor_and_same_session_preserved`, Issue #1695)**:
+    `eFirstUserTurnEnd = 0` matches `isSupersededTailSnapshot966` identically, and conversations
+    sharing the first user turn (`eFirstUserTurnEnd ≤ lcpLen`) preserve `#966` tail-rewrite reclaim. -/
+theorem superseded_1695_zero_floor_and_same_session_preserved
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) (eFirstUserTurnEnd : Nat)
+    (hAfterFirstTurn : eFirstUserTurnEnd ≤ lcpLen) :
+    isSupersededTailSnapshot1695 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+      cCoversSharedCkpt 0 =
+      isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+        cCoversSharedCkpt ∧
+    isSupersededTailSnapshot1695 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+      cCoversSharedCkpt eFirstUserTurnEnd =
+      isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+        cCoversSharedCkpt := by
+  constructor
+  · simp [isSupersededTailSnapshot1695]
+  · unfold isSupersededTailSnapshot1695
+    have hLe : decide (eFirstUserTurnEnd ≤ lcpLen) = true := decide_eq_true hAfterFirstTurn
+    simp [hLe]
+
+/-- NVMe entry eviction/drop eligibility guard (`#1695` / `#1670`):
+    an entry is evictable iff it is neither an active `#1617` delta base nor pinned for an
+    admission-time (`#1695`) or background-worker (`#1670`) restore. -/
+def nvmeEntryEvictable1695 (isDeltaBase isPinnedForRestore : Bool) : Bool :=
+  !isDeltaBase && !isPinnedForRestore
+
+/-- **Theorem (`pinned_restore_target_never_evicted_1695`, Issue #1695 / #1670)**:
+    Any entry pinned as a pending/async restore target or delta base cannot be evicted or unlinked. -/
+theorem pinned_restore_target_never_evicted_1695 (b : Bool) :
+    nvmeEntryEvictable1695 b true = false ∧
+    nvmeEntryEvictable1695 true b = false ∧
+    nvmeEntryEvictable1695 false false = true := by
+  cases b <;> decide
+
+/-- Scheduler policy deciding whether to offload an NVMe disk-park restore to the background
+    reader thread (`#1670` / `basalt#5410`):
+    - `activeSlots == 0` (`C = 1` solo): returns `false` (`0%` solo latency overhead).
+    - `activeSlots ≥ 1` with `diskEnabled ∧ preferDisk`: returns `true` so active decode windows
+      keep stepping unimpeded while `.evict.bin` reads + SHA-256 run off-thread. -/
+def shouldOffloadDiskRestoreAsync1670
+    (activeSlots : Nat) (diskEnabled preferDisk : Bool) : Bool :=
+  diskEnabled && preferDisk && decide (0 < activeSlots)
+
+/-- **Theorem (`solo_vs_multislot_async_disk_restore_1670`, Issue #1670)**:
+    Solo (`activeSlots = 0`) never offloads, whereas `activeSlots ≥ 1` offloads iff `diskEnabled`
+    and `preferDisk` hold. -/
+theorem solo_vs_multislot_async_disk_restore_1670
+    (activeSlots : Nat) (diskEnabled preferDisk : Bool) (hActive : 0 < activeSlots) :
+    shouldOffloadDiskRestoreAsync1670 0 diskEnabled preferDisk = false ∧
+    shouldOffloadDiskRestoreAsync1670 activeSlots diskEnabled preferDisk =
+      (diskEnabled && preferDisk) := by
+  constructor
+  · simp [shouldOffloadDiskRestoreAsync1670]
+  · unfold shouldOffloadDiskRestoreAsync1670
+    have hPos : decide (0 < activeSlots) = true := decide_eq_true hActive
+    simp [hPos]
+
+/-- Host-RAM admission budget predicate accounting for in-flight background NVMe restore payload
+    holdback (`#1670`). Prevents a finishing GPU slot from parking into the host RAM headroom
+    reserved for an in-flight background disk restore. -/
+def parkBudgetFitsWithAsyncHoldback1670
+    (usedBytes asyncHoldbackBytes candidateBytes budgetBytes : Nat) : Bool :=
+  decide (usedBytes + asyncHoldbackBytes + candidateBytes ≤ budgetBytes)
+
+/-- **Theorem (`async_holdback_budget_conservation_1670`, Issue #1670)**:
+    Admitting a park of `candidateBytes` under `asyncHoldbackBytes` guarantees combined RAM
+    residency stays `≤ budgetBytes`, and releasing `asyncHoldbackBytes` on completion/cancel/error
+    restores exact headroom with zero leaks. -/
+theorem async_holdback_budget_conservation_1670
+    (usedBytes asyncHoldbackBytes candidateBytes budgetBytes : Nat)
+    (hFit : parkBudgetFitsWithAsyncHoldback1670
+      usedBytes asyncHoldbackBytes candidateBytes budgetBytes = true) :
+    usedBytes + asyncHoldbackBytes + candidateBytes ≤ budgetBytes ∧
+    (usedBytes + asyncHoldbackBytes) - asyncHoldbackBytes = usedBytes := by
+  unfold parkBudgetFitsWithAsyncHoldback1670 at hFit
+  have hLe : usedBytes + asyncHoldbackBytes + candidateBytes ≤ budgetBytes :=
+    of_decide_eq_true hFit
+  omega
+
+def irIsSupersededTailSnapshot1695Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  let eLen := LeanSonic.Core.LowRustIR.U64Expr.var "e_len"
+  let cLen := LeanSonic.Core.LowRustIR.U64Expr.var "c_len"
+  let lcp := LeanSonic.Core.LowRustIR.U64Expr.var "lcp_len"
+  let firstUserEnd := LeanSonic.Core.LowRustIR.U64Expr.var "e_first_user_turn_end"
+  .and irIsSupersededTailSnapshot966Expr
+    (.or (.and (.lt eLen cLen) (.eq lcp eLen))
+      (.or (.eq firstUserEnd (.lit 0)) (.le firstUserEnd lcp)))
+
+def irIsSupersededTailSnapshot1695Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "is_superseded_tail_snapshot_1695_ir"
+    doc := "Lean #1695 LowRustIR: multi-agent shared-preamble-safe superseded-snapshot predicate."
+    params :=
+      [ ("same_identity", .bool)
+      , ("e_len", .u64)
+      , ("c_len", .u64)
+      , ("lcp_len", .u64)
+      , ("e_deepest_shared_ckpt", .u64)
+      , ("c_covers_shared_ckpt", .bool)
+      , ("e_first_user_turn_end", .u64)
+      ]
+    body := .retBool irIsSupersededTailSnapshot1695Expr }
+
+def irNvmeEntryEvictable1695Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.not (.var "is_delta_base")) (.not (.var "is_pinned_for_restore"))
+
+def irNvmeEntryEvictable1695Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "nvme_entry_evictable_1695_ir"
+    doc := "Lean #1695/#1670 LowRustIR: NVMe entry eviction guard protecting delta bases and pinned pending/async restore targets."
+    params := [ ("is_delta_base", .bool), ("is_pinned_for_restore", .bool) ]
+    body := .retBool irNvmeEntryEvictable1695Expr }
+
+def irShouldOffloadDiskRestoreAsync1670Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.var "disk_enabled") (.var "prefer_disk"))
+       (.lt (.lit 0) (.var "active_slots"))
+
+def irShouldOffloadDiskRestoreAsync1670Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "should_offload_disk_restore_async_1670_ir"
+    doc := "Lean #1670 LowRustIR: offloads NVMe disk-park reads off-thread iff >= 1 active decode slot is running."
+    params := [ ("active_slots", .u64), ("disk_enabled", .bool), ("prefer_disk", .bool) ]
+    body := .retBool irShouldOffloadDiskRestoreAsync1670Expr }
+
+def irParkBudgetFitsWithAsyncHoldback1670Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.le (.var "used_bytes") (.var "budget_bytes"))
+    (.and (.le (.var "async_holdback_bytes")
+               (.satSub (.var "budget_bytes") (.var "used_bytes")))
+          (.le (.var "candidate_bytes")
+               (.satSub (.satSub (.var "budget_bytes") (.var "used_bytes"))
+                        (.var "async_holdback_bytes"))))
+
+def irParkBudgetFitsWithAsyncHoldback1670Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "park_budget_fits_with_async_holdback_1670_ir"
+    doc := "Lean #1670 LowRustIR: overflow-free host-RAM park budget check reserving in-flight async NVMe restore bytes."
+    params :=
+      [ ("used_bytes", .u64)
+      , ("async_holdback_bytes", .u64)
+      , ("candidate_bytes", .u64)
+      , ("budget_bytes", .u64)
+      ]
+    body := .retBool irParkBudgetFitsWithAsyncHoldback1670Expr }
+
+/-- **Universal Equivalence (`ir_superseded_and_evictable_1695_exact`, Issue #1695)**:
+    `is_superseded_tail_snapshot_1695_ir` and `nvme_entry_evictable_1695_ir` evaluate identically
+    to their Lean 4 specifications across ALL inputs. -/
+theorem ir_superseded_and_evictable_1695_exact
+    (sameIdentity cCovers isDelta isPinned : Bool)
+    (eLen cLen lcpLen ckpt firstUserEnd : Nat) :
+    let env1 : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          if s == "e_len" then eLen
+          else if s == "c_len" then cLen
+          else if s == "lcp_len" then lcpLen
+          else if s == "e_deepest_shared_ckpt" then ckpt
+          else if s == "e_first_user_turn_end" then firstUserEnd
+          else 0
+        boolVal := fun s =>
+          if s == "same_identity" then sameIdentity
+          else if s == "c_covers_shared_ckpt" then cCovers
+          else false }
+    let env2 : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s =>
+          if s == "is_delta_base" then isDelta
+          else if s == "is_pinned_for_restore" then isPinned
+          else false }
+    LeanSonic.Core.LowRustIR.evalBool env1 irIsSupersededTailSnapshot1695Expr =
+      isSupersededTailSnapshot1695 sameIdentity eLen cLen lcpLen ckpt cCovers firstUserEnd ∧
+    LeanSonic.Core.LowRustIR.evalBool env2 irNvmeEntryEvictable1695Expr =
+      nvmeEntryEvictable1695 isDelta isPinned := by
+  intro env1 env2
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have h966 :
+      LeanSonic.Core.LowRustIR.evalBool env1 irIsSupersededTailSnapshot966Expr =
+        isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen ckpt cCovers := by
+    simp only [env1, irIsSupersededTailSnapshot966Expr, isSupersededTailSnapshot966,
+      LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.Env.bindU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, gt_iff_lt]
+    have hPow2 : (2 : Nat) ^ 2 = 4 := by decide
+    have hMin0' : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+    simp only [hPow2, hMin0', beq_self_eq_true, ↓reduceIte, Bool.or_assoc, Bool.and_assoc]
+    rfl
+  refine ⟨?_, ?_⟩
+  · dsimp only [irIsSupersededTailSnapshot1695Expr, isSupersededTailSnapshot1695,
+      LeanSonic.Core.LowRustIR.evalBool]
+    rw [h966]
+    congr 1
+    by_cases hLt : eLen < cLen <;> by_cases hEq : lcpLen = eLen <;>
+      by_cases hZ : firstUserEnd = 0 <;> by_cases hLe : firstUserEnd ≤ lcpLen <;>
+      simp [env1, LeanSonic.Core.LowRustIR.evalU64, hMin0, hLt, hEq, hZ, hLe]
+  · cases isDelta <;> cases isPinned <;> rfl
+
+/-- **Universal Equivalence (`ir_async_disk_restore_1670_exact`, Issue #1670)**:
+    `should_offload_disk_restore_async_1670_ir` and `park_budget_fits_with_async_holdback_1670_ir`
+    evaluate identically to their Lean 4 specifications across ALL inputs. -/
+theorem ir_async_disk_restore_1670_exact
+    (diskEnabled preferDisk : Bool) (activeSlots used hold cand budget : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          if s == "active_slots" then activeSlots
+          else if s == "used_bytes" then used
+          else if s == "async_holdback_bytes" then hold
+          else if s == "candidate_bytes" then cand
+          else if s == "budget_bytes" then budget
+          else 0
+        boolVal := fun s =>
+          if s == "disk_enabled" then diskEnabled
+          else if s == "prefer_disk" then preferDisk
+          else false }
+    LeanSonic.Core.LowRustIR.evalBool env irShouldOffloadDiskRestoreAsync1670Expr =
+      shouldOffloadDiskRestoreAsync1670 activeSlots diskEnabled preferDisk ∧
+    LeanSonic.Core.LowRustIR.evalBool env irParkBudgetFitsWithAsyncHoldback1670Expr =
+      parkBudgetFitsWithAsyncHoldback1670 used hold cand budget := by
+  intro env
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  refine ⟨?_, ?_⟩
+  · cases diskEnabled <;> cases preferDisk <;>
+      simp [env, irShouldOffloadDiskRestoreAsync1670Expr, shouldOffloadDiskRestoreAsync1670,
+        LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hMin0]
+  · simp only [env, irParkBudgetFitsWithAsyncHoldback1670Expr, parkBudgetFitsWithAsyncHoldback1670,
+      LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+    by_cases hFit : used + hold + cand ≤ budget
+    · have h1 : decide (used ≤ budget) = true := decide_eq_true (by omega)
+      have h2 : decide (hold ≤ budget - used) = true := decide_eq_true (by omega)
+      have h3 : decide (cand ≤ budget - used - hold) = true := decide_eq_true (by omega)
+      simp [h1, h2, h3, decide_eq_true hFit]
+    · rw [decide_eq_false hFit]
+      by_cases h1 : used ≤ budget <;> by_cases h2 : hold ≤ budget - used
+      · have h3 : decide (cand ≤ budget - used - hold) = false := decide_eq_false (by omega)
+        simp [decide_eq_true h1, decide_eq_true h2, h3]
+      · simp [decide_eq_true h1, decide_eq_false h2]
+      · simp [decide_eq_false h1]
+      · simp [decide_eq_false h1]
+
+def diskValueEvict1131Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  diskValueEvict1131Fns_base ++
+  [ irIsSupersededTailSnapshot1695Fn
+  , irNvmeEntryEvictable1695Fn
+  , irShouldOffloadDiskRestoreAsync1670Fn
+  , irParkBudgetFitsWithAsyncHoldback1670Fn
+  ]
 
 end LeanSonic.Proofs

@@ -557,7 +557,7 @@ fn unescape_rfc6901_segment(seg: &str) -> Result<String, String> {
 /// Parse a local JSON Pointer URI fragment (`#` or `#/...`) per RFC 6901 Section 6.
 /// External URIs (not starting with `#`), malformed percent-encoding, or invalid `~` escapes
 /// fail closed with `Err`.
-fn parse_local_json_pointer(ref_str: &str) -> Result<Vec<String>, String> {
+pub(crate) fn parse_local_json_pointer(ref_str: &str) -> Result<Vec<String>, String> {
     let Some(frag_raw) = ref_str.strip_prefix('#') else {
         return Err(format!(
             "unsupported external JSON Schema `$ref` `{ref_str}` (only local `#/...` pointers are allowed)"
@@ -577,7 +577,7 @@ fn parse_local_json_pointer(ref_str: &str) -> Result<Vec<String>, String> {
 
 /// Parse a strict RFC 6901 array index (`"0"` or `[1-9][0-9]*`). Rejects leading zeros (`"01"`),
 /// `"-"` (append sentinel), signs, and non-digit tokens.
-fn parse_rfc6901_array_index(seg: &str) -> Result<usize, String> {
+pub(crate) fn parse_rfc6901_array_index(seg: &str) -> Result<usize, String> {
     if seg == "0" {
         return Ok(0);
     }

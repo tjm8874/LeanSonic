@@ -3481,6 +3481,9 @@ pub struct PromptParkPool {
     /// eviction. Strictly bounded by `min(2 GiB, budget/2, budget - used_bytes)` and always
     /// released before evicting any valid entry.
     spare_kv_buf: Option<Vec<u8>>,
+    /// Issue `#1670`: Host-RAM payload bytes reserved for in-flight background NVMe restores so
+    /// concurrently finishing GPU slots do not overcommit `budget_bytes`.
+    async_restore_holdback_bytes_1670: usize,
     pub parks: u64,
     pub restores: u64,
     pub evictions: u64,
@@ -3514,9 +3517,88 @@ pub fn lcp_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-/// Pure Lean 4 SSOT (`LowRustIR` `is_superseded_tail_snapshot_966_ir`) predicate certifying
+/// Computes the token index immediately following the first post-preamble user turn (`#1695` /
+/// `Strata#12649`), or `0` when `tokens` does not contain a multi-turn ChatML / Inkling boundary.
+///
+/// - Qwen4 / Qwen3.8 ChatML (`QWEN_TOK_IM_START_SSOT .. QWEN_TOK_IM_END_SSOT`): returns
+///   `second_im_end + 1` once two closed `<|im_start|>...<|im_end|>` blocks exist (or
+///   `tokens.len()` when a second `<|im_start|>` turn has opened after a closed system preamble).
+/// - Inkling-2-Mini (`INK2_TOK_MSG_USER_1597_SSOT .. INK2_TOK_END_MESSAGE_1597_SSOT`): when a
+///   system preamble (`INK2_TOK_MSG_SYSTEM_1597_SSOT`) precedes `TOK_MSG_USER`, returns the index
+///   after the user turn's closing `TOK_END_MESSAGE` (or `tokens.len()` if still open).
+pub fn first_post_preamble_turn_end_1695(tokens: &[u32]) -> usize {
+    use crate::generated_spec::{
+        INK2_TOK_END_MESSAGE_1597_SSOT, INK2_TOK_MSG_SYSTEM_1597_SSOT, INK2_TOK_MSG_USER_1597_SSOT,
+        QWEN_TOK_IM_END_SSOT, QWEN_TOK_IM_START_SSOT,
+    };
+
+    let mut saw_ink_system = false;
+    let mut in_ink_first_user = false;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == INK2_TOK_MSG_SYSTEM_1597_SSOT {
+            saw_ink_system = true;
+        } else if saw_ink_system && !in_ink_first_user && tok == INK2_TOK_MSG_USER_1597_SSOT {
+            in_ink_first_user = true;
+        } else if in_ink_first_user && tok == INK2_TOK_END_MESSAGE_1597_SSOT {
+            return idx + 1;
+        }
+    }
+    if in_ink_first_user {
+        return tokens.len();
+    }
+
+    let mut closed_qwen_turns = 0usize;
+    let mut in_qwen_turn = false;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == QWEN_TOK_IM_START_SSOT {
+            in_qwen_turn = true;
+        } else if in_qwen_turn && tok == QWEN_TOK_IM_END_SSOT {
+            closed_qwen_turns += 1;
+            in_qwen_turn = false;
+            if closed_qwen_turns == 2 {
+                return idx + 1;
+            }
+        }
+    }
+    if closed_qwen_turns == 1 && in_qwen_turn {
+        return tokens.len();
+    }
+    0
+}
+
+/// Pure Lean 4 SSOT (`LowRustIR` `is_superseded_tail_snapshot_1695_ir`) predicate certifying
 /// whether an already-parked snapshot `(e_key, e_tokens)` is superseded by an incoming
-/// `(c_key, c_tokens)` via strict extension or `<= 25%` checkpoint-covered tail rewrite (`#966`).
+/// `(c_key, c_tokens)` via strict extension or `<= 25%` checkpoint-covered tail rewrite while
+/// preserving distinct multi-agent sessions sharing a long system/tools preamble (`#966`, `#1695`).
+#[inline]
+pub fn is_superseded_tail_snapshot_1695(
+    e_key: &PromptParkKey,
+    e_tokens: &[u32],
+    c_key: &PromptParkKey,
+    c_tokens: &[u32],
+    e_deepest_shared_ckpt: usize,
+    c_covers_shared_ckpt: bool,
+    e_first_user_turn_end: usize,
+) -> bool {
+    let same_identity = e_key.model_sha == c_key.model_sha
+        && e_key.quant_mode == c_key.quant_mode
+        && e_key.loop_adapter_sha == c_key.loop_adapter_sha
+        && e_key.loop_passes == c_key.loop_passes;
+    let lcp = lcp_len(e_tokens, c_tokens);
+    crate::generated_low_ir::is_superseded_tail_snapshot_1695_ir(
+        same_identity,
+        e_tokens.len() as u64,
+        c_tokens.len() as u64,
+        lcp as u64,
+        e_deepest_shared_ckpt as u64,
+        c_covers_shared_ckpt,
+        e_first_user_turn_end as u64,
+    )
+}
+
+/// Pure Lean 4 SSOT (`LowRustIR` `is_superseded_tail_snapshot_1695_ir`) predicate certifying
+/// whether an already-parked snapshot `(e_key, e_tokens)` is superseded by an incoming
+/// `(c_key, c_tokens)` via strict extension or `<= 25%` checkpoint-covered tail rewrite (`#966`, `#1695`).
 #[inline]
 pub fn is_superseded_tail_snapshot_966(
     e_key: &PromptParkKey,
@@ -3526,18 +3608,15 @@ pub fn is_superseded_tail_snapshot_966(
     e_deepest_shared_ckpt: usize,
     c_covers_shared_ckpt: bool,
 ) -> bool {
-    let same_identity = e_key.model_sha == c_key.model_sha
-        && e_key.quant_mode == c_key.quant_mode
-        && e_key.loop_adapter_sha == c_key.loop_adapter_sha
-        && e_key.loop_passes == c_key.loop_passes;
-    let lcp = lcp_len(e_tokens, c_tokens);
-    crate::generated_low_ir::is_superseded_tail_snapshot_966_ir(
-        same_identity,
-        e_tokens.len() as u64,
-        c_tokens.len() as u64,
-        lcp as u64,
-        e_deepest_shared_ckpt as u64,
+    let first_user_end = first_post_preamble_turn_end_1695(e_tokens);
+    is_superseded_tail_snapshot_1695(
+        e_key,
+        e_tokens,
+        c_key,
+        c_tokens,
+        e_deepest_shared_ckpt,
         c_covers_shared_ckpt,
+        first_user_end,
     )
 }
 
@@ -3558,6 +3637,7 @@ impl PromptParkPool {
             tick: 0,
             entries: Vec::new(),
             spare_kv_buf: None,
+            async_restore_holdback_bytes_1670: 0,
             parks: 0,
             restores: 0,
             evictions: 0,
@@ -3767,6 +3847,26 @@ impl PromptParkPool {
         dropped
     }
 
+    /// Issue `#1670`: Reserves host-RAM payload bytes for an in-flight background NVMe restore.
+    #[inline]
+    pub fn reserve_async_restore_holdback_1670(&mut self, bytes: usize) {
+        self.async_restore_holdback_bytes_1670 =
+            self.async_restore_holdback_bytes_1670.saturating_add(bytes);
+    }
+
+    /// Issue `#1670`: Releases host-RAM payload holdback on restore completion, cancellation, or error.
+    #[inline]
+    pub fn release_async_restore_holdback_1670(&mut self, bytes: usize) {
+        self.async_restore_holdback_bytes_1670 =
+            self.async_restore_holdback_bytes_1670.saturating_sub(bytes);
+    }
+
+    /// Issue `#1670`: Current host-RAM bytes held back for in-flight background NVMe restores.
+    #[inline]
+    pub fn async_restore_holdback_bytes_1670(&self) -> usize {
+        self.async_restore_holdback_bytes_1670
+    }
+
     /// Parks `(key, tokens, snapshot)` with explicit pure-prefill & `ExactFp32` provenance (`#1098`),
     /// reclaiming any superseded snapshots (`#966`) and spare recycled buffer BEFORE evicting
     /// unrelated entries. Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
@@ -3780,8 +3880,14 @@ impl PromptParkPool {
         gdn_exact_fp32: bool,
     ) -> bool {
         let entry_bytes = snapshot.resident_bytes();
+        let holdback_1670 = self.async_restore_holdback_bytes_1670 as u64;
         if !serve_q4_len_non_zero_1170_ir(entry_bytes as u64)
-            || !sticky_slot_budget_can_fit_1170_ir(0, entry_bytes as u64, self.budget_bytes as u64)
+            || !crate::generated_low_ir::park_budget_fits_with_async_holdback_1670_ir(
+                0,
+                holdback_1670,
+                entry_bytes as u64,
+                self.budget_bytes as u64,
+            )
         {
             return false;
         }
@@ -3805,8 +3911,9 @@ impl PromptParkPool {
         let (_, sup_destroyed) = self.drop_superseded(&key, &tokens, checkpoints);
         destroyed_bytes = destroyed_bytes.saturating_add(sup_destroyed);
         // Issue #812: Always drop any spare buffer BEFORE evicting a valid entry.
-        if !sticky_slot_budget_can_fit_1170_ir(
+        if !crate::generated_low_ir::park_budget_fits_with_async_holdback_1670_ir(
             self.used_bytes.saturating_add(entry_bytes) as u64,
+            holdback_1670,
             self.spare_kv_bytes() as u64,
             self.budget_bytes as u64,
         ) {
@@ -3815,8 +3922,9 @@ impl PromptParkPool {
                 drop(b);
             }
         }
-        while !sticky_slot_budget_can_fit_1170_ir(
+        while !crate::generated_low_ir::park_budget_fits_with_async_holdback_1670_ir(
             self.used_bytes as u64,
+            holdback_1670,
             entry_bytes as u64,
             self.budget_bytes as u64,
         ) {

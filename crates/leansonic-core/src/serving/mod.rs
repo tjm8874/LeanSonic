@@ -915,35 +915,445 @@ pub fn canonicalize_tool_call_args(params: &[(String, String)]) -> String {
     out
 }
 
-/// Format parsed Qwen4 tool-call parameters into a valid OpenAI `"arguments"` JSON object string
-/// preserving parameter order and JSON primitive types (`true`/`false`/`null`/numbers/objects/arrays)
-/// so OpenAI clients can directly parse and echo Turn 1 `tool_calls` back on Turn 2 (`#946`).
-pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String {
+#[inline]
+fn schema_type_name_to_code_1669(raw_name: &str) -> u64 {
+    use crate::generated_spec::{
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT, TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT,
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT, TOOL_SCHEMA_TYPE_NULL_1669_SSOT,
+        TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT, TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT,
+        TOOL_SCHEMA_TYPE_STRING_1669_SSOT, TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT,
+    };
+    if raw_name.eq_ignore_ascii_case("string") {
+        TOOL_SCHEMA_TYPE_STRING_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("integer") {
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("number") {
+        TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("boolean") {
+        TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("array") {
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("object") {
+        TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT
+    } else if raw_name.eq_ignore_ascii_case("null") {
+        TOOL_SCHEMA_TYPE_NULL_1669_SSOT
+    } else {
+        TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT
+    }
+}
+
+#[inline]
+fn schema_type_code_to_name_1669(code: u64) -> Option<&'static str> {
+    use crate::generated_spec::{
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT, TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT,
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT, TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT,
+        TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT, TOOL_SCHEMA_TYPE_STRING_1669_SSOT,
+    };
+    match code {
+        TOOL_SCHEMA_TYPE_STRING_1669_SSOT => Some("string"),
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT => Some("integer"),
+        TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT => Some("number"),
+        TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT => Some("boolean"),
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT => Some("array"),
+        TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT => Some("object"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn schema_json_literal_type_code_1669(v: &crate::config::JsonVal) -> u64 {
+    use crate::config::JsonVal;
+    use crate::generated_spec::{
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT, TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT,
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT, TOOL_SCHEMA_TYPE_NULL_1669_SSOT,
+        TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT, TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT,
+        TOOL_SCHEMA_TYPE_STRING_1669_SSOT,
+    };
+    match v {
+        JsonVal::Null => TOOL_SCHEMA_TYPE_NULL_1669_SSOT,
+        JsonVal::Bool(_) => TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT,
+        JsonVal::Int(_) => TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT,
+        JsonVal::Float(_) => TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT,
+        JsonVal::Str(_) => TOOL_SCHEMA_TYPE_STRING_1669_SSOT,
+        JsonVal::Array(_) => TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT,
+        JsonVal::Object(_) => TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT,
+    }
+}
+
+fn canonical_rfc6901_pointer_1669(segments: &[String]) -> String {
+    if segments.is_empty() {
+        return "#".to_string();
+    }
+    let mut out = String::from("#");
+    for seg in segments {
+        out.push('/');
+        for ch in seg.chars() {
+            match ch {
+                '~' => out.push_str("~0"),
+                '/' => out.push_str("~1"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+fn resolve_config_json_pointer_1669<'a>(
+    root: &'a crate::config::JsonVal,
+    segments: &[String],
+) -> Option<&'a crate::config::JsonVal> {
+    use crate::config::JsonVal;
+    let mut cur = root;
+    for seg in segments {
+        match cur {
+            JsonVal::Object(kvs) => {
+                cur = kvs.iter().find(|(k, _)| k == seg).map(|(_, v)| v)?;
+            }
+            JsonVal::Array(elems) => {
+                let idx = crate::grammar::parse_rfc6901_array_index(seg).ok()?;
+                cur = elems.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Cycle-safe, bounded iterative JSON Schema parameter-type resolver (`#1669`, `Tessera#5088`).
+///
+/// Resolves `properties.<param_name>` across direct `"type"`, `"type": [...]` arrays,
+/// RFC 6901 local `"$ref"` pointers (`#/$defs/...`, `#/definitions/...`, `#/properties/...` with
+/// percent & `~0`/`~1` unescaping), `"allOf"` (first concrete non-null branch), `"anyOf"` /
+/// `"oneOf"` (unique non-null typed branch; `None` on ambiguous multi-type unions), and
+/// `"enum"` / `"const"` literal arrays using a heap work-stack (zero thread-stack recursion)
+/// bounded by `MAX_TOOL_SCHEMA_RESOLVE_STEPS_1669_SSOT`.
+pub fn resolve_tool_param_schema_type_code_1669(tool: &OpenAiToolDef, param_name: &str) -> u64 {
+    use crate::config::{parse_json, JsonVal};
+    use crate::generated_low_ir::{
+        tool_schema_combine_allof_1669_ir, tool_schema_finalize_union_1669_ir,
+        tool_schema_fold_union_branch_1669_ir, tool_schema_step_budget_allows_1669_ir,
+    };
+    use crate::generated_spec::{
+        TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT, TOOL_SCHEMA_UNION_CONFLICT_1669_SSOT,
+        TOOL_SCHEMA_UNION_INIT_1669_SSOT,
+    };
+
+    let Ok(root) = parse_json(&tool.parameters_json) else {
+        return TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+    };
+    let JsonVal::Object(ref root_kvs) = root else {
+        return TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+    };
+    let Some((_, JsonVal::Object(ref props))) = root_kvs.iter().find(|(k, _)| k == "properties")
+    else {
+        return TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+    };
+    let Some((_, ref start_node)) = props.iter().find(|(k, _)| k == param_name) else {
+        return TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+    };
+
+    enum Frame<'a> {
+        Eval(&'a JsonVal),
+        PopRef,
+        CombineAllOf { acc: u64, rest: &'a [JsonVal] },
+        CombineUnion { acc: u64, rest: &'a [JsonVal] },
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::with_capacity(8);
+    let mut active_refs: Vec<String> = Vec::new();
+    let mut steps_used: u64 = 0;
+    let mut last_ty: u64 = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+    stack.push(Frame::Eval(start_node));
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::PopRef => {
+                let _ = active_refs.pop();
+            }
+            Frame::CombineAllOf { acc, rest } => {
+                let next_acc = tool_schema_combine_allof_1669_ir(acc, last_ty);
+                if next_acc != TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT || rest.is_empty() {
+                    last_ty = next_acc;
+                } else {
+                    stack.push(Frame::CombineAllOf {
+                        acc: next_acc,
+                        rest: &rest[1..],
+                    });
+                    stack.push(Frame::Eval(&rest[0]));
+                }
+            }
+            Frame::CombineUnion { acc, rest } => {
+                let next_acc = tool_schema_fold_union_branch_1669_ir(acc, last_ty);
+                if next_acc == TOOL_SCHEMA_UNION_CONFLICT_1669_SSOT || rest.is_empty() {
+                    last_ty = tool_schema_finalize_union_1669_ir(next_acc);
+                } else {
+                    stack.push(Frame::CombineUnion {
+                        acc: next_acc,
+                        rest: &rest[1..],
+                    });
+                    stack.push(Frame::Eval(&rest[0]));
+                }
+            }
+            Frame::Eval(node) => {
+                let JsonVal::Object(ref kvs) = node else {
+                    last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                    continue;
+                };
+                if let Some((_, JsonVal::Str(ref ref_str))) = kvs.iter().find(|(k, _)| k == "$ref")
+                {
+                    let Ok(segs) = crate::grammar::parse_local_json_pointer(ref_str) else {
+                        last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                        continue;
+                    };
+                    let canon = canonical_rfc6901_pointer_1669(&segs);
+                    let already_visited = active_refs.iter().any(|p| p == &canon);
+                    if !tool_schema_step_budget_allows_1669_ir(steps_used, already_visited) {
+                        last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                        continue;
+                    }
+                    steps_used = steps_used.saturating_add(1);
+                    let Some(target) = resolve_config_json_pointer_1669(&root, &segs) else {
+                        last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                        continue;
+                    };
+                    active_refs.push(canon);
+                    stack.push(Frame::PopRef);
+                    stack.push(Frame::Eval(target));
+                    continue;
+                }
+                if let Some((_, ref t_val)) = kvs.iter().find(|(k, _)| k == "type") {
+                    match t_val {
+                        JsonVal::Str(s) => {
+                            last_ty = schema_type_name_to_code_1669(s);
+                            continue;
+                        }
+                        JsonVal::Array(arr) => {
+                            let mut acc = TOOL_SCHEMA_UNION_INIT_1669_SSOT;
+                            for elem in arr {
+                                let br = match elem {
+                                    JsonVal::Str(s) => schema_type_name_to_code_1669(s),
+                                    _ => TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT,
+                                };
+                                acc = tool_schema_fold_union_branch_1669_ir(acc, br);
+                                if acc == TOOL_SCHEMA_UNION_CONFLICT_1669_SSOT {
+                                    break;
+                                }
+                            }
+                            last_ty = tool_schema_finalize_union_1669_ir(acc);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((_, JsonVal::Array(ref branches))) =
+                    kvs.iter().find(|(k, _)| k == "allOf")
+                {
+                    if branches.is_empty()
+                        || !tool_schema_step_budget_allows_1669_ir(steps_used, false)
+                    {
+                        last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                        continue;
+                    }
+                    steps_used = steps_used.saturating_add(1);
+                    stack.push(Frame::CombineAllOf {
+                        acc: TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT,
+                        rest: &branches[1..],
+                    });
+                    stack.push(Frame::Eval(&branches[0]));
+                    continue;
+                }
+                if let Some((_, JsonVal::Array(ref branches))) =
+                    kvs.iter().find(|(k, _)| k == "anyOf" || k == "oneOf")
+                {
+                    if branches.is_empty()
+                        || !tool_schema_step_budget_allows_1669_ir(steps_used, false)
+                    {
+                        last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+                        continue;
+                    }
+                    steps_used = steps_used.saturating_add(1);
+                    stack.push(Frame::CombineUnion {
+                        acc: TOOL_SCHEMA_UNION_INIT_1669_SSOT,
+                        rest: &branches[1..],
+                    });
+                    stack.push(Frame::Eval(&branches[0]));
+                    continue;
+                }
+                if let Some((_, JsonVal::Array(ref vals))) = kvs.iter().find(|(k, _)| k == "enum") {
+                    let mut acc = TOOL_SCHEMA_UNION_INIT_1669_SSOT;
+                    for v in vals {
+                        acc = tool_schema_fold_union_branch_1669_ir(
+                            acc,
+                            schema_json_literal_type_code_1669(v),
+                        );
+                        if acc == TOOL_SCHEMA_UNION_CONFLICT_1669_SSOT {
+                            break;
+                        }
+                    }
+                    last_ty = tool_schema_finalize_union_1669_ir(acc);
+                    continue;
+                }
+                if let Some((_, ref v)) = kvs.iter().find(|(k, _)| k == "const") {
+                    last_ty = schema_json_literal_type_code_1669(v);
+                    continue;
+                }
+                last_ty = TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+            }
+        }
+    }
+    tool_schema_finalize_union_1669_ir(last_ty)
+}
+
+/// Shared schema-type lookup (`"string"`, `"integer"`, `"number"`, `"boolean"`, `"array"`, `"object"`)
+/// resolving `$ref`, `allOf`, `anyOf`/`oneOf`, `"type": [...]`, and `"enum"`/`"const"` (`#1669`).
+#[inline]
+pub fn resolve_tool_param_schema_type(
+    tool: &OpenAiToolDef,
+    param_name: &str,
+) -> Option<&'static str> {
+    schema_type_code_to_name_1669(resolve_tool_param_schema_type_code_1669(tool, param_name))
+}
+
+fn format_declared_tool_param_primitive_1669(raw: &str, schema_code: u64) -> Option<String> {
+    use crate::generated_spec::{
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT, TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT,
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT, TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT,
+        TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT,
+    };
+    let trimmed = raw.trim();
+    match schema_code {
+        TOOL_SCHEMA_TYPE_INTEGER_1669_SSOT => {
+            if let Ok(iv) = trimmed.parse::<i64>() {
+                return Some(iv.to_string());
+            }
+            if is_canonical_json_number_str(trimmed)
+                && !trimmed.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+            {
+                return Some(trimmed.to_string());
+            }
+            None
+        }
+        TOOL_SCHEMA_TYPE_NUMBER_1669_SSOT => {
+            if is_canonical_json_number_str(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let cv = canonicalize_tool_param_value(raw);
+            let ct = cv.trim();
+            is_canonical_json_number_str(ct).then(|| ct.to_string())
+        }
+        TOOL_SCHEMA_TYPE_BOOLEAN_1669_SSOT => {
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some("true".to_string())
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some("false".to_string())
+            } else {
+                None
+            }
+        }
+        TOOL_SCHEMA_TYPE_ARRAY_1669_SSOT => {
+            (trimmed.starts_with('[') && trimmed.ends_with(']') && is_valid_rfc8259_json(trimmed))
+                .then(|| trimmed.to_string())
+        }
+        TOOL_SCHEMA_TYPE_OBJECT_1669_SSOT => {
+            (trimmed.starts_with('{') && trimmed.ends_with('}') && is_valid_rfc8259_json(trimmed))
+                .then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Shared parameter value formatter backed by Lean 4 `tool_schema_should_coerce_primitive_1669_ir` (`#1669`).
+/// When `allow_untyped_primitive == false` (ATEM), `None` defaults to quoted string to preserve
+/// `AtemLiveStreamParser` `stream: true == stream: false` byte-exact parity.
+pub fn coerce_tool_param_to_json_with_mode_1669(
+    raw: &str,
+    schema_code: u64,
+    allow_untyped_primitive: bool,
+) -> String {
+    use crate::generated_low_ir::tool_schema_should_coerce_primitive_1669_ir;
+    use crate::generated_spec::TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT;
+
+    let declared_lit = format_declared_tool_param_primitive_1669(raw, schema_code);
+    let untyped_cv = if schema_code == TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT && allow_untyped_primitive
+    {
+        Some(canonicalize_tool_param_value(raw))
+    } else {
+        None
+    };
+    let untyped_is_prim = untyped_cv.as_deref().is_some_and(|cv| {
+        let t = cv.trim();
+        matches!(t, "true" | "false" | "null")
+            || is_canonical_json_number_str(t)
+            || (((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
+                && is_valid_rfc8259_json(t))
+    });
+    if tool_schema_should_coerce_primitive_1669_ir(
+        schema_code,
+        declared_lit.is_some(),
+        untyped_is_prim,
+    ) {
+        if let Some(lit) = declared_lit {
+            return lit;
+        }
+        if let Some(ref cv) = untyped_cv {
+            return cv.trim().to_string();
+        }
+    }
+    if let Some(cv) = untyped_cv {
+        format!("\"{}\"", json_escape(&cv))
+    } else {
+        format!("\"{}\"", json_escape(raw))
+    }
+}
+
+/// Shared schema-aware parameter coercion for ATEM & explicit-type callers (`#1669`).
+#[inline]
+pub fn coerce_tool_param_to_json_1669(raw: &str, schema_type: Option<&str>) -> String {
+    let code = schema_type.map_or(
+        crate::generated_spec::TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT,
+        schema_type_name_to_code_1669,
+    );
+    coerce_tool_param_to_json_with_mode_1669(raw, code, false)
+}
+
+/// Schema-aware formatter for XML `<tool_call>` parameters (`#1669`, `Tessera#5088`).
+///
+/// When `tool` resolves `<param>` to `"string"` (directly or via `$ref` / `allOf` / `anyOf` /
+/// `oneOf` / `type: ["string", "null"]` / string `enum`), keeps raw text verbatim as a JSON string
+/// (`"3.10"`, `"00123"`, `"200"`, `"true"`), preventing silent float/int/bool corruption.
+pub fn format_openai_tool_call_json_args_with_tool(
+    params: &[(String, String)],
+    tool: Option<&OpenAiToolDef>,
+) -> String {
     let mut out = String::from("{");
     for (idx, (k, raw)) in params.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        let cv = canonicalize_tool_param_value(raw);
-        let t = cv.trim();
-        let is_json_primitive = matches!(t, "true" | "false" | "null")
-            || is_canonical_json_number_str(t)
-            || (((t.starts_with('{') && t.ends_with('}'))
-                || (t.starts_with('[') && t.ends_with(']')))
-                && is_valid_rfc8259_json(t));
+        let schema_code = tool.map_or(
+            crate::generated_spec::TOOL_SCHEMA_TYPE_UNTYPED_1669_SSOT,
+            |t| resolve_tool_param_schema_type_code_1669(t, k),
+        );
         out.push('"');
         out.push_str(&json_escape(k));
         out.push_str("\":");
-        if is_json_primitive {
-            out.push_str(t);
-        } else {
-            out.push('"');
-            out.push_str(&json_escape(&cv));
-            out.push('"');
-        }
+        out.push_str(&coerce_tool_param_to_json_with_mode_1669(
+            raw,
+            schema_code,
+            true,
+        ));
     }
     out.push('}');
     out
+}
+
+/// Format parsed Qwen4 tool-call parameters into a valid OpenAI `"arguments"` JSON object string
+/// preserving parameter order and JSON primitive types (`true`/`false`/`null`/numbers/objects/arrays)
+/// so OpenAI clients can directly parse and echo Turn 1 `tool_calls` back on Turn 2 (`#946`).
+#[inline]
+pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String {
+    format_openai_tool_call_json_args_with_tool(params, None)
 }
 
 /// Strict RFC 8259 JSON syntax validator for tool-call parameters (`Issue #964`).
