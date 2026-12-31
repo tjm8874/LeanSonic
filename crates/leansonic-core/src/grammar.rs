@@ -111,6 +111,39 @@ impl AllowBitset {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
+    /// Returns `true` if at least one token ID is allowed.
+    #[inline]
+    pub fn has_any_allowed(&self) -> bool {
+        self.words
+            .iter()
+            .any(|&w| grammar_nonzero_len_1153_ir(w as u64))
+    }
+
+    /// Intersects `self` with `other` (`self & other`) when at least one token remains allowed;
+    /// otherwise preserves `self` unchanged so a strict `response_format` JSON schema literal
+    /// (e.g., `const`/`enum`) never deadlocks under an active `ScriptGuard` mask (`#1685`).
+    pub fn intersect_if_nonempty(&self, other: &Self) -> Self {
+        let n = self.n_vocab.min(other.n_vocab);
+        let len = self.words.len().min(other.words.len());
+        let mut words = Vec::with_capacity(self.words.len());
+        let mut any_nonzero = false;
+        for i in 0..len {
+            let w = self.words[i] & other.words[i];
+            if grammar_nonzero_len_1153_ir(w as u64) {
+                any_nonzero = true;
+            }
+            words.push(w);
+        }
+        if !any_nonzero || !grammar_nonzero_len_1153_ir(n as u64) {
+            return self.clone();
+        }
+        words.resize(self.words.len(), 0);
+        Self {
+            n_vocab: self.n_vocab,
+            words,
+        }
+    }
+
     /// If **exactly one** token is allowed in the entire bitset, return its token ID.
     /// By `forced_token_unique_equivalence` in `GrammarBitset.lean`, Jump-Forward can emit
     /// this token directly with 100% output equivalence to running the model!

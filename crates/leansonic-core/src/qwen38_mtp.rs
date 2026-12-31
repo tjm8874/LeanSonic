@@ -405,6 +405,36 @@ pub fn spec_prefill_prompt_with_early_token(
 pub fn spec_decode_tokens(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
     mtp: &mut Qwen38MtpDrafter,
+    refs: (Q4Ref, Q4Ref),
+    first_tok: u32,
+    first_draft: u32,
+    max_new_tokens: usize,
+    k: usize,
+    stop_tokens: &[u32],
+    stats: &mut SpecStats,
+    on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    spec_decode_tokens_with_filter_1685(
+        eng,
+        mtp,
+        refs,
+        first_tok,
+        first_draft,
+        max_new_tokens,
+        k,
+        stop_tokens,
+        stats,
+        None,
+        on_token,
+    )
+}
+
+/// Issue `#1685`: Greedy MTP speculative decode loop with optional lazy single-row `ScriptGuard`
+/// validator (`0 B` D2H when `ver[a]` is allowed; copies row `a` logits only on disallowed hits).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spec_decode_tokens_with_filter_1685(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
     (embed, lm_head): (Q4Ref, Q4Ref),
     first_tok: u32,
     first_draft: u32,
@@ -412,6 +442,9 @@ pub fn spec_decode_tokens(
     k: usize,
     stop_tokens: &[u32],
     stats: &mut SpecStats,
+    mut row_filter: Option<
+        &mut dyn FnMut(&crate::qwen38_gpu::Qwen38GpuEngine, usize, u32) -> Result<u32, String>,
+    >,
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
     use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
@@ -471,16 +504,23 @@ pub fn spec_decode_tokens(
         stats.drafted += seq.len() - 1;
         let t_verify = std::time::Instant::now();
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
-        let ver = eng.forward_verify_tokens(&seq)?;
+        let mut ver = eng.forward_verify_tokens(&seq)?;
         let t_extend = std::time::Instant::now();
         stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
-        while low_ir::q38_spec_accept_continues_1366_ir(
-            a as u64,
-            seq.len() as u64,
-            a + 1 < seq.len() && ver[a] == seq[a + 1],
-        ) {
-            a += 1;
+        loop {
+            if let Some(rf) = row_filter.as_deref_mut() {
+                ver[a] = rf(eng, a, ver[a])?;
+            }
+            if low_ir::q38_spec_accept_continues_1366_ir(
+                a as u64,
+                seq.len() as u64,
+                a + 1 < seq.len() && ver[a] == seq[a + 1],
+            ) {
+                a += 1;
+            } else {
+                break;
+            }
         }
         stats.accepted += a;
         if low_ir::q38_spec_hist_needs_grow_1366_ir(stats.accept_hist.len() as u64, a as u64) {
@@ -538,6 +578,37 @@ pub fn spec_decode_tokens(
 pub fn spec_decode_tokens_auto(
     eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
     mtp: &mut Qwen38MtpDrafter,
+    refs: (Q4Ref, Q4Ref),
+    history: &[u32],
+    first_tok: u32,
+    first_draft: u32,
+    max_new_tokens: usize,
+    k_max: usize,
+    stop_tokens: &[u32],
+    stats: &mut SpecStats,
+    on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    spec_decode_tokens_auto_with_filter_1685(
+        eng,
+        mtp,
+        refs,
+        history,
+        first_tok,
+        first_draft,
+        max_new_tokens,
+        k_max,
+        stop_tokens,
+        stats,
+        None,
+        on_token,
+    )
+}
+
+/// Issue `#1685`: `--spec auto` greedy speculative decode loop with optional lazy row filter.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spec_decode_tokens_auto_with_filter_1685(
+    eng: &mut crate::qwen38_gpu::Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
     (embed, lm_head): (Q4Ref, Q4Ref),
     history: &[u32],
     first_tok: u32,
@@ -546,6 +617,9 @@ pub fn spec_decode_tokens_auto(
     k_max: usize,
     stop_tokens: &[u32],
     stats: &mut SpecStats,
+    mut row_filter: Option<
+        &mut dyn FnMut(&crate::qwen38_gpu::Qwen38GpuEngine, usize, u32) -> Result<u32, String>,
+    >,
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
     use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
@@ -673,16 +747,23 @@ pub fn spec_decode_tokens_auto(
         let verify_was_cold = !eng.has_verify_graph(seq.len());
         let t_verify = std::time::Instant::now();
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
-        let ver = eng.forward_verify_tokens(&seq)?;
+        let mut ver = eng.forward_verify_tokens(&seq)?;
         let t_extend = std::time::Instant::now();
         stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
-        while low_ir::q38_spec_accept_continues_1366_ir(
-            a as u64,
-            seq.len() as u64,
-            a + 1 < seq.len() && ver[a] == seq[a + 1],
-        ) {
-            a += 1;
+        loop {
+            if let Some(rf) = row_filter.as_deref_mut() {
+                ver[a] = rf(eng, a, ver[a])?;
+            }
+            if low_ir::q38_spec_accept_continues_1366_ir(
+                a as u64,
+                seq.len() as u64,
+                a + 1 < seq.len() && ver[a] == seq[a + 1],
+            ) {
+                a += 1;
+            } else {
+                break;
+            }
         }
         stats.accepted += a;
         stats.suffix_accepted += a.saturating_sub(drafts.mtp_confs.len());

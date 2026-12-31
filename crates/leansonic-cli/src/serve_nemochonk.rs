@@ -615,6 +615,8 @@ pub struct NemoChonkServingBackend {
     inner: NemoChonkBackendInner1680,
     tok: TekkenTokenizer,
     grammar_vocab: Arc<SharedGrammarVocab>,
+    script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
+    default_script_filter: leansonic_core::serving::ScriptFilterMode,
     device_name: String,
     max_ctx: usize,
     max_slots: usize,
@@ -639,8 +641,9 @@ impl NemoChonkServingBackend {
         let max_ctx = gpu.max_ctx();
         let max_slots = gpu.max_slots();
         let has_mtp = gpu.has_native_mtp();
+        let tok_for_sched = tok.clone();
         let inner = if max_slots > 1 {
-            NemoChonkBackendInner1680::Batched(spawn_nc_batch_scheduler_1680(gpu))
+            NemoChonkBackendInner1680::Batched(spawn_nc_batch_scheduler_1680(gpu, tok_for_sched))
         } else {
             NemoChonkBackendInner1680::Single(Box::new(Mutex::new((gpu, NcPrefixCache::new()))))
         };
@@ -648,12 +651,25 @@ impl NemoChonkServingBackend {
             inner,
             tok,
             grammar_vocab,
+            script_bitsets: Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new()),
+            default_script_filter: leansonic_core::serving::ScriptFilterMode::Off,
             device_name,
             max_ctx,
             max_slots,
             spec_enabled: spec_enabled && has_mtp,
             default_effort,
         }
+    }
+
+    pub fn with_script_filter(mut self, mode: leansonic_core::serving::ScriptFilterMode) -> Self {
+        self.default_script_filter = mode;
+        self.script_bitsets.prewarm_for_mode(
+            mode,
+            NC_VOCAB_SSOT,
+            |id| id < 1000,
+            |id| self.tok.decode_token_bytes(id),
+        );
+        self
     }
 
     fn encode_request_turns(&self, req: &GenerationRequest) -> (Vec<u32>, String) {
@@ -994,6 +1010,15 @@ impl ServingBackend for NemoChonkServingBackend {
             max_new,
             Some(Arc::clone(&cancel)),
         );
+        let mut turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+            self.default_script_filter,
+            req,
+            &self.script_bitsets,
+            NC_VOCAB_SSOT,
+            |id| id < 1000,
+            |id| self.tok.decode_token_bytes(id),
+        );
+        let sf_enabled = turn_sf.is_enabled();
         let use_step_loop = grammar.is_some()
             || req.reasoning_budget_tokens.is_some()
             || suppress_tool_call_tok
@@ -1008,6 +1033,7 @@ impl ServingBackend for NemoChonkServingBackend {
                     prompt_ids,
                     max_new,
                     grammar,
+                    turn_sf,
                     tools_active,
                     suppress_tool_call_tok,
                     turn_pipe,
@@ -1030,6 +1056,7 @@ impl ServingBackend for NemoChonkServingBackend {
         let allow_exact_resend = nc_prefix_exact_resend_enabled();
         let copy_mode = NcPrefixCopyMode::from_env();
         let req_unconstrained_greedy = req_is_unconstrained_greedy_1390(req)
+            && !sf_enabled
             && !suppress_tool_call_tok
             && turn_pipe.tool_enforcer_ref().is_none();
         let lcp_live = common_prefix_len(&cache.live_tokens, &prompt_ids);
@@ -1275,6 +1302,20 @@ impl ServingBackend for NemoChonkServingBackend {
                     &[tok_tool_calls as usize],
                 );
                 argmax_nc_f32(&logits)
+            } else if sf_enabled {
+                turn_sf.filter_and_observe_token(
+                    first_tok,
+                    TOK_EOS,
+                    |id| id < 1000,
+                    |id| tok_ref.decode_token_bytes(id),
+                    || {
+                        if gpu.logits_valid() {
+                            gpu.read_logits()
+                        } else {
+                            gpu.compute_row_logits_from_x_buf(0)
+                        }
+                    },
+                )?
             } else {
                 first_tok
             };
@@ -1385,7 +1426,24 @@ impl ServingBackend for NemoChonkServingBackend {
                                 Some(&ToolChoice::None),
                                 &[tok_tool_calls as usize],
                             );
-                            argmax_nc_f32(&logits)
+                            if let Some(sf_bs) = turn_sf.active_bitset() {
+                                sf_bs.apply_to_logits(&mut logits);
+                            }
+                            let chosen = argmax_nc_f32(&logits);
+                            let _ = turn_sf.observe_emitted_token(
+                                chosen,
+                                |id| id < 1000,
+                                |id| tok_ref.decode_token_bytes(id),
+                            );
+                            chosen
+                        } else if sf_enabled {
+                            turn_sf.filter_and_observe_token(
+                                next_raw,
+                                TOK_EOS,
+                                |id| id < 1000,
+                                |id| tok_ref.decode_token_bytes(id),
+                                || gpu.read_logits(),
+                            )?
                         } else {
                             next_raw
                         }
@@ -1417,12 +1475,39 @@ impl ServingBackend for NemoChonkServingBackend {
             } else {
                 (first_tok, max_new)
             };
-            let (_emitted, stopped, _stats) = gpu.decode_mtp_streaming(
+            let mut rf = |eng: &mut NemoChonkGpuEngine,
+                          row_opt: Option<usize>,
+                          cand: u32|
+             -> Result<u32, String> {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    TOK_EOS,
+                    |id| id < 1000,
+                    |id| tok_ref.decode_token_bytes(id),
+                    || match row_opt {
+                        Some(r) => eng.compute_verify_row_logits_1685(r),
+                        None => {
+                            if eng.logits_valid() {
+                                eng.read_logits()
+                            } else {
+                                eng.compute_row_logits_from_x_buf(0)
+                            }
+                        }
+                    },
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilterMut1685<
+                '_,
+                NemoChonkGpuEngine,
+                Option<usize>,
+            > = if sf_enabled { Some(&mut rf) } else { None };
+            let (_emitted, stopped, _stats) = gpu.decode_mtp_streaming_with_filter_1685(
                 mtp_first_tok,
                 mtp_max_new,
                 &TEKKEN_STOP_TOKENS,
                 NcRollbackMode::DualSlotReplay,
                 &cancel,
+                rf_opt,
                 |tok_id| ch_dec.push_tok(tok_id, tok_ref, &mut all_generated, on_event),
             )?;
             stopped
@@ -1450,11 +1535,35 @@ impl ServingBackend for NemoChonkServingBackend {
             } else {
                 (first_tok, max_new)
             };
-            let (_emitted, stopped) = gpu.decode_streaming(
+            let mut rf = |eng: &mut NemoChonkGpuEngine,
+                          _row_opt: Option<usize>,
+                          cand: u32|
+             -> Result<u32, String> {
+                turn_sf.filter_and_observe_token(
+                    cand,
+                    TOK_EOS,
+                    |id| id < 1000,
+                    |id| tok_ref.decode_token_bytes(id),
+                    || {
+                        if eng.logits_valid() {
+                            eng.read_logits()
+                        } else {
+                            eng.compute_row_logits_from_x_buf(0)
+                        }
+                    },
+                )
+            };
+            let rf_opt: leansonic_core::serving::RowScriptFilterMut1685<
+                '_,
+                NemoChonkGpuEngine,
+                Option<usize>,
+            > = if sf_enabled { Some(&mut rf) } else { None };
+            let (_emitted, stopped) = gpu.decode_streaming_with_filter_1685(
                 solo_first_tok,
                 solo_max_new,
                 &TEKKEN_STOP_TOKENS,
                 &cancel,
+                rf_opt,
                 |tok_id| ch_dec.push_tok(tok_id, tok_ref, &mut all_generated, on_event),
             )?;
             stopped
@@ -1533,6 +1642,7 @@ struct NcBatchJob1680 {
     tools_active: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<TekkenDialect>,
     events: mpsc::Sender<NcBatchEvent1680>,
     cancel: Arc<AtomicBool>,
@@ -1554,6 +1664,7 @@ struct NcActiveSlot1680 {
     tools_active: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<TekkenDialect>,
     events: mpsc::Sender<NcBatchEvent1680>,
     cancel: Arc<AtomicBool>,
@@ -1564,10 +1675,12 @@ fn select_nc_slot_token_1680(
     raw_tok: u32,
     pre_logits: Option<Vec<f32>>,
     engine: &mut NemoChonkGpuEngine,
+    tok: &TekkenTokenizer,
     row_idx: usize,
     in_reasoning: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<&mut CompiledGrammar>,
+    script_filter: &mut leansonic_core::serving::TurnScriptFilter,
     turn_pipe: &ServingTurnPipeline<TekkenDialect>,
 ) -> Result<u32, String> {
     let tok_tool_calls = leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
@@ -1582,7 +1695,11 @@ fn select_nc_slot_token_1680(
     }
     if let Some(cg) = grammar {
         if !in_reasoning {
-            let allow = cg.allow_bitset();
+            let eff_allow = if let Some(sf_bs) = script_filter.active_bitset() {
+                cg.allow_bitset().intersect_if_nonempty(sf_bs)
+            } else {
+                cg.allow_bitset().clone()
+            };
             let mut logits = match pre_logits {
                 Some(v) => v,
                 None => engine.compute_row_logits_from_x_buf(row_idx)?,
@@ -1594,7 +1711,13 @@ fn select_nc_slot_token_1680(
                     &[tok_tool_calls as usize],
                 );
             }
-            return Ok(masked_argmax_with_allow(&logits, allow));
+            let chosen = masked_argmax_with_allow(&logits, &eff_allow);
+            let _ = script_filter.observe_emitted_token(
+                chosen,
+                |id| id < 1000,
+                |id| tok.decode_token_bytes(id),
+            );
+            return Ok(chosen);
         }
     }
     if suppress_tool_call_tok && raw_tok == tok_tool_calls {
@@ -1607,7 +1730,28 @@ fn select_nc_slot_token_1680(
             Some(&ToolChoice::None),
             &[tok_tool_calls as usize],
         );
-        return Ok(argmax_nc_f32(&logits));
+        if let Some(sf_bs) = script_filter.active_bitset() {
+            sf_bs.apply_to_logits(&mut logits);
+        }
+        let chosen = argmax_nc_f32(&logits);
+        let _ = script_filter.observe_emitted_token(
+            chosen,
+            |id| id < 1000,
+            |id| tok.decode_token_bytes(id),
+        );
+        return Ok(chosen);
+    }
+    if script_filter.is_enabled() {
+        return script_filter.filter_and_observe_token(
+            raw_tok,
+            TOK_EOS,
+            |id| id < 1000,
+            |id| tok.decode_token_bytes(id),
+            || match pre_logits {
+                Some(v) => Ok(v),
+                None => engine.compute_row_logits_from_x_buf(row_idx),
+            },
+        );
     }
     Ok(raw_tok)
 }
@@ -1679,7 +1823,10 @@ fn commit_nc_active_slot_token_1680(
 
 /// Spawns the dedicated `#1680` continuous-batching worker thread for `C = 2..16` slots
 /// (`nc_multislot_never_defers_when_idle_1680`).
-fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSchedulerHandle1680 {
+fn spawn_nc_batch_scheduler_1680(
+    mut engine: NemoChonkGpuEngine,
+    tok: TekkenTokenizer,
+) -> NcBatchSchedulerHandle1680 {
     let (tx, rx) = mpsc::channel::<NcBatchJob1680>();
     std::thread::spawn(move || {
         if let Err(e) = engine.bind_cuda_ctx() {
@@ -1758,7 +1905,8 @@ fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSched
                 let slot = free_slots.pop().unwrap();
                 let need_logits = job.turn_pipe.is_tool_forcing_active()
                     || job.grammar.is_some()
-                    || job.suppress_tool_call_tok;
+                    || job.suppress_tool_call_tok
+                    || job.script_filter.is_enabled();
                 match engine.prefill_slot(slot, &job.prompt_ids, need_logits) {
                     Ok((raw_first, logits_opt)) => {
                         if is_long {
@@ -1768,10 +1916,12 @@ fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSched
                             raw_first,
                             logits_opt,
                             &mut engine,
+                            &tok,
                             0,
                             false,
                             job.suppress_tool_call_tok,
                             job.grammar.as_mut(),
+                            &mut job.script_filter,
                             &job.turn_pipe,
                         );
                         match sel_res {
@@ -1789,6 +1939,7 @@ fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSched
                                     tools_active: job.tools_active,
                                     suppress_tool_call_tok: job.suppress_tool_call_tok,
                                     grammar: job.grammar,
+                                    script_filter: job.script_filter,
                                     turn_pipe: job.turn_pipe,
                                     events: job.events,
                                     cancel: job.cancel,
@@ -1844,10 +1995,12 @@ fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSched
                                 raw_tok,
                                 None,
                                 &mut engine,
+                                &tok,
                                 row_idx,
                                 in_reasoning,
                                 slot_st.suppress_tool_call_tok,
                                 slot_st.grammar.as_mut(),
+                                &mut slot_st.script_filter,
                                 &slot_st.turn_pipe,
                             )
                         };
@@ -1895,6 +2048,7 @@ fn spawn_nc_batch_scheduler_1680(mut engine: NemoChonkGpuEngine) -> NcBatchSched
 
 impl NemoChonkServingBackend {
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn generate_stream_batched_1680(
         &self,
         sched: &NcBatchSchedulerHandle1680,
@@ -1902,6 +2056,7 @@ impl NemoChonkServingBackend {
         prompt_ids: Vec<u32>,
         max_new: usize,
         grammar: Option<CompiledGrammar>,
+        script_filter: leansonic_core::serving::TurnScriptFilter,
         tools_active: bool,
         suppress_tool_call_tok: bool,
         turn_pipe: ServingTurnPipeline<TekkenDialect>,
@@ -1919,6 +2074,7 @@ impl NemoChonkServingBackend {
             tools_active,
             suppress_tool_call_tok,
             grammar,
+            script_filter,
             turn_pipe,
             events: ev_tx,
             cancel,

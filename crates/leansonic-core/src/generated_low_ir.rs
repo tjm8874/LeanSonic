@@ -6369,6 +6369,62 @@ pub const fn render_should_emit_no_think_1129_ir(enable_thinking: bool) -> bool 
     (!(enable_thinking))
 }
 
+/// SSOT #1685 strict non-unlocking CJK filter mode predicate (`ja-strict | zh-hans-strict | zh-hant-strict`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_filter_is_strict_1685_ir(mode: u64) -> bool {
+    (((mode) == (3u64)) || (((mode) == (5u64)) || ((mode) == (7u64))))
+}
+
+/// SSOT #1685 disjoint prompt-driven CJK variant detector (`0=None, 1=Ja, 2=ZhHans, 3=ZhHant`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_auto_detect_variant_1685_ir(has_kana: bool, hans_excl_count: u64, hant_excl_count: u64) -> u64 {
+    (if has_kana { 1u64 } else { (if (((0u64) < (hans_excl_count)) && ((hant_excl_count) == (0u64))) { 2u64 } else { (if (((0u64) < (hant_excl_count)) && ((hans_excl_count) == (0u64))) { 3u64 } else { 0u64 }) }) })
+}
+
+/// SSOT #1685 effective CJK variant resolver for `ScriptFilterMode` (`0..=7`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_resolve_target_variant_1685_ir(mode: u64, has_kana: bool, hans_excl_count: u64, hant_excl_count: u64) -> u64 {
+    (if ((mode) == (1u64)) { (if has_kana { 1u64 } else { (if (((0u64) < (hans_excl_count)) && ((hant_excl_count) == (0u64))) { 2u64 } else { (if (((0u64) < (hant_excl_count)) && ((hans_excl_count) == (0u64))) { 3u64 } else { 0u64 }) }) }) } else { (if (((mode) == (2u64)) || ((mode) == (3u64))) { 1u64 } else { (if (((mode) == (4u64)) || ((mode) == (5u64))) { 2u64 } else { (if (((mode) == (6u64)) || ((mode) == (7u64))) { 3u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1685 symmetric 3-variant CJK ScriptGuard mask activation predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_effective_mask_active_1685_ir(mode: u64, target_variant: u64, permanently_unlocked: bool, in_fenced_code: bool, in_inline_code: bool) -> bool {
+    (((0u64) < (mode)) && (((mode) < (8u64)) && (((0u64) < (target_variant)) && (((target_variant) < (4u64)) && ((!(permanently_unlocked)) && ((!(in_fenced_code)) && (!(in_inline_code))))))))
+}
+
+/// SSOT #1685 cross-script adaptive unlock guard (forbids `*-strict` and intra-CJK `Han`/`Kana` unlock).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_allows_unlock_1685_ir(mode: u64, target_variant: u64, script_kind: u64, pos: u64, prev_pos: u64) -> bool {
+    (((0u64) < (mode)) && (((mode) < (8u64)) && (((0u64) < (target_variant)) && (((target_variant) < (4u64)) && ((!((((mode) == (3u64)) || (((mode) == (5u64)) || ((mode) == (7u64)))))) && ((((4u64) <= (script_kind)) && ((script_kind) <= (10u64))) && (((pos).saturating_sub(prev_pos)) <= (16u64))))))))
+}
+
+/// SSOT #1685 Hiragana/Katakana blocker for `ZH-Hans` & `ZH-Hant` (exempting `U+30FB` middle dot).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_zh_blocked_kana_1685_ir(cp: u64) -> bool {
+    ((((12352u64) <= (cp)) && ((cp) <= (12447u64))) || ((((12448u64) <= (cp)) && ((cp) <= (12538u64))) || ((((12540u64) <= (cp)) && ((cp) <= (12543u64))) || (((65382u64) <= (cp)) && ((cp) <= (65439u64))))))
+}
+
+/// SSOT #1685 Big5 CJK Compatibility Ideograph exception predicate (`U+FA0C`, `U+FA0D`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_zh_hant_compat_allowed_1685_ir(cp: u64) -> bool {
+    (((cp) == (64012u64)) || ((cp) == (64013u64)))
+}
+
 /// Lean SSOT #1153 (qwen4_dflash2): true iff length/count is strictly positive (0 < n).
 #[inline]
 #[rustfmt::skip]

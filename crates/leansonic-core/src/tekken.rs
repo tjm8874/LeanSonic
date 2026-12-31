@@ -57,6 +57,7 @@ pub fn is_tekken_stop_token(tok: u32) -> bool {
     nc_tekken_is_stop_tok_1285_ir(tok as u64)
 }
 
+#[derive(Clone)]
 pub struct TekkenTokenizer {
     num_special: u32,
     /// Maps raw token byte slice -> BPE merge rank (`0..261143`). Final token ID = `rank + num_special`.

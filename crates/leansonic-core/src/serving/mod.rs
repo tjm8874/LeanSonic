@@ -2150,7 +2150,7 @@ pub struct GenerationRequest {
     pub temperature: f32,
     pub top_p: f32,
     pub seed: u64,
-    /// Optional per-request `ScriptGuard` override (`"off" | "ja" | "auto"`, `#614`).
+    /// Optional per-request `ScriptGuard` override (`"off" | "auto" | "ja" | "ja-strict" | "zh-hans" | "zh-hans-strict" | "zh-hant" | "zh-hant-strict"`, `#614` / `#1685`).
     pub script_filter: Option<ScriptFilterMode>,
     /// Optional per-request Dory2.0 loop count (`1..=4`, accepts `"num_loops"` or `"vllm_xargs.num_loops"`, `#1423`).
     pub num_loops: Option<usize>,
@@ -2687,10 +2687,21 @@ where
     let mut finish_reason = FinishReason::Length;
 
     let mut cur_hidden = last_hidden;
+    static SYNTHETIC_SCRIPT_CACHE: std::sync::OnceLock<CjkScriptBitsetCache> =
+        std::sync::OnceLock::new();
+    let script_cache = SYNTHETIC_SCRIPT_CACHE.get_or_init(CjkScriptBitsetCache::new);
+    let mut turn_script_filter = TurnScriptFilter::for_request(
+        ScriptFilterMode::Off,
+        req,
+        script_cache,
+        VOCAB_TABLE.len(),
+        |id| id as usize == EOS_TOKEN_ID,
+        |id| VOCAB_TABLE[id as usize].as_bytes(),
+    );
     for step_idx in 0..max_new {
         let (tok_id, logit_bits) = if slot_logit_mask_active_1129_ir(
             tool_enforcer.is_some(),
-            compiled_grammar.is_some(),
+            compiled_grammar.is_some() || turn_script_filter.is_mask_active(),
         ) {
             let mut logits = project_vocab_logits(&cur_hidden);
             let mut pipe = LogitMaskPipeline {
@@ -2698,6 +2709,9 @@ where
                 grammar: compiled_grammar.as_mut(),
             };
             pipe.apply(&mut logits);
+            if let Some(sf_bs) = turn_script_filter.active_bitset() {
+                sf_bs.apply_to_logits(&mut logits);
+            }
             let mut best_id = 0usize;
             let mut best_score = f32::NEG_INFINITY;
             for (vid, &sc) in logits.iter().enumerate() {
@@ -2718,6 +2732,11 @@ where
             tool_enforcer.as_mut(),
             compiled_grammar.as_mut(),
             tok_id,
+        );
+        let _ = turn_script_filter.observe_emitted_token(
+            tok_id as u32,
+            |id| id as usize == EOS_TOKEN_ID,
+            |id| VOCAB_TABLE[id as usize].as_bytes(),
         );
         step_logit_bits.push(logit_bits);
         if slot_decode_is_eos_1129_ir(tok_id as u64, EOS_TOKEN_ID as u64) {
@@ -3973,6 +3992,7 @@ pub mod channel_dialects;
 pub use channel_dialects::{
     ActiveChannel, InklingChannelDecoder, JsonLiveToolStreamer, QwenChannelDecoder,
 };
+pub mod cjk_script_tables_1685;
 pub mod http_server;
 pub mod pipeline;
 pub mod prefill_yield;

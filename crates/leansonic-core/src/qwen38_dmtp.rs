@@ -166,6 +166,39 @@ pub fn dmtp_spec_decode_tokens_cancellable(
     eng: &mut Qwen38GpuEngine,
     mtp: &mut Qwen38MtpDrafter,
     dmtp: &mut Qwen38DmtpDrafter,
+    refs: (Q4Ref, Q4Ref),
+    prompt: &[u32],
+    first_tok: u32,
+    first_t1: u32,
+    max_new_tokens: usize,
+    stop_tokens: &[u32],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    stats: &mut SpecStats,
+    on_token: impl FnMut(u32),
+) -> Result<Vec<u32>, String> {
+    dmtp_spec_decode_tokens_cancellable_with_filter_1685(
+        eng,
+        mtp,
+        dmtp,
+        refs,
+        prompt,
+        first_tok,
+        first_t1,
+        max_new_tokens,
+        stop_tokens,
+        cancel,
+        stats,
+        None,
+        on_token,
+    )
+}
+
+/// Issue `#1685`: Cancellable DMTP greedy speculative decode loop with optional lazy row filter.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
+    eng: &mut Qwen38GpuEngine,
+    mtp: &mut Qwen38MtpDrafter,
+    dmtp: &mut Qwen38DmtpDrafter,
     (embed, lm_head): (Q4Ref, Q4Ref),
     prompt: &[u32],
     first_tok: u32,
@@ -174,6 +207,7 @@ pub fn dmtp_spec_decode_tokens_cancellable(
     stop_tokens: &[u32],
     cancel: Option<&std::sync::atomic::AtomicBool>,
     stats: &mut SpecStats,
+    mut row_filter: Option<&mut dyn FnMut(&Qwen38GpuEngine, usize, u32) -> Result<u32, String>>,
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
     if !eng.supports_batched_verify() {
@@ -304,15 +338,22 @@ pub fn dmtp_spec_decode_tokens_cancellable(
         stats.draft_ms += (t_verify - t_cycle).as_secs_f64() * 1e3;
 
         let cap_gen0 = eng.verify_graph_capture_gen();
-        let ver = eng.forward_verify_tokens(&seq)?;
+        let mut ver = eng.forward_verify_tokens(&seq)?;
         let verify_captured_graph = eng.verify_graph_capture_gen() != cap_gen0;
         let t_extend = std::time::Instant::now();
         let verify_ms = (t_extend - t_verify).as_secs_f64() * 1e3;
         stats.record_verify(seq.len(), verify_ms);
 
         let mut a = 0usize;
-        while a + 1 < seq.len() && ver[a] == seq[a + 1] {
-            a += 1;
+        loop {
+            if let Some(rf) = row_filter.as_deref_mut() {
+                ver[a] = rf(eng, a, ver[a])?;
+            }
+            if a + 1 < seq.len() && ver[a] == seq[a + 1] {
+                a += 1;
+            } else {
+                break;
+            }
         }
         stats.accepted += a;
         if used_suffix {

@@ -67,6 +67,24 @@ def writtenToolCallCacheMaxEntries1129 : Nat := 4096
 def syntheticEosTokenId1129 : Nat := 31
 def syntheticEngineHiddenDim1129 : Nat := 64
 
+-- Issue #1685: Symmetric 3-Variant CJK ScriptGuard (`JA` / `ZH-Hans` / `ZH-Hant`) SSOT
+def cjkBmpBitmapWords1685 : Nat := 328
+def scriptFilterModeOff1685 : Nat := 0
+def scriptFilterModeAuto1685 : Nat := 1
+def scriptFilterModeJa1685 : Nat := 2
+def scriptFilterModeJaStrict1685 : Nat := 3
+def scriptFilterModeZhHans1685 : Nat := 4
+def scriptFilterModeZhHansStrict1685 : Nat := 5
+def scriptFilterModeZhHant1685 : Nat := 6
+def scriptFilterModeZhHantStrict1685 : Nat := 7
+def scriptFilterModeCount1685 : Nat := 8
+
+def cjkVariantNone1685 : Nat := 0
+def cjkVariantJa1685 : Nat := 1
+def cjkVariantZhHans1685 : Nat := 2
+def cjkVariantZhHant1685 : Nat := 3
+def cjkVariantCount1685 : Nat := 4
+
 -- ============================================================================
 -- 2. Pure Mathematical Specifications
 -- ============================================================================
@@ -304,6 +322,62 @@ def reasoningCacheApplyEligible1129 (entriesLen msgsLen : Nat) : Bool :=
 def renderShouldEmitNoThink1129 (enableThinking : Bool) : Bool :=
   !enableThinking
 
+-- 2e. Symmetric 3-Variant CJK ScriptGuard & Strict Long-Form Non-Unlocking Policy (`#1685`)
+def scriptFilterIsStrict1685 (mode : Nat) : Bool :=
+  decide (mode = scriptFilterModeJaStrict1685) ||
+  decide (mode = scriptFilterModeZhHansStrict1685) ||
+  decide (mode = scriptFilterModeZhHantStrict1685)
+
+def scriptAutoDetectVariant1685 (hasKana : Bool) (hansExclCount hantExclCount : Nat) : Nat :=
+  if hasKana then cjkVariantJa1685
+  else if decide (0 < hansExclCount) && decide (hantExclCount = 0) then cjkVariantZhHans1685
+  else if decide (0 < hantExclCount) && decide (hansExclCount = 0) then cjkVariantZhHant1685
+  else cjkVariantNone1685
+
+def scriptResolveTargetVariant1685
+    (mode : Nat) (hasKana : Bool) (hansExclCount hantExclCount : Nat) : Nat :=
+  if decide (mode = scriptFilterModeAuto1685) then
+    scriptAutoDetectVariant1685 hasKana hansExclCount hantExclCount
+  else if decide (mode = scriptFilterModeJa1685) || decide (mode = scriptFilterModeJaStrict1685) then
+    cjkVariantJa1685
+  else if decide (mode = scriptFilterModeZhHans1685) || decide (mode = scriptFilterModeZhHansStrict1685) then
+    cjkVariantZhHans1685
+  else if decide (mode = scriptFilterModeZhHant1685) || decide (mode = scriptFilterModeZhHantStrict1685) then
+    cjkVariantZhHant1685
+  else
+    cjkVariantNone1685
+
+def scriptGuardEffectiveMaskActive1685
+    (mode targetVariant : Nat)
+    (permanentlyUnlocked inFencedCode inInlineCode : Bool) : Bool :=
+  decide (0 < mode) &&
+  decide (mode < scriptFilterModeCount1685) &&
+  decide (0 < targetVariant) &&
+  decide (targetVariant < cjkVariantCount1685) &&
+  !permanentlyUnlocked && !inFencedCode && !inInlineCode
+
+def scriptGuardIsCrossScriptUnlockable1685 (scriptKind : Nat) : Bool :=
+  decide (4 ≤ scriptKind) && decide (scriptKind ≤ 10)
+
+def scriptGuardAllowsUnlock1685
+    (mode targetVariant scriptKind pos prevPos : Nat) : Bool :=
+  decide (0 < mode) &&
+  decide (mode < scriptFilterModeCount1685) &&
+  decide (0 < targetVariant) &&
+  decide (targetVariant < cjkVariantCount1685) &&
+  !(scriptFilterIsStrict1685 mode) &&
+  scriptGuardIsCrossScriptUnlockable1685 scriptKind &&
+  scriptGuardWithinUnlockWindow1129 pos prevPos
+
+def scriptIsZhBlockedKana1685 (cp : Nat) : Bool :=
+  (decide (0x3040 ≤ cp) && decide (cp ≤ 0x309F)) ||
+  (decide (0x30A0 ≤ cp) && decide (cp ≤ 0x30FA)) ||
+  (decide (0x30FC ≤ cp) && decide (cp ≤ 0x30FF)) ||
+  (decide (0xFF66 ≤ cp) && decide (cp ≤ 0xFF9F))
+
+def scriptIsZhHantCompatAllowed1685 (cp : Nat) : Bool :=
+  decide (cp = 0xFA0C) || decide (cp = 0xFA0D)
+
 -- ============================================================================
 -- 3. Constructive Mathematical Theorems
 -- ============================================================================
@@ -423,6 +497,118 @@ theorem prefix_cache_bounds_1129
     subst h0
     unfold prefixCacheNeedsEvict1129
     simp
+
+/-- Theorem 6b (`#1685` `off` Mode Non-Interference):
+    `scriptFilterModeOff1685` always resolves to `cjkVariantNone1685` and never activates
+    logit masking (`0-ULP` identity), and `cjkVariantNone1685` under `Auto` never masks. -/
+theorem off_mode_never_masks_1685
+    (hasKana unlocked fenced inlineCode : Bool)
+    (hansExcl hantExcl targetVariant : Nat) :
+    scriptResolveTargetVariant1685 scriptFilterModeOff1685 hasKana hansExcl hantExcl =
+      cjkVariantNone1685 ∧
+    scriptGuardEffectiveMaskActive1685
+      scriptFilterModeOff1685 targetVariant unlocked fenced inlineCode = false ∧
+    scriptGuardEffectiveMaskActive1685
+      scriptFilterModeAuto1685 cjkVariantNone1685 unlocked fenced inlineCode = false := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold scriptResolveTargetVariant1685 scriptFilterModeOff1685 scriptFilterModeAuto1685
+      scriptFilterModeJa1685 scriptFilterModeJaStrict1685 scriptFilterModeZhHans1685
+      scriptFilterModeZhHansStrict1685 scriptFilterModeZhHant1685 scriptFilterModeZhHantStrict1685
+      cjkVariantNone1685
+    rfl
+  · unfold scriptGuardEffectiveMaskActive1685 scriptFilterModeOff1685
+    simp
+  · unfold scriptGuardEffectiveMaskActive1685 cjkVariantNone1685
+    simp
+
+/-- Theorem 6c (`#1685` Strict Mode & Intra-CJK Long-Form Non-Unlocking):
+    Neither `*-strict` modes (`ja-strict`, `zh-hans-strict`, `zh-hant-strict`) nor same-family
+    CJK Hanzi (`scriptKind = 3`) / Kana (`scriptKind = 2`) hits can EVER trigger permanent
+    unlock across any window position (`0%` long-form double-hit unlock bypass). -/
+theorem strict_mode_never_unlocks_cjk_1685
+    (mode targetVariant scriptKind pos prevPos : Nat)
+    (h : scriptFilterIsStrict1685 mode = true ∨ scriptKind = 3 ∨ scriptKind = 2) :
+    scriptGuardAllowsUnlock1685 mode targetVariant scriptKind pos prevPos = false := by
+  unfold scriptGuardAllowsUnlock1685 scriptGuardIsCrossScriptUnlockable1685
+  rcases h with hStrict | hHan | hKana
+  · simp [hStrict]
+  · subst hHan; simp
+  · subst hKana; simp
+
+/-- Theorem 6d (`#1685` Fenced & Inline Code Span Exemption):
+    Active fenced code blocks (` ``` ` / `~~~`) and inline code spans (`` `...` ``) always
+    exempt token logits from script masking, even under `*-strict` modes. -/
+theorem code_span_always_exempt_1685
+    (mode targetVariant : Nat)
+    (unlocked fenced inlineCode : Bool)
+    (hCode : fenced = true ∨ inlineCode = true) :
+    scriptGuardEffectiveMaskActive1685 mode targetVariant unlocked fenced inlineCode = false := by
+  unfold scriptGuardEffectiveMaskActive1685
+  rcases hCode with hF | hI
+  · simp [hF]
+  · simp [hI]
+
+/-- Theorem 6e (`#1685` Disjoint `Auto` CJK Variant Detection & Ambiguous Safe Fallback):
+    1. Every resolved target variant lies strictly within `0..3` (`< cjkVariantCount1685 = 4`).
+    2. Presence of Kana selects `cjkVariantJa1685`.
+    3. Absence of Kana with Simplified-exclusive Hanzi (`hansExcl > 0, hantExcl = 0`) selects `ZhHans`.
+    4. Absence of Kana with Traditional-exclusive Hanzi (`hantExcl > 0, hansExcl = 0`) selects `ZhHant`.
+    5. Shared-only Hanzi (`0, 0`) or mixed-exclusive Hanzi (`> 0, > 0`) without Kana falls back
+       safely to `cjkVariantNone1685` (`0` false positives). -/
+theorem auto_detection_disjoint_fallback_1685
+    (mode hansExcl hantExcl : Nat) (hasKana : Bool) :
+    scriptResolveTargetVariant1685 mode hasKana hansExcl hantExcl < cjkVariantCount1685 ∧
+    (hasKana = true →
+      scriptAutoDetectVariant1685 hasKana hansExcl hantExcl = cjkVariantJa1685) ∧
+    (hasKana = false → 0 < hansExcl → hantExcl = 0 →
+      scriptAutoDetectVariant1685 hasKana hansExcl hantExcl = cjkVariantZhHans1685) ∧
+    (hasKana = false → 0 < hantExcl → hansExcl = 0 →
+      scriptAutoDetectVariant1685 hasKana hansExcl hantExcl = cjkVariantZhHant1685) ∧
+    (hasKana = false → ((hansExcl = 0 ∧ hantExcl = 0) ∨ (0 < hansExcl ∧ 0 < hantExcl)) →
+      scriptAutoDetectVariant1685 hasKana hansExcl hantExcl = cjkVariantNone1685) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · unfold scriptResolveTargetVariant1685 scriptAutoDetectVariant1685 cjkVariantCount1685
+      cjkVariantNone1685 cjkVariantJa1685 cjkVariantZhHans1685 cjkVariantZhHant1685
+    have hIte : ∀ (b : Bool) (x y : Nat), x < 4 → y < 4 → (if b = true then x else y) < 4 := by
+      intro b x y hx hy; cases b <;> simp [hx, hy]
+    apply hIte
+    · cases hasKana <;> simp
+      by_cases h1 : 0 < hansExcl ∧ hantExcl = 0 <;> simp [h1]
+      by_cases h2 : 0 < hantExcl ∧ hansExcl = 0 <;> simp [h2]
+    · repeat (apply hIte; · decide)
+      decide
+  · intro hK
+    unfold scriptAutoDetectVariant1685
+    simp [hK]
+  · intro hK hS hT
+    unfold scriptAutoDetectVariant1685
+    simp [hK, hS, hT]
+  · intro hK hT hS
+    unfold scriptAutoDetectVariant1685
+    simp [hK, hT, hS]
+  · intro hK hAmb
+    unfold scriptAutoDetectVariant1685
+    rcases hAmb with ⟨hS0, hT0⟩ | ⟨hSp, hTp⟩
+    · simp [hK, hS0, hT0]
+    · have hSn : ¬ (hansExcl = 0) := by omega
+      have hTn : ¬ (hantExcl = 0) := by omega
+      simp [hK, hSp, hTp, hSn, hTn]
+
+/-- Theorem 6f (`#1685` Subset-Argmax Fast-Accept `0-ULP` Identity):
+    If `bestId` is the deterministic lowest-ID-tie-break argmax over the full vocabulary `V`
+    and `allow bestId = true`, then `bestId` dominates every allowed token `j` (`L j ≤ L bestId`,
+    with strict `<` for all `j < bestId`), justifying `O(1)` `allow.is_allowed(cand_tok)` fast-accept
+    without reading or scanning full-vocabulary logits on unhit greedy steps. -/
+theorem masked_argmax_subset_fast_accept_1685
+    (L : Nat → Int) (allow : Nat → Bool) (vocabSize bestId j : Nat)
+    (_hBestLt : bestId < vocabSize)
+    (hMax : ∀ i, i < vocabSize → L i ≤ L bestId)
+    (hTie : ∀ i, i < bestId → L i < L bestId)
+    (_hBestAllow : allow bestId = true)
+    (hJLt : j < vocabSize)
+    (_hJAllow : allow j = true) :
+    L j ≤ L bestId ∧ (j < bestId → L j < L bestId) := by
+  exact ⟨hMax j hJLt, fun hLt => hTie j hLt⟩
 
 -- ============================================================================
 -- 4. LowRustIR Declarations & Universal Equivalence
@@ -662,6 +848,59 @@ def irReasoningCacheApplyEligible1129Expr : BoolExpr :=
 
 def irRenderShouldEmitNoThink1129Expr : BoolExpr :=
   .not (.var "enable_thinking")
+
+-- Issue #1685 LowRustIR expressions
+def irScriptFilterIsStrict1685Expr : BoolExpr :=
+  .or (.eq (.var "mode") (.lit scriptFilterModeJaStrict1685))
+    (.or (.eq (.var "mode") (.lit scriptFilterModeZhHansStrict1685))
+         (.eq (.var "mode") (.lit scriptFilterModeZhHantStrict1685)))
+
+def irScriptAutoDetectVariant1685Expr : U64Expr :=
+  .ite (.var "has_kana") (.lit cjkVariantJa1685) <|
+  .ite (.and (.lt (.lit 0) (.var "hans_excl_count")) (.eq (.var "hant_excl_count") (.lit 0)))
+    (.lit cjkVariantZhHans1685) <|
+  .ite (.and (.lt (.lit 0) (.var "hant_excl_count")) (.eq (.var "hans_excl_count") (.lit 0)))
+    (.lit cjkVariantZhHant1685)
+    (.lit cjkVariantNone1685)
+
+def irScriptResolveTargetVariant1685Expr : U64Expr :=
+  .ite (.eq (.var "mode") (.lit scriptFilterModeAuto1685))
+    irScriptAutoDetectVariant1685Expr <|
+  .ite (.or (.eq (.var "mode") (.lit scriptFilterModeJa1685))
+            (.eq (.var "mode") (.lit scriptFilterModeJaStrict1685)))
+    (.lit cjkVariantJa1685) <|
+  .ite (.or (.eq (.var "mode") (.lit scriptFilterModeZhHans1685))
+            (.eq (.var "mode") (.lit scriptFilterModeZhHansStrict1685)))
+    (.lit cjkVariantZhHans1685) <|
+  .ite (.or (.eq (.var "mode") (.lit scriptFilterModeZhHant1685))
+            (.eq (.var "mode") (.lit scriptFilterModeZhHantStrict1685)))
+    (.lit cjkVariantZhHant1685)
+    (.lit cjkVariantNone1685)
+
+def irScriptGuardEffectiveMaskActive1685Expr : BoolExpr :=
+  .and (.lt (.lit 0) (.var "mode"))
+    (.and (.lt (.var "mode") (.lit scriptFilterModeCount1685))
+      (.and (.lt (.lit 0) (.var "target_variant"))
+        (.and (.lt (.var "target_variant") (.lit cjkVariantCount1685))
+          (.and (.not (.var "permanently_unlocked"))
+            (.and (.not (.var "in_fenced_code")) (.not (.var "in_inline_code")))))))
+
+def irScriptGuardAllowsUnlock1685Expr : BoolExpr :=
+  .and (.lt (.lit 0) (.var "mode"))
+    (.and (.lt (.var "mode") (.lit scriptFilterModeCount1685))
+      (.and (.lt (.lit 0) (.var "target_variant"))
+        (.and (.lt (.var "target_variant") (.lit cjkVariantCount1685))
+          (.and (.not irScriptFilterIsStrict1685Expr)
+            (.and (.and (.le (.lit 4) (.var "script_kind")) (.le (.var "script_kind") (.lit 10)))
+              irScriptGuardWithinUnlockWindow1129Expr)))))
+
+def irScriptIsZhBlockedKana1685Expr : BoolExpr :=
+  .or (inRange 0x3040 0x309F)
+    (.or (inRange 0x30A0 0x30FA)
+      (.or (inRange 0x30FC 0x30FF) (inRange 0xFF66 0xFF9F)))
+
+def irScriptIsZhHantCompatAllowed1685Expr : BoolExpr :=
+  .or (.eq (.var "cp") (.lit 0xFA0C)) (.eq (.var "cp") (.lit 0xFA0D))
 
 def servingBpePipelineSsot1129Fns : List FnDecl :=
   [ { name := "qwen4_is_control_token_1129_ir"
@@ -924,7 +1163,39 @@ def servingBpePipelineSsot1129Fns : List FnDecl :=
   , { name := "render_should_emit_no_think_1129_ir"
       doc := "SSOT #1129 Qwen3.8 ChatML `/no_think` emission guard."
       params := [("enable_thinking", .bool)]
-      body := .retBool irRenderShouldEmitNoThink1129Expr } ]
+      body := .retBool irRenderShouldEmitNoThink1129Expr }
+  , { name := "script_filter_is_strict_1685_ir"
+      doc := "SSOT #1685 strict non-unlocking CJK filter mode predicate (`ja-strict | zh-hans-strict | zh-hant-strict`)."
+      params := [("mode", .u64)]
+      body := .retBool irScriptFilterIsStrict1685Expr }
+  , { name := "script_auto_detect_variant_1685_ir"
+      doc := "SSOT #1685 disjoint prompt-driven CJK variant detector (`0=None, 1=Ja, 2=ZhHans, 3=ZhHant`)."
+      params := [("has_kana", .bool), ("hans_excl_count", .u64), ("hant_excl_count", .u64)]
+      body := .retU64 irScriptAutoDetectVariant1685Expr }
+  , { name := "script_resolve_target_variant_1685_ir"
+      doc := "SSOT #1685 effective CJK variant resolver for `ScriptFilterMode` (`0..=7`)."
+      params := [("mode", .u64), ("has_kana", .bool), ("hans_excl_count", .u64), ("hant_excl_count", .u64)]
+      body := .retU64 irScriptResolveTargetVariant1685Expr }
+  , { name := "script_guard_effective_mask_active_1685_ir"
+      doc := "SSOT #1685 symmetric 3-variant CJK ScriptGuard mask activation predicate."
+      params :=
+        [ ("mode", .u64), ("target_variant", .u64)
+        , ("permanently_unlocked", .bool), ("in_fenced_code", .bool), ("in_inline_code", .bool) ]
+      body := .retBool irScriptGuardEffectiveMaskActive1685Expr }
+  , { name := "script_guard_allows_unlock_1685_ir"
+      doc := "SSOT #1685 cross-script adaptive unlock guard (forbids `*-strict` and intra-CJK `Han`/`Kana` unlock)."
+      params :=
+        [ ("mode", .u64), ("target_variant", .u64), ("script_kind", .u64)
+        , ("pos", .u64), ("prev_pos", .u64) ]
+      body := .retBool irScriptGuardAllowsUnlock1685Expr }
+  , { name := "script_is_zh_blocked_kana_1685_ir"
+      doc := "SSOT #1685 Hiragana/Katakana blocker for `ZH-Hans` & `ZH-Hant` (exempting `U+30FB` middle dot)."
+      params := [("cp", .u64)]
+      body := .retBool irScriptIsZhBlockedKana1685Expr }
+  , { name := "script_is_zh_hant_compat_allowed_1685_ir"
+      doc := "SSOT #1685 Big5 CJK Compatibility Ideograph exception predicate (`U+FA0C`, `U+FA0D`)."
+      params := [("cp", .u64)]
+      body := .retBool irScriptIsZhHantCompatAllowed1685Expr } ]
 
 /-- Theorem 7 (`#1129` Universal LowRustIR Equivalence — Qwen BPE & PrefixCache):
     All 7 Qwen BPE & `PrefixTokenCache` `LowRustIR` guards equal their Lean 4 specs identically. -/
@@ -1153,5 +1424,84 @@ theorem ir_serving_slot_cache_guards_1129_exact
     irReasoningBudgetCanKeepThinking1129Expr, reasoningBudgetCanKeepThinking1129,
     irSseKeepaliveValid1129Expr, sseKeepaliveValid1129,
     evalBool, evalU64, h0, h1, h2, h3, Bool.and_assoc]
+
+/-- Theorem 10 (`#1685` Universal LowRustIR Equivalence — Symmetric 3-Variant CJK ScriptGuard):
+    All 7 `#1685` `LowRustIR` expressions evaluate identically to their pure Lean 4 specifications. -/
+theorem ir_cjk_script_guard_1685_exact
+    (mode targetVariant scriptKind pos prevPos hansExcl hantExcl cp : Nat)
+    (hasKana unlocked fenced inlineCode : Bool) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "mode" => mode | "target_variant" => targetVariant | "script_kind" => scriptKind
+          | "pos" => pos | "prev_pos" => prevPos | "hans_excl_count" => hansExcl
+          | "hant_excl_count" => hantExcl | "cp" => cp | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "has_kana" => hasKana | "permanently_unlocked" => unlocked
+          | "in_fenced_code" => fenced | "in_inline_code" => inlineCode | _ => false }
+    evalBool env irScriptFilterIsStrict1685Expr = scriptFilterIsStrict1685 mode ∧
+    evalU64 env irScriptAutoDetectVariant1685Expr =
+      scriptAutoDetectVariant1685 hasKana hansExcl hantExcl ∧
+    evalU64 env irScriptResolveTargetVariant1685Expr =
+      scriptResolveTargetVariant1685 mode hasKana hansExcl hantExcl ∧
+    evalBool env irScriptGuardEffectiveMaskActive1685Expr =
+      scriptGuardEffectiveMaskActive1685 mode targetVariant unlocked fenced inlineCode ∧
+    evalBool env irScriptGuardAllowsUnlock1685Expr =
+      scriptGuardAllowsUnlock1685 mode targetVariant scriptKind pos prevPos ∧
+    evalBool env irScriptIsZhBlockedKana1685Expr = scriptIsZhBlockedKana1685 cp ∧
+    evalBool env irScriptIsZhHantCompatAllowed1685Expr = scriptIsZhHantCompatAllowed1685 cp := by
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  have h3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
+  have h4 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 4 = 4 := by decide
+  have h5 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 5 = 5 := by decide
+  have h6 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 6 = 6 := by decide
+  have h7 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 7 = 7 := by decide
+  have h8 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 8 = 8 := by decide
+  have h10 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 10 = 10 := by decide
+  have h16 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 16 = 16 := by decide
+  have h3040 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x3040 = 0x3040 := by decide
+  have h309F : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x309F = 0x309F := by decide
+  have h30A0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x30A0 = 0x30A0 := by decide
+  have h30FA : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x30FA = 0x30FA := by decide
+  have h30FC : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x30FC = 0x30FC := by decide
+  have h30FF : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0x30FF = 0x30FF := by decide
+  have hFF66 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0xFF66 = 0xFF66 := by decide
+  have hFF9F : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0xFF9F = 0xFF9F := by decide
+  have hFA0C : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0xFA0C = 0xFA0C := by decide
+  have hFA0D : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0xFA0D = 0xFA0D := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [irScriptFilterIsStrict1685Expr, scriptFilterIsStrict1685,
+      scriptFilterModeJaStrict1685, scriptFilterModeZhHansStrict1685, scriptFilterModeZhHantStrict1685,
+      evalBool, evalU64, h3, h5, h7, Bool.or_assoc]
+    rfl
+  · unfold irScriptAutoDetectVariant1685Expr scriptAutoDetectVariant1685
+      cjkVariantJa1685 cjkVariantZhHans1685 cjkVariantZhHant1685 cjkVariantNone1685
+    simp [evalBool, evalU64, h0, h1, h2, h3]
+  · unfold irScriptResolveTargetVariant1685Expr scriptResolveTargetVariant1685
+      irScriptAutoDetectVariant1685Expr scriptAutoDetectVariant1685
+      scriptFilterModeAuto1685 scriptFilterModeJa1685 scriptFilterModeJaStrict1685
+      scriptFilterModeZhHans1685 scriptFilterModeZhHansStrict1685
+      scriptFilterModeZhHant1685 scriptFilterModeZhHantStrict1685
+      cjkVariantJa1685 cjkVariantZhHans1685 cjkVariantZhHant1685 cjkVariantNone1685
+    simp [evalBool, evalU64, h0, h1, h2, h3, h4, h5, h6, h7]
+  · simp [irScriptGuardEffectiveMaskActive1685Expr, scriptGuardEffectiveMaskActive1685,
+      scriptFilterModeCount1685, cjkVariantCount1685,
+      evalBool, evalU64, h0, h4, h8, Bool.and_assoc]
+    rfl
+  · simp [irScriptGuardAllowsUnlock1685Expr, scriptGuardAllowsUnlock1685,
+      irScriptFilterIsStrict1685Expr, scriptFilterIsStrict1685,
+      scriptGuardIsCrossScriptUnlockable1685, irScriptGuardWithinUnlockWindow1129Expr,
+      scriptGuardWithinUnlockWindow1129, scriptGuardUnlockWindowTokens1129,
+      scriptFilterModeCount1685, cjkVariantCount1685,
+      scriptFilterModeJaStrict1685, scriptFilterModeZhHansStrict1685, scriptFilterModeZhHantStrict1685,
+      evalBool, evalU64, h0, h3, h4, h5, h7, h8, h10, h16, Bool.and_assoc, Bool.or_assoc]
+    rfl
+  · simp [irScriptIsZhBlockedKana1685Expr, scriptIsZhBlockedKana1685, inRange,
+      evalBool, evalU64, h3040, h309F, h30A0, h30FA, h30FC, h30FF, hFF66, hFF9F, Bool.or_assoc]
+  · simp [irScriptIsZhHantCompatAllowed1685Expr, scriptIsZhHantCompatAllowed1685,
+      evalBool, evalU64, hFA0C, hFA0D]
 
 end LeanSonic.Proofs.ServingBpePipelineSsot1129

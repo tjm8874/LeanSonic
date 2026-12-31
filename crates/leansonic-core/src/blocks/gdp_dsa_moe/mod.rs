@@ -9824,6 +9824,33 @@ impl NemoChonkGpuEngine {
         self.forward_batch_internal(tokens, Some(mode), false)
     }
 
+    /// Issue `#1685`: Projects `self.prefill_h_norm_bf16[row]` (after `verify_tokens_batch` /
+    /// GPU-chained MTP verify) through `self.output_weight` into `self.logits_f32` and reads it
+    /// to host on demand when a `ScriptGuard` disallowed candidate hit requires reselection.
+    pub fn compute_verify_row_logits_1685(&mut self, row: usize) -> Result<Vec<f32>, String> {
+        let off = row * NC_DIM * 2;
+        if off + NC_DIM * 2 > self.prefill_h_norm_bf16.byte_len {
+            return Err(format!(
+                "compute_verify_row_logits_1685 row {row} out of bounds"
+            ));
+        }
+        unsafe {
+            self.launch_linear_gemv(
+                self.output_weight.as_ptr(),
+                self.prefill_h_norm_bf16.ptr + off as u64,
+                self.logits_f32.ptr,
+                NC_VOCAB as i32,
+                NC_DIM as i32,
+                1,
+                0,
+                self.ctx.compute_stream,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+        self.logits_valid = true;
+        self.read_logits()
+    }
+
     /// Native 3-Token MTP Speculative Decoding (`#1270`), verified `0-ULP` greedy-identical to
     /// `decode_streaming`! Uses `DualSlotReplaySSM` (or `NaiveSnapshot` / `ReadOnlyReplay` for ABBA).
     pub fn decode_mtp_streaming<F>(
@@ -9833,6 +9860,35 @@ impl NemoChonkGpuEngine {
         stop_tokens: &[u32],
         mode: NcRollbackMode,
         cancel: &AtomicBool,
+        on_token: F,
+    ) -> Result<(usize, bool, NcMtpStats), String>
+    where
+        F: FnMut(u32),
+    {
+        self.decode_mtp_streaming_with_filter_1685(
+            first_tok,
+            max_tokens,
+            stop_tokens,
+            mode,
+            cancel,
+            None,
+            on_token,
+        )
+    }
+
+    /// Issue `#1685`: Native MTP + Suffix speculative streaming decode with optional lazy single-row
+    /// `ScriptGuard` validator (`0 B` D2H on unhit tokens; projects 1 row only on disallowed hits).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn decode_mtp_streaming_with_filter_1685<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        stop_tokens: &[u32],
+        mode: NcRollbackMode,
+        cancel: &AtomicBool,
+        mut row_filter: Option<
+            &mut dyn FnMut(&mut NemoChonkGpuEngine, Option<usize>, u32) -> Result<u32, String>,
+        >,
         mut on_token: F,
     ) -> Result<(usize, bool, NcMtpStats), String>
     where
@@ -9842,14 +9898,24 @@ impl NemoChonkGpuEngine {
             return Ok((0, false, NcMtpStats::default()));
         }
         if !self.has_native_mtp() {
-            let (n, stop) =
-                self.decode_streaming(first_tok, max_tokens, stop_tokens, cancel, on_token)?;
+            let (n, stop) = self.decode_streaming_with_filter_1685(
+                first_tok,
+                max_tokens,
+                stop_tokens,
+                cancel,
+                row_filter,
+                on_token,
+            )?;
             return Ok((n, stop, NcMtpStats::default()));
         }
 
         let mut stats = NcMtpStats::default();
         let mut emitted = 0usize;
-        let mut cur = first_tok;
+        let mut cur = if let Some(rf) = row_filter.as_deref_mut() {
+            rf(self, None, first_tok)?
+        } else {
+            first_tok
+        };
 
         // Emit the first token produced by prefill
         if stop_tokens.contains(&cur) {
@@ -9912,7 +9978,12 @@ impl NemoChonkGpuEngine {
             };
             if immediate_solo {
                 commit_unsynced = false;
-                cur = self.forward_token_greedy_id_only(cur)?;
+                let raw_next = self.forward_token_greedy_id_only(cur)?;
+                cur = if let Some(rf) = row_filter.as_deref_mut() {
+                    rf(self, None, raw_next)?
+                } else {
+                    raw_next
+                };
                 if stop_tokens.contains(&cur) {
                     return Ok((emitted, true, stats));
                 }
@@ -10377,13 +10448,24 @@ impl NemoChonkGpuEngine {
             stats.total_drafted += actual_draft_n as u64;
 
             // 3. Exact greedy verification (`0-ULP` identical to B=1 solo!)
+            let mut target_preds = target_preds;
             let mut accepted_drafts = 0usize;
-            for d in 0..actual_draft_n.min(NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT) {
-                if nc_prefill_is_last_chunk_1387_ir(target_preds[d] as u64, cands[d + 1] as u64) {
-                    accepted_drafts += 1;
-                    if nc_mtp_depth_idx_valid_1387_ir(d as u64) {
-                        stats.depth_accepts[d] += 1;
+            let draft_limit = actual_draft_n.min(NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT);
+            loop {
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    target_preds[accepted_drafts] =
+                        rf(self, Some(accepted_drafts), target_preds[accepted_drafts])?;
+                }
+                if accepted_drafts < draft_limit
+                    && nc_prefill_is_last_chunk_1387_ir(
+                        target_preds[accepted_drafts] as u64,
+                        cands[accepted_drafts + 1] as u64,
+                    )
+                {
+                    if nc_mtp_depth_idx_valid_1387_ir(accepted_drafts as u64) {
+                        stats.depth_accepts[accepted_drafts] += 1;
                     }
+                    accepted_drafts += 1;
                 } else {
                     break;
                 }
@@ -10762,6 +10844,33 @@ impl NemoChonkGpuEngine {
         max_tokens: usize,
         stop_tokens: &[u32],
         cancel: &AtomicBool,
+        on_token: F,
+    ) -> Result<(usize, bool), String>
+    where
+        F: FnMut(u32),
+    {
+        self.decode_streaming_with_filter_1685(
+            first_tok,
+            max_tokens,
+            stop_tokens,
+            cancel,
+            None,
+            on_token,
+        )
+    }
+
+    /// Issue `#1685`: Solo CUDA Graph streaming decode with optional lazy single-row `ScriptGuard`
+    /// validator (`0 B` D2H on unhit tokens; updates `out_tok_dev` only on disallowed hits).
+    #[allow(clippy::type_complexity)]
+    pub fn decode_streaming_with_filter_1685<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        mut row_filter: Option<
+            &mut dyn FnMut(&mut NemoChonkGpuEngine, Option<usize>, u32) -> Result<u32, String>,
+        >,
         mut on_token: F,
     ) -> Result<(usize, bool), String>
     where
@@ -10770,6 +10879,11 @@ impl NemoChonkGpuEngine {
         if !nc_cursor_has_more_1387_ir(0, max_tokens as u64) {
             return Ok((0, false));
         }
+        let first_tok = if let Some(rf) = row_filter.as_deref_mut() {
+            rf(self, None, first_tok)?
+        } else {
+            first_tok
+        };
         // Issue `#1568`: For `max_tokens == 1`, emit `first_tok` and exit cleanly BEFORE touching
         // `d_pos_dev`/`out_tok_dev` or launching any forward pass, keeping live GPU GDP intact.
         if !nc_cursor_has_more_1387_ir(1, max_tokens as u64) {
@@ -10848,11 +10962,26 @@ impl NemoChonkGpuEngine {
                 }
                 let mut out_bytes = [0u8; 4];
                 self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
-                cur = u32::from_le_bytes(out_bytes);
+                let raw_cur = u32::from_le_bytes(out_bytes);
+                cur = if let Some(rf) = row_filter.as_deref_mut() {
+                    let chosen = rf(self, None, raw_cur)?;
+                    if chosen != raw_cur {
+                        self.out_tok_dev
+                            .copy_from_host_bytes_fenced(&chosen.to_le_bytes())?;
+                    }
+                    chosen
+                } else {
+                    raw_cur
+                };
             } else {
                 // Issue #1303: Step-boundary-only live OS free-VRAM Elastic VMM check (`0-ULP` invariant).
                 let _ = self.poll_elastic_vram_step_boundary()?;
-                cur = self.forward_token_greedy_id_only(cur)?;
+                let raw_cur = self.forward_token_greedy_id_only(cur)?;
+                cur = if let Some(rf) = row_filter.as_deref_mut() {
+                    rf(self, None, raw_cur)?
+                } else {
+                    raw_cur
+                };
             }
         }
         Ok((emitted, false))

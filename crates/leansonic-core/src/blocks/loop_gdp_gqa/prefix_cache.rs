@@ -435,6 +435,12 @@ impl LoopGdpGqaEngine {
         self.read_logits_row_f32_unchecked_1473(row)
     }
 
+    /// Issue `#1685`: Reads a single materialized target/verify logit row `0..DORY2_MAX_VERIFY_B`
+    /// on demand when a `ScriptGuard` disallowed candidate hit requires masked reselection.
+    pub fn read_verify_row_logits_1685(&self, row: usize) -> Result<Vec<f32>, String> {
+        self.read_logits_row_f32_unchecked_1473(row)
+    }
+
     /// Issue `#1473`: Pre-acceptance forbidden-ID exclusion on a single target logit row (`0..b_ver`).
     /// Zero-D2H fast path whenever `*tok != forbid`; when `*tok == forbid`, D2H copies ONLY that
     /// row (`512 KiB`) and re-selects using exact Solo tie/NaN rules (`argmax_excluding_tok_1473`).

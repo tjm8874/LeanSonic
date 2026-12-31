@@ -7796,6 +7796,58 @@ impl SwaGqaDenseNvfp4Engine {
         Ok(out_i32[..b].iter().map(|&x| x as u32).collect())
     }
 
+    /// Issue `#1685`: Reads `self.logits_buf` (`[MG_VOCAB] F32`) to host on demand when a Solo /
+    /// prefill `ScriptGuard` disallowed candidate hit requires masked reselection.
+    pub fn read_slot0_logits_1685(&self) -> Result<Vec<f32>, String> {
+        self.ctx.sync_compute()?;
+        let mut out = vec![0.0f32; MG_VOCAB];
+        self.logits_buf.copy_to_host_f32(&mut out)?;
+        Ok(out)
+    }
+
+    /// Issue `#1685`: Reads row `batch_row` of `self.batch_logits_buf` (`[MG_VOCAB] F32`) on demand
+    /// after `decode_batch_slots` when a slot's greedy candidate hits `ScriptGuard`.
+    pub fn read_batch_slot_logits_1685(&self, batch_row: usize) -> Result<Vec<f32>, String> {
+        let buf = self
+            .batch_logits_buf
+            .as_ref()
+            .ok_or_else(|| "batch_logits_buf not initialized".to_string())?;
+        let off = batch_row
+            .checked_mul(MG_VOCAB * 4)
+            .ok_or_else(|| "batch_row offset overflow".to_string())?;
+        if off + MG_VOCAB * 4 > buf.byte_len {
+            return Err(format!(
+                "read_batch_slot_logits_1685 row {batch_row} out of bounds"
+            ));
+        }
+        self.ctx.sync_compute()?;
+        let mut out = vec![0.0f32; MG_VOCAB];
+        buf.copy_to_host_f32_at(off, &mut out)?;
+        Ok(out)
+    }
+
+    /// Issue `#1685`: Lazily projects `self.norm_buf[row]` (`BF16 [MG_D]`) through `self.lm_head`
+    /// into `self.logits_buf` (`F32 [MG_VOCAB]`) and copies it to host ONLY when speculative
+    /// verify row `row` produces a `ScriptGuard`-disallowed candidate (`0 B` D2H on unhit cycles).
+    pub fn compute_verify_row_logits_1685(&self, row: usize) -> Result<Vec<f32>, String> {
+        let norm_off = row * MG_D * 2;
+        if norm_off + MG_D * 2 > self.norm_buf.byte_len {
+            return Err(format!(
+                "compute_verify_row_logits_1685 row {row} out of bounds"
+            ));
+        }
+        self.launch_nvfp4_gemv(
+            self.ctx.compute_stream,
+            &self.lm_head,
+            self.norm_buf.ptr + norm_off as u64,
+            self.logits_buf.ptr,
+            MG_VOCAB as i32,
+            MG_D as i32,
+            1,
+        )?;
+        self.read_slot0_logits_1685()
+    }
+
     /// Returns `(hits, captures, eager_runs, evictions)` for the DFlash-2 drafter CUDA Graph pool (`#1529`).
     pub fn df2_graph_stats(&self) -> Option<(u64, u64, u64, u64)> {
         self.df2.as_ref().map(|d| d.graph_stats())
@@ -8477,12 +8529,8 @@ impl SwaGqaDenseNvfp4Engine {
             }
 
             let mut accepted = 0usize;
-            for i in 0..(verify_k - 1) {
-                if target_ids[i] == draft_ids[i + 1] {
-                    accepted += 1;
-                } else {
-                    break;
-                }
+            while accepted < verify_k - 1 && target_ids[accepted] == draft_ids[accepted + 1] {
+                accepted += 1;
             }
             if read_probs && !hybrid_extended {
                 self.solo_adaptive.observe(
@@ -8586,6 +8634,33 @@ impl SwaGqaDenseNvfp4Engine {
         use_dflash2: bool,
         stop_tokens: &[u32],
         cancel: &AtomicBool,
+        on_tok: F,
+    ) -> Result<(usize, bool, usize, usize), String>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.decode_streaming_with_filter_1685(
+            first_tok,
+            max_tokens,
+            use_dflash2,
+            stop_tokens,
+            cancel,
+            None,
+            on_tok,
+        )
+    }
+
+    /// Issue `#1685`: Streaming greedy decode (both Solo CUDA Graph and `DFlash-2` wide speculative
+    /// CUDA Graph) with optional lazy single-row `ScriptGuard` validator (`0 B` D2H on unhit tokens).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn decode_streaming_with_filter_1685<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash2: bool,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        mut row_filter: Option<&mut dyn FnMut(&Self, Option<usize>, u32) -> Result<u32, String>>,
         mut on_tok: F,
     ) -> Result<(usize, bool, usize, usize), String>
     where
@@ -8594,6 +8669,11 @@ impl SwaGqaDenseNvfp4Engine {
         if max_tokens == 0 {
             return Ok((0, false, 0, 0));
         }
+        let first_tok = if let Some(rf) = row_filter.as_deref_mut() {
+            rf(self, None, first_tok)?
+        } else {
+            first_tok
+        };
         if stop_tokens.contains(&first_tok) {
             return Ok((0, true, 0, 0));
         }
@@ -8658,7 +8738,26 @@ impl SwaGqaDenseNvfp4Engine {
                 let meta_bytes =
                     unsafe { core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast::<u8>(), 8) };
                 self.step_meta.copy_to_host_bytes(meta_bytes)?;
-                let tok = meta[0] as u32;
+                let raw_tok = meta[0] as u32;
+                let tok = if let Some(rf) = row_filter.as_deref_mut() {
+                    let chosen = rf(self, None, raw_tok)?;
+                    if chosen != raw_tok {
+                        let seed = [chosen as i32, self.pos as i32];
+                        let sbytes =
+                            unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
+                        self.step_meta.copy_from_host_bytes_fenced(sbytes)?;
+                        if self.basin_cfg.is_some() {
+                            let fseed = [chosen as i32, self.full_pos as i32];
+                            let fbytes = unsafe {
+                                core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8)
+                            };
+                            self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+                        }
+                    }
+                    chosen
+                } else {
+                    raw_tok
+                };
                 if stop_tokens.contains(&tok) {
                     return Ok((emitted, true, 0, cycles));
                 }
@@ -8827,8 +8926,12 @@ impl SwaGqaDenseNvfp4Engine {
             }
 
             let mut accepted = 0usize;
-            for i in 0..(verify_k - 1) {
-                if target_ids[i] == draft_ids[i + 1] {
+            loop {
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    target_ids[accepted] =
+                        rf(self, Some(accepted), target_ids[accepted] as u32)? as i32;
+                }
+                if accepted < verify_k - 1 && target_ids[accepted] == draft_ids[accepted + 1] {
                     accepted += 1;
                 } else {
                     break;

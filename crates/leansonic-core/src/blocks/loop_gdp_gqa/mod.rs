@@ -3127,6 +3127,37 @@ impl LoopGdpGqaEngine {
         cancel: &AtomicBool,
         allow_spec: bool,
         forbidden_tok: Option<u32>,
+        on_token: F,
+    ) -> Result<(Vec<u32>, bool, Dory2SpecStats), String>
+    where
+        F: FnMut(u32),
+    {
+        self.decode_loop_draft_streaming_with_filter_1685(
+            first_tok,
+            max_new,
+            gamma,
+            stop_tokens,
+            cancel,
+            allow_spec,
+            forbidden_tok,
+            None,
+            on_token,
+        )
+    }
+
+    /// Issue `#1685`: `loop_draft` + `Suffix` streaming decode with optional lazy single-row
+    /// `ScriptGuard` validator (`0 B` D2H on unhit tokens).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn decode_loop_draft_streaming_with_filter_1685<F>(
+        &mut self,
+        first_tok: u32,
+        max_new: usize,
+        gamma: usize,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        allow_spec: bool,
+        forbidden_tok: Option<u32>,
+        mut row_filter: Option<&mut dyn FnMut(&Self, usize, u32) -> Result<u32, String>>,
         mut on_token: F,
     ) -> Result<(Vec<u32>, bool, Dory2SpecStats), String>
     where
@@ -3158,6 +3189,9 @@ impl LoopGdpGqaEngine {
             while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
                 cur = self.forward_token(cur)?;
                 self.sanitize_target_row_1473(0, &mut cur, forbidden_tok, &mut stats)?;
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    cur = rf(self, 0, cur)?;
+                }
                 if stop_tokens.contains(&cur) {
                     return Ok((out, true, stats));
                 }
@@ -3208,7 +3242,7 @@ impl LoopGdpGqaEngine {
                     if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
                         self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
                     }
-                    let next_tok = self.step_boundary_solo_with_draft_sync_1490(
+                    let mut next_tok = self.step_boundary_solo_with_draft_sync_1490(
                         cur,
                         pos0,
                         tier0,
@@ -3216,6 +3250,9 @@ impl LoopGdpGqaEngine {
                         forbidden_tok,
                         &mut stats,
                     )?;
+                    if let Some(rf) = row_filter.as_deref_mut() {
+                        next_tok = rf(self, 0, next_tok)?;
+                    }
                     if stop_tokens.contains(&next_tok) {
                         return Ok((out, true, stats));
                     }
@@ -3301,7 +3338,7 @@ impl LoopGdpGqaEngine {
                 if let Some((cpos, ctier, csrc)) = pending_catchup_1478.take() {
                     self.flush_pending_catchup_1478(draft_loops, cpos, ctier, csrc)?;
                 }
-                let next_tok = self.step_boundary_solo_with_draft_sync_1490(
+                let mut next_tok = self.step_boundary_solo_with_draft_sync_1490(
                     cur,
                     pos0,
                     tier0,
@@ -3309,6 +3346,9 @@ impl LoopGdpGqaEngine {
                     forbidden_tok,
                     &mut stats,
                 )?;
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    next_tok = rf(self, 0, next_tok)?;
+                }
                 if stop_tokens.contains(&next_tok) {
                     return Ok((out, true, stats));
                 }
@@ -3659,6 +3699,10 @@ impl LoopGdpGqaEngine {
                     forbidden_tok,
                     &mut stats,
                 )?;
+                if let Some(rf) = row_filter.as_deref_mut() {
+                    target_toks[accepted_drafts] =
+                        rf(self, accepted_drafts, target_toks[accepted_drafts])?;
+                }
                 if accepted_drafts < g_this
                     && !stop_tokens.contains(&target_toks[accepted_drafts])
                     && target_toks[accepted_drafts] == draft_toks[accepted_drafts + 1]

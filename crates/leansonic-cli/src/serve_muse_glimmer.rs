@@ -54,6 +54,7 @@ struct MgBatchJob {
     prompt: Vec<u32>,
     max_new: usize,
     reasoning_budget_tokens: Option<usize>,
+    script_filter: leansonic_core::serving::TurnScriptFilter,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -65,6 +66,7 @@ struct MgActiveSlot {
     max_new: usize,
     turn_pipe: ServingTurnPipeline<MuseAtemDialect>,
     budget_active: bool,
+    script_filter: leansonic_core::serving::TurnScriptFilter,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -151,7 +153,7 @@ fn spawn_mg_batch_scheduler(
                 ) {
                     break;
                 }
-                let job = pending.remove(next_idx);
+                let mut job = pending.remove(next_idx);
                 if job.cancel.load(Ordering::Relaxed) {
                     let _ = job.events.send(MgBatchEvent::Done(false));
                     continue;
@@ -160,7 +162,21 @@ fn spawn_mg_batch_scheduler(
                 let slot = free_slots.pop().unwrap();
                 engine.reset_slot(slot);
                 match engine.prefill_slot(slot, &job.prompt) {
-                    Ok(first_tok) => {
+                    Ok(raw_first_tok) => {
+                        let first_tok = match job.script_filter.filter_and_observe_token(
+                            raw_first_tok,
+                            MG_STOP_TOKENS[0],
+                            |id| tok.is_special_token(id),
+                            |id| tok.decode_token_bytes(id),
+                            || engine.read_slot0_logits_1685(),
+                        ) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                let _ = job.events.send(MgBatchEvent::Error(e));
+                                free_slots.push(slot);
+                                continue;
+                            }
+                        };
                         let hit_stop = mg_is_stop_tok_1236_ir(first_tok as u64);
                         let _ = job.events.send(MgBatchEvent::Token(first_tok));
                         if mg_batch_prefill_done_1236_ir(hit_stop, job.max_new as u64) {
@@ -186,6 +202,7 @@ fn spawn_mg_batch_scheduler(
                                 max_new: job.max_new,
                                 turn_pipe,
                                 budget_active,
+                                script_filter: job.script_filter,
                                 events: job.events,
                                 cancel: job.cancel,
                             });
@@ -224,7 +241,8 @@ fn spawn_mg_batch_scheduler(
             let toks: Vec<u32> = active.iter().map(|a| a.cur_tok).collect();
             // Concurrent Batched DFlash-2 (v3.7.0 Lever 5b): emits 1..=16 exact greedy tokens/slot
             // per step — also flushes `<|header_start|>to=self<|message|>` + first visible text in 1 cycle!
-            if use_dflash2 && engine.can_decode_batch_df2(&slots) {
+            let any_script_filter = active.iter().any(|a| a.script_filter.is_enabled());
+            if use_dflash2 && !any_script_filter && engine.can_decode_batch_df2(&slots) {
                 match engine.decode_batch_slots_df2(&slots, &toks) {
                     Ok(acc_all) => {
                         let mut i = 0;
@@ -360,8 +378,24 @@ fn spawn_mg_batch_scheduler(
                             let mut i = 0;
                             let mut out_idx = 0;
                             while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
-                                let tok_id = next_toks[out_idx];
+                                let raw_tok_id = next_toks[out_idx];
+                                let batch_row = out_idx;
                                 out_idx += 1;
+                                let tok_id = match active[i].script_filter.filter_and_observe_token(
+                                    raw_tok_id,
+                                    MG_STOP_TOKENS[0],
+                                    |id| tok.is_special_token(id),
+                                    |id| tok.decode_token_bytes(id),
+                                    || engine.read_batch_slot_logits_1685(batch_row),
+                                ) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        let done = active.remove(i);
+                                        let _ = done.events.send(MgBatchEvent::Error(e));
+                                        free_slots.push(done.slot);
+                                        continue;
+                                    }
+                                };
                                 let hit_stop = mg_is_stop_tok_1236_ir(tok_id as u64);
                                 active[i].cur_tok = tok_id;
                                 active[i].emitted += 1;
@@ -620,6 +654,8 @@ pub struct MuseGlimmerServingBackend {
     mode: MgEngineMode,
     tok: Arc<QwenBpeTokenizer>,
     default_effort: String,
+    default_script_filter: leansonic_core::serving::ScriptFilterMode,
+    script_bitsets: Arc<leansonic_core::serving::CjkScriptBitsetCache>,
     use_dflash2: bool,
     max_ctx: usize,
     model_id: String,
@@ -667,11 +703,24 @@ impl MuseGlimmerServingBackend {
             mode,
             tok,
             default_effort,
+            default_script_filter: leansonic_core::serving::ScriptFilterMode::Off,
+            script_bitsets: Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new()),
             use_dflash2: has_df2,
             max_ctx,
             model_id: "muse-glimmer-1.5-30b-nvfp4".to_string(),
             label,
         }
+    }
+
+    pub fn with_script_filter(mut self, mode: leansonic_core::serving::ScriptFilterMode) -> Self {
+        self.default_script_filter = mode;
+        self.script_bitsets.prewarm_for_mode(
+            mode,
+            leansonic_core::generated_spec::MG_VOCAB_SSOT,
+            |id| self.tok.is_special_token(id),
+            |id| self.tok.decode_token_bytes(id),
+        );
+        self
     }
 
     fn encode_req(&self, req: &GenerationRequest) -> Vec<u32> {
@@ -801,10 +850,20 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 let mut global_valid_prefix = 0usize;
                 let mut swa_exact_first_tok: Option<u32> = None;
                 let swa_ckpt_enabled = prefix_state.swa_ckpts.max_slots() > 0;
+                let mut turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+                    self.default_script_filter,
+                    req,
+                    &self.script_bitsets,
+                    leansonic_core::generated_spec::MG_VOCAB_SSOT,
+                    |id| self.tok.is_special_token(id),
+                    |id| self.tok.decode_token_bytes(id),
+                );
+                let sf_enabled = turn_sf.is_enabled();
                 let is_plain_greedy_exact_1536 = req.tools.is_empty()
                     && req.tool_choice.is_none()
                     && req.reasoning_budget_tokens.is_none()
                     && req.response_format.is_none()
+                    && !sf_enabled
                     && max_new > 1;
                 if reuse_len == 0 && swa_ckpt_enabled && !engine.basin_enabled() {
                     global_valid_prefix =
@@ -1064,15 +1123,35 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 let (em, hs) = if req.reasoning_budget_tokens.is_none()
                     && single_turn.tool_enforcer_ref().is_none()
                 {
-                    let (em, hs, _acc, _cyc) = engine.decode_streaming(
+                    let tok_ref = &self.tok;
+                    let mut rf = |eng: &MuseGlimmerGpuEngine, row_opt: Option<usize>, cand: u32| {
+                        turn_sf.filter_and_observe_token(
+                            cand,
+                            MG_STOP_TOKENS[0],
+                            |id| tok_ref.is_special_token(id),
+                            |id| tok_ref.decode_token_bytes(id),
+                            || match row_opt {
+                                Some(r) => eng.compute_verify_row_logits_1685(r),
+                                None => eng.read_slot0_logits_1685(),
+                            },
+                        )
+                    };
+                    let rf_opt: leansonic_core::serving::RowScriptFilter1685<
+                        '_,
+                        MuseGlimmerGpuEngine,
+                        Option<usize>,
+                    > = if sf_enabled { Some(&mut rf) } else { None };
+                    let (em, hs, _acc, _cyc) = engine.decode_streaming_with_filter_1685(
                         first_tok,
                         max_new,
                         self.use_dflash2,
                         &MG_STOP_TOKENS,
                         &cancel,
+                        rf_opt,
                         |tok_id| {
                             token_ids.push(tok_id as usize);
                             dec.push_token(&self.tok, tok_id, &mut *on_event);
+                            true
                         },
                     )?;
                     (em, hs)
@@ -1221,6 +1300,14 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 (em, hs)
             }
             MgEngineMode::Batched(tx_mtx) => {
+                let turn_sf = leansonic_core::serving::TurnScriptFilter::for_request(
+                    self.default_script_filter,
+                    req,
+                    &self.script_bitsets,
+                    leansonic_core::generated_spec::MG_VOCAB_SSOT,
+                    |id| self.tok.is_special_token(id),
+                    |id| self.tok.decode_token_bytes(id),
+                );
                 let (ev_tx, ev_rx) = mpsc::channel();
                 {
                     let tx = tx_mtx
@@ -1230,6 +1317,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         prompt: prompt_ids,
                         max_new,
                         reasoning_budget_tokens: req.reasoning_budget_tokens,
+                        script_filter: turn_sf,
                         events: ev_tx,
                         cancel: cancel.clone(),
                     })
