@@ -3013,8 +3013,30 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
     let d_out_gx4 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
     let d_out_bm128 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
 
-    // Issue #1696 Track 1: Tile-first `(q_tiles, k_stripes)` grid + `ldmatrix.x4` B-fragment loads.
-    for &(gy_stripes, d_out) in &[(1u32, d_out_gx1.ptr), (4u32, d_out_gx4.ptr)] {
+    // Issue #1696 Track 1+2: Tile-first `(q_tiles, k_stripes)` grid (`BM=32` & `BM=128`).
+    for &(func, gx, gy_stripes, blk, d_out) in &[
+        (
+            fns.pf_qsa_score_blocks_tc.func,
+            b.div_ceil(32) as u32,
+            1u32,
+            256u32,
+            d_out_gx1.ptr,
+        ),
+        (
+            fns.pf_qsa_score_blocks_tc.func,
+            b.div_ceil(32) as u32,
+            4u32,
+            256u32,
+            d_out_gx4.ptr,
+        ),
+        (
+            fns.pf_qsa_score_blocks_tc_bm128_1696.func,
+            b.div_ceil(128) as u32,
+            3u32,
+            512u32,
+            d_out_bm128.ptr,
+        ),
+    ] {
         let mut pq = d_q.ptr;
         let mut pk = d_k.ptr;
         let mut sp = start_pos;
@@ -3032,11 +3054,11 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_qsa_score_blocks_tc.func,
-                    b.div_ceil(32) as u32,
+                    func,
+                    gx,
                     gy_stripes,
                     1,
-                    256,
+                    blk,
                     1,
                     1,
                     0,
@@ -3050,48 +3072,6 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
             check_cu(
                 (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
                 "sync(score_1696)",
-            )
-            .unwrap();
-        }
-    }
-    // Issue #1696 Track 2: `BM = 128` (`512` threads, `4x` pooled-key reuse) `0-ULP` parity check
-    // (including non-multiple-of-128 query tail `b`)!
-    {
-        let mut pq = d_q.ptr;
-        let mut pk = d_k.ptr;
-        let mut sp = start_pos;
-        let mut bi = b as i32;
-        let mut ms = mstride as i32;
-        let mut po = d_out_bm128.ptr;
-        let mut args: [*mut c_void; 6] = [
-            (&mut pq as *mut CUdeviceptr).cast(),
-            (&mut pk as *mut CUdeviceptr).cast(),
-            (&mut sp as *mut i32).cast(),
-            (&mut bi as *mut i32).cast(),
-            (&mut ms as *mut i32).cast(),
-            (&mut po as *mut CUdeviceptr).cast(),
-        ];
-        unsafe {
-            check_cu(
-                (ctx.api.cuLaunchKernel)(
-                    fns.pf_qsa_score_blocks_tc_bm128_1696.func,
-                    b.div_ceil(128) as u32,
-                    3,
-                    1,
-                    512,
-                    1,
-                    1,
-                    0,
-                    std::ptr::null_mut(),
-                    args.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ),
-                "launch(pf_qsa_score_blocks_tc_bm128_1696)",
-            )
-            .unwrap();
-            check_cu(
-                (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
-                "sync(score_bm128_1696)",
             )
             .unwrap();
         }
