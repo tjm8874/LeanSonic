@@ -3011,8 +3011,10 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
     .unwrap();
     let d_out_gx1 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
     let d_out_gx4 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
+    let d_out_bm128 = DeviceBuf::alloc_zeroed(&ctx, b * mstride * 4).unwrap();
 
-    for &(gx, d_out) in &[(1u32, d_out_gx1.ptr), (4u32, d_out_gx4.ptr)] {
+    // Issue #1696 Track 1: Tile-first `(q_tiles, k_stripes)` grid + `ldmatrix.x4` B-fragment loads.
+    for &(gy_stripes, d_out) in &[(1u32, d_out_gx1.ptr), (4u32, d_out_gx4.ptr)] {
         let mut pq = d_q.ptr;
         let mut pk = d_k.ptr;
         let mut sp = start_pos;
@@ -3031,8 +3033,8 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
                     fns.pf_qsa_score_blocks_tc.func,
-                    gx,
                     b.div_ceil(32) as u32,
+                    gy_stripes,
                     1,
                     256,
                     1,
@@ -3042,12 +3044,54 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
                     args.as_mut_ptr(),
                     std::ptr::null_mut(),
                 ),
-                "launch(pf_qsa_score_blocks_tc_748)",
+                "launch(pf_qsa_score_blocks_tc_1696)",
             )
             .unwrap();
             check_cu(
                 (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
-                "sync(score_748)",
+                "sync(score_1696)",
+            )
+            .unwrap();
+        }
+    }
+    // Issue #1696 Track 2: `BM = 128` (`512` threads, `4x` pooled-key reuse) `0-ULP` parity check
+    // (including non-multiple-of-128 query tail `b`)!
+    {
+        let mut pq = d_q.ptr;
+        let mut pk = d_k.ptr;
+        let mut sp = start_pos;
+        let mut bi = b as i32;
+        let mut ms = mstride as i32;
+        let mut po = d_out_bm128.ptr;
+        let mut args: [*mut c_void; 6] = [
+            (&mut pq as *mut CUdeviceptr).cast(),
+            (&mut pk as *mut CUdeviceptr).cast(),
+            (&mut sp as *mut i32).cast(),
+            (&mut bi as *mut i32).cast(),
+            (&mut ms as *mut i32).cast(),
+            (&mut po as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.pf_qsa_score_blocks_tc_bm128_1696.func,
+                    b.div_ceil(128) as u32,
+                    3,
+                    1,
+                    512,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                "launch(pf_qsa_score_blocks_tc_bm128_1696)",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuStreamSynchronize)(std::ptr::null_mut()),
+                "sync(score_bm128_1696)",
             )
             .unwrap();
         }
@@ -3055,6 +3099,7 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
 
     let mut out_gx1 = vec![0.0f32; b * mstride];
     let mut out_gx4 = vec![0.0f32; b * mstride];
+    let mut out_bm128 = vec![0.0f32; b * mstride];
     unsafe {
         check_cu(
             (ctx.api.cuMemcpyDtoH_v2)(
@@ -3074,13 +3119,27 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
             "DtoH(gx4)",
         )
         .unwrap();
+        check_cu(
+            (ctx.api.cuMemcpyDtoH_v2)(
+                out_bm128.as_mut_ptr().cast(),
+                d_out_bm128.ptr,
+                out_bm128.len() * 4,
+            ),
+            "DtoH(bm128)",
+        )
+        .unwrap();
     }
-    // 1. Persistent `gx=1` vs `gx=4` must be 100% 0-ULP bit-exact!
+    // 1. Persistent `gy=1` vs `gy=4` vs `BM=128 (gy=3)` must be 100% 0-ULP bit-exact!
     for i in 0..out_gx1.len() {
         assert_eq!(
             out_gx1[i].to_bits(),
             out_gx4[i].to_bits(),
-            "q4_pf_qsa_score_blocks_tc persistent gx=1 vs gx=4 0-ULP mismatch at {i}"
+            "q4_pf_qsa_score_blocks_tc persistent gy=1 vs gy=4 0-ULP mismatch at {i}"
+        );
+        assert_eq!(
+            out_gx1[i].to_bits(),
+            out_bm128[i].to_bits(),
+            "q4_pf_qsa_score_blocks_tc BM=32 vs BM=128 (#1696) 0-ULP mismatch at {i}"
         );
     }
     // 2. Match CPU FP16-dequant reference within FP16 MMA accumulation tolerance (<1e-4) + exact 0 outside nb_q!

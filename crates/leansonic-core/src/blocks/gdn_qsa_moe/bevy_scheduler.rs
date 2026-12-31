@@ -3628,4 +3628,23 @@ mod tests {
         assert_eq!(sc_a.remapped.len(), ids.len());
         assert_eq!(sc_b.remapped, vec![0x7f7f_7f7f]);
     }
+
+    #[test]
+    fn qsa_tile_first_grid_and_bm128_1696_contracts() {
+        use crate::generated_low_ir::{
+            q4_qsa_score_tile_first_grid_x_1696_ir, q4_qsa_score_tile_first_grid_y_1696_ir,
+            q4_qsa_score_use_bm128_1696_ir,
+        };
+        // #1696: BM=128 selection & tile-first grid bounds (`1 <= gy <= 65535`):
+        assert!(!q4_qsa_score_use_bm128_1696_ir(1, 768));
+        assert!(!q4_qsa_score_use_bm128_1696_ir(2, 192));
+        assert!(q4_qsa_score_use_bm128_1696_ir(2, 256));
+        assert!(q4_qsa_score_use_bm128_1696_ir(2, 768));
+        assert_eq!(q4_qsa_score_tile_first_grid_x_1696_ir(135, false), 5);
+        assert_eq!(q4_qsa_score_tile_first_grid_x_1696_ir(768, true), 6);
+        let gy_64k = q4_qsa_score_tile_first_grid_y_1696_ir(16_384, 96, 6, true);
+        assert_eq!(gy_64k, 16);
+        let gy_huge = q4_qsa_score_tile_first_grid_y_1696_ir(10_000_000, 100_000, 1, false);
+        assert!((1..=65_535).contains(&gy_huge));
+    }
 }

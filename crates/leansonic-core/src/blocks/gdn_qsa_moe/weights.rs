@@ -2650,6 +2650,7 @@ impl Qwen4GpuEngine {
             weaver_rb_total: 0,
             bevy_enabled: true,
             bevy_cache: std::cell::RefCell::new(init_bevy_cache),
+            qsa_score_mode_1696: 2,
             moe_calib_capture: std::cell::RefCell::new(None),
             ple_prev1: Q4_PLE_EOS_ID,
             ple_prev2: Q4_PLE_EOS_ID,

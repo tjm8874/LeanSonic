@@ -25,11 +25,11 @@ use crate::generated_low_ir::{
     mg_16gb_auto_resident_layers_1293_ir, mg_basin_stage_kv_offset_1298_ir,
     mg_basin_stage_layer_mode_1298_ir, mg_basin_stage_pool_slot_offset_1298_ir,
     mg_basin_stage_reuse_k_1298_ir, mg_basin_stage_stream_end_1298_ir, mg_batch_max_slots_1236_ir,
-    mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir, mg_df2_qkv_grid_x_1256_ir,
-    mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
-    mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
-    mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
-    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir,
+    mg_batch_slots_valid_1236_ir, mg_decimal_series_eligible_1675_ir,
+    mg_df2_adaptive_verify_k_v370_ir, mg_df2_qkv_grid_x_1256_ir, mg_df2_splitkv_align4_1272_ir,
+    mg_df2_splitkv_base_splits_1272_ir, mg_df2_splitkv_block_tiles_1272_ir,
+    mg_df2_splitkv_prune_eligible_1272_ir, mg_df2_splitkv_used_splits_1272_ir,
+    mg_df2_use_kv5l_gemv_1256_ir, mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir,
     mg_fused_scale_argmax_batch_ok_1442_ir, mg_greedy_wide_verify_cap_1311_ir,
     mg_hybrid_next_backoff_1662_ir, mg_hybrid_next_cooldown_1662_ir,
     mg_hybrid_suffix_ext_eligible_1662_ir, mg_is_batched_mode_1236_ir,
@@ -62,13 +62,13 @@ use crate::generated_spec::{
     MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT, MG_MIN_SPLITKV_SPLITS_SSOT,
     MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT, MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT,
     MG_RECENT_TOKENS_CAP_1442_SSOT, MG_RECENT_TOKENS_DRAIN_1442_SSOT,
-    MG_SOLO_ADAPTIVE_MIN_POS_SSOT, MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT,
-    MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT, MG_WIDE_VERIFY_BUCKETS_1311_SSOT,
-    MG_WIDE_VERIFY_MAX_B_1311_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
+    MG_SOLO_ADAPTIVE_MIN_POS_SSOT, MG_SOLO_VERIFY_BUCKETS_SSOT, MG_STOP_TOKENS_SSOT,
+    MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT,
+    MG_WIDE_VERIFY_BUCKETS_1311_SSOT, MG_WIDE_VERIFY_MAX_B_1311_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
 use crate::pattern_extrap::{
-    extrapolate_hybrid_suffix_1662, extrapolate_pattern_tokens, extrapolate_verbatim_suffix_tokens,
-    pattern_extrap_env_enabled,
+    extrapolate_decimal_series_1675, extrapolate_hybrid_suffix_1662, extrapolate_pattern_tokens,
+    extrapolate_verbatim_suffix_tokens, pattern_extrap_env_enabled, DecimalTokenTable1675,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -1484,6 +1484,13 @@ pub struct SwaGqaDenseNvfp4Engine {
     pattern_extrap: bool,
     /// Issue `#1662`: toggles post-DFlash-2 hybrid suffix extension (`B=32`) + pre-draft `copy_consensus` (for isolated same-binary ABBA).
     hybrid_suffix_1662: bool,
+    /// Issue `#1675`: host-only (`~16 KiB <= 64 KiB`, `+0 B` VRAM) `0..=999` 1-token roundtrip lookup.
+    decimal_table_1675: Option<Arc<DecimalTokenTable1675>>,
+    /// Issue `#1675`: toggles 4-period (`p ∈ 32..=128`) decimal-difference `31`-token extrapolation (`B=32` verify).
+    decimal_series_1675: bool,
+    /// Issue `#1675`: exact count of committed output tokens in the active decode turn (excludes prompt & prior turns).
+    turn_committed_count_1675: usize,
+    last_decimal_series_skip_cycles_1675: usize,
     recent_tokens: Vec<u32>,
     last_pattern_skip_cycles: usize,
     last_hybrid_ext_cycles: usize,
@@ -1831,6 +1838,22 @@ impl SwaGqaDenseNvfp4Engine {
         let fns = MgKernelFns::compile(&ctx, cuda_src)?;
         let st = ShardedSafeTensors::open_dir(dir)
             .map_err(|e| format!("ShardedSafeTensors::open_dir: {e}"))?;
+        let decimal_table_1675 = {
+            let tok_path = dir.join("tokenizer.json");
+            if tok_path.exists() {
+                crate::qwen_bpe::QwenBpeTokenizer::load_from_file(&tok_path)
+                    .ok()
+                    .map(|tok| {
+                        Arc::new(DecimalTokenTable1675::from_qwen_bpe(
+                            &tok,
+                            MG_VOCAB,
+                            &MG_STOP_TOKENS_SSOT,
+                        ))
+                    })
+            } else {
+                None
+            }
+        };
 
         let lt_ws_bytes: usize = 32 * 1024 * 1024;
         let cublaslt = CublasLtNvfp4::try_load(lt_ws_bytes);
@@ -2330,6 +2353,10 @@ impl SwaGqaDenseNvfp4Engine {
             last_batched_df2_splits: (0, 0),
             pattern_extrap: pattern_extrap_env_enabled(),
             hybrid_suffix_1662: pattern_extrap_env_enabled(),
+            decimal_table_1675,
+            decimal_series_1675: pattern_extrap_env_enabled(),
+            turn_committed_count_1675: 0,
+            last_decimal_series_skip_cycles_1675: 0,
             recent_tokens: Vec::with_capacity(2048),
             last_pattern_skip_cycles: 0,
             last_hybrid_ext_cycles: 0,
@@ -2416,11 +2443,22 @@ impl SwaGqaDenseNvfp4Engine {
     pub fn set_pattern_extrap(&mut self, enable: bool) {
         self.pattern_extrap = enable;
         self.hybrid_suffix_1662 = enable;
+        self.decimal_series_1675 = enable;
     }
 
     /// Toggles ONLY `#1662` hybrid suffix extension + pre-draft `copy_consensus` while leaving `#1311` intact (for isolated single-lever ABBA).
     pub fn set_hybrid_suffix_1662(&mut self, enable: bool) {
         self.hybrid_suffix_1662 = enable;
+    }
+
+    /// Toggles ONLY `#1675` 4-period (`p ∈ 32..=128`) `0..999` decimal-difference `B=32` extrapolation (for isolated single-lever ABBA).
+    pub fn set_decimal_series_1675(&mut self, enable: bool) {
+        self.decimal_series_1675 = enable;
+    }
+
+    /// Number of cycles in the last `decode_dflash2_n` / `decode_streaming` call that skipped `DFlash-2` via `#1675` decimal-series extrapolation.
+    pub fn last_decimal_series_skip_cycles_1675(&self) -> usize {
+        self.last_decimal_series_skip_cycles_1675
     }
 
     /// Toggles `#1342` solo/wide-verify Split-KV (`B=1` SWA + `B=32..64` wide verify, `+0 B` VRAM)
@@ -2448,6 +2486,7 @@ impl SwaGqaDenseNvfp4Engine {
 
     fn push_recent_tokens(&mut self, toks: &[u32]) {
         const MAX_RECENT: usize = MG_RECENT_TOKENS_CAP_1442_SSOT;
+        self.turn_committed_count_1675 = 0;
         if mg_recent_tokens_bulk_replace_1442_ir(toks.len() as u64, MAX_RECENT as u64) {
             self.recent_tokens.clear();
             self.recent_tokens
@@ -2471,13 +2510,18 @@ impl SwaGqaDenseNvfp4Engine {
             self.recent_tokens.drain(..MG_RECENT_TOKENS_DRAIN_1442_SSOT);
         }
         self.recent_tokens.push(tok);
+        self.turn_committed_count_1675 = self
+            .turn_committed_count_1675
+            .saturating_add(1)
+            .min(self.recent_tokens.len());
     }
 
     /// Attempts zero-weight greedy pattern extrapolation (`Repeat` / `PeriodicCycle` / `ConstantStep` /
-    /// `PeriodicStep`, `#1311`) or high-confidence periodic verbatim suffix copy (`match_len >= 20`)
+    /// `PeriodicStep`, `#1311`), high-confidence periodic verbatim suffix copy (`match_len >= 20`),
+    /// multi-occurrence consensus copy (`#1662`), or 4-period `0..999` decimal-series extrapolation (`#1675`)
     /// to bypass 5-layer `DFlash-2` drafting and run wide verify (`B=16/32/64`).
-    /// Returns `Some((bucket_idx, verify_k, draft_ids))` when Lean 4 `mg_should_skip_next_df2_draft_1311_ir`
-    /// approves the skip.
+    /// Returns `Some((bucket_idx, verify_k, draft_ids, used_decimal_1675))` when Lean 4
+    /// `mg_should_skip_next_df2_draft_1311_ir` approves the skip.
     fn try_propose_pattern_wide(
         &self,
         anchor: u32,
@@ -2485,7 +2529,8 @@ impl SwaGqaDenseNvfp4Engine {
         prev_used_pattern: bool,
         prev_full_accept: bool,
         suffix_cooldown: usize,
-    ) -> Option<(usize, usize, [i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT])> {
+        has_row_filter: bool,
+    ) -> Option<(usize, usize, [i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT], bool)> {
         if !self.pattern_extrap {
             return None;
         }
@@ -2507,6 +2552,7 @@ impl SwaGqaDenseNvfp4Engine {
             return None;
         }
         let max_draft = wide_cap - 1;
+        let mut used_decimal_1675 = false;
         let prop_tokens: Vec<u32> = if let Some(prop) = extrapolate_pattern_tokens(
             &self.recent_tokens,
             &[],
@@ -2518,32 +2564,69 @@ impl SwaGqaDenseNvfp4Engine {
         ) {
             prop.tokens
         } else if !prev_used_pattern || prev_full_accept {
-            if let Some(verb) =
+            // Check 4-period `0..999` decimal-difference series (`#1675`) BEFORE pure verbatim
+            // copy (`extrapolate_verbatim_suffix_tokens` / `copy_consensus`): whenever 4 blocks
+            // (`p ∈ 32..=128`) have `>= 1` constant-step decimal column (`d1 == d2 == d3 != 0`),
+            // a verbatim suffix/consensus copy across phase-shifted invariant template spans
+            // would either copy a stale historical number or truncate to `~15` invariant tokens
+            // inside a `B = 32` verify bucket and trigger partial-reject cooldown!
+            let mut dec_opt: Option<Vec<u32>> = None;
+            let turn_start = self
+                .recent_tokens
+                .len()
+                .saturating_sub(self.turn_committed_count_1675);
+            let turn_slice = &self.recent_tokens[turn_start..];
+            if mg_decimal_series_eligible_1675_ir(
+                self.decimal_series_1675,
+                true,
+                has_row_filter,
+                self.max_slots as u64,
+                suffix_cooldown as u64,
+                prev_used_pattern,
+                prev_full_accept,
+                wide_cap as u64,
+                turn_slice.len() as u64,
+            ) {
+                if let Some(ref tbl) = self.decimal_table_1675 {
+                    if let Some((_period, dec_toks)) =
+                        extrapolate_decimal_series_1675(turn_slice, tbl)
+                    {
+                        used_decimal_1675 = true;
+                        dec_opt = Some(dec_toks.to_vec());
+                    }
+                }
+            }
+            if let Some(dec_vec) = dec_opt {
+                dec_vec
+            } else if let Some(verb) =
                 extrapolate_verbatim_suffix_tokens(&self.recent_tokens, 20, max_draft)
             {
                 verb
-            } else if self.hybrid_suffix_1662
-                && suffix_cooldown == 0
-                && self.recent_tokens.len() >= 2
-            {
-                // Issue `#1662`: Multi-occurrence consensus copy (`SuffixDrafter::copy_consensus`, `#979`):
-                // truncates at divergent variable slots when `>= 2` occurrences exist (letting JSON
-                // templates fall through to `DFlash-2` + gapped suffix extension), while unlocking
-                // `B = 32` zero-drafter copy on unique `>= 10`-token multi-turn prompt/code blocks!
-                let hist = &self.recent_tokens[..self.recent_tokens.len() - 1];
-                let cons = crate::spec_curvek::SuffixDrafter::copy_consensus(
-                    hist,
-                    anchor,
-                    4,
-                    31.min(max_draft),
-                    max_draft,
-                );
-                if cons.is_empty() {
-                    return None;
-                }
-                cons
             } else {
-                return None;
+                let mut cons_opt: Option<Vec<u32>> = None;
+                if self.hybrid_suffix_1662 && suffix_cooldown == 0 && self.recent_tokens.len() >= 2
+                {
+                    let hist = &self.recent_tokens[..self.recent_tokens.len() - 1];
+                    let cons = crate::spec_curvek::SuffixDrafter::copy_consensus(
+                        hist,
+                        anchor,
+                        4,
+                        31.min(max_draft),
+                        max_draft,
+                    );
+                    if !cons.is_empty()
+                        && mg_should_skip_next_df2_draft_1311_ir(
+                            prev_used_pattern,
+                            prev_full_accept,
+                            cons.len() as u64,
+                            rem_ctx as u64,
+                            rem_full_ctx as u64,
+                        )
+                    {
+                        cons_opt = Some(cons);
+                    }
+                }
+                cons_opt?
             }
         } else {
             return None;
@@ -2571,7 +2654,7 @@ impl SwaGqaDenseNvfp4Engine {
         for i in 0..take {
             draft_ids[i + 1] = prop_tokens[i] as i32;
         }
-        Some((bucket_idx, verify_k, draft_ids))
+        Some((bucket_idx, verify_k, draft_ids, used_decimal_1675))
     }
 
     /// Issue `#1662`: Conditionally extends a 16-wide `DFlash-2` block (`draft_ids[0..16]`) to
@@ -2774,7 +2857,9 @@ impl SwaGqaDenseNvfp4Engine {
         self.full_pos = 0;
         self.written_high_water = 0;
         self.recent_tokens.clear();
+        self.turn_committed_count_1675 = 0;
         self.last_pattern_skip_cycles = 0;
+        self.last_decimal_series_skip_cycles_1675 = 0;
         self.last_hybrid_ext_cycles = 0;
         self.last_verify_lm_head_calls = 0;
         if let Some(p0) = self.slot_pos.first_mut() {
@@ -2793,6 +2878,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
+        self.turn_committed_count_1675 = 0;
     }
 
     pub fn max_slots(&self) -> usize {
@@ -2872,6 +2958,7 @@ impl SwaGqaDenseNvfp4Engine {
             self.full_pos = self.slot_full_pos[0];
             let keep = self.recent_tokens.len().saturating_sub(n_drop);
             self.recent_tokens.truncate(keep);
+            self.turn_committed_count_1675 = self.turn_committed_count_1675.saturating_sub(n_drop);
         }
     }
 
@@ -3007,6 +3094,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
+        self.turn_committed_count_1675 = 0;
     }
 
     /// Issue `#1425`: Capture complete slot-0 BF16 KV state (13 Global layers `[0..pos)` +
@@ -3287,6 +3375,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
+        self.turn_committed_count_1675 = 0;
         self.ctx.sync_compute()
     }
 
@@ -4055,6 +4144,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
+        self.turn_committed_count_1675 = 0;
         self.ctx.sync_compute()
     }
 
@@ -8379,6 +8469,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
         let mut out = Vec::with_capacity(n_gen);
         out.push(first_tok);
+        self.turn_committed_count_1675 = 0;
         self.push_recent_token(first_tok);
         let mut anchor = first_tok;
         let mut total_accepted = 0usize;
@@ -8389,6 +8480,7 @@ impl SwaGqaDenseNvfp4Engine {
         let mut suffix_cooldown = 0usize;
         let mut suffix_backoff = 1usize;
         self.last_pattern_skip_cycles = 0;
+        self.last_decimal_series_skip_cycles_1675 = 0;
         self.last_hybrid_ext_cycles = 0;
 
         while out.len() < n_gen {
@@ -8398,7 +8490,7 @@ impl SwaGqaDenseNvfp4Engine {
             let rem_new = n_gen.saturating_sub(out.len()) + 1;
             let t_cycle = Instant::now();
 
-            // 1. Issue #1311 / #1662: Try zero-weight greedy pattern extrapolation / consensus copy + wide verify (`B=16/32/64`),
+            // 1. Issue #1311 / #1662 / #1675: Try zero-weight greedy pattern extrapolation / consensus copy / 4-period decimal series + wide verify (`B=16/32/64`),
             //    skipping 5-layer `DFlash-2` drafting completely when Lean 4 `mg_should_skip_next_df2_draft_1311_ir` approves!
             let mut draft_ids = [0i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
             let mut draft_probs = [0.0f32; DF2_BLOCK - 1];
@@ -8409,12 +8501,13 @@ impl SwaGqaDenseNvfp4Engine {
                 hybrid_extended,
                 have_host_draft_ids,
                 read_probs,
-            ) = if let Some((b_idx, vk, pat_ids)) = self.try_propose_pattern_wide(
+            ) = if let Some((b_idx, vk, pat_ids, used_dec)) = self.try_propose_pattern_wide(
                 anchor,
                 rem_new,
                 prev_used_pattern,
                 prev_full_accept,
                 suffix_cooldown,
+                false,
             ) {
                 draft_ids = pat_ids;
                 let copy_bytes = vk * 4;
@@ -8427,6 +8520,9 @@ impl SwaGqaDenseNvfp4Engine {
                     .draft_ids_buf
                     .copy_from_host_bytes_fenced(db)?;
                 self.last_pattern_skip_cycles += 1;
+                if used_dec {
+                    self.last_decimal_series_skip_cycles_1675 += 1;
+                }
                 (b_idx, vk, true, false, true, false)
             } else {
                 let rp = self.solo_adaptive.should_read_probs(pos_before);
@@ -8771,6 +8867,7 @@ impl SwaGqaDenseNvfp4Engine {
         }
 
         // DFlash-2 adaptive + greedy pattern wide verify CUDA Graph streaming decode (`{2, 4, 8, 16, 32, 64}`, `#1260` / `#1311`)
+        self.turn_committed_count_1675 = 0;
         self.push_recent_token(first_tok);
         let mut anchor = first_tok;
         let mut total_accepted = 0usize;
@@ -8781,7 +8878,9 @@ impl SwaGqaDenseNvfp4Engine {
         let mut suffix_cooldown = 0usize;
         let mut suffix_backoff = 1usize;
         self.last_pattern_skip_cycles = 0;
+        self.last_decimal_series_skip_cycles_1675 = 0;
         self.last_hybrid_ext_cycles = 0;
+        let has_row_filter = row_filter.is_some();
         while emitted < max_tokens && !cancel.load(Ordering::Relaxed) {
             if !mg_pos_fits_ctx_1236_ir(self.pos as u64, DF2_BLOCK as u64, self.max_ctx as u64)
                 || (self.basin_cfg.is_some()
@@ -8808,12 +8907,13 @@ impl SwaGqaDenseNvfp4Engine {
                 hybrid_extended,
                 have_host_draft_ids,
                 read_probs,
-            ) = if let Some((b_idx, vk, pat_ids)) = self.try_propose_pattern_wide(
+            ) = if let Some((b_idx, vk, pat_ids, used_dec)) = self.try_propose_pattern_wide(
                 anchor,
                 rem_new,
                 prev_used_pattern,
                 prev_full_accept,
                 suffix_cooldown,
+                has_row_filter,
             ) {
                 draft_ids = pat_ids;
                 let copy_bytes = vk * 4;
@@ -8826,6 +8926,9 @@ impl SwaGqaDenseNvfp4Engine {
                     .draft_ids_buf
                     .copy_from_host_bytes_fenced(db)?;
                 self.last_pattern_skip_cycles += 1;
+                if used_dec {
+                    self.last_decimal_series_skip_cycles_1675 += 1;
+                }
                 (b_idx, vk, true, false, true, false)
             } else {
                 let rp = self.solo_adaptive.should_read_probs(pos_before);

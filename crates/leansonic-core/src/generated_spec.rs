@@ -2013,3 +2013,15 @@ pub const HIVE_LEDGER_FILE_1650_SSOT: &str = "ledger.json";
 pub const HIVE_LEDGER_SHA_FILE_1650_SSOT: &str = "ledger.json.sha256";
 pub const HIVE_STOP_SENTINEL_FILE_1650_SSOT: &str = "STOP";
 pub const HIVE_CONTRACT_REV_1498_1650_SSOT: &str = "leansonic-hive-v1-1498";
+
+// Step 4 GPU & Speculative Decode SSOT constants (`#1671`, `#1675`, `#1696`)
+pub const MG_DECIMAL_SERIES_MAX_VAL_1675_SSOT: usize = 1000;
+pub const MG_DECIMAL_SERIES_HASH_SLOTS_1675_SSOT: usize = 2048;
+pub const MG_DECIMAL_SERIES_MIN_PERIOD_1675_SSOT: usize = 32;
+pub const MG_DECIMAL_SERIES_MAX_PERIOD_1675_SSOT: usize = 128;
+pub const MG_DECIMAL_SERIES_BLOCKS_1675_SSOT: usize = 4;
+pub const MG_DECIMAL_SERIES_DRAFT_LEN_1675_SSOT: usize = 31;
+pub const MG_DECIMAL_SERIES_MAX_CHANGING_1675_SSOT: usize = 16;
+pub const Q4_QSA_SCORE_BM32_1696_SSOT: usize = 32;
+pub const Q4_QSA_SCORE_BM128_1696_SSOT: usize = 128;
+pub const Q4_QSA_SCORE_BM128_MIN_Q_1696_SSOT: usize = 256;
