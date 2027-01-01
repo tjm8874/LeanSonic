@@ -198,4 +198,5 @@ import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
+import LeanSonic.Proofs.SpeculativeRollbackEquiv
 import LeanSonic.Export.PlanFfi

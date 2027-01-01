@@ -302,3 +302,198 @@ fn fitq2_crate_compiles_and_verifies_standalone_outside_workspace() {
 
     let _ = fs::remove_dir_all(&ext_dir);
 }
+
+#[test]
+fn fitq2_1748_group_sign_mismatch_rejected_and_same_content_alias_accepted() {
+    use leansonic_core::generated_low_ir::{fitq2_group_compat_1748_ir, fitq2_imma_tile_m_1741_ir};
+    use leansonic_fitq2::device_abi::{
+        Fitq2CudaBackend, Fitq2DeviceBuffer, Fitq2DevicePtr, Fitq2Stream,
+    };
+    use leansonic_fitq2::format::{quantize_a8_block128_ties_even, rotate_input_f32};
+    use leansonic_fitq2::runtime::{fitq2_group_compat_1748, fitq2_imma_tile_m_1741};
+    use leansonic_fitq2::Fitq2GpuGroup;
+
+    // 0. Exhaustive 3-way Lean LowRustIR == standalone crate differential parity (`#1748`, `#1741`)
+    for k0 in [128u64, 256] {
+        for k1 in [128u64, 256] {
+            for r0 in [1u64, 64, 128] {
+                for r1 in [1u64, 64, 128] {
+                    for sm in [false, true] {
+                        assert_eq!(
+                            fitq2_group_compat_1748(k0, r0, k1, r1, sm),
+                            fitq2_group_compat_1748_ir(k0, r0, k1, r1, sm),
+                            "standalone vs Lean LowRustIR drift at ({k0},{r0},{k1},{r1},{sm})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for m in 0u64..=80 {
+        assert_eq!(fitq2_imma_tile_m_1741(m), fitq2_imma_tile_m_1741_ir(m));
+    }
+
+    struct MemBuf {
+        ptr: Fitq2DevicePtr,
+        bytes: Vec<u8>,
+    }
+    impl Fitq2DeviceBuffer for MemBuf {
+        fn device_ptr(&self) -> Fitq2DevicePtr {
+            self.ptr
+        }
+        fn byte_len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+    struct MemBackend(std::cell::Cell<u64>);
+    impl Fitq2CudaBackend for MemBackend {
+        type Buffer = MemBuf;
+        fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buffer, String> {
+            let p = self.0.get();
+            self.0.set(p + 4096);
+            Ok(MemBuf {
+                ptr: p,
+                bytes: bytes.to_vec(),
+            })
+        }
+        fn alloc_zeroed(&self, n_bytes: usize) -> Result<Self::Buffer, String> {
+            self.upload_bytes(&vec![0u8; n_bytes])
+        }
+        fn download_bytes(&self, _src: Fitq2DevicePtr, _dst: &mut [u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn launch_fitq2_kernel(
+            &self,
+            _stream: Fitq2Stream,
+            _kernel_name: &str,
+            _grid: (u32, u32, u32),
+            _block: (u32, u32, u32),
+            _shared_mem_bytes: u32,
+            _params: &mut [*mut core::ffi::c_void],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    // 1. Direct SSOT LowRustIR predicate checks (`fitq2_group_compat_1748_ir`)
+    assert!(fitq2_group_compat_1748_ir(128, 128, 128, 128, true));
+    assert!(!fitq2_group_compat_1748_ir(128, 128, 128, 128, false));
+    assert!(fitq2_group_compat_1748_ir(128, 1, 128, 1, false));
+    assert!(!fitq2_group_compat_1748_ir(128, 128, 256, 128, true));
+    assert!(!fitq2_group_compat_1748_ir(128, 128, 128, 64, true));
+
+    // 2. Build synthetic 128x128 fq3 checkpoint with `s_zero`, `s_zero_alias`, and `s_bit0_flip`
+    let tmp = std::env::temp_dir().join(format!("ls_fitq2_1748_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    let fq3 = fitq2_code_by_name("fq3").unwrap();
+    let streams = vec![0u8; 8 * 8 * fq3.w_words * 4]; // [K/16=8, N/16=8, W=24] -> 128x128
+    let s_row = vec![0u8; 128 * 4];
+    let sign_zero = vec![0u8; 16]; // 128 bits all 0
+    let mut sign_flip = vec![0u8; 16];
+    sign_flip[0] = 0x01; // flip bit 0 -> negates input coordinate 0
+
+    let shard = tmp.join("shard_000.safetensors");
+    write_synthetic_fitq2_shard(
+        &shard,
+        1024,
+        65_536,
+        &[
+            ("m0.streams", "U8", &[8, 8, fq3.w_words * 4], &streams),
+            ("m0.s_row", "F32", &[128], &s_row),
+            ("m1.streams", "U8", &[8, 8, fq3.w_words * 4], &streams),
+            ("m1.s_row", "F32", &[128], &s_row),
+            ("m2.streams", "U8", &[8, 8, fq3.w_words * 4], &streams),
+            ("m2.s_row", "F32", &[128], &s_row),
+            ("s_zero.bits", "U32", &[4], &sign_zero),
+            ("s_zero_alias.bits", "U32", &[4], &sign_zero),
+            ("s_flip.bits", "U32", &[4], &sign_flip),
+        ],
+    );
+    let manifest = r#"{
+  "format": "FITQ",
+  "version": 2,
+  "tile_order": "input_major",
+  "meta": {
+    "a8_block_size": 128,
+    "shards": [
+      {"file": "shard_000.safetensors", "bytes": 65536, "data_offset": 1024}
+    ]
+  },
+  "tensors": {
+    "m0": {
+      "kind": "packed", "code": "fq3", "unit": 0.13, "shape": [128, 128],
+      "rot_in": 128, "rot_out": 1, "sign_in": "s_zero", "shard": 0,
+      "parts": {"streams": "m0.streams", "s_row": "m0.s_row"}
+    },
+    "m1": {
+      "kind": "packed", "code": "fq3", "unit": 0.13, "shape": [128, 128],
+      "rot_in": 128, "rot_out": 1, "sign_in": "s_zero_alias", "shard": 0,
+      "parts": {"streams": "m1.streams", "s_row": "m1.s_row"}
+    },
+    "m2": {
+      "kind": "packed", "code": "fq3", "unit": 0.13, "shape": [128, 128],
+      "rot_in": 128, "rot_out": 1, "sign_in": "s_flip", "shard": 0,
+      "parts": {"streams": "m2.streams", "s_row": "m2.s_row"}
+    },
+    "s_zero": {
+      "kind": "signs", "n": 128, "block": 128, "shard": 0, "shape": [4],
+      "parts": {"bits": "s_zero.bits"}
+    },
+    "s_zero_alias": {
+      "kind": "signs", "n": 128, "block": 128, "shard": 0, "shape": [4],
+      "parts": {"bits": "s_zero_alias.bits"}
+    },
+    "s_flip": {
+      "kind": "signs", "n": 128, "block": 128, "shard": 0, "shape": [4],
+      "parts": {"bits": "s_flip.bits"}
+    }
+  }
+}"#;
+    fs::write(tmp.join("fitq_manifest.json"), manifest).expect("write manifest");
+
+    let ckpt = Fitq2Checkpoint::open(&tmp).expect("open 1748 ckpt");
+    let backend = MemBackend(std::cell::Cell::new(0x10000));
+
+    // Same content saved under distinct names (`s_zero` vs `s_zero_alias`): MUST succeed!
+    let grp_ok = Fitq2GpuGroup::load_from_checkpoint(&backend, &ckpt, &["m0", "m1"])
+        .expect("identical sign content under distinct names must group cleanly");
+    assert_eq!(grp_ok.matrices.len(), 2);
+
+    // Differing sign bits (`s_zero` vs `s_flip`): MUST be rejected fail-closed in BOTH orders!
+    let err_fwd = Fitq2GpuGroup::load_from_checkpoint(&backend, &ckpt, &["m0", "m2"])
+        .err()
+        .expect("mismatched sign_in (m0, m2) MUST be rejected");
+    assert!(
+        err_fwd.contains("sign_in_match=false"),
+        "unexpected err_fwd: {err_fwd}"
+    );
+    let err_rev = Fitq2GpuGroup::load_from_checkpoint(&backend, &ckpt, &["m2", "m0"])
+        .err()
+        .expect("mismatched sign_in (m2, m0) MUST be rejected");
+    assert!(
+        err_rev.contains("sign_in_match=false"),
+        "unexpected err_rev: {err_rev}"
+    );
+
+    // 3. Verify separate per-matrix rotation + Block-128 quantization reproduces the exact
+    //    `+127` (`+16,256`) vs `-127` (`-16,256`) divergence on x = (1, 0, ..., 0).
+    let mut x = vec![0.0f32; 128];
+    x[0] = 1.0;
+    let s0_u32 = [0u32; 4];
+    let s1_u32 = [1u32, 0, 0, 0];
+    let r0 = rotate_input_f32(&x, &s0_u32, 128).unwrap();
+    let r1 = rotate_input_f32(&x, &s1_u32, 128).unwrap();
+    let (mut q0, mut q1) = ([0i8; 128], [0i8; 128]);
+    let (mut sc0, mut sc1) = ([0.0f32; 1], [0.0f32; 1]);
+    let (mut sm0, mut sm1) = ([0i32; 1], [0i32; 1]);
+    quantize_a8_block128_ties_even(&r0, &mut q0, &mut sc0, &mut sm0).unwrap();
+    quantize_a8_block128_ties_even(&r1, &mut q1, &mut sc1, &mut sm1).unwrap();
+    assert!(q0.iter().all(|&v| v == 127));
+    assert!(q1.iter().all(|&v| v == -127));
+    assert_eq!(sm0[0], 16_256);
+    assert_eq!(sm1[0], -16_256);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

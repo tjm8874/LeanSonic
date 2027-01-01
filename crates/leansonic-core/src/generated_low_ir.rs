@@ -13761,6 +13761,14 @@ pub const fn mg_fitq2_host_mapped_embed_1726_ir(total_vram_bytes: u64) -> bool {
     ((total_vram_bytes) <= (21474836480u64))
 }
 
+/// Issue #1748: true iff a candidate matrix can share an input RHT+A8 group (k_cols and rot_in match, and when rot_in > 1 input sign vectors match).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fitq2_group_compat_1748_ir(k0: u64, r0: u64, k1: u64, r1: u64, signs_match: bool) -> bool {
+    (((k1) == (k0)) && (((r1) == (r0)) && (((r0) <= (1u64)) || signs_match)))
+}
+
 /// SSOT #1730: true iff tool_choice_code is Required (2) or NamedFunction (3).
 #[inline]
 #[rustfmt::skip]
@@ -13943,6 +13951,22 @@ pub const fn ms_skip_next_streak_1740_ir(matched_len: u64, proposed_len: u64, pr
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ms_skip_next_cooldown_1740_ir(matched_len: u64, proposed_len: u64, prev_streak: u64) -> u64 {
     (if ((proposed_len) == (0u64)) { 0u64 } else { (if ((proposed_len) <= ((2u64).saturating_mul(matched_len))) { 0u64 } else { ({ let _s = ({ let _a = (prev_streak).saturating_add(1u64); let _b = 4u64; if _a <= _b { _a } else { _b } }); if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } }) }) })
+}
+
+/// Issue #1749: clamps speculative Tape-and-Fold rollback index to min(accepted_k, draft_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_rollback_tape_index_1749_ir(accepted_k: u64, draft_len: u64) -> u64 {
+    (if ((accepted_k) <= (draft_len)) { accepted_k } else { draft_len })
+}
+
+/// Issue #1749: returns batch-size-independent fixed-chunk count ceil(k_dim / chunk_k) (0 if chunk_k==0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn row_invariant_chunk_count_1749_ir(k_dim: u64, chunk_k: u64) -> u64 {
+    (if ((chunk_k) == (0u64)) { 0u64 } else { ({ let _d = chunk_k; if _d == 0u64 { 0u64 } else { (k_dim).div_ceil(_d) } }) })
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

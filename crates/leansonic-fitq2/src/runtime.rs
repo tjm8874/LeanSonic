@@ -30,19 +30,43 @@ pub fn set_fitq2_mt32_mode_1741(mode: u8) {
     FITQ2_MT32_MODE_1741.store(mode.min(2), Ordering::Relaxed);
 }
 
+/// Lean theorem: `fitq2_imma_tile_m_1741_ir_matches_spec`
+#[inline]
+pub const fn fitq2_imma_tile_m_1741(m_tokens: u64) -> u64 {
+    if m_tokens <= 16 {
+        16
+    } else if m_tokens <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
+/// Lean theorem: `fitq2_group_compat_1748_ir_matches_spec`
+#[inline]
+pub const fn fitq2_group_compat_1748(
+    k0: u64,
+    r0: u64,
+    k1: u64,
+    r1: u64,
+    signs_match: bool,
+) -> bool {
+    k1 == k0 && r1 == r0 && (r0 <= 1 || signs_match)
+}
+
+/// Lean theorem: `fitq2_imma_tile_m_1741_ir_matches_spec`
 #[inline]
 pub fn select_imma_tile_and_kernel_1741(m_tokens: usize, grouped: bool) -> (u32, &'static str) {
     let mode = fitq2_mt32_mode_1741();
-    let tile_m = if m_tokens <= 16 {
-        16u32
-    } else if m_tokens <= 32 {
+    let default_tile = fitq2_imma_tile_m_1741(m_tokens as u64) as u32;
+    let tile_m = if default_tile == 32 {
         match mode {
             0 => 64u32,
             2 => 16u32,
             _ => 32u32,
         }
     } else {
-        64u32
+        default_tile
     };
     let kname = match (grouped, tile_m) {
         (false, 16) => "fitq2_gemm_imma_s8",
@@ -390,7 +414,35 @@ pub struct Fitq2GpuGroup<B: Fitq2DeviceBuffer> {
     pub matrices: Vec<Fitq2GpuMatrix<B>>,
 }
 
+/// Lean theorem: `fitq2_group_compat_1748_ir_matches_spec`
+fn read_matrix_sign_in_bits(
+    ckpt: &Fitq2Checkpoint,
+    record_name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let rec = ckpt
+        .records
+        .get(record_name)
+        .ok_or_else(|| format!("missing FITQ 2.0 tensor '{record_name}'"))?;
+    let (rot_in, sign_in) = match &rec.kind {
+        Fitq2TensorKind::Packed {
+            rot_in, sign_in, ..
+        }
+        | Fitq2TensorKind::Plain8 {
+            rot_in, sign_in, ..
+        } => (*rot_in, sign_in.as_deref()),
+        _ => return Ok(None),
+    };
+    if rot_in <= 1 {
+        return Ok(None);
+    }
+    let sname =
+        sign_in.ok_or_else(|| format!("{record_name}: missing sign_in for rot_in={rot_in}"))?;
+    let (_, _, bytes) = ckpt.read_part_bytes(sname, "bits")?;
+    Ok(Some(bytes))
+}
+
 impl<B: Fitq2DeviceBuffer> Fitq2GpuGroup<B> {
+    /// Lean theorem: `fitq2_group_compat_1748_ir_matches_spec`
     pub fn load_from_checkpoint<C: Fitq2CudaBackend<Buffer = B>>(
         backend: &C,
         ckpt: &Fitq2Checkpoint,
@@ -403,14 +455,27 @@ impl<B: Fitq2DeviceBuffer> Fitq2GpuGroup<B> {
             ));
         }
         let mut matrices = Vec::with_capacity(record_names.len());
+        let mut sign_bits_list = Vec::with_capacity(record_names.len());
         for &name in record_names {
             matrices.push(Fitq2GpuMatrix::load_from_checkpoint(backend, ckpt, name)?);
+            sign_bits_list.push(read_matrix_sign_in_bits(ckpt, name)?);
         }
         let k0 = matrices[0].k_cols;
         let r0 = matrices[0].rot_in;
-        for m in &matrices[1..] {
-            if m.k_cols != k0 || m.rot_in != r0 {
-                return Err("Fitq2GpuGroup matrices must share k_cols and rot_in".into());
+        let s0 = &sign_bits_list[0];
+        for (idx, m) in matrices.iter().enumerate().skip(1) {
+            let signs_match = *s0 == sign_bits_list[idx];
+            if !fitq2_group_compat_1748(
+                k0 as u64,
+                r0 as u64,
+                m.k_cols as u64,
+                m.rot_in as u64,
+                signs_match,
+            ) {
+                return Err(format!(
+                    "Fitq2GpuGroup matrix '{}' incompatible with '{}': k_cols ({} vs {}), rot_in ({} vs {}), sign_in_match={}",
+                    record_names[idx], record_names[0], m.k_cols, k0, m.rot_in, r0, signs_match
+                ));
             }
         }
         Ok(Self { matrices })
