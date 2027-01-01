@@ -64,6 +64,10 @@ impl Inkling2GpuEngine {
         // Drop old `self.prefill` immediately before resizing SWA rings one-by-one so the two
         // arenas and all 36 SWA rings never double-stack in GDDR7! If any SWA slot fails to
         // allocate, restore `old_prefill_cap` and all previously widened SWA slots cleanly.
+        self.ms_graphs.clear();
+        self.ms_round_hits.clear();
+        self.ms_verify_graphs.clear();
+        self.ms_verify_hits.clear();
         self.prefill = buffers;
 
         type SlotAlloc = (DeviceBuf, DeviceBuf, Option<(DeviceBuf, DeviceBuf)>);
@@ -139,6 +143,24 @@ impl Inkling2GpuEngine {
                 }
             }
         }
+        let need_own_cold = self.prefill.layer_workspace.pair_output.byte_len
+            < Ink2HotExpertPoolGpu::COLD_STAGE_BYTES;
+        if need_own_cold {
+            let mut drop_pool = false;
+            if let Some(ref pool_cell) = self.hot_expert_pool {
+                let mut pool = pool_cell.borrow_mut();
+                if pool.d_own_cold_stage.is_none() {
+                    match DeviceBuf::alloc_zeroed(&self.ctx, Ink2HotExpertPoolGpu::COLD_STAGE_BYTES)
+                    {
+                        Ok(buf) => pool.d_own_cold_stage = Some(buf),
+                        Err(_) => drop_pool = true,
+                    }
+                }
+            }
+            if drop_pool {
+                self.hot_expert_pool = None;
+            }
+        }
         Ok(())
     }
 
@@ -200,6 +222,7 @@ impl Inkling2GpuEngine {
                 nvfp4_dp4a_up_situ: Some(load("nvfp4_dp4a_up_situ")?),
                 nvfp4_dp4a_up_half: load("nvfp4_dp4a_up_half").ok(),
                 nvfp4_dp4a_up_half_q8: load("nvfp4_dp4a_up_half_q8").ok(),
+                nvfp4_dp4a_up_lut_q8: load("nvfp4_dp4a_up_lut_q8").ok(),
                 nvfp4_staged_up: get_fn("ink2_gather_nvfp4_up_192")
                     .ok()
                     .zip(load("nvfp4_dp4a_up_half_staged").ok()),
@@ -223,6 +246,7 @@ impl Inkling2GpuEngine {
                 mxfp8_grouped_up_situ: load_scalar("grouped_up_situ")?,
                 mxfp8_grouped_down: load_scalar("grouped_down")?,
                 nvfp4_dp4a_verify_up_half_q8: load("nvfp4_dp4a_verify_up_half_q8").ok(),
+                nvfp4_dp4a_verify_up_lut_q8: load("nvfp4_dp4a_verify_up_lut_q8").ok(),
                 nvfp4_dp4a_verify_down: load("nvfp4_dp4a_verify_down").ok(),
                 nvfp4_dp4a_verify_down_conv: load("nvfp4_dp4a_verify_down_conv").ok(),
                 ternary_verify_up: load("ternary_dp4a_verify_up_half_q8").ok(),
@@ -439,6 +463,7 @@ impl Inkling2GpuEngine {
             kv_conv4_prep_cache: get_fn("ink2_kv_conv4_prep_cache").ok(),
             wo_conv4_save_c3072: get_fn("ink2_wo_conv4_save_c3072").ok(),
             build_expert_groups_active_b: get_fn("ink2_build_expert_groups_active_b").ok(),
+            stage_cold_nvfp4_w13_b: get_fn("ink2_stage_cold_nvfp4_w13_b").ok(),
             router_topk8_groups_b: get_fn("ink2_router_topk8_groups_b").ok(),
             router_topk8_par: get_fn("ink2_router_topk8_par").ok(),
             router_topk8_par_b: get_fn("ink2_router_topk8_par_b").ok(),
@@ -1981,6 +2006,7 @@ impl Inkling2GpuEngine {
     pub(crate) fn enqueue_nvfp4_up(
         &self,
         stream: CUstream,
+        il: Option<usize>,
         w13: &TierBuf,
         s13: &ExpertScalePlane,
         a13: &DeviceBuf,
@@ -2017,6 +2043,49 @@ impl Inkling2GpuEngine {
             ];
             self.launch_pdl(stream, f_q8, (72, 8), 512, &mut q8_args)?;
             return Ok(true);
+        }
+        if let (TierBuf::HostPinned(_), Some(layer_idx), Some(ref pool_cell)) =
+            (w13, il, &self.hot_expert_pool)
+        {
+            let pool = pool_cell.borrow();
+            if let (Some(si), Some(f_stage), Some(f_lut)) = (
+                pool.layer_to_spilled[layer_idx],
+                self.fns.stage_cold_nvfp4_w13_b,
+                s13.kernels.nvfp4_dp4a_up_lut_q8,
+            ) {
+                let mut phost = w13.ptr();
+                let mut plut = pool.slot_lut_ptr(si);
+                let mut pcold = pool.cold_stage_ptr(
+                    &self.prefill.layer_workspace.pair_output,
+                    self.prefill.capacity,
+                )?;
+                let mut phits = pool.hit_counts_ptr(si);
+                let mut stage_args: [*mut c_void; 5] = [
+                    (&mut phost as *mut _) as *mut c_void,
+                    (&mut pids as *mut _) as *mut c_void,
+                    (&mut plut as *mut _) as *mut c_void,
+                    (&mut pcold as *mut _) as *mut c_void,
+                    (&mut phits as *mut _) as *mut c_void,
+                ];
+                self.launch_pdl(stream, f_stage, (64, TOP_K as u32), 256, &mut stage_args)?;
+                let mut ppool = pool.d_pool.ptr;
+                let mut poq = self.d_moe_q8_16.ptr;
+                let mut pos = self.d_moe_sc_16.ptr;
+                let mut lut_args: [*mut c_void; 10] = [
+                    (&mut ppool as *mut _) as *mut c_void,
+                    (&mut pcold as *mut _) as *mut c_void,
+                    (&mut plut as *mut _) as *mut c_void,
+                    (&mut ps13 as *mut _) as *mut c_void,
+                    (&mut pa13 as *mut _) as *mut c_void,
+                    (&mut pxq as *mut _) as *mut c_void,
+                    (&mut pxs as *mut _) as *mut c_void,
+                    (&mut pids as *mut _) as *mut c_void,
+                    (&mut poq as *mut _) as *mut c_void,
+                    (&mut pos as *mut _) as *mut c_void,
+                ];
+                self.launch_pdl(stream, f_lut, (72, TOP_K as u32), 512, &mut lut_args)?;
+                return Ok(true);
+            }
         }
         let mut pact = self.d_moe_act.ptr;
         let mut up_args: [*mut c_void; 7] = [

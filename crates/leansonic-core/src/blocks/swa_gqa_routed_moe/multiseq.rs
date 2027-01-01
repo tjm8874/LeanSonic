@@ -15,6 +15,9 @@ impl Inkling2GpuEngine {
             return Err(format!("verify batch exceeded max_ctx ({})", self.max_ctx));
         }
         let b_len = tokens.len();
+        if b_len > 16 && self.prefill.capacity < 64 {
+            self.ensure_prefill_capacity(64)?;
+        }
         let tok_ptr = self.d_prefill_tokens.ptr + (self.host_pos * 4) as u64;
         unsafe {
             check_cu(
@@ -63,10 +66,10 @@ impl Inkling2GpuEngine {
         Ok(out_toks)
     }
 
-    /// Tensor Core batch paths (>= 32 rows) are off in multi-sequence rounds, whose rows must
-    /// match B = 1 decode arithmetic for any batch size.
+    /// Tensor Core prefill batch paths (`> MAX_SPEC_TOKENS` rows) are off in speculative verify
+    /// (`1..=MAX_SPEC_TOKENS`) and multi-sequence rounds, whose rows must match `B = 1` `0-ULP` decode.
     pub(crate) fn tc_rows(&self, b_len: usize) -> bool {
-        b_len >= 32 && self.ms_rows.get() == 0
+        b_len > MAX_SPEC_TOKENS && self.ms_rows.get() == 0
     }
     /// Decode / verify-style rows: `<= MAX_SPEC_TOKENS`, or any multi-sequence round.
     pub(crate) fn small_rows(&self, b_len: usize) -> bool {
@@ -438,14 +441,21 @@ impl Inkling2GpuEngine {
                 N_SLOT * CONV_XREC_SLOT_FLOATS * 4,
             )?);
         }
-        let mut rows = Vec::with_capacity(b_len * 2);
+        let use_verify_graph = self.enable_cuda_graph && self.ms_graph;
+        let b_exec = if use_verify_graph {
+            crate::generated_low_ir::ink2_verify_bucket_rows_1710_ir(b_len as u64, max_rows as u64)
+                as usize
+        } else {
+            b_len
+        };
+        let mut rows = Vec::with_capacity(b_exec * 2);
         let mut global_rows = if self.basin_kv.is_some() {
-            Vec::with_capacity(b_len * 2)
+            Vec::with_capacity(b_exec * 2)
         } else {
             Vec::new()
         };
-        let mut js = Vec::with_capacity(b_len);
-        let mut tokens = Vec::with_capacity(b_len);
+        let mut js = Vec::with_capacity(b_exec);
+        let mut tokens = Vec::with_capacity(b_exec);
         for (i, &(s, toks)) in runs.iter().enumerate() {
             if !crate::generated_low_ir::ink2_verify_run_valid_1208_ir(
                 s as u64,
@@ -485,6 +495,19 @@ impl Inkling2GpuEngine {
                 tokens.push(t);
             }
         }
+        if b_exec > b_len {
+            let pad_tok = tokens[0];
+            for _ in b_len..b_exec {
+                rows.push(-1);
+                rows.push(0);
+                if !global_rows.is_empty() {
+                    global_rows.push(-1);
+                    global_rows.push(0);
+                }
+                js.push(0);
+                tokens.push(pad_tok);
+            }
+        }
         self.ctx.bind_current()?;
         unsafe {
             if !global_rows.is_empty() {
@@ -492,7 +515,7 @@ impl Inkling2GpuEngine {
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         self.d_ms_global_rows.ptr,
                         global_rows.as_ptr().cast(),
-                        b_len * 8,
+                        b_exec * 8,
                         self.ctx.compute_stream,
                     ),
                     "HtoD(ms_global_rows)",
@@ -502,14 +525,19 @@ impl Inkling2GpuEngine {
                 (
                     self.d_ms_rows.ptr,
                     rows.as_ptr().cast::<c_void>(),
-                    b_len * 8,
+                    b_exec * 8,
                     "HtoD(ms_rows)",
                 ),
-                (self.d_ms_j.ptr, js.as_ptr().cast(), b_len * 4, "HtoD(ms_j)"),
+                (
+                    self.d_ms_j.ptr,
+                    js.as_ptr().cast(),
+                    b_exec * 4,
+                    "HtoD(ms_j)",
+                ),
                 (
                     self.d_ms_tokens.ptr,
                     tokens.as_ptr().cast(),
-                    b_len * 4,
+                    b_exec * 4,
                     "HtoD(ms_tokens)",
                 ),
             ] {
@@ -522,13 +550,51 @@ impl Inkling2GpuEngine {
         self.ms_rows.set(self.d_ms_rows.ptr);
         self.ms_xrec
             .set(self.d_ms_xrec.as_ref().map_or(0, |b| b.ptr));
-        let r = self.enqueue_batch_step_impl(
-            self.ctx.compute_stream,
-            self.d_ms_tokens.ptr,
-            b_len,
-            BatchHeadMode::AllHeads,
-            false,
-        );
+        let hits = if use_verify_graph {
+            let h = self.ms_verify_hits.entry(b_exec).or_insert(0);
+            *h += 1;
+            *h
+        } else {
+            0
+        };
+        let r = if !use_verify_graph {
+            self.enqueue_batch_step_impl(
+                self.ctx.compute_stream,
+                self.d_ms_tokens.ptr,
+                b_exec,
+                BatchHeadMode::AllHeads,
+                false,
+            )
+        } else if let Some(g) = self.ms_verify_graphs.get(&b_exec) {
+            g.replay()
+        } else if crate::generated_low_ir::ink2_graph_capture_ready_1208_ir(hits as u64) {
+            let ctx_clone = Arc::clone(&self.ctx);
+            let tok_ptr = self.d_ms_tokens.ptr;
+            match CapturedGraphExec::capture(&ctx_clone, |stream| {
+                self.enqueue_batch_step_impl(
+                    stream,
+                    tok_ptr,
+                    b_exec,
+                    BatchHeadMode::AllHeads,
+                    false,
+                )
+            }) {
+                Ok(g) => {
+                    let r = g.replay();
+                    self.ms_verify_graphs.insert(b_exec, g);
+                    r
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.enqueue_batch_step_impl(
+                self.ctx.compute_stream,
+                self.d_ms_tokens.ptr,
+                b_exec,
+                BatchHeadMode::AllHeads,
+                false,
+            )
+        };
         self.ms_rows.set(0);
         self.ms_xrec.set(0);
         r?;
@@ -658,24 +724,20 @@ impl Inkling2GpuEngine {
             }
             d.select_seq(self.cur_seq)?;
         }
-        // DFlash 2: likewise, into each sequence's rings.
+        // DFlash 2: batched multi-slot context ring commit (#1710).
         if let Some(d) = &mut self.dflash2 {
             let taps = self
                 .prefill
                 .d_taps
                 .as_ref()
                 .ok_or("missing drafter tap storage")?;
-            let mut first = 0usize;
-            for (&(s, len), &k) in runs.iter().zip(keep) {
-                d.select_seq(s)?;
-                d.enqueue_add_ctx(
-                    self.ctx.compute_stream,
-                    taps.ptr + (first * D * 4) as u64,
-                    self.prefill.capacity,
-                    k,
-                )?;
-                first += len;
-            }
+            d.enqueue_add_ctx_batch(
+                self.ctx.compute_stream,
+                taps.ptr,
+                self.prefill.capacity,
+                &runs,
+                keep,
+            )?;
             d.select_seq(self.cur_seq)?;
         }
         let pos = self.host_pos as i32;
@@ -893,12 +955,14 @@ impl Inkling2GpuEngine {
                 (seq, tok, max_k.min(self.max_ctx.saturating_sub(pos + 1)))
             })
             .collect();
+        let cert_ref = self.cert_head.as_ref();
         let d = self.dflash2.as_mut().unwrap();
-        let out = d.draft_tokens_batch(
+        let out = d.draft_tokens_batch_with_cert_1711(
             self.ctx.compute_stream,
             self.embed.ptr(),
             self.embed_norm.ptr,
             self.unembed_q8.ptrs_3(),
+            cert_ref,
             &clamped,
         )?;
         let cur = self.cur_seq;
@@ -1316,7 +1380,9 @@ impl Inkling2GpuEngine {
         // failing). Drafting a context that rejects everything costs a full drafter pass per
         // token (e.g. 128K: drafter attention over the whole context). The emitted tokens are
         // the greedy tokens either way. `LEANSONIC_SPEC_PAUSE=0` disables the pause.
-        let pause_after: usize = if spilled { 2 } else { 4 };
+        let has_hot_pool = self.hot_expert_pool.is_some();
+        let eff_spilled = spilled && !has_hot_pool;
+        let pause_after: usize = if eff_spilled { 2 } else { 4 };
         let spilled_k_cap: usize = if !spilled {
             usize::MAX
         } else {
@@ -1324,26 +1390,21 @@ impl Inkling2GpuEngine {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&k| k >= 1)
-                .unwrap_or(if has_neural {
-                    if crate::generated_low_ir::ink2_spilled_fallback_1208_ir(
+                .unwrap_or_else(|| {
+                    let spilled_fb = crate::generated_low_ir::ink2_spilled_fallback_1208_ir(
                         self.spilled_expert_layers as u64,
-                    ) || !self.stage_host_up
-                    {
-                        2
-                    } else {
-                        3
-                    }
-                } else if crate::generated_low_ir::ink2_spilled_fallback_1208_ir(
-                    self.spilled_expert_layers as u64,
-                ) || !self.stage_host_up
-                {
-                    4
-                } else {
-                    5
+                    );
+                    crate::generated_low_ir::ink2_spilled_spec_k_cap_1711_ir(
+                        has_hot_pool,
+                        has_neural,
+                        spilled_fb,
+                        self.stage_host_up,
+                    ) as usize
                 })
         };
         let pause_enabled = std::env::var("LEANSONIC_SPEC_PAUSE").map_or(true, |v| v != "0");
         let (mut zero_streak, mut pause_left, mut pause_len) = (0usize, 0usize, 8usize);
+        let (mut wide_sfx_streak, mut wide_sfx_cooldown, mut wide_sfx_backoff) = (0u64, 0u64, 0u64);
         let mut solo_ns_ema: f64 = 0.0;
         let mut spec_ns_ema: f64 = 0.0;
         let mut last_verify_row = None;
@@ -1371,8 +1432,8 @@ impl Inkling2GpuEngine {
             // neural drafter: auto released it, or none is loaded). Measured on the 16 GB pack at
             // 24/24, untimed Suffix rounds ran at 1.4–1.9 tok/step on prose / chat, 11% under solo.
             // (Spilled runs without a neural drafter only copy >= 8-token repeats: unchanged.)
-            let step_t0 = (pause_enabled && (has_neural == spilled)).then(Instant::now);
-            let copy_max_draft = if !spilled && self.spec_k > 0 {
+            let step_t0 = (pause_enabled && (has_neural == eff_spilled)).then(Instant::now);
+            let copy_max_draft = if !eff_spilled && self.spec_k > 0 {
                 std::env::var("LEANSONIC_SPEC_COPY_MAX")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
@@ -1385,7 +1446,7 @@ impl Inkling2GpuEngine {
                 max_draft
             };
             let rem_ctx = self.max_ctx.saturating_sub(self.host_pos);
-            let pat_max_draft = if self.pattern_extrap && !paused {
+            let pat_max_draft = if self.pattern_extrap && !paused && row_filter.is_none() {
                 crate::generated_low_ir::ink2_pattern_max_draft_1349_ir(
                     MAX_SPEC_TOKENS as u64,
                     spilled_k_cap as u64,
@@ -1394,7 +1455,7 @@ impl Inkling2GpuEngine {
                     short_cap as u64,
                     true,
                     false,
-                    spilled,
+                    eff_spilled,
                 ) as usize
             } else {
                 0
@@ -1415,10 +1476,57 @@ impl Inkling2GpuEngine {
                 Vec::new()
             };
             let used_pattern = !pat_drafts.is_empty();
+            let mut probed_wide_suffix = false;
+            let allow_wide_template = self.pattern_extrap && row_filter.is_none();
             let copied = if used_pattern || copy_max_draft == 0 || paused {
                 Vec::new()
             } else {
-                copy_index.run(&full_hist, cur_tok, copy_max_draft)
+                let mut tpl_drafts = Vec::new();
+                if crate::generated_low_ir::nc_wide_suffix_pre_eligible_1678_ir(
+                    allow_wide_template,
+                    wide_sfx_cooldown,
+                    copy_max_draft as u64,
+                ) {
+                    let min_direct = if wide_sfx_streak > 0 {
+                        crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                    } else {
+                        crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                    };
+                    if let Some((toks, eff_m)) =
+                        crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                            &full_hist,
+                            &[cur_tok],
+                            wide_sfx_streak,
+                            min_direct,
+                            copy_max_draft,
+                            VOCAB,
+                            self.decimal_table_1675.as_deref(),
+                        )
+                    {
+                        let cap = crate::generated_low_ir::nc_wide_suffix_draft_cap_1678_ir(
+                            wide_sfx_streak,
+                            eff_m as u64,
+                            copy_max_draft as u64,
+                        ) as usize;
+                        let take = toks.len().min(cap);
+                        if crate::generated_low_ir::nc_wide_suffix_pre_admit_1678_ir(
+                            false,
+                            wide_sfx_streak,
+                            eff_m as u64,
+                            take as u64,
+                        ) {
+                            tpl_drafts = toks[..take].to_vec();
+                            probed_wide_suffix = true;
+                        }
+                    }
+                }
+                if !tpl_drafts.is_empty() {
+                    tpl_drafts
+                } else {
+                    let direct_cap =
+                        copy_max_draft.min(crate::generated_spec::INK2_COPY_DIRECT_MAX_K_1709_SSOT);
+                    copy_index.run(&full_hist, cur_tok, direct_cap)
+                }
             };
             let drafts = if used_pattern {
                 self.spec_pattern_rounds += 1;
@@ -1431,14 +1539,71 @@ impl Inkling2GpuEngine {
                 }
                 copied
             } else if let Some(ref mut d) = self.dflash2 {
-                d.draft_tokens(
+                let df2_max_k = crate::generated_low_ir::ink2_df2_effective_max_k_1711_ir(
+                    max_draft as u64,
+                    spilled,
+                    has_hot_pool,
+                ) as usize;
+                let df2_min_tau_bps = if spilled && has_hot_pool {
+                    crate::generated_spec::INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT
+                } else {
+                    0
+                };
+                let mut df2_drafts = d.draft_tokens_with_cert_and_tau_floor_1711(
                     self.ctx.compute_stream,
                     self.embed.ptr(),
                     self.embed_norm.ptr,
                     self.unembed_q8.ptrs_3(),
+                    self.cert_head.as_ref(),
                     cur_tok,
-                    max_draft,
-                )?
+                    df2_max_k,
+                    df2_min_tau_bps,
+                )?;
+                let cur_drafts = df2_drafts.len();
+                if crate::generated_low_ir::nc_wide_suffix_post_eligible_1678_ir(
+                    allow_wide_template,
+                    wide_sfx_cooldown,
+                    cur_drafts as u64,
+                    copy_max_draft as u64,
+                ) {
+                    let rem_budget = copy_max_draft - cur_drafts;
+                    let min_direct = if wide_sfx_streak > 0 {
+                        crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                    } else {
+                        crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                    };
+                    let mut anchor = Vec::with_capacity(1 + cur_drafts);
+                    anchor.push(cur_tok);
+                    anchor.extend_from_slice(&df2_drafts);
+                    if let Some((toks, eff_m)) =
+                        crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                            &full_hist,
+                            &anchor,
+                            wide_sfx_streak,
+                            min_direct,
+                            rem_budget,
+                            VOCAB,
+                            self.decimal_table_1675.as_deref(),
+                        )
+                    {
+                        let total_cap = crate::generated_low_ir::nc_wide_suffix_draft_cap_1678_ir(
+                            wide_sfx_streak,
+                            eff_m as u64,
+                            copy_max_draft as u64,
+                        ) as usize;
+                        let take = toks.len().min(total_cap.saturating_sub(cur_drafts));
+                        if crate::generated_low_ir::nc_wide_suffix_post_admit_1678_ir(
+                            false,
+                            wide_sfx_streak,
+                            eff_m as u64,
+                            take as u64,
+                        ) {
+                            df2_drafts.extend_from_slice(&toks[..take]);
+                            probed_wide_suffix = true;
+                        }
+                    }
+                }
+                df2_drafts
             } else if let Some(ref mut d) = self.drafter {
                 d.draft_tokens(
                     self.ctx.compute_stream,
@@ -1531,8 +1696,29 @@ impl Inkling2GpuEngine {
                 }
             }
             self.spec_accepted_total += accepted;
-            if used_pattern {
+            if used_pattern || probed_wide_suffix {
                 self.spec_pattern_accepted += accepted;
+            }
+            if allow_wide_template {
+                wide_sfx_cooldown = crate::generated_low_ir::nc_wide_suffix_next_cooldown_1678_ir(
+                    probed_wide_suffix,
+                    accepted as u64,
+                    k_len as u64,
+                    wide_sfx_cooldown,
+                    wide_sfx_backoff,
+                );
+                wide_sfx_backoff = crate::generated_low_ir::nc_wide_suffix_next_backoff_1678_ir(
+                    probed_wide_suffix,
+                    accepted as u64,
+                    k_len as u64,
+                    wide_sfx_backoff,
+                );
+                wide_sfx_streak = crate::generated_low_ir::nc_wide_suffix_next_streak_1678_ir(
+                    probed_wide_suffix,
+                    accepted as u64,
+                    k_len as u64,
+                    wide_sfx_streak,
+                );
             }
             let mut slower_than_solo = false;
             if let Some(t0) = step_t0 {
@@ -1577,6 +1763,7 @@ impl Inkling2GpuEngine {
                 self.rewind_speculative(keep, b_len)?;
             }
             self.enqueue_drafter_context(keep)?;
+            self.poll_hot_expert_pool_1711()?;
 
             let emitted = verified - usize::from(hit_stop);
             for &token in &verify_in[..emitted] {

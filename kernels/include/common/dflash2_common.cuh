@@ -791,13 +791,12 @@ __device__ __forceinline__ void df2_reduce_pick8(
 // Stage 1 of the Top-16: chunk `blockIdx.y` of row `blockIdx.x` is held in 20 register pairs per
 // thread (`128` B SMEM total instead of `40.5` KB!), its sorted Top-16 `(value, id)` and softcapped
 // log-sum-exp `(m, l)` over ALL its tokens are written to `part`. Grid `(rows, 40)`, Block `256`.
-extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
-    const float* __restrict__ logits,  // [rows, vocab]
+__device__ __forceinline__ void df2_top16_part_body_1711(
+    const float* __restrict__ logits,
     int32_t vocab,
     float cap,
-    float* __restrict__ part) {        // [rows, 40, 34]: 16 values, 16 ids (bits), m, l
-    pdl_wait();
-    pdl_trigger();
+    float* __restrict__ part,
+    int32_t logit_stride) {
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
     constexpr int kPer = leansonic::verified::kInk2Df2Per1520;                     // 20 * 256 = 5,120 >= ceil(200064 / 40) = 5,002
     __shared__ float red_m[8];                   //   32 B
@@ -812,7 +811,8 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
     const int per = (vocab + kDf2Chunks - 1) / kDf2Chunks;
     const int i0 = ch * per;
     const int n = max(0, min(vocab, i0 + per) - i0);
-    const float* row = logits + static_cast<size_t>(r) * vocab;
+    const int stride = (logit_stride > 0) ? logit_stride : vocab;
+    const float* row = logits + static_cast<size_t>(r) * static_cast<size_t>(stride);
     float rv[kPer];
     int ri[kPer];
     float m = -3.0e38f, l = 0.0f;
@@ -847,8 +847,6 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
         red_m[warp] = m;
         red_l[warp] = l;
     }
-    // Issue #322 Track 1b: Each warp extracts its own Top-16 with pure warp shuffles (0 block
-    // barriers!), then a SINGLE `__syncthreads()` hands 8*16 = 128 candidates to warp 0.
     for (int k = 0; k < kDf2Top; ++k) {
         float bv = rv[0];
         int bi = ri[0];
@@ -896,7 +894,6 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
         out[32] = bm;
         out[33] = bl;
     }
-    // Warp 0 merges 8 * 16 = 128 candidates (4 per lane) into exact sorted Top-16 (0-ULP).
     float mv[4];
     int mi[4];
     #pragma unroll
@@ -936,6 +933,27 @@ extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_top16_part(
+    const float* __restrict__ logits,  // [rows, vocab]
+    int32_t vocab,
+    float cap,
+    float* __restrict__ part) {        // [rows, 40, 34]
+    pdl_wait();
+    pdl_trigger();
+    df2_top16_part_body_1711(logits, vocab, cap, part, vocab);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_top16_part_strided(
+    const float* __restrict__ logits,  // [rows, logit_stride]
+    int32_t vocab,
+    float cap,
+    float* __restrict__ part,          // [rows, 40, 34]
+    int32_t logit_stride) {
+    pdl_wait();
+    pdl_trigger();
+    df2_top16_part_body_1711(logits, vocab, cap, part, logit_stride);
 }
 
 // Stage 2: merges the 40 chunk Top-16 lists (`640` candidates = 20 register pairs/lane in a
@@ -1017,21 +1035,19 @@ extern "C" __global__ void __launch_bounds__(32) df2_top16_merge(
 //   raw_logit(c) + sum_i (pred[prev][i] * g[d][i]) * succ[c][i]
 // where `g[0..n]` is summed over `g_splits` split-K partials into shared memory once upfront.
 // Grid `1`, Block `512` (one warp per candidate).
-extern "C" __global__ void __launch_bounds__(512) df2_select(
+__device__ __forceinline__ void df2_select_body_1710(
     int32_t anchor,
-    const int32_t* __restrict__ cand,     // [n, 32]
-    const float* __restrict__ tail,       // [n, 2]: full-vocabulary softcapped (m, l)
-    const float* __restrict__ g,          // [g_splits][..., 256]
+    const int32_t* __restrict__ cand,
+    const float* __restrict__ tail,
+    const float* __restrict__ g,
     int32_t g_splits,
     int32_t g_split_stride,
-    const uint32_t* __restrict__ pred,    // [vocab, 128] BF16 pairs
-    const uint32_t* __restrict__ succ,    // [vocab, 128] BF16 pairs
+    const uint32_t* __restrict__ pred,
+    const uint32_t* __restrict__ succ,
     int32_t n,
     float cap,
-    int32_t* __restrict__ ids,            // [n] (device-mapped pinned host or device)
-    float* __restrict__ conf) {           // [n]
-    pdl_wait();
-    pdl_trigger();
+    int32_t* __restrict__ ids,
+    float* __restrict__ conf) {
     const float inv_cap = __fdividef(1.0f, cap); // fast reciprocal: no IEEE-division call
     constexpr int kDf2Vocab = leansonic::verified::kInk2Vocab1520;
     __shared__ float sg[8][kDf2Rank];            // 8,192 B
@@ -1070,7 +1086,7 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
         if (valid_c) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int pi = lane * 4 + j;  // pair index 0..127
+                const int pi = lane * 4 + j;
                 const uint32_t pp = pred[static_cast<size_t>(prev) * 128 + pi];
                 const uint32_t sp = succ[static_cast<size_t>(cid) * 128 + pi];
                 const float g0 = sg[d][2 * pi];
@@ -1097,8 +1113,6 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
                 conf[d] = 0.0f;
                 s_stop = 1;
             } else {
-                // `tail = (m, l)` over the full vocabulary: swap valid candidates' target-only
-                // terms for their corrected ones.
                 const float top = cap * ptx_tanh(s_sc[best] * inv_cap);
                 const float m_t = tail[d * 2], l_t = tail[d * 2 + 1];
                 const float m_ref = fmaxf(top, m_t);
@@ -1118,6 +1132,24 @@ extern "C" __global__ void __launch_bounds__(512) df2_select(
         }
         __syncthreads();
     }
+}
+
+extern "C" __global__ void __launch_bounds__(512) df2_select(
+    int32_t anchor,
+    const int32_t* __restrict__ cand,     // [n, 32]
+    const float* __restrict__ tail,       // [n, 2]: full-vocabulary softcapped (m, l)
+    const float* __restrict__ g,          // [g_splits][..., 256]
+    int32_t g_splits,
+    int32_t g_split_stride,
+    const uint32_t* __restrict__ pred,    // [vocab, 128] BF16 pairs
+    const uint32_t* __restrict__ succ,    // [vocab, 128] BF16 pairs
+    int32_t n,
+    float cap,
+    int32_t* __restrict__ ids,            // [n] (device-mapped pinned host or device)
+    float* __restrict__ conf) {           // [n]
+    pdl_wait();
+    pdl_trigger();
+    df2_select_body_1710(anchor, cand, tail, g, g_splits, g_split_stride, pred, succ, n, cap, ids, conf);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1722,6 +1754,766 @@ extern "C" __global__ void __launch_bounds__(32, 6) df2_shortlist_leviathan_veri
         }
     }
     out_token[row] = (bt != 0xFFFFFFFFu) ? bt : static_cast<uint32_t>(s_id[0]);
+}
+
+// =================================================================================================
+// Issue #1710: Batched Multi-Slot Tensor Core DFlash-2 Drafter (`C = 2..=32`, `1x` Weight Read!).
+// =================================================================================================
+
+using leansonic::common::df2::ldmatrix_x2_b16;
+using leansonic::common::df2::ldmatrix_x4_b16;
+using leansonic::common::df2::mma_m16n8k32_s8;
+
+// B1. Batched Block Init with `embed_norm` (`Grid = (8, C)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_block_init_batch(
+    const uint4* __restrict__ embed_bf16,
+    const uint32_t* __restrict__ embed_norm_bf16_pairs,
+    const int32_t* __restrict__ anchors,  // [C]
+    int32_t mask_tok,
+    int32_t use_cache,
+    float* __restrict__ mask_row,         // [2304]
+    float* __restrict__ x) {              // [C * 8, 2304]
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float smem_red[8];
+    const int t = static_cast<int>(blockIdx.x);
+    const int sl = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    float* out = x + (static_cast<size_t>(sl) * 8u + static_cast<size_t>(t)) * kD;
+    if (t > 0 && use_cache) {
+        for (int c = tid; c < kD / 4; c += 256) {
+            reinterpret_cast<float4*>(out)[c] = reinterpret_cast<const float4*>(mask_row)[c];
+        }
+        return;
+    }
+    const int tok = (t == 0) ? anchors[sl] : mask_tok;
+    const uint4* row = embed_bf16 + static_cast<size_t>(tok) * (kD / 8);
+    const uint4 w0 = row[tid];
+    const uint4 w1 = (tid < kD / 8 - 256) ? row[256 + tid] : make_uint4(0u, 0u, 0u, 0u);
+    float sq = 0.0f;
+    auto sq8 = [&](const uint4& w) {
+        const uint32_t u[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = bf16_to_f32(static_cast<uint16_t>(u[j] & 0xFFFFu));
+            const float b = bf16_to_f32(static_cast<uint16_t>(u[j] >> 16));
+            sq += a * a + b * b;
+        }
+    };
+    sq8(w0);
+    sq8(w1);
+    sq = warp_sum(sq);
+    if ((tid & 31) == 0) smem_red[tid >> 5] = sq;
+    __syncthreads();
+    float tot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) tot += smem_red[i];
+    const float scale = ptx_rsqrt(tot * (1.0f / static_cast<float>(kD)) + 1e-6f);
+    auto put8 = [&](const uint4& w, int c8) {
+        const uint32_t u[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t nw = embed_norm_bf16_pairs[c8 * 4 + j];
+            const float a = bf16_to_f32(static_cast<uint16_t>(u[j] & 0xFFFFu)) * scale *
+                            bf16_to_f32(static_cast<uint16_t>(nw & 0xFFFFu));
+            const float b = bf16_to_f32(static_cast<uint16_t>(u[j] >> 16)) * scale *
+                            bf16_to_f32(static_cast<uint16_t>(nw >> 16));
+            out[c8 * 8 + j * 2] = a;
+            out[c8 * 8 + j * 2 + 1] = b;
+            if (sl == 0 && t == 1) {
+                mask_row[c8 * 8 + j * 2] = a;
+                mask_row[c8 * 8 + j * 2 + 1] = b;
+            }
+        }
+    };
+    put8(w0, tid);
+    if (tid < kD / 8 - 256) put8(w1, 256 + tid);
+}
+
+// B2. Batched Causal Pre-Conv -> Q8_64 (`Grid = (36, C)`, `Block = 256`: `36 * 8 = 8 * 36` warps).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_conv2_quant_batch(
+    const float* __restrict__ z,          // [C * 8, 2304]
+    const float* __restrict__ dyn,        // [ndyn][C * 8, 576]
+    int32_t ndyn,
+    int32_t C,
+    const float* __restrict__ base,       // [4, 2304]
+    uint32_t* __restrict__ xq,            // [C * 8, 576]
+    float* __restrict__ xs) {             // [C * 8, 36]
+    pdl_wait();
+    pdl_trigger();
+    const int lane = threadIdx.x & 31;
+    const int sl = static_cast<int>(blockIdx.y);
+    const int gw = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5); // 0..287
+    const int t = gw / (kD / 64);
+    const int c64 = gw - t * (kD / 64);
+    const int c = c64 * 64 + lane * 2;
+    const int g = c >> 4;
+    const size_t row = static_cast<size_t>(sl) * 8u + static_cast<size_t>(t);
+    const size_t dyn_split = static_cast<size_t>(C) * 8u * kDf2Dyn;
+    float d0 = 0.0f, d1 = 0.0f;
+    for (int s = 0; s < ndyn; ++s) {
+        const float* dr = dyn + static_cast<size_t>(s) * dyn_split + row * kDf2Dyn;
+        d0 += dr[g];
+        d1 += dr[kDf2Groups + g];
+    }
+    const float2 z0 = *reinterpret_cast<const float2*>(z + row * kD + c);
+    const float2 b0 = *reinterpret_cast<const float2*>(base + c);
+    float v0 = (b0.x + d0) * z0.x;
+    float v1 = (b0.y + d0) * z0.y;
+    if (t > 0) {
+        const float2 z1 = *reinterpret_cast<const float2*>(z + (row - 1u) * kD + c);
+        const float2 b1 = *reinterpret_cast<const float2*>(base + kD + c);
+        v0 += (b1.x + d1) * z1.x;
+        v1 += (b1.y + d1) * z1.y;
+    }
+    df2_quant_group(v0, v1, lane, xq + row * (kD / 4), xs + row * (kD / 64), c64);
+}
+
+// B3. Batched Causal Post-Conv Residual (`Grid = (9, 8, C)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_conv2_post_batch(
+    const float* __restrict__ zp,         // [nsplit][C * 8, 2304]
+    int32_t nsplit,
+    const float* __restrict__ dyn,        // [ndyn][C * 8, 576]
+    int32_t ndyn,
+    int32_t C,
+    const float* __restrict__ base,       // [4, 2304]
+    float* __restrict__ x) {              // [C * 8, 2304]
+    pdl_wait();
+    pdl_trigger();
+    const int c = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+    const int t = static_cast<int>(blockIdx.y);
+    const int sl = static_cast<int>(blockIdx.z);
+    const int g = c >> 4;
+    const size_t row = static_cast<size_t>(sl) * 8u + static_cast<size_t>(t);
+    const size_t ss = static_cast<size_t>(C) * 8u * kD;
+    const size_t dyn_split = static_cast<size_t>(C) * 8u * kDf2Dyn;
+    float z0 = 0.0f, z1 = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        z0 += zp[static_cast<size_t>(s) * ss + row * kD + c];
+        if (t > 0) z1 += zp[static_cast<size_t>(s) * ss + (row - 1u) * kD + c];
+    }
+    float d2 = 0.0f, d3 = 0.0f;
+    for (int s = 0; s < ndyn; ++s) {
+        const float* dr = dyn + static_cast<size_t>(s) * dyn_split + row * kDf2Dyn;
+        d2 += dr[2 * kDf2Groups + g];
+        d3 += dr[3 * kDf2Groups + g];
+    }
+    float a = (base[2 * kD + c] + d2) * z0;
+    if (t > 0) a += (base[3 * kD + c] + d3) * z1;
+    x[row * kD + c] += a;
+}
+
+// B4. Wide Batched INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Split-K Planar Q8_64 GEMM (`#1710`).
+// `Grid = (rows / 64, (C + 7) / 8, cols16 / slice16)`, `Block = 256`, `17,408 B` SMEM (`3 CTAs/SM` in `64 KiB`).
+extern "C" __global__ void __launch_bounds__(256, 3) df2_gemm_sk_wide_batch(
+    const uint4* __restrict__ w_q8,
+    const float* __restrict__ w_sc64,
+    const uint4* __restrict__ x_q8,
+    const float* __restrict__ x_sc64,
+    float* __restrict__ part,
+    int32_t rows,
+    int32_t cols,
+    int32_t slice16,
+    int32_t seg,
+    int32_t seg_stride,
+    int32_t seg_off,
+    int32_t C) {
+    pdl_wait();
+    __shared__ alignas(16) uint32_t sA[2][4][16][16];  // 8,192 B
+    __shared__ alignas(16) uint32_t sB[2][8][8][16];   // 8,192 B
+    __shared__ alignas(16) float sws[2][4][16];        //   512 B
+    __shared__ alignas(16) float sxs[2][8][8];         //   512 B (`17,408 B` total SMEM!)
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rw = warp >> 1;
+    const int cw = warp & 1;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int ar = lane & 15;
+    const int br = lane & 7;
+    const int cols16 = cols >> 4;
+    const int cols64 = cols >> 6;
+    const int slice64 = slice16 >> 2;
+    const int c0 = static_cast<int>(blockIdx.y) * 8;
+    const int nc = (C - c0 < 8) ? (C - c0) : 8;
+    const int c0_16 = static_cast<int>(blockIdx.z) * slice16;
+    const int c0_64 = c0_16 >> 2;
+    const int row_base = (static_cast<int>(blockIdx.x) * 4 + rw) * 16;
+
+    const int a_row64 = tid >> 2;
+    const int a_rw = a_row64 >> 4;
+    const int a_r16 = a_row64 & 15;
+    const int a_c4 = tid & 3;
+    const int a_swz = (a_c4 ^ ((a_r16 >> 1) & 3)) * 4;
+    const int a_grow = static_cast<int>(blockIdx.x) * 64 + a_row64;
+    const int a_prow = (a_grow / seg) * seg_stride + seg_off + (a_grow % seg);
+    const uint4* a_gptr = w_q8 + static_cast<size_t>(a_prow) * cols16 + c0_16 + a_c4;
+    const float* as_gptr = w_sc64 + static_cast<size_t>(a_prow) * cols64 + c0_64;
+
+    const int b_u = tid >> 5;
+    const int b_tok = (tid >> 2) & 7;
+    const int b_c4 = tid & 3;
+    const int b_swz = (b_c4 ^ ((b_tok >> 1) & 3)) * 4;
+    const bool b_valid = (b_u < nc);
+    const size_t b_xrow = static_cast<size_t>(c0 + (b_valid ? b_u : 0)) * 8u + static_cast<size_t>(b_tok);
+    const uint4* b_gptr = x_q8 + b_xrow * cols16 + c0_16 + b_c4;
+    const float* bs_gptr = x_sc64 + b_xrow * cols64 + c0_64;
+
+    auto issue_stage = [&](int st, int g) {
+        const uint32_t sa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[st][a_rw][a_r16][a_swz]));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa_addr), "l"(a_gptr + static_cast<size_t>(g) * 4u) : "memory");
+        if (a_c4 == 0) {
+            const uint32_t sws_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sws[st][a_rw][a_r16]));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sws_addr), "l"(as_gptr + g) : "memory");
+        }
+        if (b_valid) {
+            const uint32_t sb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[st][b_u][b_tok][b_swz]));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sb_addr), "l"(b_gptr + static_cast<size_t>(g) * 4u) : "memory");
+            if (b_c4 == 0) {
+                const uint32_t sxs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sxs[st][b_u][b_tok]));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sxs_addr), "l"(bs_gptr + g) : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int t0 = tid4 * 2 + 0;
+    const int t1 = tid4 * 2 + 1;
+    const int u_base = cw * 4;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (slice64 > 0) {
+        issue_stage(0, 0);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+    }
+
+    const int ac4_0 = 0 + (lane >> 4), ac4_1 = 2 + (lane >> 4);
+    const int a_off0 = (ac4_0 ^ ((ar >> 1) & 3)) * 4;
+    const int a_off1 = (ac4_1 ^ ((ar >> 1) & 3)) * 4;
+    const int bc4_0 = 0 + ((lane >> 3) & 1), bc4_1 = 2 + ((lane >> 3) & 1);
+    const int b_off0 = (bc4_0 ^ ((br >> 1) & 3)) * 4;
+    const int b_off1 = (bc4_1 ^ ((br >> 1) & 3)) * 4;
+
+    for (int g = 0; g < slice64; ++g) {
+        const int st = g & 1;
+        if (g + 1 < slice64) issue_stage(st ^ 1, g + 1);
+        if (u_base < nc) {
+            const float ws0 = sws[st][rw][gid];
+            const float ws1 = sws[st][rw][gid + 8];
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            ldmatrix_x4_b16(a0_0, a1_0, a2_0, a3_0, &sA[st][rw][ar][a_off0]);
+            ldmatrix_x4_b16(a0_1, a1_1, a2_1, a3_1, &sA[st][rw][ar][a_off1]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int u = u_base + k;
+                if (u < nc) {
+                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    uint32_t b0, b1;
+                    ldmatrix_x2_b16(b0, b1, &sB[st][u][br][b_off0]);
+                    mma_m16n8k32_s8(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0, b1);
+                    ldmatrix_x2_b16(b0, b1, &sB[st][u][br][b_off1]);
+                    mma_m16n8k32_s8(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0, b1);
+                    const float xs0 = sxs[st][u][t0];
+                    const float xs1 = sxs[st][u][t1];
+                    acc0[k] = __fmaf_rn(static_cast<float>(d0), ws0 * xs0, acc0[k]);
+                    acc1[k] = __fmaf_rn(static_cast<float>(d1), ws0 * xs1, acc1[k]);
+                    acc2[k] = __fmaf_rn(static_cast<float>(d2), ws1 * xs0, acc2[k]);
+                    acc3[k] = __fmaf_rn(static_cast<float>(d3), ws1 * xs1, acc3[k]);
+                }
+            }
+        }
+        if (g + 1 < slice64) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+        }
+    }
+    pdl_trigger();
+    float* dst = part + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(C) * 8u * rows;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int u = u_base + k;
+        if (u < nc) {
+            const size_t base_r = static_cast<size_t>(c0 + u) * 8u;
+            dst[(base_r + t0) * rows + row_base + gid] = acc0[k];
+            dst[(base_r + t1) * rows + row_base + gid] = acc1[k];
+            dst[(base_r + t0) * rows + row_base + gid + 8] = acc2[k];
+            dst[(base_r + t1) * rows + row_base + gid + 8] = acc3[k];
+        }
+    }
+}
+
+// B4b. Batched INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Split-K Planar Q4_64 GEMM (`#1710`).
+// `Grid = (rows / 64, (C + 3) / 4, cols32 / slice32)`, `Block = 128`, `6,528 B` SMEM (`4 CTAs/SM` in `32 KiB`).
+extern "C" __global__ void __launch_bounds__(128, 4) df2_gemm_sk_q4_batch(
+    const uint4* __restrict__ w_q4,
+    const float* __restrict__ w_sc64,
+    const uint4* __restrict__ x_q8,
+    const float* __restrict__ x_sc64,
+    float* __restrict__ part,
+    int32_t rows,
+    int32_t cols,
+    int32_t slice32,
+    int32_t C) {
+    pdl_wait();
+    __shared__ uint32_t sA[4][16][16];  // 4,096 B
+    __shared__ uint32_t sB[4][8][16];   // 2,048 B
+    __shared__ float sws[4][16];        //   256 B
+    __shared__ float sxs[4][8];         //   128 B (`6,528 B` total SMEM!)
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int r_ld = lane >> 1;
+    const int h_ld = lane & 1;
+    const int ar = lane & 15;
+    const int br = lane & 7;
+    const int cols16 = cols >> 4, cols32 = cols >> 5, cols64 = cols >> 6;
+    const int slice64 = slice32 >> 1;
+    const int c0 = static_cast<int>(blockIdx.y) * 4;
+    const int nc = (C - c0 < 4) ? (C - c0) : 4;
+    const int c0_32 = static_cast<int>(blockIdx.z) * slice32;
+    const int c0_16 = c0_32 * 2;
+    const int c0_64 = c0_32 >> 1;
+    const int row_base = (static_cast<int>(blockIdx.x) * 4 + warp) * 16;
+
+    const uint4* w_ptr = w_q4 + static_cast<size_t>(row_base + r_ld) * cols32 + c0_32;
+    const float* ws_ptr = w_sc64 + static_cast<size_t>(row_base) * cols64 + c0_64;
+    const int t0 = tid4 * 2 + 0;
+    const int t1 = tid4 * 2 + 1;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int g = 0; g < slice64; ++g) {
+        const uint4 q = w_ptr[g * 2 + h_ld];
+        // Note `df2_q8_to_q4` word layout: word `k` packs columns `8k..8k+3` in low nibbles (`<<4 -> s8 >>4`)
+        // and columns `8k+4..8k+7` in high nibbles (`s8 >>4`), so `(q & 0x0F0F0F0Fu) << 4` and `q & 0xF0F0F0F0u`
+        // produce 16x signed INT8 codes matched with `0.0625f` (`1/16`) scale!
+        const uint4 u0 = make_uint4(
+            (q.x & 0x0F0F0F0Fu) << 4, q.x & 0xF0F0F0F0u,
+            (q.y & 0x0F0F0F0Fu) << 4, q.y & 0xF0F0F0F0u);
+        const uint4 u1 = make_uint4(
+            (q.z & 0x0F0F0F0Fu) << 4, q.z & 0xF0F0F0F0u,
+            (q.w & 0x0F0F0F0Fu) << 4, q.w & 0xF0F0F0F0u);
+        const int c4_0 = h_ld * 2 + 0;
+        const int c4_1 = h_ld * 2 + 1;
+        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_0 ^ ((r_ld >> 1) & 3)) * 4]) = u0;
+        *reinterpret_cast<uint4*>(&sA[warp][r_ld][(c4_1 ^ ((r_ld >> 1) & 3)) * 4]) = u1;
+        if (lane < 16) {
+            sws[warp][lane] = ws_ptr[static_cast<size_t>(lane) * cols64 + g] * 0.0625f;
+        }
+        {
+            const int u = tid >> 5;
+            const int tok = (tid >> 2) & 7;
+            const int c4 = tid & 3;
+            if (u < nc) {
+                const size_t xrow = static_cast<size_t>(c0 + u) * 8u + static_cast<size_t>(tok);
+                *reinterpret_cast<uint4*>(&sB[u][tok][(c4 ^ ((tok >> 1) & 3)) * 4]) =
+                    x_q8[xrow * cols16 + c0_16 + g * 4 + c4];
+                if (c4 == 0) {
+                    sxs[u][tok] = x_sc64[xrow * cols64 + c0_64 + g];
+                }
+            }
+        }
+        __syncthreads();
+
+        const float ws0 = sws[warp][gid];
+        const float ws1 = sws[warp][gid + 8];
+        uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+        {
+            const int ac4_0 = 0 + (lane >> 4);
+            const int ac4_1 = 2 + (lane >> 4);
+            ldmatrix_x4_b16(a0_0, a1_0, a2_0, a3_0, &sA[warp][ar][(ac4_0 ^ ((ar >> 1) & 3)) * 4]);
+            ldmatrix_x4_b16(a0_1, a1_1, a2_1, a3_1, &sA[warp][ar][(ac4_1 ^ ((ar >> 1) & 3)) * 4]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (u < nc) {
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                uint32_t b0, b1;
+                const int bc4_0 = 0 + ((lane >> 3) & 1);
+                const int bc4_1 = 2 + ((lane >> 3) & 1);
+                ldmatrix_x2_b16(b0, b1, &sB[u][br][(bc4_0 ^ ((br >> 1) & 3)) * 4]);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0, b1);
+                ldmatrix_x2_b16(b0, b1, &sB[u][br][(bc4_1 ^ ((br >> 1) & 3)) * 4]);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0, b1);
+                const float xs0 = sxs[u][t0];
+                const float xs1 = sxs[u][t1];
+                acc0[u] = __fmaf_rn(static_cast<float>(d0), ws0 * xs0, acc0[u]);
+                acc1[u] = __fmaf_rn(static_cast<float>(d1), ws0 * xs1, acc1[u]);
+                acc2[u] = __fmaf_rn(static_cast<float>(d2), ws1 * xs0, acc2[u]);
+                acc3[u] = __fmaf_rn(static_cast<float>(d3), ws1 * xs1, acc3[u]);
+            }
+        }
+        __syncthreads();
+    }
+    pdl_trigger();
+    float* dst = part + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(C) * 8u * rows;
+    for (int u = 0; u < nc; ++u) {
+        const size_t base_r = static_cast<size_t>(c0 + u) * 8u;
+        dst[(base_r + t0) * rows + row_base + gid] = acc0[u];
+        dst[(base_r + t1) * rows + row_base + gid] = acc1[u];
+        dst[(base_r + t0) * rows + row_base + gid + 8] = acc2[u];
+        dst[(base_r + t1) * rows + row_base + gid + 8] = acc3[u];
+    }
+}
+
+// B5. Batched QK Prep + Ring Write (`Grid = (40, 8, C)`, `Block = 128`: `8` KV heads + `32` Q heads).
+extern "C" __global__ void __launch_bounds__(128, 4) df2_qk_prep_batch(
+    const float* __restrict__ qkv,            // [nsplit][C * 8, 6144]
+    int32_t nsplit,
+    int32_t split_stride,
+    int32_t row_stride,
+    int32_t k_col,
+    float* __restrict__ q_out,                // [C * 8, 4096]
+    const uint32_t* __restrict__ qn_bf16_p,   // [64]
+    const uint32_t* __restrict__ kn_bf16_p,   // [64]
+    const float* __restrict__ inv_freq64,     // [64]
+    int32_t cap,
+    int64_t ring_layer_off_elems,
+    int64_t ring_seq_stride_elems,
+    void* __restrict__ k_ring_all,
+    void* __restrict__ v_ring_all,
+    int32_t kv_bf16,
+    const int32_t* __restrict__ slot_metas) { // [C, 4]: [ring_seq, pos0, lo, hi]
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float smem_hd[128];
+    const int hh = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int sl = static_cast<int>(blockIdx.z);
+    const int d = static_cast<int>(threadIdx.x);
+    const int ring_seq = slot_metas[sl * 4 + 0];
+    const int pos = slot_metas[sl * 4 + 1] + r;
+    const size_t global_r = static_cast<size_t>(sl) * 8u + static_cast<size_t>(r);
+    const float* row = qkv + global_r * row_stride;
+    auto sum = [&](int col) {
+        float v = 0.0f;
+        for (int s = 0; s < nsplit; ++s) v += row[static_cast<size_t>(s) * split_stride + col];
+        return v;
+    };
+    if (hh < 8) {
+        const int col = k_col + hh * 128 + d;
+        const float kr = head_norm_neox_rope128(sum(col), kn_bf16_p, inv_freq64, pos, smem_hd);
+        const float vr = sum(col + kDf2Kv);
+        const size_t cell = static_cast<size_t>(ring_seq) * static_cast<size_t>(ring_seq_stride_elems) +
+                            static_cast<size_t>(ring_layer_off_elems) +
+                            static_cast<size_t>(pos % cap) * kDf2Kv + hh * 128 + d;
+        if (kv_bf16) {
+            const uint32_t kb = static_cast<uint32_t>(f32_to_bf16_rn(kr));
+            const uint32_t vb = static_cast<uint32_t>(f32_to_bf16_rn(vr));
+            const uint32_t kp = kb | (__shfl_xor_sync(0xFFFFFFFFu, kb, 1) << 16);
+            const uint32_t vp = vb | (__shfl_xor_sync(0xFFFFFFFFu, vb, 1) << 16);
+            if ((d & 1) == 0) {
+                static_cast<uint32_t*>(k_ring_all)[cell >> 1] = kp;
+                static_cast<uint32_t*>(v_ring_all)[cell >> 1] = vp;
+            }
+        } else {
+            static_cast<float*>(k_ring_all)[cell] = kr;
+            static_cast<float*>(v_ring_all)[cell] = vr;
+        }
+    } else {
+        const int col = (hh - 8) * 128 + d;
+        q_out[global_r * kDf2Q + col] =
+            head_norm_neox_rope128(sum(col), qn_bf16_p, inv_freq64, pos, smem_hd);
+    }
+}
+
+// B6. Batched Non-Causal Window Block Attention (`Grid = (32, 8, C)`, `Block = 256`: `4:1` GQA).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_attn_q8_batch(
+    const float* __restrict__ q,              // [C * 8, 4096]
+    const void* __restrict__ k_ring_all,
+    const void* __restrict__ v_ring_all,
+    int64_t ring_layer_off_elems,
+    int64_t ring_seq_stride_elems,
+    int32_t cap,
+    uint32_t* __restrict__ xq,                // [C * 8, 1024]
+    float* __restrict__ xs,                   // [C * 8, 64]
+    int32_t kv_bf16,
+    const int32_t* __restrict__ slot_metas) { // [C, 4]: [ring_seq, pos0, lo, hi]
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kW = leansonic::verified::kInk2Df2AttnWarps1710;
+    __shared__ float smem_m[kW];
+    __shared__ float smem_l[kW];
+    __shared__ float smem_o[kW][128];
+    __shared__ float smem_out[128];
+    const int h = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    const int sl = static_cast<int>(blockIdx.z);
+    const int ring_seq = slot_metas[sl * 4 + 0];
+    const int lo = slot_metas[sl * 4 + 2];
+    const int hi = slot_metas[sl * 4 + 3];
+    const int kvh = h >> 2;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t global_r = static_cast<size_t>(sl) * 8u + static_cast<size_t>(t);
+    const float4 q4 = reinterpret_cast<const float4*>(q + global_r * kDf2Q + h * 128)[lane];
+    const float scale = 0.08838834764831845f;
+    float m = -1e30f, l = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    const size_t ring_base = static_cast<size_t>(ring_seq) * static_cast<size_t>(ring_seq_stride_elems) +
+                             static_cast<size_t>(ring_layer_off_elems);
+    for (int p = lo + warp; p < hi; p += kW) {
+        const size_t cell = ring_base + static_cast<size_t>(p % cap) * kDf2Kv + kvh * 128;
+        float4 k4, v4;
+        if (kv_bf16) {
+            const uint2 ku = reinterpret_cast<const uint2*>(k_ring_all)[(cell >> 2) + lane];
+            const uint2 vu = reinterpret_cast<const uint2*>(v_ring_all)[(cell >> 2) + lane];
+            k4 = make_float4(
+                bf16_to_f32(static_cast<uint16_t>(ku.x & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(ku.x >> 16)),
+                bf16_to_f32(static_cast<uint16_t>(ku.y & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(ku.y >> 16)));
+            v4 = make_float4(
+                bf16_to_f32(static_cast<uint16_t>(vu.x & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(vu.x >> 16)),
+                bf16_to_f32(static_cast<uint16_t>(vu.y & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(vu.y >> 16)));
+        } else {
+            k4 = reinterpret_cast<const float4*>(static_cast<const float*>(k_ring_all) + cell)[lane];
+            v4 = reinterpret_cast<const float4*>(static_cast<const float*>(v_ring_all) + cell)[lane];
+        }
+        const float dot = warp_sum(q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w) * scale;
+        const float m_new = fmaxf(m, dot);
+        const float alpha = ptx_exp(m - m_new);
+        const float pr = ptx_exp(dot - m_new);
+        l = l * alpha + pr;
+        m = m_new;
+        o0 = o0 * alpha + pr * v4.x;
+        o1 = o1 * alpha + pr * v4.y;
+        o2 = o2 * alpha + pr * v4.z;
+        o3 = o3 * alpha + pr * v4.w;
+    }
+    if (lane == 0) {
+        smem_m[warp] = m;
+        smem_l[warp] = l;
+    }
+    smem_o[warp][lane * 4 + 0] = o0;
+    smem_o[warp][lane * 4 + 1] = o1;
+    smem_o[warp][lane * 4 + 2] = o2;
+    smem_o[warp][lane * 4 + 3] = o3;
+    __syncthreads();
+    if (threadIdx.x < 128) {
+        float m_max = smem_m[0];
+        #pragma unroll
+        for (int w = 1; w < kW; ++w) m_max = fmaxf(m_max, smem_m[w]);
+        float den = 0.0f, num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kW; ++w) {
+            const float s = (smem_l[w] > 0.0f) ? ptx_exp(smem_m[w] - m_max) : 0.0f;
+            den += smem_l[w] * s;
+            num += smem_o[w][threadIdx.x] * s;
+        }
+        smem_out[threadIdx.x] = num * ptx_rcp(fmaxf(den, 1e-20f));
+    }
+    __syncthreads();
+    if (warp < 2) {
+        df2_quant_group(smem_out[warp * 64 + lane * 2], smem_out[warp * 64 + lane * 2 + 1], lane,
+                        xq + global_r * (kDf2Q / 4), xs + global_r * (kDf2Q / 64), h * 2 + warp);
+    }
+}
+
+// B7. Batched SwiGLU -> Q8_64 (`Grid = (108, C)`, `Block = 256`: `6912 / 64 = 108` groups).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_silu_quant_batch(
+    const float* __restrict__ gu,         // [nsplit][C * 8, 2 * ff]
+    int32_t nsplit,
+    int32_t ff,
+    int32_t C,
+    uint32_t* __restrict__ xq,            // [C * 8, ff / 4]
+    float* __restrict__ xs) {             // [C * 8, ff / 64]
+    pdl_wait();
+    pdl_trigger();
+    const int lane = threadIdx.x & 31;
+    const int sl = static_cast<int>(blockIdx.y);
+    const int groups = ff >> 6;
+    const int gw = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int t = gw / groups;
+    const int c64 = gw - t * groups;
+    const int c = c64 * 64 + lane * 2;
+    const size_t row = static_cast<size_t>(sl) * 8u + static_cast<size_t>(t);
+    const size_t ss = static_cast<size_t>(C) * 8u * 2 * ff;
+    float2 g = make_float2(0.0f, 0.0f), u = g;
+    for (int s = 0; s < nsplit; ++s) {
+        const float* rptr = gu + static_cast<size_t>(s) * ss + row * 2 * ff;
+        const float2 gs = *reinterpret_cast<const float2*>(rptr + c);
+        const float2 us = *reinterpret_cast<const float2*>(rptr + ff + c);
+        g.x += gs.x; g.y += gs.y;
+        u.x += us.x; u.y += us.y;
+    }
+    df2_quant_group((g.x * ptx_sigmoid(g.x)) * u.x, (g.y * ptx_sigmoid(g.y)) * u.y, lane,
+                    xq + row * (ff >> 2), xs + row * groups, c64);
+}
+
+// B8. Batched Draft Head RMSNorm + Contiguous Pack (`Grid = (n_draft, C)`, `Block = 256`).
+extern "C" __global__ void __launch_bounds__(256, 4) df2_pack_draft_norm_batch(
+    const float* __restrict__ x,          // [C * 8, 2304]
+    const float* __restrict__ w,          // [2304]
+    uint32_t* __restrict__ xq,            // [C * n_draft, 576]
+    float* __restrict__ xs,               // [C * n_draft, 36]
+    int32_t n_draft) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float red[8];
+    const int j = static_cast<int>(blockIdx.x);
+    const int sl = static_cast<int>(blockIdx.y);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t in_r = static_cast<size_t>(sl) * 8u + 1u + static_cast<size_t>(j);
+    const size_t out_r = static_cast<size_t>(sl) * static_cast<size_t>(n_draft) + static_cast<size_t>(j);
+    const float* in = x + in_r * kD;
+    float sq = 0.0f;
+    for (int c = threadIdx.x; c < kD; c += 256) {
+        const float v = in[c];
+        sq += v * v;
+    }
+    sq = warp_sum(sq);
+    if (lane == 0) red[warp] = sq;
+    __syncthreads();
+    float tot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) tot += red[i];
+    const float scale = ptx_rsqrt(tot * (1.0f / static_cast<float>(kD)) + 1e-6f);
+    for (int c64 = warp; c64 < kD / 64; c64 += 8) {
+        const int c = c64 * 64 + lane * 2;
+        const float2 p = *reinterpret_cast<const float2*>(in + c);
+        const float n0 = p.x * scale * w[c];
+        const float n1 = p.y * scale * w[c + 1];
+        df2_quant_group(n0, n1, lane, xq + out_r * (kD / 4), xs + out_r * (kD / 64), c64);
+    }
+}
+
+// B9. Batched Rank-256 Candidate Selector (`Grid = (C, 1, 1)`, `Block = 512`).
+extern "C" __global__ void __launch_bounds__(512) df2_select_batch(
+    const int32_t* __restrict__ anchors,      // [C]
+    const int32_t* __restrict__ out_slots,    // [C]: output slot index in `pinned_out` (`128 B` stride)
+    const int32_t* __restrict__ cand_all,     // [C, n, 32]
+    const float* __restrict__ tail_all,       // [C, n, 2]
+    const float* __restrict__ g_all,          // [g_splits][C * n, 256]
+    int32_t g_splits,
+    int32_t g_split_stride,
+    const uint32_t* __restrict__ pred,
+    const uint32_t* __restrict__ succ,
+    int32_t n,
+    float cap,
+    uint8_t* __restrict__ pinned_out_base) {  // [n_seqs, 128 B]
+    pdl_wait();
+    pdl_trigger();
+    const int si = static_cast<int>(blockIdx.x);
+    const int out_sl = out_slots[si];
+    uint8_t* slot_base = pinned_out_base + static_cast<size_t>(out_sl) * leansonic::verified::kInk2Df2PinnedSlotBytes1709;
+    df2_select_body_1710(
+        anchors[si],
+        cand_all + static_cast<size_t>(si) * static_cast<size_t>(n) * 32u,
+        tail_all + static_cast<size_t>(si) * static_cast<size_t>(n) * 2u,
+        g_all + static_cast<size_t>(si) * static_cast<size_t>(n) * kDf2Rank,
+        g_splits,
+        g_split_stride,
+        pred,
+        succ,
+        n,
+        cap,
+        reinterpret_cast<int32_t*>(slot_base),
+        reinterpret_cast<float*>(slot_base + leansonic::verified::kInk2Df2PinnedConfOff1709));
+}
+
+// B10. Batched 4-Tap Gather + Q8_64 Quantization (`Grid = (18, C * 8, 1)`, `Block = 256`: `4 * 2304 / 64 = 144 = 18 * 8`).
+// `commit_metas[si * 4 + {0..3}] = [ring_seq, pos0, row_start, k_keep]`.
+extern "C" __global__ void __launch_bounds__(256, 4) df2_tap_quant_batch(
+    const float* __restrict__ taps,           // [4, tap_cap, 2304]
+    int64_t tap_stride,                       // `tap_cap * 2304`
+    const int32_t* __restrict__ commit_metas, // [C, 4]
+    uint32_t* __restrict__ xq,                // [C * 8, 9216 / 4 = 2304]
+    float* __restrict__ xs) {                 // [C * 8, 9216 / 64 = 144]
+    pdl_wait();
+    pdl_trigger();
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.y);
+    const int si = r >> 3;
+    const int t = r & 7;
+    const int row_start = commit_metas[si * 4 + 2];
+    const int k_keep = commit_metas[si * 4 + 3];
+    const int c64 = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5); // 0..143
+    const int k = c64 / (kD / 64);
+    const int c = (c64 - k * (kD / 64)) * 64 + lane * 2;
+    float2 v = make_float2(0.0f, 0.0f);
+    if (t < k_keep) {
+        v = *reinterpret_cast<const float2*>(
+            taps + static_cast<size_t>(k) * tap_stride + static_cast<size_t>(row_start + t) * kD + c);
+    }
+    df2_quant_group(v.x, v.y, lane,
+                    xq + static_cast<size_t>(r) * (4 * kD / 4),
+                    xs + static_cast<size_t>(r) * (4 * kD / 64),
+                    c64);
+}
+
+// B11. Batched 5-Layer KV Ring Commit (`Grid = (40, 8, C)`, `Block = 128`: `5 layers x 8 KV heads`).
+extern "C" __global__ void __launch_bounds__(128, 4) df2_qk_prep_commit_batch(
+    const float* __restrict__ kv_all,         // [nsplit][C * 8, 5 * 2048 = 10240]
+    int32_t nsplit,
+    int64_t split_stride,                     // `C * 8 * 10240`
+    const uint32_t* __restrict__ k_norm_all,  // [5, 64] BF16 pairs
+    const float* __restrict__ inv_freq64,     // [64]
+    int32_t cap,
+    int64_t ring_layer_stride_elems,          // `cap * 1024`
+    int64_t ring_seq_stride_elems,            // `5 * cap * 1024`
+    void* __restrict__ k_ring_all,
+    void* __restrict__ v_ring_all,
+    int32_t kv_bf16,
+    const int32_t* __restrict__ commit_metas) { // [C, 4]: [ring_seq, pos0, row_start, k_keep]
+    pdl_wait();
+    pdl_trigger();
+    const int si = static_cast<int>(blockIdx.z);
+    const int t = static_cast<int>(blockIdx.y);
+    const int k_keep = commit_metas[si * 4 + 3];
+    if (t >= k_keep) return;
+
+    __shared__ float smem_hd[128];
+    const int blk = static_cast<int>(blockIdx.x); // 0..39 (5 layers x 8 KV heads)
+    const int layer = blk >> 3;
+    const int hh = blk & 7;
+    const int d = static_cast<int>(threadIdx.x);
+    const int ring_seq = commit_metas[si * 4 + 0];
+    const int pos = commit_metas[si * 4 + 1] + t;
+
+    const size_t global_r = static_cast<size_t>(si) * 8u + static_cast<size_t>(t);
+    const int row_stride = 5 * 2 * kDf2Kv; // 10,240
+    const float* row = kv_all + global_r * static_cast<size_t>(row_stride);
+    const int col_k = layer * (2 * kDf2Kv) + hh * 128 + d;
+    const int col_v = col_k + kDf2Kv;
+    float ks = 0.0f, vs = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        const size_t off = static_cast<size_t>(s) * static_cast<size_t>(split_stride);
+        ks += row[off + col_k];
+        vs += row[off + col_v];
+    }
+    const float kr = head_norm_neox_rope128(
+        ks, k_norm_all + static_cast<size_t>(layer) * 64u, inv_freq64, pos, smem_hd);
+    const size_t cell = static_cast<size_t>(ring_seq) * static_cast<size_t>(ring_seq_stride_elems) +
+                        static_cast<size_t>(layer) * static_cast<size_t>(ring_layer_stride_elems) +
+                        static_cast<size_t>(pos % cap) * kDf2Kv + hh * 128 + d;
+    if (kv_bf16) {
+        const uint32_t kb = static_cast<uint32_t>(f32_to_bf16_rn(kr));
+        const uint32_t vb = static_cast<uint32_t>(f32_to_bf16_rn(vs));
+        const uint32_t kp = kb | (__shfl_xor_sync(0xFFFFFFFFu, kb, 1) << 16);
+        const uint32_t vp = vb | (__shfl_xor_sync(0xFFFFFFFFu, vb, 1) << 16);
+        if ((d & 1) == 0) {
+            static_cast<uint32_t*>(k_ring_all)[cell >> 1] = kp;
+            static_cast<uint32_t*>(v_ring_all)[cell >> 1] = vp;
+        }
+    } else {
+        static_cast<float*>(k_ring_all)[cell] = kr;
+        static_cast<float*>(v_ring_all)[cell] = vs;
+    }
 }
 
 } // namespace leansonic::inkling2_df2

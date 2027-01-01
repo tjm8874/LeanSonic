@@ -165,6 +165,7 @@ import LeanSonic.Proofs.QsaInt8ExactSelect1567
 import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
 import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
 import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
+import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2662,6 +2663,34 @@ private def emitRustSpecPart3 : List String :=
     , "pub const Q4_DENSE_QUANT_CACHE_MAGIC_1717_SSOT: &[u8; 8] = b\""
       ++ LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.q4DenseQuantCacheMagic1717 ++ "\";"
     , ""
+    , "// Issues `#1709`, `#1710`, `#1711`: Inkling-2-Mini Wide B<=32 Hybrid Spec, Batched TC DFlash-2 C=16, & 16GB Hot-Expert Pool SSOT"
+    , "pub const INK2_SPEC_AUTO_C1_MAX_K_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2SpecAutoC1MaxK1709 ++ ";"
+    , "pub const INK2_SPEC_AUTO_MS_MAX_K_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2SpecAutoMsMaxK1709 ++ ";"
+    , "pub const INK2_STAGE_A_COOLDOWN_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2StageACooldown1709 ++ ";"
+    , "pub const INK2_SERVE_BATCH_DF2_SPEC_MAX_1710_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2ServeBatchDf2SpecMax1710 ++ ";"
+    , "pub const INK2_DF2_BATCH_MAX_SLOTS_1710_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2BatchMaxSlots1710 ++ ";"
+    , "pub const INK2_HOT_POOL_MIN_SLOTS_1711_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2HotPoolMinSlots1711 ++ ";"
+    , "pub const INK2_HOT_POOL_COLD_STAGE_SLOTS_1711_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2HotPoolColdStageSlots1711 ++ ";"
+    , "pub const INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2HotPoolReserveBytes1711 ++ ";"
+    , "pub const INK2_COPY_DIRECT_MAX_K_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2CopyDirectMaxK1709 ++ ";"
+    , "pub const INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedSlotBytes1709 ++ ";"
+    , "pub const INK2_DF2_PINNED_CONF_OFF_1709_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedConfOff1709 ++ ";"
+    , "pub const INK2_DF2_BATCH_MAX_KEEP_1710_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2BatchMaxKeep1710 ++ ";"
+    , "pub const INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2SpilledPoolDf2TauBps1711 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3176,6 +3205,13 @@ def emitCudaHeader : String :=
     , "static constexpr int kDory2Gdp6ImmaCtaTotal1714     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gdp6ImmaCtaTotal1714 ++ ";"
     , "static constexpr int kDory2Gqa3ImmaCtaTotal1714     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Gqa3ImmaCtaTotal1714 ++ ";"
     , "static constexpr int kDory2JsonStage1Chunks1706     = " ++ toString LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2JsonStage1Chunks1706 ++ ";"
+    , "static constexpr uint32_t kInk2ConvSeqSteps1709     = " ++ toString LeanSonic.Proofs.Inkling2GpuSsot1208.ink2ConvSeqSteps1208 ++ "u;"
+    , "static constexpr int kInk2RouterActiveMaxB1710      = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2RouterActiveMaxB1710 ++ ";"
+    , "static constexpr int kInk2RouterActiveMaxPairs1710  = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2RouterActiveMaxPairs1710 ++ ";"
+    , "static constexpr int kInk2Df2AttnWarps1710          = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2AttnWarps1710 ++ ";"
+    , "static constexpr uint32_t kInk2Df2PinnedSlotBytes1709 = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedSlotBytes1709 ++ "u;"
+    , "static constexpr uint32_t kInk2Df2PinnedConfOff1709   = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedConfOff1709 ++ "u;"
+    , "static constexpr int kInk2HotPoolColdStageSlots1711 = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2HotPoolColdStageSlots1711 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
@@ -4185,6 +4221,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.hardeningAndSsot34_1717_1718_1721Fns ++
         LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.nemoChonkWave2_1702_1715_1716_1724Fns ++
         LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Wave3_1706_1714_1720Fns ++
+        LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.inkling2Wave4_1709_1710_1711Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

@@ -438,7 +438,7 @@ impl Inkling2GpuEngine {
                     &mut args,
                 )?;
             } else if let (true, Some(f_qkv3_b8)) = (
-                b_len <= MAX_SPEC_TOKENS && self.ms_rows.get() == 0 && self.hot_env.q8_r8_b8,
+                b_len <= MAX_MS_ROWS && self.hot_env.q8_r8_b8,
                 self.fns.q8_qkv3_r8_b8,
             ) {
                 let mut pwq = l.wq_all_q8.codes.ptr;
@@ -1739,7 +1739,7 @@ impl Inkling2GpuEngine {
             ];
             match (self.fns.bf16_gemv_router_b8, self.fns.bf16_gemv_router_b) {
                 (Some(f8), _)
-                    if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
+                    if crate::generated_low_ir::ink2_router_gemv_b8_ok_1709_ir(b_len as u64)
                         && self.hot_env.router_gemv
                         && self.hot_env.router_b8 =>
                 {
@@ -1774,7 +1774,7 @@ impl Inkling2GpuEngine {
         }
         // Speculative verify: top-8 and the active-expert groups in one CTA.
         let fused_groups = if self.verify_moe
-            && b_len <= MAX_SPEC_TOKENS
+            && b_len <= MAX_MS_ROWS
             && self.fns.build_expert_groups_active_b.is_some()
             && self.hot_env.topk_groups
         {
@@ -1871,7 +1871,7 @@ impl Inkling2GpuEngine {
         if active_groups_ready {
             // Groups were built by `ink2_router_topk8_groups_b`.
         } else if let (true, Some(f_act)) = (
-            self.verify_moe && b_len <= MAX_SPEC_TOKENS,
+            self.verify_moe && b_len <= MAX_MS_ROWS,
             self.fns.build_expert_groups_active_b,
         ) {
             let mut pids = self.prefill.d_b_sel_ids.ptr;
@@ -2503,13 +2503,6 @@ impl Inkling2GpuEngine {
                             )?;
                         }
                         let max_active = (b_len * TOP_K).min(N_EXP) as u32;
-                        let mut pw13 = if ternary_up && s13.kernels.ternary_verify_up.is_some() {
-                            w13.ptr()
-                        } else if let Some((buf, _)) = stage_cached {
-                            buf.ptr
-                        } else {
-                            self.raw_nvfp4_up(stream, w13)?
-                        };
                         let mut ps13 = s13.buffer.ptr;
                         let mut pa13 = a13.ptr;
                         let mut pxq = self.prefill.d_b_act_codes.ptr;
@@ -2520,21 +2513,99 @@ impl Inkling2GpuEngine {
                         let mut ppair = self.prefill.d_b_exp_pairs.ptr;
                         // Stage quantized intermediate `[B * 8, FF]` inside disjoint `d_b_activations` (`>= 2.25 MiB`)!
                         let mut pout_q8 = self.prefill.d_b_activations.ptr;
-                        let mut pout_sc = pout_q8 + (MAX_SPEC_TOKENS * TOP_K * FF) as u64;
-                        let mut up_args: [*mut c_void; 11] = [
-                            (&mut pw13 as *mut _) as *mut c_void,
-                            (&mut ps13 as *mut _) as *mut c_void,
-                            (&mut pa13 as *mut _) as *mut c_void,
-                            (&mut pxq as *mut _) as *mut c_void,
-                            (&mut pxs as *mut _) as *mut c_void,
-                            (&mut pact_exps as *mut _) as *mut c_void,
-                            (&mut pcnt as *mut _) as *mut c_void,
-                            (&mut ptok as *mut _) as *mut c_void,
-                            (&mut ppair as *mut _) as *mut c_void,
-                            (&mut pout_q8 as *mut _) as *mut c_void,
-                            (&mut pout_sc as *mut _) as *mut c_void,
-                        ];
-                        self.launch(stream, f_vup, (72, max_active), 512, &mut up_args)?;
+                        let mut pout_sc =
+                            pout_q8 + (b_len.max(MAX_SPEC_TOKENS) * TOP_K * FF) as u64;
+                        let mut used_hot_pool_vup = false;
+                        if matches!(w13, TierBuf::HostPinned(_))
+                            && !ternary_up
+                            && stage_cached.is_none()
+                        {
+                            if let Some(ref pool_cell) = self.hot_expert_pool {
+                                let pool = pool_cell.borrow();
+                                if let (Some(si), Some(f_stage), Some(f_vlut)) = (
+                                    pool.layer_to_spilled[il],
+                                    self.fns.stage_cold_nvfp4_w13_b,
+                                    s13.kernels.nvfp4_dp4a_verify_up_lut_q8,
+                                ) {
+                                    let mut ppool = pool.d_pool.ptr;
+                                    let mut pcold = pool.cold_stage_ptr(
+                                        &self.prefill.layer_workspace.pair_output,
+                                        self.prefill.capacity,
+                                    )?;
+                                    let mut plut = pool.slot_lut_ptr(si);
+                                    let mut phits = pool.hit_counts_ptr(si);
+                                    let mut phost = w13.ptr();
+                                    let tile_cap = crate::generated_spec::INK2_HOT_POOL_COLD_STAGE_SLOTS_1711_SSOT as u32;
+                                    let mut a_off = 0u32;
+                                    while a_off < max_active {
+                                        let tile_n = (max_active - a_off).min(tile_cap);
+                                        let mut pact_tile = pact_exps + (a_off as u64) * 4;
+                                        let mut stage_args: [*mut c_void; 5] = [
+                                            (&mut phost as *mut _) as *mut c_void,
+                                            (&mut pact_tile as *mut _) as *mut c_void,
+                                            (&mut plut as *mut _) as *mut c_void,
+                                            (&mut pcold as *mut _) as *mut c_void,
+                                            (&mut phits as *mut _) as *mut c_void,
+                                        ];
+                                        self.launch(
+                                            stream,
+                                            f_stage,
+                                            (32, tile_n),
+                                            256,
+                                            &mut stage_args,
+                                        )?;
+                                        let mut lut_args: [*mut c_void; 13] = [
+                                            (&mut ppool as *mut _) as *mut c_void,
+                                            (&mut pcold as *mut _) as *mut c_void,
+                                            (&mut plut as *mut _) as *mut c_void,
+                                            (&mut ps13 as *mut _) as *mut c_void,
+                                            (&mut pa13 as *mut _) as *mut c_void,
+                                            (&mut pxq as *mut _) as *mut c_void,
+                                            (&mut pxs as *mut _) as *mut c_void,
+                                            (&mut pact_tile as *mut _) as *mut c_void,
+                                            (&mut pcnt as *mut _) as *mut c_void,
+                                            (&mut ptok as *mut _) as *mut c_void,
+                                            (&mut ppair as *mut _) as *mut c_void,
+                                            (&mut pout_q8 as *mut _) as *mut c_void,
+                                            (&mut pout_sc as *mut _) as *mut c_void,
+                                        ];
+                                        self.launch(
+                                            stream,
+                                            f_vlut,
+                                            (72, tile_n),
+                                            512,
+                                            &mut lut_args,
+                                        )?;
+                                        a_off += tile_n;
+                                    }
+                                    used_hot_pool_vup = true;
+                                }
+                            }
+                        }
+                        if !used_hot_pool_vup {
+                            let mut pw13 = if ternary_up && s13.kernels.ternary_verify_up.is_some()
+                            {
+                                w13.ptr()
+                            } else if let Some((buf, _)) = stage_cached {
+                                buf.ptr
+                            } else {
+                                self.raw_nvfp4_up(stream, w13)?
+                            };
+                            let mut up_args: [*mut c_void; 11] = [
+                                (&mut pw13 as *mut _) as *mut c_void,
+                                (&mut ps13 as *mut _) as *mut c_void,
+                                (&mut pa13 as *mut _) as *mut c_void,
+                                (&mut pxq as *mut _) as *mut c_void,
+                                (&mut pxs as *mut _) as *mut c_void,
+                                (&mut pact_exps as *mut _) as *mut c_void,
+                                (&mut pcnt as *mut _) as *mut c_void,
+                                (&mut ptok as *mut _) as *mut c_void,
+                                (&mut ppair as *mut _) as *mut c_void,
+                                (&mut pout_q8 as *mut _) as *mut c_void,
+                                (&mut pout_sc as *mut _) as *mut c_void,
+                            ];
+                            self.launch(stream, f_vup, (72, max_active), 512, &mut up_args)?;
+                        }
 
                         let mut ps2 = s2.buffer.ptr;
                         let mut pa2 = a2.ptr;
@@ -2843,7 +2914,7 @@ impl Inkling2GpuEngine {
                     )?;
                     moe_wrote_f16 = true;
                 } else if let (true, Some(f_vup), Some(f_vdn)) = (
-                    active_groups_ready && b_len <= MAX_SPEC_TOKENS,
+                    active_groups_ready && b_len <= MAX_MS_ROWS,
                     s13.kernels.mxfp8_verify_up_situ,
                     s2.kernels.mxfp8_verify_down,
                 ) {

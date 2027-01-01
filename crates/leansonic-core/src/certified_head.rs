@@ -411,6 +411,21 @@ impl CertifiedHeadGpu {
     }
 
     #[inline]
+    pub fn max_m(&self) -> usize {
+        self.max_m
+    }
+
+    #[inline]
+    pub fn vocab_stride(&self) -> usize {
+        self.vocab_stride
+    }
+
+    #[inline]
+    pub fn hat_d_ptr(&self) -> CUdeviceptr {
+        self.d_hat_d.ptr
+    }
+
+    #[inline]
     pub fn should_dispatch(&self, m: usize) -> bool {
         if m == 0 || m > self.max_m {
             return false;
@@ -427,6 +442,113 @@ impl CertifiedHeadGpu {
                 CertHeadMode::Qwen38Q4 => m >= 2,
             },
         }
+    }
+
+    #[inline]
+    pub fn should_dispatch_chunked_1709(&self, m: usize) -> bool {
+        m > 0 && self.should_dispatch(m.min(self.max_m))
+    }
+
+    /// Issue `#1711`: Runs Stage 0 (`prep_act`) + Stage 1 (`proxy_scan_mxf4`) ONLY over `1..=max_m`
+    /// Planar `Q8_64` rows, writing pre-softcap `NVFP4` (`mxf4nvf4`) proxy logits directly into
+    /// `self.d_hat_d` (`[m_rows, self.vocab_stride]`). Allows `DFlash-2` on `16 GB` GPUs to share
+    /// `CertHead`'s proxy weights + output buffer with `-253.4 MiB` GDDR7 saved.
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_proxy_logits_q8_64(
+        &self,
+        ctx: &CudaContextHandle,
+        stream: CUstream,
+        pdl: bool,
+        mut x_ptr: CUdeviceptr,
+        mut x_sc_ptr: CUdeviceptr,
+        m_rows: usize,
+    ) -> Result<CUdeviceptr, String> {
+        if m_rows == 0 || m_rows > self.max_m {
+            return Err(format!(
+                "CertifiedHeadGpu::enqueue_proxy_logits_q8_64: invalid m_rows={m_rows} (max {})",
+                self.max_m
+            ));
+        }
+        let m_u32 = m_rows as u32;
+        let mut m_i32 = m_rows as i32;
+        let mut act_mode_i: i32 = if self.mode == CertHeadMode::Ink2PlanarQ8 {
+            0
+        } else {
+            1
+        };
+        let mut voc_i = self.vocab as i32;
+        let mut vstride_i = self.vocab_stride as i32;
+        let mut col_i = self.cols as i32;
+        let mut fault_mode: i32 = 0;
+
+        let mut ics_p = self.d_inv_chan_scale.ptr;
+        let mut xc_p = self.d_x_codes.ptr;
+        let mut xsc_p = self.d_x_sc.ptr;
+        let mut xgs_p = self.d_x_gs.ptr;
+        let mut nd_p = self.d_nu_delta.ptr;
+        let mut pb_p = self.d_proxy_best.ptr;
+        let mut scnt_p = self.d_suspect_count.ptr;
+        let mut ret_p = self.d_retired_ctas.ptr;
+
+        let mut a0: [*mut c_void; 14] = [
+            (&mut act_mode_i as *mut _) as *mut c_void,
+            (&mut x_ptr as *mut _) as *mut c_void,
+            (&mut x_sc_ptr as *mut _) as *mut c_void,
+            (&mut ics_p as *mut _) as *mut c_void,
+            (&mut xc_p as *mut _) as *mut c_void,
+            (&mut xsc_p as *mut _) as *mut c_void,
+            (&mut xgs_p as *mut _) as *mut c_void,
+            (&mut nd_p as *mut _) as *mut c_void,
+            (&mut pb_p as *mut _) as *mut c_void,
+            (&mut scnt_p as *mut _) as *mut c_void,
+            (&mut ret_p as *mut _) as *mut c_void,
+            (&mut m_i32 as *mut _) as *mut c_void,
+            (&mut col_i as *mut _) as *mut c_void,
+            (&mut fault_mode as *mut _) as *mut c_void,
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.prep_act,
+            (m_u32, 1),
+            256,
+            &mut a0,
+            "cert_head_prep_act_nvfp4",
+        )?;
+
+        let mut pw_p = self.d_proxy_w.ptr;
+        let mut psc_p = self.d_proxy_sc.ptr;
+        let mut rs_p = self.d_row_scale.ptr;
+        let mut hd_p = self.d_hat_d.ptr;
+        let v_tiles16 = self.vocab.div_ceil(16);
+        let scan_grid_x = v_tiles16.div_ceil(8) as u32;
+        let mut a1: [*mut c_void; 13] = [
+            (&mut pw_p as *mut _) as *mut c_void,
+            (&mut psc_p as *mut _) as *mut c_void,
+            (&mut rs_p as *mut _) as *mut c_void,
+            (&mut xc_p as *mut _) as *mut c_void,
+            (&mut xsc_p as *mut _) as *mut c_void,
+            (&mut xgs_p as *mut _) as *mut c_void,
+            (&mut hd_p as *mut _) as *mut c_void,
+            (&mut pb_p as *mut _) as *mut c_void,
+            (&mut voc_i as *mut _) as *mut c_void,
+            (&mut vstride_i as *mut _) as *mut c_void,
+            (&mut col_i as *mut _) as *mut c_void,
+            (&mut m_i32 as *mut _) as *mut c_void,
+            (&mut fault_mode as *mut _) as *mut c_void,
+        ];
+        Self::launch_raw(
+            ctx,
+            stream,
+            pdl,
+            self.fns.proxy_scan,
+            (scan_grid_x, 1),
+            256,
+            &mut a1,
+            "cert_head_proxy_scan_mxf4",
+        )?;
+        Ok(self.d_hat_d.ptr)
     }
 
     #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]

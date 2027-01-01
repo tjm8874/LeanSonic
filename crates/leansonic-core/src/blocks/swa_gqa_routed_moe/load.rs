@@ -537,10 +537,17 @@ impl Inkling2GpuEngine {
         } else {
             None
         };
+        let ch_policy = crate::certified_head::CertHeadPolicy::from_env();
+        let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
+        let want_early_cert_head = drafter.is_none()
+            && (ch_policy == crate::certified_head::CertHeadPolicy::Tiered
+                || (ch_policy == crate::certified_head::CertHeadPolicy::Auto
+                    && vram_admission_plan.unembed_tier
+                        == crate::vram_admission::UnembedTier::HostPinned));
         let dflash2 = match df2_path {
             Some(path) => {
                 let m = load_dflash2_kernels_from_src(&ctx, df2_cuda_src)?;
-                Some(Dflash2DrafterGpu::load_from_file(
+                Some(Dflash2DrafterGpu::load_from_file_with_cert_proxy_1711(
                     &ctx,
                     Dflash2KernelFns {
                         pdl_all: pdl_all_enabled(&ctx, fns.pdl_all_marker),
@@ -551,21 +558,14 @@ impl Inkling2GpuEngine {
                     &path,
                     &unembed_q8,
                     n_seqs,
+                    want_early_cert_head,
                 )?)
             }
             None => None,
         };
         let mut unembed_q8 = TieredUnembedQ8::Vram(unembed_q8);
-        let ch_policy = crate::certified_head::CertHeadPolicy::from_env();
-        let cert_max_m = (MAX_SPEC_TOKENS + 1).min(crate::certified_head::CERT_HEAD_MAX_M);
         let mut early_cert_head = None;
-        if n_seqs == 1
-            && drafter.is_none()
-            && (ch_policy == crate::certified_head::CertHeadPolicy::Tiered
-                || (ch_policy == crate::certified_head::CertHeadPolicy::Auto
-                    && vram_admission_plan.unembed_tier
-                        == crate::vram_admission::UnembedTier::HostPinned))
-        {
+        if want_early_cert_head {
             early_cert_head = crate::certified_head::CertifiedHeadGpu::try_new(
                 &ctx,
                 fns._module,
@@ -1287,6 +1287,20 @@ impl Inkling2GpuEngine {
             spec_accepted_total: 0,
             spec_copy_rounds: 0,
             pattern_extrap: crate::pattern_extrap::pattern_extrap_env_enabled(),
+            decimal_table_1675: crate::tiktoken::TiktokenBpe::from_model_dir(orig_model_dir)
+                .or_else(|_| crate::tiktoken::TiktokenBpe::from_model_dir(model_dir))
+                .ok()
+                .map(|tok| {
+                    Arc::new(crate::pattern_extrap::DecimalTokenTable1675::from_tiktoken(
+                        &tok,
+                        VOCAB,
+                        &[
+                            crate::tiktoken::TOK_END_SAMPLING,
+                            crate::tiktoken::TOK_END_MESSAGE,
+                            crate::tiktoken::TOK_ENDOFTEXT,
+                        ],
+                    ))
+                }),
             spec_pattern_rounds: 0,
             spec_pattern_accepted: 0,
             spec_verify_steps: 0,
@@ -1312,6 +1326,8 @@ impl Inkling2GpuEngine {
             draft_batch_bufs: None,
             ms_graphs: std::collections::HashMap::new(),
             ms_round_hits: std::collections::HashMap::new(),
+            ms_verify_graphs: std::collections::HashMap::new(),
+            ms_verify_hits: std::collections::HashMap::new(),
             ms_graph: std::env::var("LEANSONIC_MS_GRAPH").map_or(true, |v| v != "0"),
             embed,
             embed_norm,
@@ -1409,6 +1425,7 @@ impl Inkling2GpuEngine {
             prefill_graph: None,
             stage_events,
             d_w13_prefetch: None,
+            hot_expert_pool: None,
             final_norm_hint,
             cert_head: early_cert_head,
             logits_dirty: std::cell::Cell::new(false),
@@ -1436,6 +1453,19 @@ impl Inkling2GpuEngine {
         // 23/24 -> 24/24, conv / struct 160 / 199 -> 204 / 262 tok/s). An explicit
         // `LEANSONIC_DF2_HEAD=q4` keeps the copy.
         if !all_experts_resident
+            && eng.cert_head.is_some()
+            && eng.dflash2.as_mut().is_some_and(|d| {
+                !d.uses_shared_cert_proxy_1711() && d.enable_shared_cert_proxy_1711()
+            })
+        {
+            let (now_free, _) = eng.ctx.mem_info()?;
+            budget = now_free.saturating_sub(placement_reserve);
+            resident = plan_expert_placement(&expert_views, budget);
+            all_experts_resident = resident.iter().all(|pair| *pair == [true, true]);
+            eprintln!(
+                "[LeanSonic GPU] DFlash 2 shares CertHead NVFP4 proxy head (-253.4 MiB GDDR7; LEANSONIC_DF2_HEAD=q4 keeps Q4 copy)"
+            );
+        } else if !all_experts_resident
             && eng.unembed_q8.is_vram()
             && eng.dflash2.as_mut().is_some_and(|d| d.release_q4_head())
         {
@@ -1451,27 +1481,46 @@ impl Inkling2GpuEngine {
             && !all_experts_resident
             && (eng.dflash2.is_some() || eng.drafter.is_some())
         {
-            // On 16 GB VRAM-oversubscribed runs, a 0.50–0.95 GiB neural drafter evicts 1–2 extra
-            // target MoE layers to PCIe (+3.26 ms/tok per spilled layer on Gen4 x4), making
-            // speculative decode slower than --spec 0 solo. Release the optional neural drafter in
-            // `auto` mode so target MoE residency matches --spec 0 and draft with O(1) context copy.
-            eng.dflash2 = None;
-            eng.drafter = None;
-            if eng.prefill.d_taps.take().is_some() {
-                let saved_per_row = if eng.prefill.aliased_arena {
-                    2 * D * 4
-                } else {
-                    4 * D * 4
-                };
-                eng.prefill.bytes_per_row = eng.prefill.bytes_per_row.saturating_sub(saved_per_row);
+            let mut tier1_bytes = 0usize;
+            for layer in (6..18).chain(NVFP4_LAYERS..N_LAYER) {
+                tier1_bytes += expert_views[layer][0].len() + expert_views[layer][1].len();
             }
-            let (now_free, _) = eng.ctx.mem_info()?;
-            budget = now_free.saturating_sub(placement_reserve);
-            resident = plan_expert_placement(&expert_views, budget);
-            all_experts_resident = resident.iter().all(|pair| *pair == [true, true]);
-            eprintln!(
-                "[LeanSonic GPU] LEANSONIC_DRAFTER=auto released neural drafter to preserve target MoE VRAM residency (set LEANSONIC_DRAFTER=dflash2 or dspark to force)"
-            );
+            for layer in (0..6).chain(18..NVFP4_LAYERS) {
+                tier1_bytes += expert_views[layer][1].len();
+            }
+            let has_shared_cert = eng.cert_head.is_some()
+                && eng
+                    .dflash2
+                    .as_ref()
+                    .is_some_and(|d| d.uses_shared_cert_proxy_1711());
+            let keep_df2 = eng.drafter.is_none()
+                && crate::generated_low_ir::ink2_keep_auto_dflash2_16gb_1711_ir(
+                    all_experts_resident,
+                    eng.dflash2.is_some(),
+                    has_shared_cert,
+                    tier1_bytes as u64,
+                    budget as u64,
+                );
+            if !keep_df2 {
+                eng.dflash2 = None;
+                eng.drafter = None;
+                if eng.prefill.d_taps.take().is_some() {
+                    let saved_per_row = if eng.prefill.aliased_arena {
+                        2 * D * 4
+                    } else {
+                        4 * D * 4
+                    };
+                    eng.prefill.bytes_per_row =
+                        eng.prefill.bytes_per_row.saturating_sub(saved_per_row);
+                }
+                let (now_free, _) = eng.ctx.mem_info()?;
+                budget = now_free.saturating_sub(placement_reserve);
+                resident = plan_expert_placement(&expert_views, budget);
+                all_experts_resident = resident.iter().all(|pair| *pair == [true, true]);
+                eprintln!(
+                    "[LeanSonic GPU] LEANSONIC_DRAFTER=auto released neural drafter to preserve target MoE VRAM residency (set LEANSONIC_DRAFTER=dflash2 or dspark to force)"
+                );
+            }
         }
         let explicit_chunk = match std::env::var("LEANSONIC_PREFILL_CHUNK") {
             Ok(s) => Some(
@@ -1564,6 +1613,37 @@ impl Inkling2GpuEngine {
                     let tier1 = plan_expert_placement(&expert_views, tier1_bytes);
                     let spilled_cap = explicit_chunk.unwrap_or_else(|| prompt_limit.min(1024));
                     let headroom = budget - tier1_bytes;
+                    let use_sublayer_hot_pool_1711 = use_moe_dp4a
+                        && eng.ternary_up_scratch.is_none()
+                        && std::env::var("LEANSONIC_HOT_EXPERT_POOL").as_deref() != Ok("0")
+                        && eng.fns.stage_cold_nvfp4_w13_b.is_some()
+                        && crate::generated_low_ir::ink2_prefer_sublayer_hot_pool_1711_ir(
+                            spec_k as u64,
+                            prompt_limit as u64,
+                        );
+                    let choose_spilled_placement = |eng_ref: &Inkling2GpuEngine, avail: usize| {
+                        let rem_for_w13 = avail - tier1_bytes;
+                        let need_own_stage = eng_ref.prefill.layer_workspace.pair_output.byte_len
+                            < Ink2HotExpertPoolGpu::COLD_STAGE_BYTES;
+                        let proj_pool_slots = if use_sublayer_hot_pool_1711 {
+                            crate::generated_low_ir::ink2_hot_pool_slots_1711_ir(
+                                rem_for_w13 as u64,
+                                crate::generated_spec::INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT as u64,
+                                need_own_stage,
+                                (8 * N_EXP) as u64,
+                            ) as usize
+                        } else {
+                            0
+                        };
+                        if proj_pool_slots
+                            >= crate::generated_spec::INK2_HOT_POOL_MIN_SLOTS_1711_SSOT
+                        {
+                            tier1
+                        } else {
+                            extend_expert_placement(&expert_views, rem_for_w13, tier1)
+                        }
+                    };
+                    let mut widened = false;
                     for width in [2048, 1024, 512, 256, 128] {
                         if width > spilled_cap || width > limit || width > max_ctx {
                             continue;
@@ -1580,15 +1660,19 @@ impl Inkling2GpuEngine {
                         let (now_free, _) = eng.ctx.mem_info()?;
                         let available = now_free.saturating_sub(placement_reserve);
                         if available >= tier1_bytes {
-                            resident = extend_expert_placement(
-                                &expert_views,
-                                available - tier1_bytes,
-                                tier1,
-                            );
+                            resident = choose_spilled_placement(&eng, available);
                             eng.max_prefill_chunk = width;
+                            widened = true;
                             break;
                         }
                         eng.resize_prefill(EXPERT_PAGE)?;
+                    }
+                    if !widened {
+                        let (now_free, _) = eng.ctx.mem_info()?;
+                        let available = now_free.saturating_sub(placement_reserve);
+                        if available >= tier1_bytes {
+                            resident = choose_spilled_placement(&eng, available);
+                        }
                     }
                 }
             }
@@ -1648,15 +1732,24 @@ impl Inkling2GpuEngine {
         } else {
             eng.cache_gate_weights(placement_reserve)?;
         }
-        eng.stage_host_up = eng.select_host_up_staging()?;
-        if eng.stage_host_up {
-            eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
+        let prefer_hot_pool_1711 = crate::generated_low_ir::ink2_prefer_sublayer_hot_pool_1711_ir(
+            spec_k as u64,
+            prompt_limit as u64,
+        );
+        if prefer_hot_pool_1711 {
+            eng.init_hot_expert_pool_1711(user_reserve)?;
+        }
+        if eng.hot_expert_pool.is_none() {
+            eng.stage_host_up = eng.select_host_up_staging()?;
+            if eng.stage_host_up {
+                eprintln!("[LeanSonic GPU] Staging selected host-backed NVFP4 gate/up weights");
+            }
         }
         if enable_cuda_graph {
             eng.recapture_cuda_graphs()?;
         }
 
-        if eng.spilled_expert_layers > 0 {
+        if eng.spilled_expert_layers > 0 && eng.hot_expert_pool.is_none() {
             const EXP_W13_BYTES: usize = crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
             let (free_pre, _) = eng.ctx.mem_info()?;
             let pf_exps = (free_pre.saturating_sub(user_reserve.saturating_add(48 * 1024 * 1024))
@@ -1817,6 +1910,10 @@ impl Inkling2GpuEngine {
         self.decode_graph = None;
         self.decode_graph_short = None;
         self.prefill_graph = None;
+        self.ms_graphs.clear();
+        self.ms_round_hits.clear();
+        self.ms_verify_graphs.clear();
+        self.ms_verify_hits.clear();
         let ctx_clone = Arc::clone(&self.ctx);
         let d_graph = CapturedGraphExec::capture(&ctx_clone, |stream| {
             self.enqueue_step_impl(stream, false, false)
@@ -1886,6 +1983,326 @@ impl Inkling2GpuEngine {
         } else {
             Ok(())
         }
+    }
+
+    /// Issue `#1711`: Initializes the sub-layer `NVFP4` `w13` hot-expert GDDR7 pool across
+    /// `HostPinned`-spilled layers, seeded by checkpoint `router_bias` priors.
+    pub(crate) fn init_hot_expert_pool_1711(&mut self, user_reserve: usize) -> Result<(), String> {
+        if self.spilled_expert_layers == 0
+            || !self.use_moe_dp4a
+            || self.ternary_up_scratch.is_some()
+            || std::env::var("LEANSONIC_HOT_EXPERT_POOL").as_deref() == Ok("0")
+            || self.fns.stage_cold_nvfp4_w13_b.is_none()
+        {
+            return Ok(());
+        }
+        let mut spilled_layers = Vec::new();
+        let mut layer_to_spilled = [None; N_LAYER];
+        for (il, slot_dst) in layer_to_spilled.iter_mut().enumerate().take(NVFP4_LAYERS) {
+            let has_lut = match &self.layers[il].expert_scales {
+                ExpertScales::Nvfp4 { s13, .. } => {
+                    s13.kernels.nvfp4_dp4a_up_lut_q8.is_some()
+                        && s13.kernels.nvfp4_dp4a_verify_up_lut_q8.is_some()
+                }
+                _ => false,
+            };
+            if has_lut && matches!(self.expert_weights[il][0], TierBuf::HostPinned(_)) {
+                let si = spilled_layers.len();
+                *slot_dst = Some(si);
+                spilled_layers.push(il);
+            }
+        }
+        let n_spilled = spilled_layers.len();
+        if n_spilled == 0 {
+            return Ok(());
+        }
+        const EXP_W13_BYTES: usize = crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
+        let (free_bytes, _) = self.ctx.mem_info()?;
+        let reserve_bytes = user_reserve
+            .saturating_add(crate::generated_spec::INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT);
+        let need_own_stage = self.prefill.layer_workspace.pair_output.byte_len
+            < Ink2HotExpertPoolGpu::COLD_STAGE_BYTES;
+        let max_spilled_slots = n_spilled * N_EXP;
+        let pool_slots = crate::generated_low_ir::ink2_hot_pool_slots_1711_ir(
+            free_bytes as u64,
+            reserve_bytes as u64,
+            need_own_stage,
+            max_spilled_slots as u64,
+        ) as usize;
+        if pool_slots < crate::generated_spec::INK2_HOT_POOL_MIN_SLOTS_1711_SSOT {
+            return Ok(());
+        }
+        let d_own_cold_stage = if need_own_stage {
+            match DeviceBuf::alloc_zeroed(&self.ctx, Ink2HotExpertPoolGpu::COLD_STAGE_BYTES) {
+                Ok(buf) => Some(buf),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
+        let Ok(d_pool) = DeviceBuf::alloc_zeroed(&self.ctx, pool_slots * EXP_W13_BYTES) else {
+            return Ok(());
+        };
+        let Ok(d_slot_lut) = DeviceBuf::alloc_zeroed(&self.ctx, n_spilled * N_EXP * 4) else {
+            return Ok(());
+        };
+        let Ok(d_hit_counts) = DeviceBuf::alloc_zeroed(&self.ctx, n_spilled * N_EXP * 4) else {
+            return Ok(());
+        };
+        let Ok(h_sample_hits) = PinnedHostBuf::alloc_zeroed(&self.ctx, n_spilled * N_EXP * 4)
+        else {
+            return Ok(());
+        };
+        let make_ev = || -> Result<CUevent, String> {
+            let mut ev: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING),
+                    "cuEventCreate(hot_pool)",
+                )?;
+            }
+            Ok(ev)
+        };
+        let sample_ev = make_ev()?;
+        let detach_ev = make_ev()?;
+        let upload_ev = make_ev()?;
+
+        let mut h_slot_lut = vec![-1i32; n_spilled * N_EXP];
+        let mut slot_owner = Vec::with_capacity(pool_slots);
+        let mut freq = vec![[0u32; N_EXP]; n_spilled];
+        let base_per_layer = pool_slots / n_spilled;
+        let rem_layers = pool_slots % n_spilled;
+
+        for (si, &il) in spilled_layers.iter().enumerate() {
+            let k_layer = (base_per_layer + usize::from(si < rem_layers)).min(N_EXP);
+            let mut bias = vec![0.0f32; N_EXP];
+            self.layers[il].router_bias.copy_to_host_f32(&mut bias)?;
+            let mut ranked: Vec<usize> = (0..N_EXP).collect();
+            ranked.sort_by(|&a, &b| {
+                let va = if bias[a].is_finite() {
+                    bias[a]
+                } else {
+                    f32::NEG_INFINITY
+                };
+                let vb = if bias[b].is_finite() {
+                    bias[b]
+                } else {
+                    f32::NEG_INFINITY
+                };
+                vb.total_cmp(&va).then_with(|| a.cmp(&b))
+            });
+            for (rank, &ex) in ranked.iter().enumerate() {
+                freq[si][ex] = ((N_EXP - rank) as u32) / 4;
+            }
+            let TierBuf::HostPinned(ref hp) = self.expert_weights[il][0] else {
+                continue;
+            };
+            for &ex in ranked.iter().take(k_layer) {
+                let slot = slot_owner.len();
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoD_v2)(
+                            d_pool.ptr + (slot * EXP_W13_BYTES) as u64,
+                            hp.host_ptr.add(ex * EXP_W13_BYTES).cast(),
+                            EXP_W13_BYTES,
+                        ),
+                        "HtoD(hot_pool_seed)",
+                    )?;
+                }
+                h_slot_lut[si * N_EXP + ex] = slot as i32;
+                slot_owner.push((si, ex));
+            }
+        }
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoD_v2)(
+                    d_slot_lut.ptr,
+                    h_slot_lut.as_ptr().cast(),
+                    h_slot_lut.len() * 4,
+                ),
+                "HtoD(hot_pool_lut)",
+            )?;
+        }
+        eprintln!(
+            "[LeanSonic GPU] Hot-Expert Pool (#1711): {pool_slots}/{max_spilled_slots} NVFP4 w13 experts cached in GDDR7 ({:.1} MiB, {} spilled layers, cold_stage={})",
+            (pool_slots * EXP_W13_BYTES) as f64 / (1024.0 * 1024.0),
+            n_spilled,
+            if d_own_cold_stage.is_some() { "dedicated 40.5 MiB" } else { "pair_output +0 B" },
+        );
+        self.hot_expert_pool = Some(std::cell::RefCell::new(Ink2HotExpertPoolGpu {
+            ctx: Arc::clone(&self.ctx),
+            d_pool,
+            d_own_cold_stage,
+            d_slot_lut,
+            d_hit_counts,
+            h_slot_lut,
+            layer_to_spilled,
+            spilled_layers,
+            slot_owner,
+            freq,
+            h_sample_hits,
+            sample_in_flight: false,
+            sample_ev,
+            detach_ev,
+            upload_ev,
+            pending_promo: None,
+            step_counter: 0,
+        }));
+        Ok(())
+    }
+
+    /// Issue `#1711`: Non-blocking two-phase `h2d_stream` hot-expert promotion state machine.
+    /// Never stalls `compute_stream` (`cuEventQuery == 0` checks only) and preserves `0-ULP` parity.
+    pub(crate) fn poll_hot_expert_pool_1711(&self) -> Result<(), String> {
+        let Some(ref pool_cell) = self.hot_expert_pool else {
+            return Ok(());
+        };
+        const EXP_W13_BYTES: usize = crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
+        let mut pool = pool_cell.borrow_mut();
+        pool.step_counter = pool.step_counter.wrapping_add(1);
+
+        if let Some(promo) = pool.pending_promo {
+            if promo.phase == 1 {
+                let q = unsafe { (self.ctx.api.cuEventQuery)(pool.detach_ev) };
+                if q == 0 {
+                    let il = pool.spilled_layers[promo.spilled_idx];
+                    if let TierBuf::HostPinned(ref hp) = self.expert_weights[il][0] {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    pool.d_pool.ptr + (promo.pool_slot * EXP_W13_BYTES) as u64,
+                                    hp.host_ptr.add(promo.new_expert * EXP_W13_BYTES).cast(),
+                                    EXP_W13_BYTES,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(hot_pool_promote)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuEventRecord)(pool.upload_ev, self.ctx.h2d_stream),
+                                "cuEventRecord(hot_pool_upload)",
+                            )?;
+                        }
+                        pool.pending_promo = Some(PendingHotPromo1711 { phase: 2, ..promo });
+                    }
+                }
+                return Ok(());
+            } else {
+                let q = unsafe { (self.ctx.api.cuEventQuery)(pool.upload_ev) };
+                if q == 0 {
+                    let lut_idx = promo.spilled_idx * N_EXP + promo.new_expert;
+                    let slot_i32 = promo.pool_slot as i32;
+                    pool.h_slot_lut[lut_idx] = slot_i32;
+                    pool.slot_owner[promo.pool_slot] = (promo.spilled_idx, promo.new_expert);
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                pool.d_slot_lut.ptr + (lut_idx * 4) as u64,
+                                (&slot_i32 as *const i32).cast(),
+                                4,
+                                self.ctx.compute_stream,
+                            ),
+                            "HtoDAsync(hot_pool_attach_lut)",
+                        )?;
+                    }
+                    pool.pending_promo = None;
+                }
+                return Ok(());
+            }
+        }
+
+        if pool.sample_in_flight {
+            let q = unsafe { (self.ctx.api.cuEventQuery)(pool.sample_ev) };
+            if q != 0 {
+                return Ok(());
+            }
+            pool.sample_in_flight = false;
+            let n_spilled = pool.spilled_layers.len();
+            let raw_hits = unsafe {
+                core::slice::from_raw_parts(
+                    pool.h_sample_hits.host_ptr.cast::<u32>(),
+                    n_spilled * N_EXP,
+                )
+            };
+            for si in 0..n_spilled {
+                for ex in 0..N_EXP {
+                    let delta = raw_hits[si * N_EXP + ex];
+                    pool.freq[si][ex] = (pool.freq[si][ex] >> 1).saturating_add(delta);
+                }
+            }
+            let mut best_swap: Option<(u32, usize, usize, usize, usize)> = None;
+            for (slot, &(si, cur_ex)) in pool.slot_owner.iter().enumerate() {
+                let cur_f = pool.freq[si][cur_ex];
+                for cand_ex in 0..N_EXP {
+                    if pool.h_slot_lut[si * N_EXP + cand_ex] >= 0 {
+                        continue;
+                    }
+                    let cand_f = pool.freq[si][cand_ex];
+                    if cand_f > cur_f.saturating_add(4) {
+                        let gain = cand_f - cur_f;
+                        if best_swap.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                            best_swap = Some((gain, si, slot, cur_ex, cand_ex));
+                        }
+                    }
+                }
+            }
+            if let Some((_, si, slot, old_ex, new_ex)) = best_swap {
+                let old_lut_idx = si * N_EXP + old_ex;
+                let detached: i32 = -1;
+                pool.h_slot_lut[old_lut_idx] = -1;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            pool.d_slot_lut.ptr + (old_lut_idx * 4) as u64,
+                            (&detached as *const i32).cast(),
+                            4,
+                            self.ctx.compute_stream,
+                        ),
+                        "HtoDAsync(hot_pool_detach_lut)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(pool.detach_ev, self.ctx.compute_stream),
+                        "cuEventRecord(hot_pool_detach)",
+                    )?;
+                }
+                pool.pending_promo = Some(PendingHotPromo1711 {
+                    phase: 1,
+                    spilled_idx: si,
+                    pool_slot: slot,
+                    new_expert: new_ex,
+                });
+            }
+            return Ok(());
+        }
+
+        if (pool.step_counter & 31) == 0 {
+            let bytes = pool.spilled_layers.len() * N_EXP * 4;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                        pool.h_sample_hits.host_ptr.cast(),
+                        pool.d_hit_counts.ptr,
+                        bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "DtoHAsync(hot_pool_hits)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuMemsetD8Async)(
+                        pool.d_hit_counts.ptr,
+                        0,
+                        bytes,
+                        self.ctx.compute_stream,
+                    ),
+                    "MemsetAsync(hot_pool_hits)",
+                )?;
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(pool.sample_ev, self.ctx.compute_stream),
+                    "cuEventRecord(hot_pool_sample)",
+                )?;
+            }
+            pool.sample_in_flight = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn gate_cache_priority() -> impl DoubleEndedIterator<Item = usize> {

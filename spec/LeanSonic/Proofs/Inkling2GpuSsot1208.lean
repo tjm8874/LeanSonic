@@ -45,9 +45,9 @@ def ink2MaxBatchTokens1208 : Nat := 16384
 def ink2MaxMsRows1208 : Nat := 64
 def ink2Nvfp4Layers1208 : Nat := 20
 def ink2ExpertPage1208 : Nat := 64
-def ink2MaxSpecTokens1208 : Nat := 16
-def ink2ConvSeqSteps1208 : Nat := ink2MaxSpecTokens1208 + 3 -- 19
-def ink2ConvSeqSlotFloats1208 : Nat := (1024 + 1024 + ink2D1208 + ink2D1208) * ink2ConvSeqSteps1208 -- 126464
+def ink2MaxSpecTokens1208 : Nat := 32
+def ink2ConvSeqSteps1208 : Nat := ink2MaxSpecTokens1208 + 3 -- 35
+def ink2ConvSeqSlotFloats1208 : Nat := (1024 + 1024 + ink2D1208 + ink2D1208) * ink2ConvSeqSteps1208 -- 232960
 def ink2ConvXrecSlotFloats1208 : Nat := (1024 + 1024 + ink2D1208 + ink2D1208) * ink2MaxMsRows1208 -- 425984
 def ink2QrgsRows1208 : Nat := ink2NHead1208 * ink2Hd1208 + ink2NRel1208 * ink2NHead1208 + ink2NHead1208 * ink2Hd1208 + ink2NHead1208 -- 6552
 def ink2SwaKOffset1208 : Nat := ink2QrgsRows1208 -- 6552
@@ -134,8 +134,8 @@ def ink2SpilledMinLayers1208 : Nat := 3
 -- ============================================================================
 
 theorem ink2_geometry_identities_1208 :
-    ink2ConvSeqSteps1208 = 19 ∧
-    ink2ConvSeqSlotFloats1208 = 126464 ∧
+    ink2ConvSeqSteps1208 = 35 ∧
+    ink2ConvSeqSlotFloats1208 = 232960 ∧
     ink2ConvXrecSlotFloats1208 = 425984 ∧
     ink2QrgsRows1208 = 6552 ∧
     ink2SwaVOffset1208 = 7576 ∧
@@ -515,9 +515,10 @@ def irInk2IsMultiRow1208Fn : FnDecl :=
 
 def irInk2UseVerifyTc161208Fn : FnDecl :=
   { name := "ink2_use_verify_tc16_1208_ir"
-    doc := "SSOT #1208: true iff verify attention selects TC16 BF16 kernel (b_len > 4 && BF16 KV)."
+    doc := "SSOT #1208/#1709: true iff verify attention selects TC16 BF16 kernel (4 < b_len <= 16 && BF16 KV)."
     params := [("b_len", .u64), ("pks_zero", .bool)]
-    body := .retBool (.and (.lt (.lit 4) (.var "b_len")) (.var "pks_zero")) }
+    body := .retBool (.and (.lt (.lit 4) (.var "b_len"))
+      (.and (.le (.var "b_len") (.lit 16)) (.var "pks_zero"))) }
 
 def irInk2IsMsActive1208Fn : FnDecl :=
   { name := "ink2_is_ms_active_1208_ir"
@@ -572,9 +573,9 @@ def irInk2SlotKvMatches1208Fn : FnDecl :=
 
 def irInk2RouterSmallB1208Fn : FnDecl :=
   { name := "ink2_router_small_b_1208_ir"
-    doc := "SSOT #1208: true iff batch size selects router GEMV (b_len < 16)."
+    doc := "SSOT #1208/#1709: true iff batch size selects router GEMV (b_len < 16)."
     params := [("b_len", .u64)]
-    body := .retBool (.lt (.var "b_len") (.lit ink2MaxSpecTokens1208)) }
+    body := .retBool (.lt (.var "b_len") (.lit 16)) }
 
 def irInk2QuantCols1281208Fn : FnDecl :=
   { name := "ink2_quant_cols128_1208_ir"
@@ -809,9 +810,9 @@ def irInk2Mxfp8BigBatch1208Fn : FnDecl :=
 
 def irInk2VerifyActiveGroups1208Fn : FnDecl :=
   { name := "ink2_verify_active_groups_1208_ir"
-    doc := "SSOT #1208: true iff verify MoE runs active-group kernel (ready && b_len <= 16)."
+    doc := "SSOT #1208/#1710: true iff verify MoE runs active-group kernel (ready && b_len <= 64)."
     params := [("active", .bool), ("b_len", .u64)]
-    body := .retBool (.and (.var "active") (.le (.var "b_len") (.lit ink2MaxSpecTokens1208))) }
+    body := .retBool (.and (.var "active") (.le (.var "b_len") (.lit ink2MaxMsRows1208))) }
 
 def irInk2GlobalSplitEnabled1208Fn : FnDecl :=
   { name := "ink2_global_split_enabled_1208_ir"
@@ -907,7 +908,7 @@ theorem ink2_ms_max_rows_bounds_1208 (nSeqs cap : Nat) :
       (.lit ink2MaxSpecTokens1208)) ≤ 64 := by
   simp [evalU64, evalBool, ink2MaxMsRows1208, ink2MaxSpecTokens1208,
     show Nat.min u64MaxNat 1 = 1 by decide,
-    show Nat.min u64MaxNat 16 = 16 by decide,
+    show Nat.min u64MaxNat 32 = 32 by decide,
     show Nat.min u64MaxNat 64 = 64 by decide]
   split
   · exact Nat.min_le_left 64 cap

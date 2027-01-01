@@ -519,6 +519,29 @@ pub fn extrapolate_gapped_or_min_suffix_1678(
     max_ext: usize,
     vocab_size: usize,
 ) -> Option<(Vec<u32>, usize)> {
+    extrapolate_gapped_or_min_suffix_with_decimal_1709(
+        history,
+        extra,
+        streak,
+        min_direct_match,
+        max_ext,
+        vocab_size,
+        None,
+    )
+}
+
+/// Issue `#1709`: Extends [`extrapolate_gapped_or_min_suffix_1678`] Rule 4 with optional
+/// Lean-verified [`DecimalTokenTable1675`] (`0..=999` 1-token canonical BPE numbers, e.g. `tiktoken`
+/// / `QwenBpe` multi-digit IDs and `id * 7` arithmetic series) plus record-boundary bound-key advance.
+pub fn extrapolate_gapped_or_min_suffix_with_decimal_1709(
+    history: &[u32],
+    extra: &[u32],
+    streak: u64,
+    min_direct_match: usize,
+    max_ext: usize,
+    vocab_size: usize,
+    decimal_table: Option<&DecimalTokenTable1675>,
+) -> Option<(Vec<u32>, usize)> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct VarSlice4 {
         len: usize,
@@ -785,6 +808,112 @@ pub fn extrapolate_gapped_or_min_suffix_1678(
         }
     }
 
+    // 2b. Compact numbered-row gapped anchor (`m >= 3` identical prefix tokens + 1-token decimal
+    //     variable forming a verified >= 4-row non-zero arithmetic progression + `a`-token delimiter,
+    //     e.g. `\n16: delta, 112, true`). Requiring `>= 3` prior rows in an exact arithmetic
+    //     progression `(n_new, n0, n1, n2)` yields zero prose false positives while unlocking 31-token
+    //     bursts on compact scratchpad / CSV / Markdown tables (`#1709`).
+    if occs.is_empty() {
+        if let Some(tbl) = decimal_table {
+            let mut best_score = 0usize;
+            let mut best_occs: Vec<TemplateOcc> = Vec::new();
+            let mut best_nv: Option<VarSlice4> = None;
+            let mut best_eff_m = 0usize;
+            for a in 0usize..=4 {
+                if a == 0 && streak == 0 {
+                    continue;
+                }
+                let Some(p_end) = n.checked_sub(a + 1) else {
+                    continue;
+                };
+                if p_end < 3 {
+                    continue;
+                }
+                let Some(n_new) = tbl.num_for_id(at(p_end)) else {
+                    continue;
+                };
+                let p0 = at(p_end - 1);
+                let p1 = at(p_end - 2);
+                let p2 = at(p_end - 3);
+                let scan_lo = lo.max(3).min(p_end);
+                let mut cand_occs: Vec<TemplateOcc> = Vec::with_capacity(8);
+                let mut cand_nums: Vec<i32> = Vec::with_capacity(8);
+                let mut max_m_here = 0usize;
+                for end in (scan_lo..p_end).rev() {
+                    if at(end - 1) != p0 || at(end - 2) != p1 || at(end - 3) != p2 {
+                        continue;
+                    }
+                    let Some(n_old) = tbl.num_for_id(at(end)) else {
+                        continue;
+                    };
+                    if a == 0 && n_old == n_new {
+                        continue;
+                    }
+                    let src = end + 1 + a;
+                    if src >= p_end {
+                        continue;
+                    }
+                    let mut after_ok = true;
+                    for off in 0..a {
+                        if at(end + 1 + off) != at(n - a + off) {
+                            after_ok = false;
+                            break;
+                        }
+                    }
+                    if !after_ok {
+                        continue;
+                    }
+                    if cand_occs.last().is_some_and(|prev| prev.src < src + 4) {
+                        continue;
+                    }
+                    // Enforce exact non-zero constant-step arithmetic progression `(n_new, n0, n1, ...)`.
+                    let step_ok = if cand_nums.is_empty() {
+                        (n_new as i32) != (n_old as i32)
+                    } else {
+                        let d = (n_new as i32) - cand_nums[0];
+                        let prev = *cand_nums.last().unwrap();
+                        d != 0 && (prev - (n_old as i32)) == d
+                    };
+                    if !step_ok {
+                        continue;
+                    }
+                    let mut m = 3usize;
+                    while m < 128 && end > m && p_end > m && at(end - 1 - m) == at(p_end - 1 - m) {
+                        m += 1;
+                    }
+                    if m > max_m_here {
+                        max_m_here = m;
+                    }
+                    let post_delim = if a > 0 { at(n - a) } else { at(src) };
+                    cand_occs.push(TemplateOcc {
+                        src,
+                        old_var: Some(make_var(end, 1)),
+                        post_var_delim: post_delim,
+                    });
+                    cand_nums.push(n_old as i32);
+                    if cand_occs.len() >= 8 {
+                        break;
+                    }
+                }
+                if cand_occs.len() >= 3 && (a > 0 || at(cand_occs[0].src) == at(cand_occs[1].src)) {
+                    let eff_m = (max_m_here + a + 4).max(8);
+                    let score = cand_occs.len().min(6) * 16 + eff_m + 2 * a;
+                    if score > best_score {
+                        best_score = score;
+                        best_occs = cand_occs;
+                        best_nv = Some(make_var(p_end, 1));
+                        best_eff_m = eff_m;
+                    }
+                }
+            }
+            if !best_occs.is_empty() {
+                occs = best_occs;
+                new_var = best_nv;
+                eff_match = best_eff_m;
+            }
+        }
+    }
+
     if occs.is_empty() {
         return None;
     }
@@ -975,43 +1104,93 @@ pub fn extrapolate_gapped_or_min_suffix_1678(
             let v1 = at(curs[1]) as i64;
             let v2 = at(curs[2]) as i64;
             let delta = v0 - v1;
+            let mut next_step_tok: Option<u32> = None;
             if delta != 0 && delta == (v1 - v2) && delta.abs() <= 16 {
                 let vn = v0 + delta;
                 if vn >= 0 && (vn as usize) < vocab_size {
-                    out.push(vn as u32);
-                    if frontier_wrap {
-                        for j in 0..(m_act - 1) {
-                            curs[j] = curs[j + 1] + 1;
-                        }
-                        m_act -= 1;
-                    } else {
-                        curs[0] += 1;
-                        curs[1] += 1;
-                        curs[2] += 1;
-                        let mut next_m = m_act;
-                        for c_j in curs.iter_mut().take(m_act).skip(3) {
-                            if *c_j + 1 < n && at(*c_j + 1) == d_after {
-                                *c_j += 1;
-                            } else {
-                                let mut found = None;
-                                for step in 1usize..=4 {
-                                    if *c_j + step < n && at(*c_j + step) == d_after {
-                                        found = Some(step);
-                                        break;
+                    next_step_tok = Some(vn as u32);
+                }
+            }
+            if next_step_tok.is_none() {
+                if let Some(tbl) = decimal_table {
+                    if let (Some(n0), Some(n1), Some(n2)) = (
+                        tbl.num_for_id(at(curs[0])),
+                        tbl.num_for_id(at(curs[1])),
+                        tbl.num_for_id(at(curs[2])),
+                    ) {
+                        let d01 = (n0 as i32) - (n1 as i32);
+                        let d12 = (n1 as i32) - (n2 as i32);
+                        if d01 != 0 && d01 == d12 {
+                            let abs_d = d01.unsigned_abs() as u64;
+                            let is_neg = d01 < 0;
+                            if mg_decimal_series_next_in_range_1675_ir(n0 as u64, abs_d, is_neg) {
+                                let next_val =
+                                    mg_decimal_series_next_val_1675_ir(n0 as u64, abs_d, is_neg)
+                                        as usize;
+                                if let Some(tid) = tbl.id_for_num(next_val) {
+                                    if (tid as usize) < vocab_size {
+                                        next_step_tok = Some(tid);
                                     }
-                                }
-                                if let Some(step) = found {
-                                    *c_j += step;
-                                } else {
-                                    next_m = 3;
-                                    break;
                                 }
                             }
                         }
-                        m_act = next_m;
                     }
-                    continue;
                 }
+            }
+            if let Some(next_tid) = next_step_tok {
+                let is_key_advance =
+                    cur_nv.is_some_and(|nv| nv.len == 1 && nv.toks[0] == at(curs[0]));
+                out.push(next_tid);
+                if frontier_wrap {
+                    if is_key_advance {
+                        cur_nv = Some(VarSlice4 {
+                            len: 1,
+                            toks: [next_tid, 0, 0, 0],
+                        });
+                    }
+                    for j in 0..(m_act - 1) {
+                        curs[j] = curs[j + 1] + 1;
+                    }
+                    m_act -= 1;
+                } else {
+                    if is_key_advance {
+                        let mut j_rev = (m_act - 1).min(7);
+                        while j_rev >= 1 {
+                            old_vars[j_rev] = old_vars[j_rev - 1];
+                            j_rev -= 1;
+                        }
+                        old_vars[0] = cur_nv;
+                        cur_nv = Some(VarSlice4 {
+                            len: 1,
+                            toks: [next_tid, 0, 0, 0],
+                        });
+                    }
+                    curs[0] += 1;
+                    curs[1] += 1;
+                    curs[2] += 1;
+                    let mut next_m = m_act;
+                    for c_j in curs.iter_mut().take(m_act).skip(3) {
+                        if *c_j + 1 < n && at(*c_j + 1) == d_after {
+                            *c_j += 1;
+                        } else {
+                            let mut found = None;
+                            for step in 1usize..=4 {
+                                if *c_j + step < n && at(*c_j + step) == d_after {
+                                    found = Some(step);
+                                    break;
+                                }
+                            }
+                            if let Some(step) = found {
+                                *c_j += step;
+                            } else {
+                                next_m = 3;
+                                break;
+                            }
+                        }
+                    }
+                    m_act = next_m;
+                }
+                continue;
             }
         }
 
@@ -1360,6 +1539,89 @@ mod tests {
     }
 
     #[test]
+    fn red_green_1709_gapped_template_with_decimal_table_synthesizes_31_toks() {
+        // Without a `[THINK]` scratchpad table (`effort=none`), scrambled 1-token BPE numbers
+        // (`"12"..="18"`, `"84", "91", "98", "105", "112", "119"`) are resolved directly via
+        // `DecimalTokenTable1675` inside Rule 4, including `cur_nv` key advance across records!
+        let map_id = |v: usize| -> u32 { 20_000 + ((733 * v + 19) % 1000) as u32 };
+        let mut rev = std::collections::HashMap::new();
+        for v in 0..1000usize {
+            rev.insert(map_id(v), v.to_string().into_bytes());
+        }
+        let tbl = super::DecimalTokenTable1675::from_roundtrip_callbacks(
+            200_058,
+            &[200_007],
+            |s| {
+                let v: usize = s.parse().ok()?;
+                (v < 1000 && s == v.to_string()).then(|| vec![map_id(v)])
+            },
+            |id| rev.get(&id).cloned().unwrap_or_default(),
+            |id| id >= 200_000,
+        );
+        let cats = [9101u32, 9102, 9103, 9104]; // period 4 (`alpha, beta, gamma, delta`)
+        let acts = [8100u32, 8101]; // period 2 (`false, true`)
+        let build_rec = |id: usize| -> Vec<u32> {
+            vec![
+                6048,
+                1032,
+                6333,
+                1328,
+                1557,
+                1032,
+                map_id(id), // `},{"id": <id>`
+                1044,
+                1418,
+                2061,
+                1557,
+                3497,
+                1095,
+                map_id(id), // `, "name": "item_<id>"`
+                1588,
+                12234,
+                1557,
+                cats[(id - 1) % 4],
+                1588, // `, "category": "<cat>",`
+                3425,
+                1557,
+                1032,
+                map_id(id * 7),
+                1044, // `"value": <id*7>,`
+                6847,
+                1557,
+                acts[id % 2], // `"active": <even>`
+            ]
+        };
+        let mut hist = vec![900u32, 901, 902, 903];
+        for id in 12..=15usize {
+            hist.extend_from_slice(&build_rec(id));
+        }
+        // Start of record 16 right after `},{"id": 16`:
+        let rec16 = build_rec(16);
+        let rec17 = build_rec(17);
+        hist.extend_from_slice(&rec16[..7]);
+        assert!(
+            extrapolate_gapped_or_min_suffix_1678(&hist, &[], 2, 5, 31, 200_058)
+                .is_none_or(|(v, _)| v.len() < 20),
+            "without decimal_table, scrambled BPE value=16*7 truncates before value"
+        );
+        let (syn, _) = extrapolate_gapped_or_min_suffix_with_decimal_1709(
+            &hist,
+            &[],
+            2,
+            5,
+            31,
+            200_058,
+            Some(&tbl),
+        )
+        .expect("decimal table + template synthesis");
+        let mut want: Vec<u32> = Vec::new();
+        want.extend_from_slice(&rec16[7..]);
+        want.extend_from_slice(&rec17);
+        assert_eq!(syn.len(), 31);
+        assert_eq!(&syn[..], &want[..31]);
+    }
+
+    #[test]
     fn decimal_series_1675_roundtrip_carry_gap_perm_and_random_guards() {
         let map_id = |v: usize| -> u32 {
             match v {
@@ -1476,6 +1738,20 @@ impl DecimalTokenTable1675 {
             vocab_limit,
             stop_tokens,
             |s| Some(tok.encode_plain(s)),
+            |id| tok.decode_token_bytes(id).to_vec(),
+            |id| tok.is_special_token(id),
+        )
+    }
+
+    pub fn from_tiktoken(
+        tok: &crate::tiktoken::TiktokenBpe,
+        vocab_limit: usize,
+        stop_tokens: &[u32],
+    ) -> Self {
+        Self::from_roundtrip_callbacks(
+            vocab_limit,
+            stop_tokens,
+            |s| Some(tok.encode_ordinary(s)),
             |id| tok.decode_token_bytes(id).to_vec(),
             |id| tok.is_special_token(id),
         )

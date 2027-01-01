@@ -52,7 +52,7 @@ const DF2_MASK_TOKEN: i32 = crate::generated_spec::INK2_DF2_MASK_TOKEN_SSOT;
 const DF2_CHUNKS: usize = crate::generated_spec::INK2_DF2_CHUNKS_SSOT;
 
 /// Entry points of [`DF2_KERNEL_SRC`], in [`Df2ModuleFns`] field order.
-pub const DF2_KERNEL_NAMES: [&str; 20] = [
+pub const DF2_KERNEL_NAMES: [&str; 33] = [
     "df2_block_init",
     "df2_norm_quant8",
     "df2_rmsnorm_quant",
@@ -73,6 +73,19 @@ pub const DF2_KERNEL_NAMES: [&str; 20] = [
     "df2_shortlist_leviathan_verify",
     "df2_attn_q8_gqa4x8_split",
     "df2_attn_q8_gqa4x8_merge",
+    "df2_top16_part_strided",
+    "df2_block_init_batch",
+    "df2_conv2_quant_batch",
+    "df2_conv2_post_batch",
+    "df2_gemm_sk_wide_batch",
+    "df2_gemm_sk_q4_batch",
+    "df2_qk_prep_batch",
+    "df2_attn_q8_batch",
+    "df2_silu_quant_batch",
+    "df2_pack_draft_norm_batch",
+    "df2_select_batch",
+    "df2_tap_quant_batch",
+    "df2_qk_prep_commit_batch",
 ];
 
 /// Handles of the drafter module's [`DF2_KERNEL_NAMES`].
@@ -98,6 +111,19 @@ pub struct Df2ModuleFns {
     pub shortlist_leviathan_verify: CUfunction,
     pub attn_q8_gqa4x8_split: CUfunction,
     pub attn_q8_gqa4x8_merge: CUfunction,
+    pub top16_part_strided: Option<CUfunction>,
+    pub block_init_batch: Option<CUfunction>,
+    pub conv2_quant_batch: Option<CUfunction>,
+    pub conv2_post_batch: Option<CUfunction>,
+    pub gemm_sk_wide_batch: Option<CUfunction>,
+    pub gemm_sk_q4_batch: Option<CUfunction>,
+    pub qk_prep_batch: Option<CUfunction>,
+    pub attn_q8_batch: Option<CUfunction>,
+    pub silu_quant_batch: Option<CUfunction>,
+    pub pack_draft_norm_batch: Option<CUfunction>,
+    pub select_batch: Option<CUfunction>,
+    pub tap_quant_batch: Option<CUfunction>,
+    pub qk_prep_commit_batch: Option<CUfunction>,
 }
 
 /// Loads the drafter module from `LEANSONIC_DF2_CUBIN_PATH`, or compiles [`DF2_KERNEL_SRC`] with
@@ -118,12 +144,22 @@ pub fn load_dflash2_kernels_from_src(
         )?;
     }
     let mut f: [CUfunction; 20] = [core::ptr::null_mut(); 20];
-    for (h, name) in f.iter_mut().zip(DF2_KERNEL_NAMES) {
-        let c = std::ffi::CString::new(name).unwrap();
+    for (h, name) in f.iter_mut().zip(&DF2_KERNEL_NAMES[..20]) {
+        let c = std::ffi::CString::new(*name).unwrap();
         unsafe {
             check_cu((ctx.api.cuModuleGetFunction)(h, module, c.as_ptr()), name)?;
         }
     }
+    let get_opt = |name: &str| -> Option<CUfunction> {
+        let c = std::ffi::CString::new(name).unwrap();
+        let mut h: CUfunction = core::ptr::null_mut();
+        let rc = unsafe { (ctx.api.cuModuleGetFunction)(&mut h, module, c.as_ptr()) };
+        if rc == 0 {
+            Some(h)
+        } else {
+            None
+        }
+    };
     Ok(Df2ModuleFns {
         block_init: f[0],
         norm_quant8: f[1],
@@ -145,6 +181,19 @@ pub fn load_dflash2_kernels_from_src(
         shortlist_leviathan_verify: f[17],
         attn_q8_gqa4x8_split: f[18],
         attn_q8_gqa4x8_merge: f[19],
+        top16_part_strided: get_opt("df2_top16_part_strided"),
+        block_init_batch: get_opt("df2_block_init_batch"),
+        conv2_quant_batch: get_opt("df2_conv2_quant_batch"),
+        conv2_post_batch: get_opt("df2_conv2_post_batch"),
+        gemm_sk_wide_batch: get_opt("df2_gemm_sk_wide_batch"),
+        gemm_sk_q4_batch: get_opt("df2_gemm_sk_q4_batch"),
+        qk_prep_batch: get_opt("df2_qk_prep_batch"),
+        attn_q8_batch: get_opt("df2_attn_q8_batch"),
+        silu_quant_batch: get_opt("df2_silu_quant_batch"),
+        pack_draft_norm_batch: get_opt("df2_pack_draft_norm_batch"),
+        select_batch: get_opt("df2_select_batch"),
+        tap_quant_batch: get_opt("df2_tap_quant_batch"),
+        qk_prep_commit_batch: get_opt("df2_qk_prep_commit_batch"),
     })
 }
 
@@ -272,7 +321,7 @@ struct Df2Scratch {
     q: DeviceBuf,
     skp: DeviceBuf,
     mask_row: DeviceBuf,
-    logits: DeviceBuf,
+    logits: Option<DeviceBuf>,
     g: DeviceBuf,
     part: DeviceBuf,
     cand: DeviceBuf,
@@ -283,7 +332,7 @@ struct Df2Scratch {
 }
 
 impl Df2Scratch {
-    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+    fn alloc(ctx: &Arc<CudaContextHandle>, need_logits: bool) -> Result<Self, String> {
         let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
         let rows = DF2_BLOCK;
         Ok(Self {
@@ -297,7 +346,11 @@ impl Df2Scratch {
                 .max(DF2_SK_WO.max(DF2_SK_DOWN) * D)
                 * rows)?,
             mask_row: f(D)?,
-            logits: f(rows * VOCAB)?,
+            logits: if need_logits {
+                Some(f(rows * VOCAB)?)
+            } else {
+                None
+            },
             g: f(DF2_SK_SEL * rows * DF2_RANK)?,
             part: f(rows * DF2_CHUNKS * 34)?,
             cand: f(rows * 32)?,
@@ -305,6 +358,64 @@ impl Df2Scratch {
             attn_split: f(8 * rows * 32 * 130)?,
             xq: DeviceBuf::alloc_zeroed(ctx, rows * DF2_TAPS * D)?,
             xs: f(rows * DF2_TAPS * D / 64)?,
+        })
+    }
+}
+
+/// Issue `#1710`: Lazily allocated multi-slot `BatchDFlash2` Tensor Core workspace (`C = 2..32`).
+struct Df2BatchScratch {
+    cap_c: usize,
+    x: DeviceBuf,
+    xn: DeviceBuf,
+    dynp: DeviceBuf,
+    q: DeviceBuf,
+    skp: DeviceBuf,
+    logits: Option<DeviceBuf>,
+    g: DeviceBuf,
+    part: DeviceBuf,
+    cand: DeviceBuf,
+    tail: DeviceBuf,
+    xq: DeviceBuf,
+    xs: DeviceBuf,
+    d_meta: DeviceBuf,
+    h_meta: PinnedHostBuf,
+}
+
+impl Df2BatchScratch {
+    fn alloc(
+        ctx: &Arc<CudaContextHandle>,
+        cap_c: usize,
+        need_logits: bool,
+    ) -> Result<Self, String> {
+        let f = |n: usize| DeviceBuf::alloc_zeroed(ctx, n * 4);
+        let rows = cap_c * DF2_BLOCK;
+        let draft_rows = cap_c * (DF2_BLOCK - 1);
+        let skp_per_row = (DF2_SK_FC * D)
+            .max(DF2_SK_GU * 2 * DF2_FF)
+            .max(DF2_SK_QKV * DF2_LAYERS * 2 * DF2_KV)
+            .max(DF2_SK_WO.max(DF2_SK_DOWN) * D);
+        // `d_meta` holds `[anchors (C*4), slot_metas (C*16), out_slots (C*4), commit_metas (C*16)]`
+        let meta_bytes = (cap_c * 16 * 4).max(1024);
+        Ok(Self {
+            cap_c,
+            x: f(rows * D)?,
+            xn: f(rows * D)?,
+            dynp: f(DF2_SK_CONV * rows * DF2_DYN)?,
+            q: f(rows * DF2_Q)?,
+            skp: f(skp_per_row * rows)?,
+            logits: if need_logits {
+                Some(f(draft_rows * VOCAB)?)
+            } else {
+                None
+            },
+            g: f(DF2_SK_SEL * rows * DF2_RANK)?,
+            part: f(draft_rows * DF2_CHUNKS * 34)?,
+            cand: f(draft_rows * 32)?,
+            tail: f(draft_rows * 2)?,
+            xq: DeviceBuf::alloc_zeroed(ctx, rows * DF2_TAPS * D)?,
+            xs: f(rows * DF2_TAPS * D / 64)?,
+            d_meta: DeviceBuf::alloc_zeroed(ctx, meta_bytes)?,
+            h_meta: PinnedHostBuf::alloc_zeroed(ctx, meta_bytes)?,
         })
     }
 }
@@ -339,8 +450,9 @@ pub struct Dflash2DrafterGpu {
     succ: DeviceBuf,
     inv_freq: DeviceBuf,
     scr: Df2Scratch,
-    /// Device-mapped 64-byte pinned host buffer (`0..32`: `ids[8]`, `32..64`: `conf[8]`) written
-    /// directly by `df2_select` (`0` synchronous `cuMemcpyDtoH` calls).
+    bscr: Option<Df2BatchScratch>,
+    /// Device-mapped 128-byte per-slot pinned host buffer (`0..64`: `ids[16]`, `64..128`: `conf[16]`)
+    /// written directly by `df2_select` (`0` synchronous `cuMemcpyDtoH` calls, `#1709`).
     pinned_out: PinnedHostBuf,
     /// Next context position (= the anchor position of the next draft).
     pub ctx_end: usize,
@@ -427,6 +539,17 @@ impl Dflash2DrafterGpu {
         path: &Path,
         unembed_q8: &PlanarQ8Gpu,
         n_seqs: usize,
+    ) -> Result<Self, String> {
+        Self::load_from_file_with_cert_proxy_1711(ctx, fns, path, unembed_q8, n_seqs, false)
+    }
+
+    pub fn load_from_file_with_cert_proxy_1711(
+        ctx: &Arc<CudaContextHandle>,
+        fns: Dflash2KernelFns,
+        path: &Path,
+        unembed_q8: &PlanarQ8Gpu,
+        n_seqs: usize,
+        prefer_shared_cert_proxy: bool,
     ) -> Result<Self, String> {
         let st =
             MappedSafeTensors::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -540,10 +663,22 @@ impl Dflash2DrafterGpu {
             .unwrap_or(0.2);
         let elem_bytes = crate::generated_low_ir::ink2_df2_kv_elem_bytes_1208_ir(kv_bf16) as usize;
         let ring = n_seqs * DF2_LAYERS * DF2_RING * DF2_KV * elem_bytes;
-        let head_q4 = match std::env::var("LEANSONIC_DF2_HEAD").as_deref() {
-            Ok("q8") => None,
-            Ok("q4") | Err(_) => Some(Self::build_head_q4(ctx, fns, unembed_q8)?),
-            Ok(v) => return Err(format!("LEANSONIC_DF2_HEAD must be q4 or q8, got {v}")),
+        let (head_q4, need_logits) = match std::env::var("LEANSONIC_DF2_HEAD").as_deref() {
+            Ok("q8") => (None, true),
+            Ok("cert_proxy") => (None, false),
+            Ok("q4") => (Some(Self::build_head_q4(ctx, fns, unembed_q8)?), true),
+            Ok("auto") | Err(_) => {
+                if prefer_shared_cert_proxy && fns.m.top16_part_strided.is_some() {
+                    (None, false)
+                } else {
+                    (Some(Self::build_head_q4(ctx, fns, unembed_q8)?), true)
+                }
+            }
+            Ok(v) => {
+                return Err(format!(
+                    "LEANSONIC_DF2_HEAD must be auto, q4, q8 or cert_proxy, got {v}"
+                ))
+            }
         };
         Ok(Self {
             head_q4,
@@ -576,8 +711,12 @@ impl Dflash2DrafterGpu {
                 &[PADDED_VOCAB, DF2_RANK],
             )?,
             inv_freq: DeviceBuf::from_host_bytes(ctx, &inv_freq)?,
-            scr: Df2Scratch::alloc(ctx)?,
-            pinned_out: PinnedHostBuf::alloc_zeroed(ctx, n_seqs.max(1) * 64)?,
+            scr: Df2Scratch::alloc(ctx, need_logits)?,
+            bscr: None,
+            pinned_out: PinnedHostBuf::alloc_zeroed(
+                ctx,
+                n_seqs.max(1) * crate::generated_spec::INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT,
+            )?,
             layers,
             ctx_end: 0,
             lo: 0,
@@ -734,14 +873,37 @@ impl Dflash2DrafterGpu {
         }
     }
 
-    /// Clears the selected sequence's context (like the engine's `reset`).
     /// Frees the Q4 head copy (about `VOCAB * D / 2` bytes) so drafting reads the target's own
-    /// Q8_64 head. Returns `false` when there was no copy, or `LEANSONIC_DF2_HEAD=q4` asks for it.
+    /// Q8_64 head or shared `CertHead` proxy. Returns `false` when there was no copy, or
+    /// `LEANSONIC_DF2_HEAD=q4` asks for it.
     pub fn release_q4_head(&mut self) -> bool {
         if std::env::var("LEANSONIC_DF2_HEAD").as_deref() == Ok("q4") {
             return false;
         }
         self.head_q4.take().is_some()
+    }
+
+    /// Issue `#1711`: Frees both `head_q4` and `scr.logits` (`253.4 MiB` total) when `CertHead`
+    /// shares its `NVFP4` proxy head with `DFlash-2` (`true` iff shared proxy mode is active).
+    pub fn enable_shared_cert_proxy_1711(&mut self) -> bool {
+        if std::env::var("LEANSONIC_DF2_HEAD").as_deref() == Ok("q4")
+            || std::env::var("LEANSONIC_DF2_HEAD").as_deref() == Ok("q8")
+            || self.fns.m.top16_part_strided.is_none()
+        {
+            return false;
+        }
+        self.head_q4 = None;
+        self.scr.logits = None;
+        if let Some(ref mut b) = self.bscr {
+            b.logits = None;
+        }
+        true
+    }
+
+    pub fn uses_shared_cert_proxy_1711(&self) -> bool {
+        self.head_q4.is_none()
+            && self.scr.logits.is_none()
+            && self.fns.m.top16_part_strided.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -1111,6 +1273,7 @@ impl Dflash2DrafterGpu {
         embed_ptr: CUdeviceptr,
         embed_norm_ptr: CUdeviceptr,
         unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        cert_head: Option<&crate::certified_head::CertifiedHeadGpu>,
         next_tok: u32,
         max_k: usize,
         out_slot: usize,
@@ -1118,6 +1281,9 @@ impl Dflash2DrafterGpu {
         let n = crate::generated_low_ir::ink2_df2_draft_rows_1208_ir(max_k as u64) as usize;
         if !crate::generated_low_ir::ink2_df2_can_draft_1208_ir(n as u64, self.ctx_end as u64) {
             return Ok(0);
+        }
+        if self.head_q4.is_none() && cert_head.is_none() && self.scr.logits.is_none() {
+            self.scr.logits = Some(DeviceBuf::alloc_zeroed(&self.ctx, DF2_BLOCK * VOCAB * 4)?);
         }
         let pos = self.ctx_end;
         let s = &self.scr;
@@ -1213,22 +1379,37 @@ impl Dflash2DrafterGpu {
         }
         // Head over draft rows 1..=n.
         self.rmsnorm_quant(stream, s.x.ptr + (D * 4) as u64, 1, 0, &self.norm, n)?;
-        if let Some((codes, scales)) = &self.head_q4 {
-            let (mut pw, mut ps, mut px, mut pxs, mut py) =
-                (codes.ptr, scales.ptr, s.xq.ptr, s.xs.ptr, s.logits.ptr);
-            let (mut r, mut b, mut ys) = (VOCAB as i32, n as i32, VOCAB as i32);
-            let mut a = args![pw, ps, px, pxs, py, r, b, ys];
-            let grid = (VOCAB.div_ceil(16).min(self.head_q4_blocks) as u32, 1, 1);
-            self.launch(stream, self.fns.m.q4_head, grid, 256, &mut a)?;
-        } else {
-            self.gemm(
-                stream,
-                Q8View::of_ptrs(unembed_ptrs.0, unembed_ptrs.1, unembed_ptrs.2, VOCAB),
-                n,
-                s.logits.ptr,
-                VOCAB,
-            )?;
-        }
+        let (logits_ptr, logit_stride): (CUdeviceptr, i32) =
+            if let Some((codes, scales)) = &self.head_q4 {
+                let logits_buf = s.logits.as_ref().ok_or("missing DFlash-2 logits buffer")?;
+                let (mut pw, mut ps, mut px, mut pxs, mut py) =
+                    (codes.ptr, scales.ptr, s.xq.ptr, s.xs.ptr, logits_buf.ptr);
+                let (mut r, mut b, mut ys) = (VOCAB as i32, n as i32, VOCAB as i32);
+                let mut a = args![pw, ps, px, pxs, py, r, b, ys];
+                let grid = (VOCAB.div_ceil(16).min(self.head_q4_blocks) as u32, 1, 1);
+                self.launch(stream, self.fns.m.q4_head, grid, 256, &mut a)?;
+                (logits_buf.ptr, VOCAB as i32)
+            } else if let (Some(ch), Some(_)) = (cert_head, self.fns.m.top16_part_strided) {
+                let ptr = ch.enqueue_proxy_logits_q8_64(
+                    &self.ctx,
+                    stream,
+                    self.fns.pdl_all,
+                    s.xq.ptr,
+                    s.xs.ptr,
+                    n,
+                )?;
+                (ptr, ch.vocab_stride() as i32)
+            } else {
+                let logits_buf = s.logits.as_ref().ok_or("missing DFlash-2 logits buffer")?;
+                self.gemm(
+                    stream,
+                    Q8View::of_ptrs(unembed_ptrs.0, unembed_ptrs.1, unembed_ptrs.2, VOCAB),
+                    n,
+                    logits_buf.ptr,
+                    VOCAB,
+                )?;
+                (logits_buf.ptr, VOCAB as i32)
+            };
         // 64-CTA split-K `sel_h` projection (replaces 16-CTA 0.14-wave GEMM: 32.1 us -> ~3 us!).
         self.gemm_sk(
             stream,
@@ -1238,16 +1419,28 @@ impl Dflash2DrafterGpu {
         )?;
         {
             let (mut pl, mut v, mut cap, mut pp) =
-                (s.logits.ptr, VOCAB as i32, DF2_SOFTCAP, s.part.ptr);
-            let mut a = args![pl, v, cap, pp];
+                (logits_ptr, VOCAB as i32, DF2_SOFTCAP, s.part.ptr);
             let grid = (n as u32, DF2_CHUNKS as u32, 1);
-            self.launch(stream, self.fns.m.top16_part, grid, 256, &mut a)?;
+            if logit_stride != VOCAB as i32 {
+                let f_st = self
+                    .fns
+                    .m
+                    .top16_part_strided
+                    .ok_or("cubin lacks df2_top16_part_strided")?;
+                let mut ls = logit_stride;
+                let mut a = args![pl, v, cap, pp, ls];
+                self.launch(stream, f_st, grid, 256, &mut a)?;
+            } else {
+                let mut a = args![pl, v, cap, pp];
+                self.launch(stream, self.fns.m.top16_part, grid, 256, &mut a)?;
+            }
             let (mut pp, mut pc, mut pt) = (s.part.ptr, s.cand.ptr, s.tail.ptr);
             let mut a = args![pp, pc, pt];
             self.launch(stream, self.fns.m.top16_merge, (n as u32, 1, 1), 32, &mut a)?;
         }
         {
-            let slot_byte_off = (out_slot * 64) as u64;
+            let slot_byte_off =
+                (out_slot * crate::generated_spec::INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT) as u64;
             let (mut an, mut pc, mut pt, mut pg) =
                 (next_tok as i32, s.cand.ptr, s.tail.ptr, s.g.ptr);
             let (mut gs, mut gss) = (DF2_SK_SEL as i32, (DF2_BLOCK * DF2_RANK) as i32);
@@ -1255,7 +1448,9 @@ impl Dflash2DrafterGpu {
                 (self.pred.ptr, self.succ.ptr, n as i32, DF2_SOFTCAP);
             let (mut pi, mut pcf) = (
                 self.pinned_out.dev_ptr + slot_byte_off,
-                self.pinned_out.dev_ptr + slot_byte_off + 32,
+                self.pinned_out.dev_ptr
+                    + slot_byte_off
+                    + (crate::generated_spec::INK2_DF2_PINNED_CONF_OFF_1709_SSOT as u64),
             );
             let mut a = args![an, pc, pt, pg, gs, gss, pp, ps, nn, cap, pi, pcf];
             self.launch(stream, self.fns.m.select, (1, 1, 1), 512, &mut a)?;
@@ -1273,9 +1468,14 @@ impl Dflash2DrafterGpu {
         }
         let mut cum = 1.0f32;
         unsafe {
-            let base = self.pinned_out.host_ptr.add(out_slot * 64);
+            let base = self
+                .pinned_out
+                .host_ptr
+                .add(out_slot * crate::generated_spec::INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT);
             let ids_ptr = base.cast::<i32>();
-            let conf_ptr = base.add(32).cast::<f32>();
+            let conf_ptr = base
+                .add(crate::generated_spec::INK2_DF2_PINNED_CONF_OFF_1709_SSOT)
+                .cast::<f32>();
             for i in 0..n {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
@@ -1289,11 +1489,12 @@ impl Dflash2DrafterGpu {
                 out.push(id as u32);
             }
         }
+        let keep = crate::generated_low_ir::ink2_df2_prune_cliff_singleton_1709_ir(out.len() as u64)
+            as usize;
+        out.truncate(keep);
         out
     }
 
-    /// Drafts up to `max_k` (<= 7) tokens after `next_tok` (the pending token at `ctx_end`) and
-    /// keeps the prefix whose cumulative calibrated confidence stays above `tau`.
     pub fn draft_tokens(
         &mut self,
         stream: CUstream,
@@ -1303,11 +1504,58 @@ impl Dflash2DrafterGpu {
         next_tok: u32,
         max_k: usize,
     ) -> Result<Vec<u32>, String> {
+        self.draft_tokens_with_cert_1711(
+            stream,
+            embed_ptr,
+            embed_norm_ptr,
+            unembed_ptrs,
+            None,
+            next_tok,
+            max_k,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tokens_with_cert_1711(
+        &mut self,
+        stream: CUstream,
+        embed_ptr: CUdeviceptr,
+        embed_norm_ptr: CUdeviceptr,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        cert_head: Option<&crate::certified_head::CertifiedHeadGpu>,
+        next_tok: u32,
+        max_k: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.draft_tokens_with_cert_and_tau_floor_1711(
+            stream,
+            embed_ptr,
+            embed_norm_ptr,
+            unembed_ptrs,
+            cert_head,
+            next_tok,
+            max_k,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tokens_with_cert_and_tau_floor_1711(
+        &mut self,
+        stream: CUstream,
+        embed_ptr: CUdeviceptr,
+        embed_norm_ptr: CUdeviceptr,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        cert_head: Option<&crate::certified_head::CertifiedHeadGpu>,
+        next_tok: u32,
+        max_k: usize,
+        min_tau_bps: u64,
+    ) -> Result<Vec<u32>, String> {
         let n = self.enqueue_draft_slot(
             stream,
             embed_ptr,
             embed_norm_ptr,
             unembed_ptrs,
+            cert_head,
             next_tok,
             max_k,
             0,
@@ -1316,11 +1564,294 @@ impl Dflash2DrafterGpu {
             return Ok(Vec::new());
         }
         self.ctx.sync_stream(stream)?;
-        Ok(self.read_draft_slot(0, n, self.tau))
+        let tau_eff = if let Some(ov) = self.dcut_tau_override {
+            ov
+        } else {
+            self.tau
+                .max((min_tau_bps as f32) / 10_000.0)
+                .clamp(0.0, 0.99)
+        };
+        Ok(self.read_draft_slot(0, n, tau_eff))
     }
 
-    /// Multi-sequence `BatchDFlash2` (#317 Track 3): enqueues all active slots asynchronously on
-    /// `stream` with a SINGLE `sync_stream` barrier and applies confidence-adaptive `D-cut`.
+    fn has_tc_batch_kernels(&self) -> bool {
+        self.fns.m.block_init_batch.is_some()
+            && self.fns.m.conv2_quant_batch.is_some()
+            && self.fns.m.conv2_post_batch.is_some()
+            && self.fns.m.gemm_sk_wide_batch.is_some()
+            && self.fns.m.gemm_sk_q4_batch.is_some()
+            && self.fns.m.qk_prep_batch.is_some()
+            && self.fns.m.attn_q8_batch.is_some()
+            && self.fns.m.silu_quant_batch.is_some()
+            && self.fns.m.pack_draft_norm_batch.is_some()
+            && self.fns.m.select_batch.is_some()
+            && self.fns.m.tap_quant_batch.is_some()
+            && self.fns.m.qk_prep_commit_batch.is_some()
+    }
+
+    fn ensure_batch_scratch(&mut self, c_need: usize, need_logits: bool) -> Result<(), String> {
+        let cap_c = c_need
+            .clamp(8, crate::generated_spec::INK2_DF2_BATCH_MAX_SLOTS_1710_SSOT)
+            .min(self.seq_state.len().max(2));
+        let realloc = match &self.bscr {
+            None => true,
+            Some(b) => b.cap_c < c_need,
+        };
+        if realloc {
+            self.bscr = Some(Df2BatchScratch::alloc(&self.ctx, cap_c, need_logits)?);
+        } else if need_logits {
+            if let Some(ref mut b) = self.bscr {
+                if b.logits.is_none() {
+                    b.logits = Some(DeviceBuf::alloc_zeroed(
+                        &self.ctx,
+                        b.cap_c * (DF2_BLOCK - 1) * VOCAB * 4,
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_sk_wide_batch(
+        &self,
+        stream: CUstream,
+        w: Q8View,
+        rows: usize,
+        slices: usize,
+        xq_ptr: CUdeviceptr,
+        xs_ptr: CUdeviceptr,
+        out: CUdeviceptr,
+        seg: (usize, usize, usize),
+        c_slots: usize,
+    ) -> Result<(), String> {
+        let f = self
+            .fns
+            .m
+            .gemm_sk_wide_batch
+            .ok_or("missing df2_gemm_sk_wide_batch")?;
+        let slice16 = w.cols / 16 / slices;
+        let (mut pw, mut pws, mut px, mut pxs, mut pp) = (w.codes, w.scales, xq_ptr, xs_ptr, out);
+        let (mut r, mut c, mut sl) = (rows as i32, w.cols as i32, slice16 as i32);
+        let (mut sg, mut sst, mut so, mut cc) =
+            (seg.0 as i32, seg.1 as i32, seg.2 as i32, c_slots as i32);
+        let mut a = args![pw, pws, px, pxs, pp, r, c, sl, sg, sst, so, cc];
+        let grid = (
+            (rows / 64) as u32,
+            c_slots.div_ceil(8) as u32,
+            slices as u32,
+        );
+        self.launch(stream, f, grid, 256, &mut a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_sk_w_batch(
+        &self,
+        stream: CUstream,
+        w: &Df2Weight,
+        slices: usize,
+        xq_ptr: CUdeviceptr,
+        xs_ptr: CUdeviceptr,
+        out: CUdeviceptr,
+        c_slots: usize,
+    ) -> Result<(), String> {
+        match w {
+            Df2Weight::Q8(m, rows) => self.gemm_sk_wide_batch(
+                stream,
+                Q8View::of(m, *rows),
+                *rows,
+                slices,
+                xq_ptr,
+                xs_ptr,
+                out,
+                (*rows, 0, 0),
+                c_slots,
+            ),
+            Df2Weight::Q4(m) => {
+                let f = self
+                    .fns
+                    .m
+                    .gemm_sk_q4_batch
+                    .ok_or("missing df2_gemm_sk_q4_batch")?;
+                let slice32 = m.cols / 32 / slices;
+                let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                    (m.codes.ptr, m.scales.ptr, xq_ptr, xs_ptr, out);
+                let (mut r, mut c, mut sl, mut cc) =
+                    (m.rows as i32, m.cols as i32, slice32 as i32, c_slots as i32);
+                let mut a = args![pw, pws, px, pxs, pp, r, c, sl, cc];
+                let grid = (
+                    (m.rows / 64) as u32,
+                    c_slots.div_ceil(4) as u32,
+                    slices as u32,
+                );
+                self.launch(stream, f, grid, 128, &mut a)
+            }
+        }
+    }
+
+    /// Issue `#1710`: Commits accepted `verify_round` taps across `C` sequences in 5 batched
+    /// Tensor Core launches (`1x` `fc` + `wqkv` weight read instead of `C` serial loops).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn enqueue_add_ctx_batch(
+        &mut self,
+        stream: CUstream,
+        taps: CUdeviceptr,
+        tap_cap: usize,
+        runs: &[(usize, usize)],
+        keep: &[usize],
+    ) -> Result<(), String> {
+        let batch_cap = crate::generated_spec::INK2_DF2_BATCH_MAX_SLOTS_1710_SSOT;
+        if runs.len() < 2
+            || runs.len() > batch_cap
+            || !self.has_tc_batch_kernels()
+            || std::env::var("LEANSONIC_DF2_BATCH").as_deref() == Ok("0")
+            || keep
+                .iter()
+                .any(|&k| k > crate::generated_spec::INK2_DF2_BATCH_MAX_KEEP_1710_SSOT)
+        {
+            let saved = self.cur;
+            let mut first = 0usize;
+            for (&(s, len), &k) in runs.iter().zip(keep) {
+                self.select_seq(s)?;
+                self.enqueue_add_ctx(stream, taps + (first * D * 4) as u64, tap_cap, k)?;
+                first += len;
+            }
+            self.select_seq(saved)?;
+            return Ok(());
+        }
+
+        // Flush live `cur` ring state into `seq_state` before updating all sequences.
+        self.seq_state[self.cur] = (self.ctx_end, self.lo);
+        let need_logits = self.head_q4.is_some();
+        self.ensure_batch_scratch(runs.len(), need_logits)?;
+        let c_act = runs.len();
+        let mut first = 0usize;
+        {
+            let b = self.bscr.as_mut().unwrap();
+            let h_i32 = b.h_meta.host_ptr.cast::<i32>();
+            for (si, (&(seq, len), &k)) in runs.iter().zip(keep).enumerate() {
+                if !crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+                    seq as u64,
+                    self.seq_state.len() as u64,
+                ) {
+                    return Err(format!("DFlash 2 sequence {seq} out of range"));
+                }
+                let (pos0, cur_lo) = self.seq_state[seq];
+                unsafe {
+                    *h_i32.add(si * 4) = seq as i32;
+                    *h_i32.add(si * 4 + 1) = pos0 as i32;
+                    *h_i32.add(si * 4 + 2) = first as i32;
+                    *h_i32.add(si * 4 + 3) = k as i32;
+                }
+                let new_end = pos0 + k;
+                let new_lo = crate::generated_low_ir::ink2_df2_ring_lo_after_append_1208_ir(
+                    cur_lo as u64,
+                    new_end as u64,
+                ) as usize;
+                self.seq_state[seq] = (new_end, new_lo);
+                first += len;
+            }
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        b.d_meta.ptr,
+                        b.h_meta.host_ptr.cast(),
+                        c_act * 16,
+                        stream,
+                    ),
+                    "HtoDAsync(df2_commit_metas)",
+                )?;
+            }
+        }
+        (self.ctx_end, self.lo) = self.seq_state[self.cur];
+
+        let (xq_ptr, xs_ptr, skp_ptr, meta_ptr) = {
+            let b = self.bscr.as_ref().unwrap();
+            (b.xq.ptr, b.xs.ptr, b.skp.ptr, b.d_meta.ptr)
+        };
+        {
+            let (mut pt, mut ts, mut pm, mut pq, mut ps) =
+                (taps, (tap_cap * D) as i64, meta_ptr, xq_ptr, xs_ptr);
+            let mut a = args![pt, ts, pm, pq, ps];
+            self.launch(
+                stream,
+                self.fns.m.tap_quant_batch.unwrap(),
+                (18, (c_act * DF2_BLOCK) as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        self.gemm_sk_wide_batch(
+            stream,
+            Q8View::of(&self.fc, D),
+            D,
+            DF2_SK_FC,
+            xq_ptr,
+            xs_ptr,
+            skp_ptr,
+            (D, 0, 0),
+            c_act,
+        )?;
+        {
+            let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps) = (
+                skp_ptr,
+                DF2_SK_FC as i32,
+                (c_act * DF2_BLOCK * D) as i64,
+                self.hidden_norm.ptr,
+                xq_ptr,
+                xs_ptr,
+            );
+            let mut a = args![px, ns, ss, pw, pq, ps];
+            self.launch(
+                stream,
+                self.fns.m.rmsnorm_quant,
+                ((c_act * DF2_BLOCK) as u32, 1, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        let kv_rows = DF2_LAYERS * 2 * DF2_KV;
+        self.gemm_sk_wide_batch(
+            stream,
+            Q8View::of(&self.wqkv_all, DF2_LAYERS * DF2_QKV),
+            kv_rows,
+            DF2_SK_QKV,
+            xq_ptr,
+            xs_ptr,
+            skp_ptr,
+            (2 * DF2_KV, DF2_QKV, DF2_Q),
+            c_act,
+        )?;
+        {
+            let (mut pkv, mut ns, mut ss) = (
+                skp_ptr,
+                DF2_SK_QKV as i32,
+                (c_act * DF2_BLOCK * kv_rows) as i64,
+            );
+            let (mut pkn, mut pf, mut cap) =
+                (self.k_norm_all.ptr, self.inv_freq.ptr, DF2_RING as i32);
+            let (mut rls, mut rss) = (
+                (DF2_RING * DF2_KV) as i64,
+                (DF2_LAYERS * DF2_RING * DF2_KV) as i64,
+            );
+            let (mut kr, mut vr, mut kb, mut pm) = (
+                self.k_ring_all.ptr,
+                self.v_ring_all.ptr,
+                self.kv_bf16 as i32,
+                meta_ptr,
+            );
+            let mut a = args![pkv, ns, ss, pkn, pf, cap, rls, rss, kr, vr, kb, pm];
+            self.launch(
+                stream,
+                self.fns.m.qk_prep_commit_batch.unwrap(),
+                (40, DF2_BLOCK as u32, c_act as u32),
+                128,
+                &mut a,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn draft_tokens_batch(
         &mut self,
         stream: CUstream,
@@ -1329,40 +1860,578 @@ impl Dflash2DrafterGpu {
         unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.draft_tokens_batch_with_cert_1711(
+            stream,
+            embed_ptr,
+            embed_norm_ptr,
+            unembed_ptrs,
+            None,
+            reqs,
+        )
+    }
+
+    /// Multi-sequence `BatchDFlash2` (`#317`, `#1710`): runs ALL `C = 2..32` active slots through a
+    /// SINGLE 5-layer Tensor Core (`mma.sync.m16n8k32.s8`) block-diffusion pass (`1x` weight read!).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn draft_tokens_batch_with_cert_1711(
+        &mut self,
+        stream: CUstream,
+        embed_ptr: CUdeviceptr,
+        embed_norm_ptr: CUdeviceptr,
+        unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
+        cert_head: Option<&crate::certified_head::CertifiedHeadGpu>,
+        reqs: &[(usize, u32, usize)],
+    ) -> Result<Vec<Vec<u32>>, String> {
         if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(reqs.len() as u64) {
             return Ok(Vec::new());
         }
-        let saved_cur = self.cur;
-        let mut counts = Vec::with_capacity(reqs.len());
-        let mut any_enqueued = false;
-        for (slot_idx, &(seq, next_tok, max_k)) in reqs.iter().enumerate() {
-            self.select_seq(seq)?;
-            let n = self.enqueue_draft_slot(
-                stream,
-                embed_ptr,
-                embed_norm_ptr,
-                unembed_ptrs,
-                next_tok,
-                max_k,
-                slot_idx,
-            )?;
-            if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n as u64) {
-                any_enqueued = true;
+        let batch_cap = crate::generated_spec::INK2_DF2_BATCH_MAX_SLOTS_1710_SSOT;
+        self.seq_state[self.cur] = (self.ctx_end, self.lo);
+
+        // Collect eligible active slots (`n_i >= 1 && ctx_end_i > 0`).
+        let mut active_slots: Vec<(usize, usize, u32, usize, usize, usize)> =
+            Vec::with_capacity(reqs.len());
+        let mut slot_ns = vec![0usize; reqs.len()];
+        let mut max_n = 0usize;
+        for (req_idx, &(seq, next_tok, max_k)) in reqs.iter().enumerate() {
+            if !crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+                seq as u64,
+                self.seq_state.len() as u64,
+            ) {
+                return Err(format!(
+                    "DFlash 2 sequence {seq} >= {}",
+                    self.seq_state.len()
+                ));
             }
-            counts.push(n);
+            let n = crate::generated_low_ir::ink2_df2_draft_rows_1208_ir(max_k as u64) as usize;
+            let (ctx_end, cur_lo) = self.seq_state[seq];
+            if crate::generated_low_ir::ink2_df2_can_draft_1208_ir(n as u64, ctx_end as u64) {
+                slot_ns[req_idx] = n;
+                max_n = max_n.max(n);
+                let lo = crate::generated_low_ir::ink2_df2_ring_attn_lo_1208_ir(
+                    cur_lo as u64,
+                    ctx_end as u64,
+                ) as usize;
+                active_slots.push((req_idx, seq, next_tok, n, ctx_end, lo));
+            }
         }
-        self.select_seq(saved_cur)?;
-        if any_enqueued {
-            self.ctx.sync_stream(stream)?;
-        }
+
         let tau_eff = self.dcut_tau_override.unwrap_or_else(|| {
             let floor_bps =
                 crate::generated_low_ir::ink2_df2_dcut_floor_bps_1208_ir(0, reqs.len() as u64);
             self.tau.max(floor_bps as f32 / 10_000.0).clamp(0.0, 0.99)
         });
+
+        if active_slots.is_empty() {
+            return Ok(vec![Vec::new(); reqs.len()]);
+        }
+
+        if active_slots.len() < 2
+            || active_slots.len() > batch_cap
+            || !self.has_tc_batch_kernels()
+            || std::env::var("LEANSONIC_DF2_BATCH").as_deref() == Ok("0")
+        {
+            let saved_cur = self.cur;
+            let mut counts = Vec::with_capacity(reqs.len());
+            let mut any_enqueued = false;
+            for (slot_idx, &(seq, next_tok, max_k)) in reqs.iter().enumerate() {
+                self.select_seq(seq)?;
+                let n = self.enqueue_draft_slot(
+                    stream,
+                    embed_ptr,
+                    embed_norm_ptr,
+                    unembed_ptrs,
+                    cert_head,
+                    next_tok,
+                    max_k,
+                    slot_idx,
+                )?;
+                if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n as u64) {
+                    any_enqueued = true;
+                }
+                counts.push(n);
+            }
+            self.select_seq(saved_cur)?;
+            if any_enqueued {
+                self.ctx.sync_stream(stream)?;
+            }
+            let mut out = Vec::with_capacity(reqs.len());
+            for (slot_idx, &n) in counts.iter().enumerate() {
+                out.push(self.read_draft_slot(slot_idx, n, tau_eff));
+            }
+            return Ok(out);
+        }
+
+        let c_act = active_slots.len();
+        let n_draft = max_n;
+        let use_cert_proxy = self.head_q4.is_none()
+            && cert_head.is_some()
+            && self.fns.m.top16_part_strided.is_some();
+        let need_logits = !use_cert_proxy;
+        self.ensure_batch_scratch(c_act, need_logits)?;
+
+        // Pack `[anchors (C*4), slot_metas (C*16), out_slots (C*4)]` in one async HtoD copy.
+        let anchors_off = 0usize;
+        let metas_off = c_act * 4;
+        let out_slots_off = metas_off + c_act * 16;
+        let total_meta_bytes = out_slots_off + c_act * 4;
+        {
+            let b = self.bscr.as_mut().unwrap();
+            unsafe {
+                let h_anch = b.h_meta.host_ptr.add(anchors_off).cast::<i32>();
+                let h_meta = b.h_meta.host_ptr.add(metas_off).cast::<i32>();
+                let h_out = b.h_meta.host_ptr.add(out_slots_off).cast::<i32>();
+                for (si, &(req_idx, seq, next_tok, _, pos0, lo)) in active_slots.iter().enumerate()
+                {
+                    *h_anch.add(si) = next_tok as i32;
+                    *h_meta.add(si * 4) = seq as i32;
+                    *h_meta.add(si * 4 + 1) = pos0 as i32;
+                    *h_meta.add(si * 4 + 2) = lo as i32;
+                    *h_meta.add(si * 4 + 3) = (pos0 + DF2_BLOCK) as i32;
+                    *h_out.add(si) = req_idx as i32;
+                }
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        b.d_meta.ptr,
+                        b.h_meta.host_ptr.cast(),
+                        total_meta_bytes,
+                        stream,
+                    ),
+                    "HtoDAsync(df2_batch_metas)",
+                )?;
+            }
+        }
+
+        let (
+            x_ptr,
+            xn_ptr,
+            dynp_ptr,
+            q_ptr,
+            skp_ptr,
+            g_ptr,
+            part_ptr,
+            cand_ptr,
+            tail_ptr,
+            xq_ptr,
+            xs_ptr,
+            logits_opt,
+            d_meta_ptr,
+        ) = {
+            let b = self.bscr.as_ref().unwrap();
+            (
+                b.x.ptr,
+                b.xn.ptr,
+                b.dynp.ptr,
+                b.q.ptr,
+                b.skp.ptr,
+                b.g.ptr,
+                b.part.ptr,
+                b.cand.ptr,
+                b.tail.ptr,
+                b.xq.ptr,
+                b.xs.ptr,
+                b.logits.as_ref().map(|buf| buf.ptr),
+                b.d_meta.ptr,
+            )
+        };
+        let d_anchors = d_meta_ptr + anchors_off as u64;
+        let d_metas = d_meta_ptr + metas_off as u64;
+        let d_out_slots = d_meta_ptr + out_slots_off as u64;
+
+        // 1. Batched Block Init (`Grid = (8, C_act)`).
+        {
+            let (mut pe, mut pn, mut pa, mut mt, mut uc, mut pm, mut px) = (
+                embed_ptr,
+                embed_norm_ptr,
+                d_anchors,
+                DF2_MASK_TOKEN,
+                self.mask_ready as i32,
+                self.scr.mask_row.ptr,
+                x_ptr,
+            );
+            let mut a = args![pe, pn, pa, mt, uc, pm, px];
+            self.launch(
+                stream,
+                self.fns.m.block_init_batch.unwrap(),
+                (DF2_BLOCK as u32, c_act as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+
+        // 2. 5-Layer Tensor Core Block-Diffusion Loop (`1x` weight read across all `C_act` slots!).
+        let wqkv = Q8View::of(&self.wqkv_all, DF2_LAYERS * DF2_QKV);
+        let ring_seq_stride_elems = (DF2_LAYERS * DF2_RING * DF2_KV) as i64;
+        for li in 0..DF2_LAYERS {
+            let l = &self.layers[li];
+            let ring_layer_off_elems = (li * DF2_RING * DF2_KV) as i64;
+            // Attention norm + dynamic conv kernel projection
+            {
+                let (mut px, mut pn, mut pxn, mut pq, mut ps) =
+                    (x_ptr, l.attn_norm.ptr, xn_ptr, xq_ptr, xs_ptr);
+                let mut a = args![px, pn, pxn, pq, ps];
+                self.launch(
+                    stream,
+                    self.fns.m.norm_quant8,
+                    ((c_act * DF2_BLOCK * D / 512) as u32, 1, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            self.gemm_sk_wide_batch(
+                stream,
+                Q8View::of(&l.conv_a, DF2_DYN),
+                DF2_DYN,
+                DF2_SK_CONV,
+                xq_ptr,
+                xs_ptr,
+                dynp_ptr,
+                (DF2_DYN, 0, 0),
+                c_act,
+            )?;
+            {
+                let (mut pz, mut pd, mut nd, mut cc, mut pb, mut pq, mut ps) = (
+                    xn_ptr,
+                    dynp_ptr,
+                    DF2_SK_CONV as i32,
+                    c_act as i32,
+                    l.base_a.ptr,
+                    xq_ptr,
+                    xs_ptr,
+                );
+                let mut a = args![pz, pd, nd, cc, pb, pq, ps];
+                self.launch(
+                    stream,
+                    self.fns.m.conv2_quant_batch.unwrap(),
+                    (36, c_act as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            let qkv = wqkv.rows(li * DF2_QKV, DF2_QKV);
+            self.gemm_sk_wide_batch(
+                stream,
+                qkv,
+                DF2_QKV,
+                DF2_SK_QKV,
+                xq_ptr,
+                xs_ptr,
+                skp_ptr,
+                (DF2_QKV, 0, 0),
+                c_act,
+            )?;
+            {
+                let (mut pqkv, mut ns, mut ss, mut rs, mut kc) = (
+                    skp_ptr,
+                    DF2_SK_QKV as i32,
+                    (c_act * DF2_BLOCK * DF2_QKV) as i32,
+                    DF2_QKV as i32,
+                    DF2_Q as i32,
+                );
+                let (mut pq, mut pqn, mut pkn, mut pf) = (
+                    q_ptr,
+                    l.q_norm.ptr,
+                    self.k_norm_all.ptr + (li * 256) as u64,
+                    self.inv_freq.ptr,
+                );
+                let (mut cap, mut rlo, mut rss) =
+                    (DF2_RING as i32, ring_layer_off_elems, ring_seq_stride_elems);
+                let (mut kr, mut vr, mut kb, mut pm) = (
+                    self.k_ring_all.ptr,
+                    self.v_ring_all.ptr,
+                    self.kv_bf16 as i32,
+                    d_metas,
+                );
+                let mut a =
+                    args![pqkv, ns, ss, rs, kc, pq, pqn, pkn, pf, cap, rlo, rss, kr, vr, kb, pm];
+                self.launch(
+                    stream,
+                    self.fns.m.qk_prep_batch.unwrap(),
+                    (40, DF2_BLOCK as u32, c_act as u32),
+                    128,
+                    &mut a,
+                )?;
+            }
+            {
+                let (mut pq, mut kr, mut vr, mut rlo, mut rss, mut cap) = (
+                    q_ptr,
+                    self.k_ring_all.ptr,
+                    self.v_ring_all.ptr,
+                    ring_layer_off_elems,
+                    ring_seq_stride_elems,
+                    DF2_RING as i32,
+                );
+                let (mut pxq, mut pxs, mut kb, mut pm) =
+                    (xq_ptr, xs_ptr, self.kv_bf16 as i32, d_metas);
+                let mut a = args![pq, kr, vr, rlo, rss, cap, pxq, pxs, kb, pm];
+                self.launch(
+                    stream,
+                    self.fns.m.attn_q8_batch.unwrap(),
+                    (32, DF2_BLOCK as u32, c_act as u32),
+                    256,
+                    &mut a,
+                )?;
+            }
+            self.gemm_sk_w_batch(stream, &l.wo, DF2_SK_WO, xq_ptr, xs_ptr, skp_ptr, c_act)?;
+            {
+                let (mut pz, mut ns, mut pd, mut nd, mut cc, mut pb, mut px) = (
+                    skp_ptr,
+                    DF2_SK_WO as i32,
+                    dynp_ptr,
+                    DF2_SK_CONV as i32,
+                    c_act as i32,
+                    l.base_a.ptr,
+                    x_ptr,
+                );
+                let mut a = args![pz, ns, pd, nd, cc, pb, px];
+                self.launch(
+                    stream,
+                    self.fns.m.conv2_post_batch.unwrap(),
+                    (9, DF2_BLOCK as u32, c_act as u32),
+                    256,
+                    &mut a,
+                )?;
+            }
+
+            // MLP norm + dynamic conv + SwiGLU
+            {
+                let (mut px, mut pn, mut pxn, mut pq, mut ps) =
+                    (x_ptr, l.post_norm.ptr, xn_ptr, xq_ptr, xs_ptr);
+                let mut a = args![px, pn, pxn, pq, ps];
+                self.launch(
+                    stream,
+                    self.fns.m.norm_quant8,
+                    ((c_act * DF2_BLOCK * D / 512) as u32, 1, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            self.gemm_sk_wide_batch(
+                stream,
+                Q8View::of(&l.conv_f, DF2_DYN),
+                DF2_DYN,
+                DF2_SK_CONV,
+                xq_ptr,
+                xs_ptr,
+                dynp_ptr,
+                (DF2_DYN, 0, 0),
+                c_act,
+            )?;
+            {
+                let (mut pz, mut pd, mut nd, mut cc, mut pb, mut pq, mut ps) = (
+                    xn_ptr,
+                    dynp_ptr,
+                    DF2_SK_CONV as i32,
+                    c_act as i32,
+                    l.base_f.ptr,
+                    xq_ptr,
+                    xs_ptr,
+                );
+                let mut a = args![pz, pd, nd, cc, pb, pq, ps];
+                self.launch(
+                    stream,
+                    self.fns.m.conv2_quant_batch.unwrap(),
+                    (36, c_act as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            self.gemm_sk_w_batch(stream, &l.gu, DF2_SK_GU, xq_ptr, xs_ptr, skp_ptr, c_act)?;
+            {
+                let (mut pg, mut ns, mut ff, mut cc, mut pq, mut ps) = (
+                    skp_ptr,
+                    DF2_SK_GU as i32,
+                    DF2_FF as i32,
+                    c_act as i32,
+                    xq_ptr,
+                    xs_ptr,
+                );
+                let mut a = args![pg, ns, ff, cc, pq, ps];
+                self.launch(
+                    stream,
+                    self.fns.m.silu_quant_batch.unwrap(),
+                    (108, c_act as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+            }
+            self.gemm_sk_w_batch(stream, &l.down, DF2_SK_DOWN, xq_ptr, xs_ptr, skp_ptr, c_act)?;
+            {
+                let (mut pz, mut ns, mut pd, mut nd, mut cc, mut pb, mut px) = (
+                    skp_ptr,
+                    DF2_SK_DOWN as i32,
+                    dynp_ptr,
+                    DF2_SK_CONV as i32,
+                    c_act as i32,
+                    l.base_f.ptr,
+                    x_ptr,
+                );
+                let mut a = args![pz, ns, pd, nd, cc, pb, px];
+                self.launch(
+                    stream,
+                    self.fns.m.conv2_post_batch.unwrap(),
+                    (9, DF2_BLOCK as u32, c_act as u32),
+                    256,
+                    &mut a,
+                )?;
+            }
+        }
+
+        // 3. Contiguous Draft Row Pack + Head + Top-16 + Rank-256 Selector (`total_rows = C_act * n_draft`).
+        let total_rows = c_act * n_draft;
+        {
+            let (mut px, mut pw, mut pq, mut ps, mut nd) =
+                (x_ptr, self.norm.ptr, xq_ptr, xs_ptr, n_draft as i32);
+            let mut a = args![px, pw, pq, ps, nd];
+            self.launch(
+                stream,
+                self.fns.m.pack_draft_norm_batch.unwrap(),
+                (n_draft as u32, c_act as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+
+        if let Some((codes, scales)) = &self.head_q4 {
+            let logits_ptr = logits_opt.ok_or("missing batched DFlash-2 logits buffer")?;
+            let grid = (VOCAB.div_ceil(16).min(self.head_q4_blocks) as u32, 1, 1);
+            let mut r0 = 0usize;
+            while r0 < total_rows {
+                let chunk = (total_rows - r0).min(8);
+                let (mut pw, mut ps, mut px, mut pxs, mut py) = (
+                    codes.ptr,
+                    scales.ptr,
+                    xq_ptr + (r0 * D) as u64,
+                    xs_ptr + (r0 * (D / 64) * 4) as u64,
+                    logits_ptr + (r0 * VOCAB * 4) as u64,
+                );
+                let (mut r, mut b, mut ys) = (VOCAB as i32, chunk as i32, VOCAB as i32);
+                let mut a = args![pw, ps, px, pxs, py, r, b, ys];
+                self.launch(stream, self.fns.m.q4_head, grid, 256, &mut a)?;
+                r0 += chunk;
+            }
+            let (mut pl, mut v, mut cap, mut pp) =
+                (logits_ptr, VOCAB as i32, DF2_SOFTCAP, part_ptr);
+            let mut a = args![pl, v, cap, pp];
+            self.launch(
+                stream,
+                self.fns.m.top16_part,
+                (total_rows as u32, DF2_CHUNKS as u32, 1),
+                256,
+                &mut a,
+            )?;
+        } else if use_cert_proxy {
+            let ch = cert_head.unwrap();
+            let f_st = self.fns.m.top16_part_strided.unwrap();
+            let mut r0 = 0usize;
+            while r0 < total_rows {
+                let chunk = (total_rows - r0).min(ch.max_m());
+                let hat_ptr = ch.enqueue_proxy_logits_q8_64(
+                    &self.ctx,
+                    stream,
+                    self.fns.pdl_all,
+                    xq_ptr + (r0 * D) as u64,
+                    xs_ptr + (r0 * (D / 64) * 4) as u64,
+                    chunk,
+                )?;
+                let mut pl = hat_ptr;
+                let mut v = VOCAB as i32;
+                let mut cap = DF2_SOFTCAP;
+                let mut pp = part_ptr + (r0 * DF2_CHUNKS * 34 * 4) as u64;
+                let mut ls = ch.vocab_stride() as i32;
+                let mut a = args![pl, v, cap, pp, ls];
+                self.launch(
+                    stream,
+                    f_st,
+                    (chunk as u32, DF2_CHUNKS as u32, 1),
+                    256,
+                    &mut a,
+                )?;
+                r0 += chunk;
+            }
+        } else {
+            let logits_ptr = logits_opt.ok_or("missing batched DFlash-2 logits buffer")?;
+            let mut r0 = 0usize;
+            while r0 < total_rows {
+                let chunk = (total_rows - r0).min(8);
+                let (mut pw, mut pws, mut px, mut pxs, mut py) = (
+                    unembed_ptrs.0,
+                    unembed_ptrs.1,
+                    xq_ptr + (r0 * D) as u64,
+                    xs_ptr + (r0 * (D / 64) * 4) as u64,
+                    logits_ptr + (r0 * VOCAB * 4) as u64,
+                );
+                let (mut r, mut c, mut b, mut ys) =
+                    (VOCAB as i32, unembed_ptrs.2, chunk as i32, VOCAB as i32);
+                let gx = (VOCAB as u32).div_ceil(16);
+                let mut a = args![pw, pws, px, pxs, py, r, c, b, ys];
+                self.launch(stream, self.fns.q8_gemm_ktiled, (gx, 1, 1), 256, &mut a)?;
+                r0 += chunk;
+            }
+            let (mut pl, mut v, mut cap, mut pp) =
+                (logits_ptr, VOCAB as i32, DF2_SOFTCAP, part_ptr);
+            let mut a = args![pl, v, cap, pp];
+            self.launch(
+                stream,
+                self.fns.m.top16_part,
+                (total_rows as u32, DF2_CHUNKS as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+
+        {
+            let (mut pp, mut pc, mut pt) = (part_ptr, cand_ptr, tail_ptr);
+            let mut a = args![pp, pc, pt];
+            self.launch(
+                stream,
+                self.fns.m.top16_merge,
+                (total_rows as u32, 1, 1),
+                32,
+                &mut a,
+            )?;
+        }
+
+        // Batched `sel_h` Split-K Tensor Core GEMM over `c_blocks = total_rows.div_ceil(8)`.
+        let c_blocks = total_rows.div_ceil(8);
+        self.gemm_sk_wide_batch(
+            stream,
+            Q8View::of(&self.sel_h, DF2_RANK),
+            DF2_RANK,
+            DF2_SK_SEL,
+            xq_ptr,
+            xs_ptr,
+            g_ptr,
+            (DF2_RANK, 0, 0),
+            c_blocks,
+        )?;
+
+        {
+            let (mut pa, mut po, mut pc, mut pt, mut pg) =
+                (d_anchors, d_out_slots, cand_ptr, tail_ptr, g_ptr);
+            let (mut gs, mut gss) = (DF2_SK_SEL as i32, (c_blocks * DF2_BLOCK * DF2_RANK) as i32);
+            let (mut pp, mut ps, mut nn, mut cap, mut pout) = (
+                self.pred.ptr,
+                self.succ.ptr,
+                n_draft as i32,
+                DF2_SOFTCAP,
+                self.pinned_out.dev_ptr,
+            );
+            let mut a = args![pa, po, pc, pt, pg, gs, gss, pp, ps, nn, cap, pout];
+            self.launch(
+                stream,
+                self.fns.m.select_batch.unwrap(),
+                (c_act as u32, 1, 1),
+                512,
+                &mut a,
+            )?;
+        }
+
+        self.mask_ready = true;
+        self.ctx.sync_stream(stream)?;
         let mut out = Vec::with_capacity(reqs.len());
-        for (slot_idx, &n) in counts.iter().enumerate() {
-            out.push(self.read_draft_slot(slot_idx, n, tau_eff));
+        for (req_idx, &n_i) in slot_ns.iter().enumerate() {
+            out.push(self.read_draft_slot(req_idx, n_i, tau_eff));
         }
         Ok(out)
     }
