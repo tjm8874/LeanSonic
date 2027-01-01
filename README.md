@@ -2,13 +2,13 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run 6 next-generation hybrid MoE, dense SWA/NoPE, and looped LLMs — **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`)**, **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B`**, **`Inkling-2-Mini`**, **`Qwen3.8-Flash-Next`**, and **`Dory2.0-4B`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.15.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.15.0)** | **[`v3.14` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.15.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.16.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.16.0)** | **[`v3.14` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.16.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
 ## Latest Blackwell Benchmarks (`v3.14.1`, `sm_120a`)
 
-Verified through `v3.15.0` (**`13,735` Lean 4 theorems / `251` modules**; see [`v3.15.0` Release Report](./docs/releases/v3.15.0_report.md) for `Mistral-5` `C=16` `750.1 tok/s` / Solo `244.2`, `Dory2` 16 GB `C=16` `742.1 tok/s`, and `Qwen4` 16 GB `18,603` PF / `763.8` DF2) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 3 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
+Verified through `v3.16.0` (**`13,735` Lean 4 theorems / `251` modules**; see [`v3.16.0` Release Report](./docs/releases/v3.16.0_report.md) for `Muse-Glimmer` 16 GB `52/52` resident `FITQ 2.0` `96.0 tok/s` & `C=2` `540.9`, `Qwen3.8` `FLIST` `551.1` & `C=16` `353.5`, `Inkling-2` `C=16` `818.9` & 16 GB `147.9`, `Mistral-5` `C=16` `865.2`, and `Dory2` `C=16` `862.6`) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `11` modularity warnings, Critical Domain `100.0%` guarded & verified / `0` magic literals, `135/135` faithfulness mutations killed) and **`100% 0-ULP` parity** across all 6 models and 4 physical Blackwell GPUs ([`v3.14.1` 6-Model × 3-GPU Receipt](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1-Command Repro](./docs/benchmarks/README.md)).
 *Glossary:* **NVFP4** = Blackwell 4-bit FP4 weights/KV · **DFlash2** = 5-layer block-diffusion drafter · **MTP/DMTP** = native/block-diffusion multi-token drafter · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe N-gram offload · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`RTX PRO 5000 72 GB` & `RTX PRO 4500 32 GB`)
@@ -80,7 +80,7 @@ All 5 consumer-ready models run on a single physical **`RTX 5070 Ti 16 GB`** wit
 
 1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`13,735` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
-3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
+3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-fitq2`, `leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
 > *"I designed this architecture so humans only participate in defining the Lean specification (Major releases), while AI agents automatically improve everything else (Minor releases)—continuously optimizing for as long as tokens last. All I wanted as a human was to toss Issues into that autonomous improvement loop."*
 
@@ -202,15 +202,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v3.15.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v3.16.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v3.16.0`** | `2027-01-01` | **Standalone `FITQ 2.0` (`3.24 bpw`) & `Muse-Glimmer` 16 GB `52/52` Resident + `MT32` (`5060 Ti` `67.4` `5.81×` / `C=2` `344.6`, `5070 Ti` `96.0` `3.36×` / `C=2` `540.9`)**, Multi-Slot Suffix-Skip & `0-ULP` `C=2` 32-Row Tree (`+20.71%`), `Qwen3.8` Wide `B<=32` (`551.1`) & `C=16` (`353.5` `+103.4%`), `Inkling-2` `C=16` (`818.9`) & 16 GB (`147.9`), `Dory2` `C=16` (`862.6` / 16 GB JSON `742.8`), `Mistral-5` `C=16` DSA (`865.2`) & 16 GB (`196.8` / `334.2`), PTX `volatile+"memory"` & `100.0%` CUDA Consts — **`13,735` proved** | [EN](./docs/releases/v3.16.0_report.md) / [JA](./docs/releases/v3.16.0_report.ja.md) |
 | **`v3.15.0`** | `2026-12-31` | **`Mistral-5` & `Dory2` `C=2..16` Multi-Slot (`750.1` / `742.1 tok/s`)**, `Mistral-5` `Fp8Head` (`-5.1 GiB`, Solo `244.2`) & `B<=32` (`655.0`), `Qwen4` 16 GB Dual-Tier Pool (`18,603` PF / `763.8` DF2), `Muse-Glimmer` 16 GB `52/52` (`5.16×`) & `B=32`/`4-period` (`1,172.6`), Symmetric 3-CJK `ScriptGuard` (`#1685`), CUDA FFI Contracts & Shared `blocks/` (`89.66%` PROD) — **`13,535` proved** | [EN](./docs/releases/v3.15.0_report.md) / [JA](./docs/releases/v3.15.0_report.ja.md) |
 | **`v3.14.1`** | `2026-12-29` | **6-Model × 3-GPU Live Re-Benchmark & SVG Refresh**, `Qwen3.8` Sampled MTP (`#1627`/`#1637`/`#1646`: AVX2 `7.15×`, radix sort `-34.6%`, `sum_all` `-2.3%`), `Qwen4` Shared JSON `ObjectFields` (`#1630`: `+368.8%`), `BasinKV` NVMe Cold Tier (`#1628`: `-96.1%` RAM), `#1387` `8192`-tile fix, SSOT #30 (`95.6%`) — **`12,713` proved** | [EN](./docs/releases/v3.14.1_report.md) / [JA](./docs/releases/v3.14.1_report.ja.md) |
 | **`v3.14.0`** | `2026-12-28` | **7-Tier `cache_salt` Isolation (`#1616`)**, Zero-D2H Disk Re-Park (`#1617`: `17.52×`), Formal Grammar EOS & Fast Masks (`#1584`/`#1595`/`#1609`: `+431%`), Unified BF16 TC CertHead (`#1602`), Qwen4 Fused INT8 QSA (`#1598`) & Batch Think Cut (`#1601`), Live Tool SSE (`#1583`), SSOT #27–#29 — **`12,423` theorems** | [EN](./docs/releases/v3.14.0_report.md) / [JA](./docs/releases/v3.14.0_report.ja.md) |
 | **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 6-Model Shared Layer (`#1554`/`#1555`: `6/6` Blueprints, Shared CUDA `39.4%` / Rust `78.4%`)**, `Qwen4` `INT8-g16` QSA (`-37.5%` VRAM) & `LiteralUnion` (`+81.4%`), `NemoChonk` Live GDP (`-99.98%` TTFT), `Qwen3.8` MTP (`4,736×`), `Muse-Glimmer` SWA (`4,096×`) — **`11,913` theorems** | [EN](./docs/releases/v3.13.0_report.md) / [JA](./docs/releases/v3.13.0_report.ja.md) |
-| **`v3.12.0`** | `2026-12-26` | **Composable Model-Block Architecture & Lean 4 `ModelBlueprint` (`#1529`)**, Cross-Model Shared Layer (`#1527`), `Muse-Glimmer` SWA Checkpoints (`14×–61×`) & DF2 Graph (`687 tok/s`), `Dory2` Masked Head/Row-7/WY-Suffix (`11,673×`), `kraken` `BitVec 64` (`#1533`), Hive Phase 3 — **`11,525` theorems** | [EN](./docs/releases/v3.12.0_report.md) / [JA](./docs/releases/v3.12.0_report.ja.md) |
 
 ---
 

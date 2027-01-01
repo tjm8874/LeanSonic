@@ -2,13 +2,13 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代 6 モデル（**`Mistral-5-Nano`**・**`Qwen4-35B-A3B`**・**`Muse-Glimmer-1.5-30B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**・**`Dory2.0-4B`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.15.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.15.0)** | **[`v3.14` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.15.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.16.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.16.0)** | **[`v3.14` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.16.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
 ## 最新 Blackwell 実測ベンチマーク（`v3.14.1`, `sm_120a`）
 
-`v3.15.0`（**`13,735` 本の Lean 4 定理 / `251` モジュール**；`Mistral-5` `C=16` `750.1 tok/s` / Solo `244.2`・`Dory2` 16 GB `C=16` `742.1 tok/s`・`Qwen4` 16 GB `18,603` PF / `763.8` DF2 等の詳細は [`v3.15.0` リリースレポート](./docs/releases/v3.15.0_report.ja.md) を参照）まで検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `11`・Critical Domain 全 4 軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `135/135` 撃墜）、全 6 モデル × 3 実機 Blackwell GPU で **`100% 0-ULP` 一致** を確認済み（[`v3.14.1` 6 モデル × 3 GPU レシート](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1 コマンド再現](./docs/benchmarks/README.md)）。
+`v3.16.0`（**`13,735` 本の Lean 4 定理 / `251` モジュール**；`Muse-Glimmer` 16 GB 全層常駐 `FITQ 2.0` `96.0 tok/s` / `C=2` `540.9`・`Qwen3.8` `FLIST` `551.1` / `C=16` `353.5`・`Inkling-2` `C=16` `818.9` / 16 GB `147.9`・`Mistral-5` `C=16` `865.2`・`Dory2` `C=16` `862.6` 等の詳細は [`v3.16.0` リリースレポート](./docs/releases/v3.16.0_report.ja.md) を参照）まで検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `11`・Critical Domain 全 4 軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `135/135` 撃墜）、全 6 モデル × 4 実機 Blackwell GPU で **`100% 0-ULP` 一致** を確認済み（[`v3.14.1` 6 モデル × 3 GPU レシート](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1 コマンド再現](./docs/benchmarks/README.md)）。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散ドラフター · **MTP/DMTP**＝内蔵/拡散マルチトークンドラフター · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`RTX PRO 5000 72 GB` ＆ `RTX PRO 4500 32 GB`）
@@ -80,7 +80,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`13,735` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
-3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
+3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-fitq2`・`leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
 > **「人間は Lean の定義だけ（メジャーリリース番号相当）参加し、あとは AI が自動で改善する（マイナーリリース番号相当）形態にしました。トークンの続く限り自動で改善できるように。人間はこの改善ループに Issue を投げ込むだけにしたかった。」**
 
@@ -202,15 +202,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v3.15.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v3.16.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v3.16.0`** | `2027-01-01` | **独立 `FITQ 2.0` (`3.24 bpw`) ＆ `Muse-Glimmer` 16 GB `52/52` 全層常駐＋`MT32`（`5060 Ti` `67.4` `5.81×` / `C=2` `344.6`、`5070 Ti` `96.0` `3.36×` / `C=2` `540.9`）**、マルチスロット Suffix-Skip＆`0-ULP` `C=2` 32 行ツリー（`+20.71%`）、`Qwen3.8` 広幅 `B<=32`（`551.1`）＆`C=16`（`353.5` `+103.4%`）、`Inkling-2` `C=16`（`818.9`）＆ 16 GB（`147.9`）、`Dory2` `C=16`（`862.6` / 16 GB JSON `742.8`）、`Mistral-5` `C=16` DSA（`865.2`）＆ 16 GB（`196.8` / `334.2`）、PTX `volatile+"memory"`＆CUDA 定数 `100.0%` — **`13,735` 証明済** | [JA](./docs/releases/v3.16.0_report.ja.md) / [EN](./docs/releases/v3.16.0_report.md) |
 | **`v3.15.0`** | `2026-12-31` | **`Mistral-5`＆`Dory2` `C=2..16` 高並列化（`750.1` / `742.1 tok/s`）**、`Mistral-5` `Fp8Head`（`-5.1 GiB`・Solo `244.2`）＆`B<=32`（`655.0`）、`Qwen4` 16 GB 2 階層プール（`18,603` PF / `763.8` DF2）、`Muse-Glimmer` 16 GB `52/52`（`5.16×`）＆`B=32`/4周期（`1,172.6`）、対称 3 変種 CJK `ScriptGuard`（`#1685`）、CUDA FFI 形式契約＆共通 `blocks/`（`89.66%` PROD）— **`13,535` 証明済** | [JA](./docs/releases/v3.15.0_report.ja.md) / [EN](./docs/releases/v3.15.0_report.md) |
 | **`v3.14.1`** | `2026-12-29` | **全 6 モデル × 3 GPU 実機再計測＆SVG 刷新**、`Qwen3.8` Sampled MTP（`#1627`/`#1637`/`#1646`：AVX2 `7.15×`・Radix Sort `-34.6%`・`sum_all` `-2.3%`）、`Qwen4` JSON `ObjectFields` 共有（`#1630`：`+368.8%`）、`BasinKV` NVMe 階層（`#1628`：RAM `-96.1%`）、`#1387` `8192` タイル修正、SSOT #30（`95.6%`）— **`12,713` 証明済** | [JA](./docs/releases/v3.14.1_report.ja.md) / [EN](./docs/releases/v3.14.1_report.md) |
 | **`v3.14.0`** | `2026-12-28` | **全 7 層 `cache_salt` 隔離（`#1616`）**、増分ゼロ D2H 再パーク（`#1617`：`17.52×`）、形式 Grammar EOS＆高速マスク（`#1584`/`#1595`/`#1609`：`+431%`）、統一 BF16 TC CertHead（`#1602`）、Qwen4 融合 INT8 QSA（`#1598`）＆ Batch Think Cut（`#1601`）、Live Tool SSE（`#1583`）、SSOT #27〜#29 — **`12,423` 証明済** | [JA](./docs/releases/v3.14.0_report.ja.md) / [EN](./docs/releases/v3.14.0_report.md) |
 | **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 全 6 モデル共通層統合（`#1554`/`#1555`：`6/6` Blueprint・共通 CUDA `39.4%` / Rust `78.4%`）**、`Qwen4` `INT8-g16` QSA（VRAM `-37.5%`）＆ `LiteralUnion`（`+81.4%`）、`NemoChonk` Live GDP（TTFT `-99.98%`）、`Qwen3.8` MTP（`4,736×`）、`Muse-Glimmer` SWA（`4,096×`）— **`11,913` 証明済** | [JA](./docs/releases/v3.13.0_report.ja.md) / [EN](./docs/releases/v3.13.0_report.md) |
-| **`v3.12.0`** | `2026-12-26` | **合成可能モデルブロック＆Lean 4 `ModelBlueprint`（`#1529`）**、横断共通層（`#1527`）、`Muse-Glimmer` SWA（`14×〜61×`）＆ DF2 Graph（`687 tok/s`）、`Dory2` 融合頭/Row-7/WY-Suffix（`11,673×`）、`kraken` `BitVec 64`（`#1533`）、Hive Phase 3 — **`11,525` 証明済** | [JA](./docs/releases/v3.12.0_report.ja.md) / [EN](./docs/releases/v3.12.0_report.md) |
 
 ---
 
