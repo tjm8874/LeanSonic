@@ -22,10 +22,13 @@ Detects specification gaming and maintainability regressions that pass `lake bui
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 import shutil
@@ -858,10 +861,66 @@ def generate_premise_mutants(
     return mutants
 
 
-def _lean_proves(source: str, cwd: Path) -> bool:
+def default_mutation_jobs() -> int:
+    """Default worker count for --spec-mutation (bounded to avoid OOM/oversubscription)."""
+    return max(1, min(os.cpu_count() or 1, 12))
+
+
+def _resolve_lake_env(cwd: Path) -> tuple[str, dict[str, str]]:
+    """Resolve `lake env` once and return `(lean_executable, env_dict)` for direct `lean --stdin` calls."""
+    probe_code = (
+        "import json, os, shutil; "
+        "print(json.dumps({'lean': shutil.which('lean') or 'lean', 'env': dict(os.environ)}))"
+    )
     proc = subprocess.run(
-        ["lake", "env", "lean", "--stdin"], input=source, cwd=cwd, capture_output=True,
-        text=True, timeout=120, check=False,
+        ["lake", "env", sys.executable, "-c", probe_code],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"Failed to resolve lake env: {(proc.stderr or proc.stdout)[-400:]}")
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("Failed to resolve lake env: empty probe output")
+    try:
+        payload = json.loads(lines[-1])
+        lean_bin = str(payload["lean"])
+        env_map = {str(k): str(v) for k, v in payload["env"].items()}
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"Failed to parse lake env probe output: {exc}") from exc
+    return lean_bin, env_map
+
+
+def _lean_proves(
+    source: str,
+    cwd: Path,
+    *,
+    lean_bin: str | None = None,
+    env: dict[str, str] | None = None,
+    lean_threads: int | None = None,
+) -> bool:
+    if lean_bin is not None:
+        cmd = [lean_bin]
+        if lean_threads is not None and lean_threads >= 1:
+            cmd.extend(["-j", str(lean_threads)])
+        cmd.append("--stdin")
+    else:
+        cmd = ["lake", "env", "lean"]
+        if lean_threads is not None and lean_threads >= 1:
+            cmd.extend(["-j", str(lean_threads)])
+        cmd.append("--stdin")
+    proc = subprocess.run(
+        cmd,
+        input=source,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
     )
     if proc.returncode == 0:
         return True
@@ -874,33 +933,81 @@ def run_spec_premise_mutation(
     root: Path,
     locks_file: Path | None = None,
     check_fn: Callable[[str, Path], bool] | None = None,
+    jobs: int | None = None,
 ) -> dict:
     """Run each selected guard deletion, reporting missing targets and uncovered theorems."""
-    checker = check_fn or _lean_proves
+    workers = default_mutation_jobs() if jobs is None else jobs
     selected: list[str] = []
     results: list[dict] = []
     eligible: set[str] = set()
     error = ""
     try:
+        if workers < 1:
+            raise ValueError(f"jobs must be >= 1, got {workers}")
         targets = mutation_scope(root, locks_file) if locks_file is not None else None
+        file_batches: list[tuple[str, str, list[dict]]] = []
         for fp in sorted(root.rglob("*.lean")):
             if ".lake" in fp.parts or fp.name == "lakefile.lean":
                 continue
             rel = fp.relative_to(root).as_posix()
             src = fp.read_text(encoding="utf-8")
             mutations = generate_premise_mutants(src, targets, selected=selected)
-            if not mutations:
-                continue
-            if not checker(src, root):
-                raise ValueError(f"Unmodified file does not compile: {rel}")
-            for mut in mutations:
-                eligible.add(mut["theorem"])
-                survived = checker(mut["mutated_source"], root)
+            if mutations:
+                file_batches.append((rel, src, mutations))
+
+        if file_batches:
+            if check_fn is not None:
+                checker = check_fn
+            else:
+                lean_bin, lake_env = _resolve_lake_env(root)
+                per_proc_threads = 1 if workers > 1 else None
+
+                def checker(source: str, cwd: Path) -> bool:
+                    return _lean_proves(
+                        source,
+                        cwd,
+                        lean_bin=lean_bin,
+                        env=lake_env,
+                        lean_threads=per_proc_threads,
+                    )
+
+            def _run_many(sources: list[str]) -> list[bool]:
+                if workers == 1 or len(sources) <= 1:
+                    return [checker(s, root) for s in sources]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(sources))) as pool:
+                    futures = [pool.submit(checker, s, root) for s in sources]
+                    out: list[bool] = []
+                    try:
+                        for fut in futures:
+                            out.append(fut.result())
+                    except Exception:
+                        for pending in futures:
+                            pending.cancel()
+                        raise
+                    return out
+
+            base_ok = _run_many([src for _, src, _ in file_batches])
+            for (rel, _, _), ok in zip(file_batches, base_ok):
+                if not ok:
+                    raise ValueError(f"Unmodified file does not compile: {rel}")
+
+            flat_meta: list[tuple[str, dict]] = []
+            flat_sources: list[str] = []
+            for rel, _, mutations in file_batches:
+                for mut in mutations:
+                    eligible.add(mut["theorem"])
+                    flat_meta.append((rel, mut))
+                    flat_sources.append(mut["mutated_source"])
+
+            survived_flags = _run_many(flat_sources)
+            for (rel, mut), survived in zip(flat_meta, survived_flags):
                 results.append({
-                    "file": rel, "theorem": mut["theorem"],
+                    "file": rel,
+                    "theorem": mut["theorem"],
                     "dropped_premise": mut["dropped_premise"],
                     "outcome": "SURVIVED" if survived else "KILLED",
                 })
+
         if targets is not None:
             missing = targets.difference(selected)
             if missing or len(selected) != len(targets):
@@ -971,6 +1078,51 @@ def run_self_test() -> int:
         assert res_surv["status"] == "FAIL" and res_surv["survived"] == 1, res_surv
         res_bad_src = run_spec_premise_mutation(mut_dir, check_fn=lambda _src, _r: False)
         assert res_bad_src["status"] == "FAIL" and "does not compile" in res_bad_src["detail"], res_bad_src
+        res_bad_jobs = run_spec_premise_mutation(mut_dir, check_fn=lambda _src, _r: True, jobs=0)
+        assert res_bad_jobs["status"] == "FAIL" and "jobs must be >= 1" in res_bad_jobs["detail"], res_bad_jobs
+
+        # 3b. #1692 Parallel determinism & out-of-order completion parity (jobs=1 == jobs=4)
+        par_dir = root / "par_mut"
+        par_dir.mkdir()
+        (par_dir / "A.lean").write_text(
+            "theorem guard_a (a b : Nat) (hA : b ≤ a) : a - b + b = a := by omega\n",
+            encoding="utf-8",
+        )
+        (par_dir / "B.lean").write_text(
+            "theorem guard_b (a d : Nat) (hB : 0 < d) : a / d ≤ a := Nat.div_le_self a d\n",
+            encoding="utf-8",
+        )
+        (par_dir / "C.lean").write_text(
+            "theorem guard_c (z : Int) (hC : 0 ≤ z) : 0 ≤ Int.toNat z := Nat.zero_le _\n",
+            encoding="utf-8",
+        )
+
+        def _delayed_check(src: str, _r: Path) -> bool:
+            if "guard_a" in src:
+                time.sleep(0.03)
+                return "(hA : b ≤ a)" in src
+            if "guard_b" in src:
+                time.sleep(0.015)
+                return "(hB : 0 < d)" in src
+            return "(hC : 0 ≤ z)" in src
+
+        res_serial = run_spec_premise_mutation(par_dir, check_fn=_delayed_check, jobs=1)
+        res_parallel = run_spec_premise_mutation(par_dir, check_fn=_delayed_check, jobs=4)
+        assert res_serial["status"] == "PASS" and res_serial["killed"] == 3, res_serial
+        assert res_parallel == res_serial, f"Parallel mismatch:\n{res_parallel}\n!=\n{res_serial}"
+
+        def _survive_b(src: str, _r: Path) -> bool:
+            return True if "guard_b" in src else _delayed_check(src, _r)
+
+        res_par_surv = run_spec_premise_mutation(par_dir, check_fn=_survive_b, jobs=4)
+        assert res_par_surv["status"] == "FAIL" and res_par_surv["survived"] == 1, res_par_surv
+        assert [m["theorem"] for m in res_par_surv["mutants"]] == ["guard_a", "guard_b", "guard_c"], res_par_surv
+
+        def _fail_base_b(src: str, _r: Path) -> bool:
+            return "guard_b" not in src
+
+        res_par_base = run_spec_premise_mutation(par_dir, check_fn=_fail_base_b, jobs=4)
+        assert res_par_base["status"] == "FAIL" and "Unmodified file does not compile: B.lean" in res_par_base["detail"], res_par_base
 
         # 4. _scan_counts fail-closed check (missing DONE marker or 0 decls must fail closed)
         for bad_out in ("ENV_JUNK_MODULE:1:1:Probe\n", "ENV_JUNK_MODULE:0:0:Probe\nENV_JUNK_SCAN_DONE\n"):
@@ -998,7 +1150,10 @@ def run_self_test() -> int:
             assert env_res["modules_checked"] == 1 and env_res["theorems_checked"] >= 1, env_res
             cands = env_res.get("env_candidates", [])
             assert any("subProbe" in str(c) and "Nat.sub" in str(c) for c in cands), env_res
-            env_probe_note = "PR #35 Probe.lean moduleData scan verified"
+            lean_bin, lake_env = _resolve_lake_env(probe_dir)
+            assert _lean_proves("theorem ok1692 : True := trivial\n", probe_dir, lean_bin=lean_bin, env=lake_env, lean_threads=1) is True
+            assert _lean_proves("theorem bad1692 : False := trivial\n", probe_dir, lean_bin=lean_bin, env=lake_env, lean_threads=1) is False
+            env_probe_note = "PR #35 Probe.lean moduleData scan & #1692 lake env reuse verified"
 
     print(
         "[PASS] Spec faithfulness self-test: 5 clean (#745 Or/Rat/Real/arith/guarded) + "
@@ -1015,6 +1170,12 @@ def main() -> int:
     parser.add_argument("--module", action="append", default=[], help="Module(s) for --env-check")
     parser.add_argument("--spec-mutation", action="store_true", help="Run Spec Premise Mutation Testing via `lake env lean`")
     parser.add_argument("--locks", default=None, help="Optional theorem_locks.json to scope --spec-mutation")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel worker count for --spec-mutation (default: min(cpu_count, 12))",
+    )
     parser.add_argument("--max-proof-lines", type=int, default=80, help="Modularity threshold for max lines per theorem")
     parser.add_argument("--max-indent-spaces", type=int, default=16, help="Modularity threshold for max indentation spaces")
     parser.add_argument("--strict-modularity", action="store_true", help="Fail gate on proof modularity warnings")
@@ -1044,8 +1205,14 @@ def main() -> int:
         if env_res["status"] != "PASS":
             res["status"] = "FAIL"
             res["violations"] += max(1, len(env_res.get("env_vacuous", [])) + len(env_res.get("env_unguarded", [])))
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     if args.spec_mutation:
-        mut_res = run_spec_premise_mutation(root, Path(args.locks) if args.locks else None)
+        mut_res = run_spec_premise_mutation(
+            root,
+            Path(args.locks) if args.locks else None,
+            jobs=args.jobs,
+        )
         res["spec_mutation"] = mut_res
         if mut_res["status"] == "FAIL":
             res["status"] = "FAIL"
