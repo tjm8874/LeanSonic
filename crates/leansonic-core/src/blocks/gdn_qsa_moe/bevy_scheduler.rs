@@ -750,7 +750,17 @@ impl Qwen4GpuEngine {
     /// prefill back into Decode / Speculative Verify, maps VMM Band 1 up to full decode capacity
     /// (`6,720–7,136` slots) in place (`0` `CUdeviceptr` or CUDA Graph invalidation) and bulk-H2Ds
     /// Band 1 so Decode immediately starts at `97%+` hit rate.
-    fn maybe_grow_vmm_pool_for_decode_1664b(&self) -> Result<(), String> {
+    pub(crate) fn maybe_grow_vmm_pool_for_decode_1664b(&self) -> Result<(), String> {
+        let has_verify_pf = self
+            .pf_scratch
+            .as_ref()
+            .is_some_and(|pf| !pf.is_compact && !pf.is_nvfp4_compact && pf.max_b >= 32);
+        // Multi-slot engines (`extra_slots > 0`) allocate `pf_scratch(>=32)` lazily on the first
+        // batched decode/verify step; defer VMM Band-1 growth until `pf_scratch` is resident so a
+        // preliminary Solo pass cannot consume VRAM needed for batched scratch (`#1753`).
+        if !self.extra_slots.is_empty() && !has_verify_pf {
+            return Ok(());
+        }
         let cur_grow_key = (self.verify_snap.is_some(), self.d_logits_c4.is_some());
         {
             let bc_ref = self.bevy_cache.borrow();

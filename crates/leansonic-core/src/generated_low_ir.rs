@@ -13969,6 +13969,30 @@ pub const fn row_invariant_chunk_count_1749_ir(k_dim: u64, chunk_k: u64) -> u64 
     (if ((chunk_k) == (0u64)) { 0u64 } else { ({ let _d = chunk_k; if _d == 0u64 { 0u64 } else { (k_dim).div_ceil(_d) } }) })
 }
 
+/// Wave 7B (#1753): selects 4-row/warp uint4-scale-coalesced NVFP4 GEMV when B=1, is_swiz!=0, M%128==0, K%64==0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_nvfp4_gemv_r4_swiz_eligible_1753_ir(b: u64, is_swiz: u64, m: u64, k: u64) -> bool {
+    (((b) == (1u64)) && (((0u64) < (is_swiz)) && ((((match (m).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)))))
+}
+
+/// Wave 7B (#1753): admits 40-layer VMM Unified Hot-Expert Pool by default on 16 GB NVFP4 for 1<=planned_slots<=16 (eliminating 25/40 static + 32-slot Bevy starvation at C=16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_16gb_unified_pool_admit_1753_ir(is_nvfp4: bool, target_resident: u64, env_mode: u64, planned_slots: u64, free_vram_mib: u64, host_avail_mib: u64) -> bool {
+    (is_nvfp4 && (((target_resident) < (40u64)) && (((env_mode) == (2u64)) || (((env_mode) == (1u64)) && (((1u64) <= (planned_slots)) && (((planned_slots) <= (16u64)) && (((4096u64) <= (free_vram_mib)) && ((22528u64) <= (host_avail_mib)))))))))
+}
+
+/// Wave 7B (#1753): caps spilled 16 GB multi-slot draft width to k<=1 when active_slots>=8 (preventing B=64 MoE expert thrashing at C=16) while preserving k<=7 on resident tiers and C*(1+k)<=64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_spilled_cap_k_draft_1753_ir(spilled_layers: u64, active_slots: u64, k_draft: u64) -> u64 {
+    ({ let k_clamped: u64 = ({ let _a = k_draft; let _b = 7u64; if _a <= _b { _a } else { _b } }); (if ((spilled_layers) == (0u64)) { k_clamped } else { (if ((active_slots) == (0u64)) { 0u64 } else { ({ let snap_cap: u64 = ((match (64u64).checked_div(active_slots) { Some(v) => v, None => 0u64 })).saturating_sub(1u64); (if ((8u64) <= (active_slots)) { ({ let _a = k_clamped; let _b = ({ let _a = 1u64; let _b = snap_cap; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) } else { ({ let _a = k_clamped; let _b = snap_cap; if _a <= _b { _a } else { _b } }) }) }) }) }) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

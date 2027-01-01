@@ -169,6 +169,7 @@ import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
 import LeanSonic.Proofs.SpeculativeRollbackEquiv
+import LeanSonic.Proofs.Wave7RivalOpt1753
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 
@@ -4359,6 +4360,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.wave6HardeningAndSsot36_1728_1739Fns ++
         LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.multiSlotSuffixSkipAndTree1740Fns ++
         LeanSonic.Proofs.SpeculativeRollbackEquiv.speculativeRollbackEquiv1749Fns ++
+        LeanSonic.Proofs.Wave7RivalOpt1753.wave7RivalOpt1753Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

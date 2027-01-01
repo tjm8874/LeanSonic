@@ -153,6 +153,10 @@ impl SwaGqaDenseNvfp4Engine {
             && self.layers[0].has_qkvg_swiz();
         let use_lt_qkvg = use_lt;
         let use_fused_norm_quant = mg_use_solo_w4a4_fused_1260_ir(b as u64);
+        let solo_fused_norm_f16 = mg_is_single_row_1236_ir(b as u64)
+            && self.alt_linear.is_none()
+            && !use_fused_norm_quant;
+        let mut solo_norm_ready = false;
         let solo_b16_exact = mg_solo_verify_b16_exact_1662_ir(
             batched_slots,
             pos_base < 0,
@@ -455,7 +459,7 @@ impl SwaGqaDenseNvfp4Engine {
                 }
             } else {
                 let lw = lw_opt.unwrap();
-                {
+                if !(solo_fused_norm_f16 && solo_norm_ready) {
                     let mut x_ptr = self.h_buf.ptr;
                     let mut w_ptr = lw.input_ln;
                     let mut y_ptr = self.norm_buf.ptr;
@@ -487,6 +491,7 @@ impl SwaGqaDenseNvfp4Engine {
                         )?;
                     }
                 }
+                solo_norm_ready = false;
                 if mg_is_single_row_1236_ir(b as u64) {
                     let mut wq_w = lw.qkvg_w_ptr(0);
                     let mut wq_s = lw.qkvg_sc_ptr(0);
@@ -1414,6 +1419,44 @@ impl SwaGqaDenseNvfp4Engine {
                             "mg_post_norm_res_add_prenorm_quant(attn->ff)",
                         )?;
                     }
+                } else if solo_fused_norm_f16 {
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut w_post = lw.post_attn_ln;
+                    let mut post_eps = MG_EPS_POST_NORM;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut w_pre = lw.pre_ff_ln;
+                    let mut pre_eps = MG_EPS_NORM;
+                    let mut pre_centered: i32 = 1;
+                    let mut y_ptr = self.norm_buf.ptr;
+                    let mut params: [*mut c_void; 8] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_post as *mut CUdeviceptr).cast(),
+                        (&mut post_eps as *mut f32).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_pre as *mut CUdeviceptr).cast(),
+                        (&mut pre_eps as *mut f32).cast(),
+                        (&mut pre_centered as *mut i32).cast(),
+                        (&mut y_ptr as *mut CUdeviceptr).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.post_norm_res_add_prenorm_f16,
+                                1,
+                                b_u32,
+                                1,
+                                1024,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_post_norm_res_add_prenorm_f16(attn->ff)",
+                        )?;
+                    }
+                    solo_norm_ready = true;
                 } else {
                     let mut br_ptr = self.branch_buf.ptr;
                     let mut w_ptr = lw.post_attn_ln;
@@ -1622,7 +1665,7 @@ impl SwaGqaDenseNvfp4Engine {
                         }
                     }
                 } else {
-                    {
+                    if !(solo_fused_norm_f16 && solo_norm_ready) {
                         let mut x_ptr = self.h_buf.ptr;
                         let mut w_ptr = lw.pre_ff_ln;
                         let mut y_ptr = self.norm_buf.ptr;
@@ -1654,6 +1697,7 @@ impl SwaGqaDenseNvfp4Engine {
                             )?;
                         }
                     }
+                    solo_norm_ready = false;
                     {
                         let mut wg_w = lw.mlp_gu_w_ptr(0);
                         let mut wg_s = lw.mlp_gu_sc_ptr(0);
@@ -1818,6 +1862,51 @@ impl SwaGqaDenseNvfp4Engine {
                             "mg_post_norm_res_add_prenorm_quant(ff->next)",
                         )?;
                     }
+                } else if solo_fused_norm_f16
+                    && ((l + 1 < MG_LAYERS
+                        && matches!(self.layers[l + 1], MgLayerWeightLoc::Resident(_)))
+                        || (l + 1 == MG_LAYERS && run_lm_head))
+                {
+                    let (mut w_pre, mut pre_centered) = if l + 1 < MG_LAYERS {
+                        (self.layers[l + 1].input_ln_ptr(), 1i32)
+                    } else {
+                        (self.final_norm.ptr, 0i32)
+                    };
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut w_post = lw.post_ff_ln;
+                    let mut post_eps = MG_EPS_POST_NORM;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut pre_eps = MG_EPS_NORM;
+                    let mut y_ptr = self.norm_buf.ptr;
+                    let mut params: [*mut c_void; 8] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_post as *mut CUdeviceptr).cast(),
+                        (&mut post_eps as *mut f32).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_pre as *mut CUdeviceptr).cast(),
+                        (&mut pre_eps as *mut f32).cast(),
+                        (&mut pre_centered as *mut i32).cast(),
+                        (&mut y_ptr as *mut CUdeviceptr).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.post_norm_res_add_prenorm_f16,
+                                1,
+                                b_u32,
+                                1,
+                                1024,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_post_norm_res_add_prenorm_f16(ff->next)",
+                        )?;
+                    }
+                    solo_norm_ready = true;
                 } else {
                     let mut br_ptr = self.branch_buf.ptr;
                     let mut w_ptr = lw.post_ff_ln;
@@ -2073,7 +2162,7 @@ impl SwaGqaDenseNvfp4Engine {
                     }
                 }
             } else {
-                {
+                if !(solo_fused_norm_f16 && solo_norm_ready) {
                     let mut x_ptr = self.h_buf.ptr + last_row_off;
                     let mut w_ptr = self.final_norm.ptr;
                     let mut y_ptr = self.norm_buf.ptr;

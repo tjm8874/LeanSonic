@@ -3217,7 +3217,8 @@ impl Qwen4GpuEngine {
         cut_on_think_boundary: bool,
     ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
         let c = slots.len();
-        let k = low_ir::ms_spilled_cap_k_draft_1660_ir(
+        self.maybe_grow_vmm_pool_for_decode_1664b()?;
+        let k = low_ir::ms_spilled_cap_k_draft_1753_ir(
             self.spilled_layers as u64,
             c as u64,
             k_draft as u64,
