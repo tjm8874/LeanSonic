@@ -16,8 +16,8 @@ use leansonic_core::vram_admission::{
     UnembedTier, VramBudgetLedger, VramState, FLIST_Q38_VRAM_RESERVE_BYTES,
 };
 
-const MIB: usize = 1024 * 1024;
-const GIB: usize = 1024 * MIB;
+const MIB: usize = leansonic_core::generated_spec::BYTES_PER_MIB;
+const GIB: usize = 1024 * leansonic_core::generated_spec::BYTES_PER_MIB;
 
 #[test]
 fn runtime_files_wire_vram_admission_primitives_without_proof_runtime_gap() {

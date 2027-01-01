@@ -8,7 +8,7 @@ use leansonic_core::generated_low_ir::{
     ms_verify_pf_scratch_needs_realloc_1660_ir, q4_16gb_moe_reserve_bytes_1660_ir,
 };
 
-const Q4_VOCAB_ROW_BYTES: u64 = 248_320 * 4; // 993,280 B
+const Q4_VOCAB_ROW_BYTES: u64 = (leansonic_core::generated_spec::Q4_VOCAB_1336_SSOT as u64) * 4; // 993,280 B
 
 #[test]
 fn red_green_16slot_logits_chunking_prevents_32row_oob_write_1660() {
