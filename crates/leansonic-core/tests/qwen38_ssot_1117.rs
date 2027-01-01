@@ -69,15 +69,18 @@ fn red_green_1117_qwen38_ssot_geometry_and_mtp_budget_parity() {
     assert!(q38_mtp_compact_accept_draft_1117_ir(false, true));
     assert!(!q38_mtp_compact_accept_draft_1117_ir(false, false));
 
-    // 5. Spec step bounds (1..=15), verify bucket (< 8), KV capacity growth (<= max_ctx).
-    for k in 0..=20u64 {
-        assert_eq!(q38_mtp_spec_k_valid_1117_ir(k), (1..=15).contains(&k));
+    // 5. Spec step bounds (1..=31 from Lean SSOT #1712), verify bucket (< 32), KV capacity growth (<= max_ctx).
+    let max_k = Q38_SPEC_AUTO_MAX_K_1712_SSOT as u64;
+    let max_b = Q38_MAX_VERIFY_BATCH_SSOT as u64;
+    assert_eq!(max_k + 1, max_b);
+    for k in 0..=40u64 {
+        assert_eq!(q38_mtp_spec_k_valid_1117_ir(k), (1..=max_k).contains(&k));
         let ck = q38_mtp_spec_clamp_k_1117_ir(k);
-        assert!((1..=15).contains(&ck));
-        assert!(q38_mtp_spec_window_1117_ir(k, 8) <= 15);
+        assert!((1..=max_k).contains(&ck));
+        assert!(q38_mtp_spec_window_1117_ir(k, 8) <= max_k);
     }
-    for b in 0..=16u64 {
-        assert!(q38_mtp_verify_bucket_idx_1117_ir(b) < 8);
+    for b in 0..=40u64 {
+        assert!(q38_mtp_verify_bucket_idx_1117_ir(b) < max_b);
     }
     assert_eq!(q38_mtp_kv_cap_status_1117_ir(100, 64, 99), 0);
     assert_eq!(q38_mtp_kv_cap_status_1117_ir(64, 64, 1024), 1);

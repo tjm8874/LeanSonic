@@ -19,6 +19,7 @@ mod serve_batch;
 mod serve_dory2;
 mod serve_muse_glimmer;
 mod serve_nemochonk;
+mod serve_qwen38;
 mod serve_qwen4;
 mod serve_solo_backends;
 use serve_solo_backends::{

@@ -306,7 +306,7 @@ impl Qwen38GpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_flist_moe_batch(
+    pub(crate) fn run_flist_moe_batch_mode(
         &self,
         stream: CUstream,
         bb: &Qwen38BatchBuffers,
@@ -319,6 +319,7 @@ impl Qwen38GpuEngine {
         mut mout: CUdeviceptr,
         b_count: usize,
         active_lora: Option<&crate::loop_adapter::q38::LoopLayerLorasGpu>,
+        exact_0ulp: bool,
     ) -> Result<(), String> {
         let f = self
             .flist_fns
@@ -330,9 +331,11 @@ impl Qwen38GpuEngine {
         let mut bc = b_count as i32;
 
         // 1. Shared expert -> unweighted `mout [B, 2560]` + `swts[b, 10]`.
-        // For `B <= Q38_MAX_VERIFY_BATCH`, fork onto `sh_stream` so Shared Expert overlaps
-        // completely with Routed MoE (`fwht + w13 + swiglu + w2`) inside CUDA Graphs (`0-ULP`).
-        let sh_fork_handles = if b_count <= Q38_MAX_VERIFY_BATCH {
+        // For `!bb.alias_wide` (`B <= Q38_MAX_BATCH = 64`) or `B <= Q38_MAX_VERIFY_BATCH`,
+        // fork onto `sh_stream` using `d_sh_gu_b1`/`d_sh_act_b1` (`[64, ...]`) so non-wide
+        // `33..=64`-row chunks never touch wide-only `bb.packed_mixed_ptr` (`0-ULP`).
+        let use_unaliased_sh = !bb.alias_wide || b_count <= Q38_MAX_VERIFY_BATCH;
+        let sh_fork_handles = if use_unaliased_sh {
             self.flist_scratch
                 .borrow()
                 .as_ref()
@@ -340,7 +343,7 @@ impl Qwen38GpuEngine {
         } else {
             None
         };
-        if b_count <= Q38_MAX_VERIFY_BATCH {
+        if use_unaliased_sh {
             let sh_stream = if let Some((sh_s, fork_ev, _)) = sh_fork_handles {
                 unsafe {
                     check_cu(
@@ -356,7 +359,17 @@ impl Qwen38GpuEngine {
             } else {
                 stream
             };
-            self.launch_dense_projection(sh_stream, &layer.sh_gu_gate, mx, sh_gu_b1, b_count)?;
+            if exact_0ulp {
+                self.launch_dense_projection_0ulp_1713(
+                    sh_stream,
+                    &layer.sh_gu_gate,
+                    mx,
+                    sh_gu_b1,
+                    b_count,
+                )?;
+            } else {
+                self.launch_dense_projection(sh_stream, &layer.sh_gu_gate, mx, sh_gu_b1, b_count)?;
+            }
             if let Some(loras) = active_lora {
                 self.launch_loop_lora_add(
                     sh_stream,
@@ -394,7 +407,17 @@ impl Qwen38GpuEngine {
                 &mut p_sh,
                 "flist_q38_sh_swiglu_f32",
             )?;
-            self.launch_dense_projection(sh_stream, &layer.sh_down, sh_act_b1, mout, b_count)?;
+            if exact_0ulp {
+                self.launch_dense_projection_0ulp_1713(
+                    sh_stream,
+                    &layer.sh_down,
+                    sh_act_b1,
+                    mout,
+                    b_count,
+                )?;
+            } else {
+                self.launch_dense_projection(sh_stream, &layer.sh_down, sh_act_b1, mout, b_count)?;
+            }
             if let Some(loras) = active_lora {
                 self.launch_loop_lora_add(
                     sh_stream,
@@ -1197,23 +1220,37 @@ impl Qwen38GpuEngine {
         if let Some(ch) = self
             .cert_head
             .as_ref()
-            .filter(|ch| ch.should_dispatch(b_count))
+            .filter(|ch| ch.should_dispatch_chunked_1709(b_count))
         {
             let (w_p, sc_p, bi_p) = self.lm_head.planes();
-            ch.enqueue_greedy(
-                &self.ctx,
-                stream,
-                self.pdl,
-                w_p,
-                sc_p,
-                bi_p,
-                bb.mixed_ptr(b_count),
-                0,
-                b_count,
-                bb.d_b_token_out.ptr,
-                self.d_pos.ptr,
-                b_count as i32,
-            )?;
+            let mut row0 = 0usize;
+            while row0 < b_count {
+                let chunk = crate::generated_low_ir::ink2_cert_head_chunk_rows_1709_ir(
+                    b_count as u64,
+                    row0 as u64,
+                    ch.max_m() as u64,
+                ) as usize;
+                let pos_delta = if row0 + chunk == b_count {
+                    b_count as i32
+                } else {
+                    0
+                };
+                ch.enqueue_greedy(
+                    &self.ctx,
+                    stream,
+                    self.pdl,
+                    w_p,
+                    sc_p,
+                    bi_p,
+                    bb.mixed_ptr(b_count) + (row0 * Q38_D * 4) as u64,
+                    0,
+                    chunk,
+                    bb.d_b_token_out.ptr + (row0 * 4) as u64,
+                    self.d_pos.ptr,
+                    pos_delta,
+                )?;
+                row0 += chunk;
+            }
         } else {
             self.launch_dense_projection(
                 stream,

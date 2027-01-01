@@ -701,9 +701,8 @@ impl FlistQ38Scratch {
         let d_act_q = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 32 * 4)?;
         let d_act_sc = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * 5 * 4)?;
         let d_down_out = DeviceBuf::alloc_uninit(ctx, b * Q38_TOP_K * Q38_D * 4)?;
-        let d_sh_gu_b1 =
-            DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * (2 * Q38_MOE_FF + 1) * 4)?;
-        let d_sh_act_b1 = DeviceBuf::alloc_uninit(ctx, Q38_MAX_VERIFY_BATCH * Q38_MOE_FF * 4)?;
+        let d_sh_gu_b1 = DeviceBuf::alloc_uninit(ctx, Q38_MAX_BATCH * (2 * Q38_MOE_FF + 1) * 4)?;
+        let d_sh_act_b1 = DeviceBuf::alloc_uninit(ctx, Q38_MAX_BATCH * Q38_MOE_FF * 4)?;
         let wide = if cap_b > Q38_MAX_VERIFY_BATCH {
             Some(FlistQ38WideScratch::alloc(ctx, cap_b)?)
         } else {
@@ -1135,6 +1134,69 @@ pub(crate) struct Qwen38LayerGpu {
     pub(crate) switch_mlp: SwitchMlpTier,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Q38MultiSlotFns1713 {
+    pub(crate) q4_gemm_b16_0ulp: CUfunction,
+    pub(crate) hc_down_inj_10k_b16_0ulp: CUfunction,
+    pub(crate) hc_up_mix4_b16_0ulp: CUfunction,
+    pub(crate) ple_inject_multislot: CUfunction,
+    pub(crate) gdn_conv_silu_multislot: CUfunction,
+    pub(crate) gdn_recurrent_step_r32_multislot: CUfunction,
+    pub(crate) qsa_prep_i8_multislot: CUfunction,
+    pub(crate) qsa_score_u4_multislot: CUfunction,
+    pub(crate) qsa_select_top512_multislot: CUfunction,
+    pub(crate) qsa_attn_split_i8_multislot: CUfunction,
+    pub(crate) commit_hc_and_inc_pos_multislot: CUfunction,
+}
+
+impl Q38MultiSlotFns1713 {
+    pub(crate) fn load(ctx: &CudaContextHandle, module: CUmodule) -> Result<Option<Self>, String> {
+        let get = |name| optional_module_function(ctx, module, name);
+        Ok(
+            match (
+                get("q38_q4_gemm_b16_0ulp_1713")?,
+                get("q38_hc_down_inj_10k_b16_0ulp_1713")?,
+                get("q38_hc_up_mix4_b16_0ulp_1713")?,
+                get("q38_ple_inject_multislot_1713")?,
+                get("q38_gdn_conv_silu_multislot_1713")?,
+                get("q38_gdn_recurrent_step_r32_multislot_1713")?,
+                get("q38_qsa_prep_i8_multislot_1713")?,
+                get("q38_qsa_score_u4_multislot_1713")?,
+                get("q38_qsa_select_top512_multislot_1713")?,
+                get("q38_qsa_attn_split_i8_multislot_1713")?,
+                get("q38_commit_hc_and_inc_pos_multislot_1713")?,
+            ) {
+                (
+                    Some(q4_gemm_b16_0ulp),
+                    Some(hc_down_inj_10k_b16_0ulp),
+                    Some(hc_up_mix4_b16_0ulp),
+                    Some(ple_inject_multislot),
+                    Some(gdn_conv_silu_multislot),
+                    Some(gdn_recurrent_step_r32_multislot),
+                    Some(qsa_prep_i8_multislot),
+                    Some(qsa_score_u4_multislot),
+                    Some(qsa_select_top512_multislot),
+                    Some(qsa_attn_split_i8_multislot),
+                    Some(commit_hc_and_inc_pos_multislot),
+                ) => Some(Self {
+                    q4_gemm_b16_0ulp,
+                    hc_down_inj_10k_b16_0ulp,
+                    hc_up_mix4_b16_0ulp,
+                    ple_inject_multislot,
+                    gdn_conv_silu_multislot,
+                    gdn_recurrent_step_r32_multislot,
+                    qsa_prep_i8_multislot,
+                    qsa_score_u4_multislot,
+                    qsa_select_top512_multislot,
+                    qsa_attn_split_i8_multislot,
+                    commit_hc_and_inc_pos_multislot,
+                }),
+                _ => None,
+            },
+        )
+    }
+}
+
 pub(crate) struct Qwen38KernelFns {
     pub(crate) _module: CUmodule,
     pub(crate) embed_init_hc4: CUfunction,
@@ -1220,6 +1282,7 @@ pub(crate) struct Qwen38KernelFns {
     pub(crate) q4_gemv_b2: CUfunction,
     pub(crate) hc_down_inj_10k_b2: CUfunction,
     pub(crate) hc_up_mix4_b2: CUfunction,
+    pub(crate) multislot_1713: Option<Q38MultiSlotFns1713>,
 }
 
 unsafe impl Send for Qwen38KernelFns {}
@@ -2141,6 +2204,13 @@ pub struct Qwen38GpuEngine {
     pub(crate) dmtp_taps: Option<Q38DmtpTapHook>,
     /// Issue `#1350`: load-time cached hot-path env toggles (zero `getenv` in prefill/decode loops).
     pub(crate) hot_env: Q38HotEnvCache,
+    /// Issue `#1712`: Qwen BPE decimal token table (`0..=999`) for gapped JSON/table extrapolation.
+    pub decimal_table_1675: Option<Arc<crate::pattern_extrap::DecimalTokenTable1675>>,
+    /// Issue `#1713`: `C = 2..16` extra GDN + QSA + PLE sequence slots (`slot 0` lives inline).
+    pub(crate) extra_slots_1713: Vec<multislot::Qwen38ExtraSlot1713>,
+    pub(crate) multislot_ptrs_1713: Option<multislot::Q38MultiSlotPtrTable1713>,
+    pub(crate) active_slot_1713: usize,
+    pub(crate) slot_max_ctx_1713: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -2403,6 +2473,7 @@ pub(crate) fn load_kernel_fns_from_src(
         q4_gemv_b2: get_fn("q38_q4_gemv_b2")?,
         hc_down_inj_10k_b2: get_fn("q38_hc_down_inj_10k_b2")?,
         hc_up_mix4_b2: get_fn("q38_hc_up_mix4_b2")?,
+        multislot_1713: Q38MultiSlotFns1713::load(ctx, module)?,
     })
 }
 
@@ -2502,5 +2573,6 @@ pub mod dmtp_drafter;
 pub(crate) mod load;
 pub(crate) mod moe_verify;
 pub mod mtp_drafter;
+pub mod multislot;
 pub(crate) mod norm;
 pub(crate) mod prefill_impl;

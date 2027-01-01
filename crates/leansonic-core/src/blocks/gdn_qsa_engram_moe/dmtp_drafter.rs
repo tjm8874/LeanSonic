@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::mtp_drafter::{Q4Ref, Qwen38MtpDrafter, SpecStats};
 use crate::blocks::gdn_qsa_engram_moe::{Qwen38GpuEngine, Q38_MAX_VERIFY_BATCH};
 pub use crate::blocks::spec::dmtp_host::*;
-use crate::copy_drafter::suffix_policy::{SuffixDrafter, MAX_SUFFIX_DRAFT};
+use crate::copy_drafter::suffix_policy::SuffixDrafter;
 use crate::cuda_ffi::CudaContextHandle;
 use crate::generated_low_ir::{
     q38_dmtp_can_run_budget_1259_ir, q38_dmtp_chain_budget_ok_1259_ir,
@@ -227,10 +227,16 @@ pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
             .ok_or_else(|| "DMTP decode needs batched verify path".to_string())
     };
 
+    let allow_wide_template =
+        crate::pattern_extrap::pattern_extrap_env_enabled() && row_filter.is_none();
+    let mut wide_sfx_streak: u64 = 0;
+    let mut wide_sfx_cooldown: u64 = 0;
+    let mut wide_sfx_backoff: u64 = 0;
     let mut suffix = SuffixDrafter::with_history(prompt);
     let mut cur = first_tok;
-    let mut t1 = first_t1;
-    let mut out = Vec::with_capacity(max_new_tokens + Q38_DMTP_BLOCK + 1);
+    let mut pending_t1: Option<u32> = Some(first_t1);
+    let mut next_stage_a: Option<(Vec<u32>, usize, Option<usize>, bool)> = None;
+    let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
         if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
@@ -260,46 +266,93 @@ pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
         seq.clear();
         seq.push(cur);
 
-        // Zero-weight suffix recurrence: allow up to 15-token exact copy whenever a >=6-token
-        // suffix recurs (matching `MTP auto` on 16K repeated-schema prompts!), unless DMTP is
-        // locked via `fixed_k_df` or already outperforming on short `< 10` matches.
+        // Issue `#1712`: Wide `B <= 32` (`K <= 31`) Stage-A zero-cost gapped-template / suffix
+        // burst BEFORE running neural MTP/DMTP, plus Stage-B tail extension after neural draft!
+        let verify_cap_k = eng
+            .reserved_verify_rows()
+            .clamp(Q38_DMTP_BLOCK, Q38_MAX_VERIFY_BATCH - 1);
+        let max_copy_k = verify_cap_k.min(rem - 1);
         let mut dmtp_ms_opt: Option<f64> = None;
         let mut used_suffix = false;
-        let mtp_conf = mtp.last_conf();
-        let want_dmtp = dmtp.policy.should_run_dmtp(mtp_conf, rem);
-        let min_suffix_match = if want_dmtp && dmtp.policy.dmtp_tok_per_ms_ema > 0.28 {
-            10
-        } else {
-            6
-        };
-        let suffix_prop = suffix
-            .propose_with_anchor_or_pattern(
-                &[cur],
-                MAX_SUFFIX_DRAFT.min(rem - 1),
-                crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
-                true,
-                false,
-                rem,
-            )
-            .filter(|(p, anchor_opt)| {
-                let min_m = if anchor_opt.is_none() {
-                    3
+        let mut probed_wide_suffix = false;
+        let mut ran_dmtp_block = false;
+        let mut chosen_k_df = 0usize;
+
+        let mut stage_a_draft: Option<(Vec<u32>, usize, Option<usize>)> = None;
+        if let Some((mut pre_toks, pre_m, pre_anchor, was_wide)) = next_stage_a.take() {
+            pre_toks.truncate(max_copy_k.max(1));
+            probed_wide_suffix = was_wide;
+            stage_a_draft = Some((pre_toks, pre_m, pre_anchor));
+        } else if dmtp.policy.fixed_k_df.is_none() && max_copy_k >= 3 {
+            if allow_wide_template && wide_sfx_cooldown == 0 {
+                let min_direct = if wide_sfx_streak > 0 {
+                    crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
                 } else {
-                    min_suffix_match
+                    crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
                 };
-                p.match_len >= min_m && p.tokens.len() >= 3 && dmtp.policy.fixed_k_df.is_none()
-            });
-        if let Some((sp, anchor_opt)) = suffix_prop {
-            let take = sp.tokens.len().min(MAX_SUFFIX_DRAFT).min(rem - 1);
-            seq.extend_from_slice(&sp.tokens[..take]);
+                if let Some((toks, eff_m)) =
+                    crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                        suffix.history(),
+                        &[cur],
+                        wide_sfx_streak,
+                        min_direct,
+                        max_copy_k,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        eng.decimal_table_1675.as_deref(),
+                    )
+                {
+                    let grad_cap = crate::generated_low_ir::ink2_stage_a_grad_cap_1709_ir(
+                        wide_sfx_streak,
+                        max_copy_k as u64,
+                    ) as usize;
+                    let take = toks.len().min(grad_cap);
+                    if crate::generated_low_ir::nc_wide_suffix_pre_admit_1678_ir(
+                        false,
+                        wide_sfx_streak,
+                        eff_m as u64,
+                        take as u64,
+                    ) {
+                        stage_a_draft = Some((toks[..take].to_vec(), eff_m, None));
+                        probed_wide_suffix = true;
+                    }
+                }
+            }
+            if stage_a_draft.is_none() {
+                let suffix_prop = suffix
+                    .propose_with_anchor_or_pattern(
+                        &[cur],
+                        max_copy_k,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        true,
+                        false,
+                        rem,
+                    )
+                    .filter(|(p, anchor_opt)| {
+                        let min_m = if anchor_opt.is_none() { 10 } else { 16 };
+                        p.match_len >= min_m && p.tokens.len() >= 3
+                    });
+                if let Some((sp, anchor_opt)) = suffix_prop {
+                    let take = sp.tokens.len().min(max_copy_k);
+                    stage_a_draft = Some((sp.tokens[..take].to_vec(), sp.match_len, anchor_opt));
+                }
+            }
+        }
+
+        if let Some((toks, match_len, anchor_opt)) = stage_a_draft {
+            seq.extend_from_slice(&toks);
             stats.suffix_cycles += 1;
-            stats.suffix_drafted += take;
+            stats.suffix_drafted += toks.len();
             dmtp.policy.suffix_cycles += 1;
             if let Some(anchor) = anchor_opt {
-                suffix.arm_cursor(anchor, sp.match_len);
+                suffix.arm_cursor(anchor, match_len);
             }
             used_suffix = true;
         } else {
+            let t1 = pending_t1
+                .take()
+                .ok_or("DMTP internal invariant: missing pending_t1 on neural cycle")?;
+            let mtp_conf = mtp.last_conf();
+            let want_dmtp = dmtp.policy.should_run_dmtp(mtp_conf, rem);
             seq.push(t1);
             if want_dmtp {
                 let n_req = dmtp
@@ -313,25 +366,65 @@ pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
                         dmtp.draft_block(embed, lm_head, cur, t1, mtp.h_mtp_ptr(), n_req)?;
                     let df_ms = t_df.elapsed().as_secs_f64() * 1e3;
                     dmtp_ms_opt = Some(df_ms);
+                    ran_dmtp_block = true;
                     let k_df = dmtp.policy.choose_verify_k_df(mtp_conf, &df_confs, rem);
                     let take = k_df.min(df_ids.len());
+                    chosen_k_df = take;
                     seq.extend_from_slice(&df_ids[..take]);
                 }
             } else if mtp_conf.is_finite()
-                && mtp_conf >= 0.85
+                && mtp_conf >= 0.72
                 && q38_dmtp_can_run_budget_1259_ir(rem as u64)
             {
-                // High-confidence conv bypass: chain up to 2 extra native MTP steps (`MTP auto` parity!)
                 let hc_out = mtp.hc_out();
                 let t2 = mtp.step(hc_out, t1, embed, lm_head)?;
                 seq.push(t2);
                 if mtp.last_conf().is_finite()
-                    && mtp.last_conf() >= 0.90
+                    && mtp.last_conf() >= 0.80
                     && q38_dmtp_chain_budget_ok_1259_ir(rem as u64)
                 {
                     let hc_out2 = mtp.hc_out();
                     let t3 = mtp.step(hc_out2, t2, embed, lm_head)?;
                     seq.push(t3);
+                }
+            }
+            // Stage-B (`#1712`): after neural MTP/DMTP drafts `seq[1..]` (e.g. a new record's ID),
+            // append zero-cost gapped-template / suffix tokens up to `max_copy_k <= 31`!
+            let cur_drafts = seq.len() - 1;
+            if allow_wide_template
+                && wide_sfx_cooldown == 0
+                && dmtp.policy.fixed_k_df.is_none()
+                && cur_drafts >= 1
+                && cur_drafts < max_copy_k
+            {
+                let room = max_copy_k - cur_drafts;
+                let min_direct = if wide_sfx_streak > 0 {
+                    crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                } else {
+                    crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                };
+                if let Some((toks, eff_m)) =
+                    crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                        suffix.history(),
+                        &seq,
+                        wide_sfx_streak,
+                        min_direct,
+                        room,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        eng.decimal_table_1675.as_deref(),
+                    )
+                {
+                    let take = toks.len().min(room);
+                    if crate::generated_low_ir::nc_wide_suffix_post_admit_1678_ir(
+                        false,
+                        wide_sfx_streak,
+                        eff_m as u64,
+                        take as u64,
+                    ) {
+                        seq.extend_from_slice(&toks[..take]);
+                        stats.suffix_drafted += take;
+                        probed_wide_suffix = true;
+                    }
                 }
             }
         }
@@ -386,6 +479,20 @@ pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
             break;
         }
 
+        if probed_wide_suffix {
+            if a >= 6 || (a == k_drafted && a >= 3) {
+                wide_sfx_streak = wide_sfx_streak.saturating_add(1).min(4);
+                wide_sfx_backoff = 0;
+            } else {
+                wide_sfx_streak = 0;
+                wide_sfx_backoff = wide_sfx_backoff.saturating_add(1).min(4);
+                wide_sfx_cooldown = crate::generated_spec::INK2_STAGE_A_COOLDOWN_1709_SSOT as u64
+                    * wide_sfx_backoff;
+            }
+        } else {
+            wide_sfx_cooldown = wide_sfx_cooldown.saturating_sub(1);
+        }
+
         // Commit the `a + 1` accepted target tap rows `[0..=a]` into DMTP's sliding-window ring!
         let tap_ptr = eng
             .dmtp_tap_buf_ptr()
@@ -397,18 +504,100 @@ pub fn dmtp_spec_decode_tokens_cancellable_with_filter_1685(
             *dm += commit_ms;
         }
 
-        // Update native MTP KV for accepted tokens & propose next `(T1', h_MTP')`
-        let t_mtp = std::time::Instant::now();
-        mtp.rewind(q0);
-        if q38_dmtp_multi_accept_1259_ir(a as u64) {
-            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
-        } else if q38_dmtp_single_accept_1259_ir(a as u64) {
-            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+        // Pre-plan next cycle's Stage-A wide template / suffix proposal (`#1712`): when a Stage-A
+        // burst is ready for `[..=a, next]`, skip the full `mtp.step` (`~0.9 ms`) and batch-write
+        // `seq[1..=a]` + `next` into MTP's KV cache in one TC pass!
+        let next_rem = max_new_tokens - out.len();
+        let next_max_copy = verify_cap_k.min(next_rem.saturating_sub(1));
+        next_stage_a = None;
+        if dmtp.policy.fixed_k_df.is_none() && next_max_copy >= 3 && next_rem > 1 {
+            if allow_wide_template && wide_sfx_cooldown == 0 {
+                let min_direct = if wide_sfx_streak > 0 {
+                    crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                } else {
+                    crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                };
+                if let Some((toks, eff_m)) =
+                    crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                        suffix.history(),
+                        &[next],
+                        wide_sfx_streak,
+                        min_direct,
+                        next_max_copy,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        eng.decimal_table_1675.as_deref(),
+                    )
+                {
+                    let grad_cap = crate::generated_low_ir::ink2_stage_a_grad_cap_1709_ir(
+                        wide_sfx_streak,
+                        next_max_copy as u64,
+                    ) as usize;
+                    let take = toks.len().min(grad_cap);
+                    if crate::generated_low_ir::nc_wide_suffix_pre_admit_1678_ir(
+                        false,
+                        wide_sfx_streak,
+                        eff_m as u64,
+                        take as u64,
+                    ) {
+                        next_stage_a = Some((toks[..take].to_vec(), eff_m, None, true));
+                    }
+                }
+            }
+            if next_stage_a.is_none() {
+                let suffix_prop = suffix
+                    .propose_with_anchor_or_pattern(
+                        &[next],
+                        next_max_copy,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        true,
+                        false,
+                        next_rem,
+                    )
+                    .filter(|(p, anchor_opt)| {
+                        let min_m = if anchor_opt.is_none() { 10 } else { 16 };
+                        p.match_len >= min_m && p.tokens.len() >= 3
+                    });
+                if let Some((sp, anchor_opt)) = suffix_prop {
+                    let take = sp.tokens.len().min(next_max_copy);
+                    next_stage_a =
+                        Some((sp.tokens[..take].to_vec(), sp.match_len, anchor_opt, false));
+                }
+            }
         }
-        t1 = mtp.step(row(eng, a)?, next, embed, lm_head)?;
+
+        let t_mtp = std::time::Instant::now();
+        if !used_suffix {
+            mtp.rewind(q0);
+        }
+        if next_stage_a.is_some() {
+            if a > 0 {
+                let mut kv_toks = [0u32; Q38_MAX_VERIFY_BATCH];
+                kv_toks[..a].copy_from_slice(&seq[1..=a]);
+                kv_toks[a] = next;
+                mtp.step_kv_only_rows_with_engine(
+                    eng,
+                    row(eng, 0)?,
+                    &kv_toks[..=a],
+                    embed,
+                    lm_head,
+                )?;
+            } else {
+                mtp.step_kv_only(row(eng, 0)?, next, embed, lm_head)?;
+            }
+            pending_t1 = None;
+        } else {
+            if q38_dmtp_multi_accept_1259_ir(a as u64) {
+                mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
+            } else if q38_dmtp_single_accept_1259_ir(a as u64) {
+                mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+            }
+            pending_t1 = Some(mtp.step(row(eng, a)?, next, embed, lm_head)?);
+        }
         let mtp_ms = t_mtp.elapsed().as_secs_f64() * 1e3;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
 
+        dmtp.policy
+            .observe_zero_k_choice_1712(ran_dmtp_block, chosen_k_df);
         if !used_suffix {
             // `#902`: exclude first-time verify CUDA Graph capture latency from steady-state EMA.
             dmtp.policy.observe_with_capture(

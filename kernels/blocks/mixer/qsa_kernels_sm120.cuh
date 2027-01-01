@@ -2356,3 +2356,326 @@ extern "C" __global__ __launch_bounds__(256, 4) void q38_qsa_kv_nvfp4_unpack_256
     q38_qsa::fwht_256_smem(sm, tid);
     dst_f32[static_cast<size_t>(h) * 256u + static_cast<size_t>(tid)] = sm[tid];
 }
+
+// ============================================================================
+// Issue `#1713`: Batched Multi-Slot (`M = 2..16`) `0-ULP` INT8 QSA Decode Kernels
+// Collapses `16 * 12 * 5 = 960` serial launches into `12 * 5 = 60` full-SM launches!
+// Per-slot pointer layout (`stride = kQ38QsaPtrTableStride1713 = 6`):
+//   `p[0]=k_codes, p[1]=k_sm, p[2]=v_codes, p[3]=v_sm, p[4]=idx_raw_k, p[5]=idx_block_k`.
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_i8_multislot_1713(
+    const float* qsa_proj_batch,               // [M, 13952]
+    const float* __restrict__ q_norm_w,        // [256]
+    const float* __restrict__ k_norm_w,        // [256]
+    const float* __restrict__ idx_q_norm_w,    // [128]
+    const float* __restrict__ idx_k_norm_w,    // [128]
+    const float* __restrict__ inv_freq32,      // [32]
+    const int32_t* __restrict__ active_slots,  // [M]
+    const uint64_t* __restrict__ slot_pos_ptrs,// [16] (`const int32_t*`)
+    const uint64_t* __restrict__ layer_qsa_ptrs, // [16 * 6]
+    float* q_rot_batch,                        // [M, 24, 256]
+    float* q_gate_batch,                       // [M, 24, 256]
+    float* idx_q_batch) {                      // [M, 4, 128]
+    __shared__ float smem_vec[256];
+    __shared__ float smem_red[8];
+
+    const int blk = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    q38_qsa::pdl_wait();
+    const int slot = active_slots[r];
+    const int pos = *reinterpret_cast<const int32_t*>(slot_pos_ptrs[slot]);
+    const uint64_t* const p =
+        layer_qsa_ptrs + static_cast<size_t>(slot) * static_cast<size_t>(leansonic::verified::kQ38QsaPtrTableStride1713);
+    const float* qsa_proj = qsa_proj_batch + static_cast<size_t>(r) * 13952u;
+    float* q_rot_out = q_rot_batch + static_cast<size_t>(r) * 6144u;
+    float* q_gate_out = q_gate_batch + static_cast<size_t>(r) * 6144u;
+    float* idx_q_out = idx_q_batch + static_cast<size_t>(r) * 512u;
+
+    if (blk < 24) {
+        const int h = blk;
+        const float* src = qsa_proj + h * 512;
+        q_gate_out[h * 256 + tid] = src[256 + tid];
+        float v = src[tid];
+        float sq = q38_qsa::warp_sum(v * v);
+        if (lane == 0) smem_red[warp_id] = sq;
+        __syncthreads();
+        if (warp_id == 0) {
+            float tot = (lane < 8) ? smem_red[lane] : 0.0f;
+            tot = q38_qsa::warp_sum(tot);
+            if (lane == 0) smem_red[0] = q38_qsa::ptx_rsqrt(tot * (1.0f / 256.0f) + 1e-6f);
+        }
+        __syncthreads();
+        smem_vec[tid] = v * smem_red[0] * q_norm_w[tid];
+        __syncthreads();
+
+        float out_v = smem_vec[tid];
+        if (tid < 64) {
+            int f_idx = tid & 31;
+            float s, c;
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
+            out_v = (tid < 32)
+                ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
+                : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
+        }
+        q_rot_out[h * 256 + tid] = out_v;
+    } else if (blk < 26) {
+        uint32_t* k_codes_u32 = reinterpret_cast<uint32_t*>(p[0]);
+        uint32_t* k_sm_u32 = reinterpret_cast<uint32_t*>(p[1]);
+        uint32_t* v_codes_u32 = reinterpret_cast<uint32_t*>(p[2]);
+        uint32_t* v_sm_u32 = reinterpret_cast<uint32_t*>(p[3]);
+        const int kh = blk - 24;
+        const size_t head_slot = static_cast<size_t>(pos) * 2u + static_cast<size_t>(kh);
+        const float kv = qsa_proj[12288 + kh * 256 + tid];
+        const float vv = qsa_proj[12800 + kh * 256 + tid];
+
+        q38_qsa::quantize_store_kv_head_i8(
+            vv, tid, warp_id, lane,
+            v_codes_u32 + head_slot * 64u,
+            v_sm_u32 + head_slot * 8u);
+
+        float sq = q38_qsa::warp_sum(kv * kv);
+        if (lane == 0) smem_red[warp_id] = sq;
+        __syncthreads();
+        if (warp_id == 0) {
+            float tot = (lane < 8) ? smem_red[lane] : 0.0f;
+            tot = q38_qsa::warp_sum(tot);
+            if (lane == 0) smem_red[0] = q38_qsa::ptx_rsqrt(tot * (1.0f / 256.0f) + 1e-6f);
+        }
+        __syncthreads();
+        smem_vec[tid] = kv * smem_red[0] * k_norm_w[tid];
+        __syncthreads();
+
+        float out_k = smem_vec[tid];
+        if (tid < 64) {
+            int f_idx = tid & 31;
+            float s, c;
+            q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
+            out_k = (tid < 32)
+                ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
+                : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
+        }
+        q38_qsa::quantize_store_kv_head_i8(
+            out_k, tid, warp_id, lane,
+            k_codes_u32 + head_slot * 64u,
+            k_sm_u32 + head_slot * 8u);
+    } else if (blk < 30) {
+        const int ih = blk - 26;
+        float qv = 0.0f;
+        if (tid < 128) {
+            qv = qsa_proj[13312 + ih * 128 + tid];
+            float sq = q38_qsa::warp_sum(qv * qv);
+            if (lane == 0) smem_red[warp_id] = sq;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3];
+            float inv = q38_qsa::ptx_rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
+            smem_vec[tid] = qv * inv * idx_q_norm_w[tid];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            float out_q = smem_vec[tid];
+            if (tid < 64) {
+                int f_idx = tid & 31;
+                float s, c;
+                q38_qsa::ptx_sincos_rope(pos, inv_freq32[f_idx], &s, &c);
+                out_q = (tid < 32)
+                    ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
+                    : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
+            }
+            idx_q_out[ih * 128 + tid] = out_q;
+        }
+    } else {
+        float* idx_raw_k_cache = reinterpret_cast<float*>(p[4]);
+        float* idx_block_k_cache = reinterpret_cast<float*>(p[5]);
+        float rk = 0.0f;
+        if (tid < 128) {
+            rk = qsa_proj[13824 + tid];
+            idx_raw_k_cache[static_cast<size_t>(pos) * 128u + tid] = rk;
+        }
+        if ((pos & 3) == 3) {
+            const int b_idx = pos >> 2;
+            const int g_start = pos - 3;
+            float pooled = 0.0f;
+            if (tid < 128) {
+                pooled = 0.25f * (
+                    idx_raw_k_cache[static_cast<size_t>(g_start) * 128u + tid] +
+                    idx_raw_k_cache[static_cast<size_t>(g_start + 1) * 128u + tid] +
+                    idx_raw_k_cache[static_cast<size_t>(g_start + 2) * 128u + tid] +
+                    rk);
+                float sq = q38_qsa::warp_sum(pooled * pooled);
+                if (lane == 0) smem_red[warp_id] = sq;
+            }
+            __syncthreads();
+            if (tid < 128) {
+                float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3];
+                float inv = q38_qsa::ptx_rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
+                smem_vec[tid] = pooled * inv * idx_k_norm_w[tid];
+            }
+            __syncthreads();
+            if (tid < 128) {
+                float out_bk = smem_vec[tid];
+                if (tid < 64) {
+                    int f_idx = tid & 31;
+                    float s, c;
+                    q38_qsa::ptx_sincos_rope(g_start, inv_freq32[f_idx], &s, &c);
+                    out_bk = (tid < 32)
+                        ? (smem_vec[tid] * c - smem_vec[tid + 32] * s)
+                        : (smem_vec[tid - 32] * s + smem_vec[tid] * c);
+                }
+                idx_block_k_cache[static_cast<size_t>(b_idx) * 128u + tid] = out_bk;
+            }
+        }
+    }
+    q38_qsa::pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void q38_qsa_score_u4_multislot_1713(
+    const float4* idx_q4_batch,                // [M, 4, 32]
+    const int32_t* __restrict__ active_slots,  // [M]
+    const uint64_t* __restrict__ slot_pos_ptrs,// [16]
+    const uint64_t* __restrict__ layer_qsa_ptrs, // [16 * 6]
+    int32_t mask_stride,
+    float* block_scores_batch) {               // [M, mask_stride]
+    __shared__ float4 smem_q4[4][33];
+
+    const int r = blockIdx.y;
+    q38_qsa::pdl_wait();
+    const int slot = active_slots[r];
+    const int pos = *reinterpret_cast<const int32_t*>(slot_pos_ptrs[slot]);
+    const int n_blocks = (pos + 1) >> 2;
+    if (n_blocks > 512) {
+        const float4* block_k4_cache = reinterpret_cast<const float4*>(
+            layer_qsa_ptrs[static_cast<size_t>(slot) * static_cast<size_t>(leansonic::verified::kQ38QsaPtrTableStride1713) + 5u]);
+        const float4* idx_q4 = idx_q4_batch + static_cast<size_t>(r) * 128u;
+        float* block_scores = block_scores_batch + static_cast<size_t>(r) * static_cast<size_t>(mask_stride);
+        const int tid = threadIdx.x;
+        if (tid < 128) {
+            smem_q4[tid >> 5][tid & 31] = idx_q4[tid];
+        }
+        __syncthreads();
+
+        const int warp_id = tid >> 5;
+        const int lane = tid & 31;
+        const int stride = gridDim.x * 8;
+        const float4 qv0 = smem_q4[0][lane];
+        const float4 qv1 = smem_q4[1][lane];
+        const float4 qv2 = smem_q4[2][lane];
+        const float4 qv3 = smem_q4[3][lane];
+        auto score_one = [&](int b_idx, const float4 bk) {
+            float s_tot = 0.0f;
+            float d0 = q38_qsa::warp_sum(qv0.x * bk.x + qv0.y * bk.y + qv0.z * bk.z + qv0.w * bk.w);
+            if (d0 > 0.0f) s_tot += d0;
+            float d1 = q38_qsa::warp_sum(qv1.x * bk.x + qv1.y * bk.y + qv1.z * bk.z + qv1.w * bk.w);
+            if (d1 > 0.0f) s_tot += d1;
+            float d2 = q38_qsa::warp_sum(qv2.x * bk.x + qv2.y * bk.y + qv2.z * bk.z + qv2.w * bk.w);
+            if (d2 > 0.0f) s_tot += d2;
+            float d3 = q38_qsa::warp_sum(qv3.x * bk.x + qv3.y * bk.y + qv3.z * bk.z + qv3.w * bk.w);
+            if (d3 > 0.0f) s_tot += d3;
+            if (lane == 0) {
+                block_scores[b_idx] = s_tot * 0.08838834764831845f;
+            }
+        };
+        int b = blockIdx.x * 8 + warp_id;
+        for (; b + 3 * stride < n_blocks; b += 4 * stride) {
+            const float4 bk0 = block_k4_cache[static_cast<size_t>(b) * 32u + lane];
+            const float4 bk1 = block_k4_cache[static_cast<size_t>(b + stride) * 32u + lane];
+            const float4 bk2 = block_k4_cache[static_cast<size_t>(b + 2 * stride) * 32u + lane];
+            const float4 bk3 = block_k4_cache[static_cast<size_t>(b + 3 * stride) * 32u + lane];
+            score_one(b, bk0);
+            score_one(b + stride, bk1);
+            score_one(b + 2 * stride, bk2);
+            score_one(b + 3 * stride, bk3);
+        }
+        for (; b < n_blocks; b += stride) {
+            const float4 bk = block_k4_cache[static_cast<size_t>(b) * 32u + lane];
+            score_one(b, bk);
+        }
+    }
+    q38_qsa::pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(256) void q38_qsa_select_top512_multislot_1713(
+    const float* scores_batch,                 // [M, mask_stride]
+    const int32_t* __restrict__ active_slots,  // [M]
+    const uint64_t* __restrict__ slot_pos_ptrs,// [16]
+    int32_t mask_stride,
+    int32_t* out_sel_blocks_batch) {           // [M, 512]
+    __shared__ uint32_t smem_u[q38_qsa::kRadixSmemCap];
+    __shared__ uint32_t hist[256];
+    __shared__ int s_w_eq[8];
+    __shared__ int s_w_gt[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_k_rem;
+    __shared__ int s_done;
+
+    const int r = blockIdx.y;
+    q38_qsa::pdl_wait();
+    const int slot = active_slots[r];
+    const int pos = *reinterpret_cast<const int32_t*>(slot_pos_ptrs[slot]);
+    const int n_blocks = (pos + 1) >> 2;
+    q38_qsa::select_top512_radix_cta(
+        scores_batch + static_cast<size_t>(r) * static_cast<size_t>(mask_stride),
+        n_blocks,
+        out_sel_blocks_batch + static_cast<size_t>(r) * 512u,
+        smem_u, hist, s_w_eq, s_w_gt, s_prefix, s_mask, s_k_rem, s_done);
+    q38_qsa::pdl_trigger();
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void q38_qsa_attn_split_i8_multislot_1713(
+    const float* q_rot_batch,                  // [M, 24, 256]
+    const int32_t* __restrict__ active_slots,  // [M]
+    const uint64_t* __restrict__ slot_pos_ptrs,// [16]
+    const uint64_t* __restrict__ layer_qsa_ptrs, // [16 * 6]
+    const int32_t* sel_blocks_batch,           // [M, 512]
+    int32_t kv_is_int8,
+    float* part_m_out,                         // [M, 24, 66]
+    float* part_l_out,                         // [M, 24, 66]
+    float* part_o_out) {                       // [M, 24, 66, 256]
+    const int kvh = blockIdx.x;
+    const int r = blockIdx.y / q38_qsa::kQsaAttnSplits;
+    const int split = blockIdx.y - r * q38_qsa::kQsaAttnSplits;
+
+    q38_qsa::pdl_wait();
+    const int slot = active_slots[r];
+    const int pos = *reinterpret_cast<const int32_t*>(slot_pos_ptrs[slot]);
+    const uint64_t* const p =
+        layer_qsa_ptrs + static_cast<size_t>(slot) * static_cast<size_t>(leansonic::verified::kQ38QsaPtrTableStride1713);
+    const int n = pos + 1;
+    const int n_blocks = n >> 2;
+    const int n_sel = (n_blocks < 512) ? n_blocks : 512;
+    const int sel_toks4 = n_sel << 2;
+    const int total_toks = sel_toks4 + (n & 3);
+    const int raw_per_split = (total_toks + q38_qsa::kQsaAttnSplits - 1) / q38_qsa::kQsaAttnSplits;
+    const int per_split = (raw_per_split < 32) ? 32 : raw_per_split;
+    const int idx_begin = split * per_split;
+    const int idx_end = (idx_begin + per_split < total_toks) ? (idx_begin + per_split) : total_toks;
+    const size_t part_base = static_cast<size_t>(r) * (24u * static_cast<size_t>(q38_qsa::kQsaAttnSplits));
+
+    q38_qsa::sparse_tc_gqa_core<true>(
+        q_rot_batch + (static_cast<size_t>(r) * 24u + static_cast<size_t>(kvh) * 12u) * 256u,
+        nullptr,
+        reinterpret_cast<const uint2*>(p[0]),
+        reinterpret_cast<const uint32_t*>(p[1]),
+        reinterpret_cast<const uint2*>(p[2]),
+        reinterpret_cast<const uint32_t*>(p[3]),
+        sel_blocks_batch + static_cast<size_t>(r) * 512u,
+        n_blocks,
+        sel_toks4,
+        idx_begin,
+        idx_end,
+        kvh,
+        split,
+        kv_is_int8,
+        part_m_out + part_base,
+        part_l_out + part_base,
+        part_o_out + part_base * 256u,
+        nullptr);
+    q38_qsa::pdl_trigger();
+}

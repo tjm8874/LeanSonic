@@ -566,7 +566,11 @@ impl ServingBackend for QwenGpuServingBackend {
                         return Err(e);
                     }
                 };
-            if let Err(e) = q38_spec_reserve_verify(gpu, 8, false) {
+            if let Err(e) = q38_spec_reserve_verify(
+                gpu,
+                leansonic_core::generated_spec::Q38_SPEC_AUTO_MAX_K_1712_SSOT,
+                true,
+            ) {
                 slots.release_free(0);
                 return Err(e);
             }

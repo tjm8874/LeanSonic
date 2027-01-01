@@ -10,7 +10,7 @@
     3. MTP expert-cache VRAM budget (`3 * 972800 * slots <= min(bytes, free - 640 MiB)` and
        `slots <= 512`), repeat-visitor admission (`admit_after ∈ [1, 255]`, `admitted < admit_per_step`),
        compact vocabulary bounds (`tok < Q38_VOCAB`, `n + pending < cap`), and full-vocab fallback gate.
-    4. Speculative step upper bound (`1 <= k <= 15 < Q38_MAX_VERIFY_BATCH`), verify bucket index
+    4. Speculative step upper bound (`1 <= k <= 31 < Q38_MAX_VERIFY_BATCH`), verify bucket index
        (`< 8`), VRAM checkpoint reservation (`k * row + 32 MiB <= free`), and KV capacity growth (`<= max_ctx`).
     5. Universal `LowRustIR` equivalences for all core emitted `*_1117_ir` guards.
 -/
@@ -40,7 +40,7 @@ def q38PleShards1117 : Nat := 128
 def q38PleShardRows1117 : Nat := 2500012
 def q38PleEosId1117 : Nat := 248044
 def q38MaxBatch1117 : Nat := 64
-def q38MaxVerifyBatch1117 : Nat := 16
+def q38MaxVerifyBatch1117 : Nat := 32
 def q38PleRingSlots1117 : Nat := 256
 def q38GdnVerifyReplayFloats1117 : Nat := 8288
 def q38QsaNKv1117 : Nat := 2
@@ -240,10 +240,10 @@ def q38MtpSpecKValid1117Spec (k : Nat) : Bool :=
   decide (1 ≤ k) && decide (k < q38MaxVerifyBatch1117)
 
 def q38MtpSpecClampK1117Spec (k : Nat) : Nat :=
-  Nat.min (Nat.max k 1) 15
+  Nat.min (Nat.max k 1) 31
 
 def q38MtpSpecWindow1117Spec (kMax reserved : Nat) : Nat :=
-  Nat.min (Nat.max kMax reserved) 15
+  Nat.min (Nat.max kMax reserved) 31
 
 def q38MtpReserveAlreadyOk1117Spec (reserved kMax : Nat) (inVram : Bool) : Bool :=
   decide (kMax ≤ reserved) && inVram
@@ -344,18 +344,18 @@ theorem q38_mtp_compact_vocab_and_fallback_safe_1117
     - `q38MtpVerifyBucketIdx1117Spec b < 8` (zero OOB on `verify_by_width: [_; 8]`).
     - `q38MtpKvNewCap1117Spec needed maxCtx ≤ maxCtx`. -/
 theorem q38_mtp_spec_step_and_kv_bounds_1117 (k kMax reserved b needed maxCtx : Nat) :
-    (q38MtpSpecKValid1117Spec k = true ↔ 1 ≤ k ∧ k ≤ 15) ∧
-    (1 ≤ q38MtpSpecClampK1117Spec k ∧ q38MtpSpecClampK1117Spec k ≤ 15) ∧
-    q38MtpSpecWindow1117Spec kMax reserved ≤ 15 ∧
+    (q38MtpSpecKValid1117Spec k = true ↔ 1 ≤ k ∧ k ≤ 31) ∧
+    (1 ≤ q38MtpSpecClampK1117Spec k ∧ q38MtpSpecClampK1117Spec k ≤ 31) ∧
+    q38MtpSpecWindow1117Spec kMax reserved ≤ 31 ∧
     q38MtpVerifyBucketIdx1117Spec b < 8 ∧
     q38MtpKvNewCap1117Spec needed maxCtx ≤ maxCtx := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · unfold q38MtpSpecKValid1117Spec q38MaxVerifyBatch1117
     simp; omega
   · unfold q38MtpSpecClampK1117Spec
-    exact ⟨Nat.le_min.mpr ⟨Nat.le_max_right k 1, by decide⟩, Nat.min_le_right _ 15⟩
+    exact ⟨Nat.le_min.mpr ⟨Nat.le_max_right k 1, by decide⟩, Nat.min_le_right _ 31⟩
   · unfold q38MtpSpecWindow1117Spec
-    exact Nat.min_le_right _ 15
+    exact Nat.min_le_right _ 31
   · unfold q38MtpVerifyBucketIdx1117Spec
     have hGe1 : 1 ≤ Nat.min (Nat.max b 1) 8 :=
       Nat.le_min.mpr ⟨Nat.le_max_right b 1, by decide⟩
@@ -379,7 +379,7 @@ def irQ38MtpCompactCanNote1117Expr : BoolExpr :=
   .and (.lt (.var "tok") (.lit 248320)) (.lt (.satAdd (.var "n") (.var "pending_len")) (.var "cap"))
 
 def irQ38MtpSpecKValid1117Expr : BoolExpr :=
-  .and (.le (.lit 1) (.var "k")) (.lt (.var "k") (.lit 16))
+  .and (.le (.lit 1) (.var "k")) (.lt (.var "k") (.lit 32))
 
 def irQ38MtpVerifyBucketIdx1117Expr : U64Expr :=
   .satSub (.min (.max (.var "b") (.lit 1)) (.lit 8)) (.lit 1)
@@ -498,9 +498,9 @@ def irQ38MtpWarmTier1117Fn : FnDecl :=
 
 def irQ38MtpWarmShouldShrink1117Fn : FnDecl :=
   { name := "q38_mtp_warm_should_shrink_1117_ir"
-    doc := "SSOT #1117: shrink warm scratch down to Q38_MAX_VERIFY_BATCH (16) after prefill."
+    doc := "SSOT #1117/#1712: shrink warm scratch down to Q38_MAX_VERIFY_BATCH (32) after prefill."
     params := [("cap_rows", .u64)]
-    body := .retBool (.lt (.lit 16) (.var "cap_rows")) }
+    body := .retBool (.lt (.lit 32) (.var "cap_rows")) }
 
 def irQ38MtpWarmNeedsWide1117Fn : FnDecl :=
   { name := "q38_mtp_warm_needs_wide_1117_ir"
@@ -610,15 +610,15 @@ def irQ38MtpSpecKValid1117Fn : FnDecl :=
 
 def irQ38MtpSpecClampK1117Fn : FnDecl :=
   { name := "q38_mtp_spec_clamp_k_1117_ir"
-    doc := "SSOT #1117: clamp speculative draft depth into [1, 15]."
+    doc := "SSOT #1117/#1712: clamp speculative draft depth into [1, 31]."
     params := [("k", .u64)]
-    body := .retU64 (.min (.max (.var "k") (.lit 1)) (.lit 15)) }
+    body := .retU64 (.min (.max (.var "k") (.lit 1)) (.lit 31)) }
 
 def irQ38MtpSpecWindow1117Fn : FnDecl :=
   { name := "q38_mtp_spec_window_1117_ir"
-    doc := "SSOT #1117: effective verify window min(max(k_max, reserved), 15)."
+    doc := "SSOT #1117/#1712: effective verify window min(max(k_max, reserved), 31)."
     params := [("k_max", .u64), ("reserved", .u64)]
-    body := .retU64 (.min (.max (.var "k_max") (.var "reserved")) (.lit 15)) }
+    body := .retU64 (.min (.max (.var "k_max") (.var "reserved")) (.lit 31)) }
 
 def irQ38MtpReserveAlreadyOk1117Fn : FnDecl :=
   { name := "q38_mtp_reserve_already_ok_1117_ir"
@@ -721,7 +721,7 @@ theorem ir_qwen38_ssot_1117_exact
   have h0 : Nat.min u64MaxNat 0 = 0 := by decide
   have h1 : Nat.min u64MaxNat 1 = 1 := by decide
   have h8 : Nat.min u64MaxNat 8 = 8 := by decide
-  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
+  have h32 : Nat.min u64MaxNat 32 = 32 := by decide
   have h512 : Nat.min u64MaxNat 512 = 512 := by decide
   have h2048 : Nat.min u64MaxNat 2048 = 2048 := by decide
   have h4096 : Nat.min u64MaxNat 4096 = 4096 := by decide
@@ -738,7 +738,7 @@ theorem ir_qwen38_ssot_1117_exact
   · unfold irQ38MtpCompactCanNote1117Expr q38MtpCompactCanNote1117Spec q38Vocab1117
     simp only [evalBool, evalU64, hVocab]
   · unfold irQ38MtpSpecKValid1117Expr q38MtpSpecKValid1117Spec q38MaxVerifyBatch1117
-    simp only [evalBool, evalU64, h1, h16]
+    simp only [evalBool, evalU64, h1, h32]
   · unfold irQ38MtpVerifyBucketIdx1117Expr q38MtpVerifyBucketIdx1117Spec
     simp only [evalU64, h1, h8]
   · unfold irQ38MtpKvNewCap1117Expr q38MtpKvNewCap1117Spec

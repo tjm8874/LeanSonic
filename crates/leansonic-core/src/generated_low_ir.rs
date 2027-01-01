@@ -5521,12 +5521,12 @@ pub const fn q38_mtp_warm_tier_1117_ir(free_gib: u64) -> u64 {
     (if ((6u64) <= (free_gib)) { 0u64 } else { (if ((3u64) <= (free_gib)) { 1u64 } else { 2u64 }) })
 }
 
-/// SSOT #1117: shrink warm scratch down to Q38_MAX_VERIFY_BATCH (16) after prefill.
+/// SSOT #1117/#1712: shrink warm scratch down to Q38_MAX_VERIFY_BATCH (32) after prefill.
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn q38_mtp_warm_should_shrink_1117_ir(cap_rows: u64) -> bool {
-    ((16u64) < (cap_rows))
+    ((32u64) < (cap_rows))
 }
 
 /// SSOT #1117: check whether wide warm-up scratch (< 64 rows) needs allocation.
@@ -5662,23 +5662,23 @@ pub const fn q38_mtp_verify_bucket_active_1117_ir(cycles: u64) -> bool {
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn q38_mtp_spec_k_valid_1117_ir(k: u64) -> bool {
-    (((1u64) <= (k)) && ((k) < (16u64)))
+    (((1u64) <= (k)) && ((k) < (32u64)))
 }
 
-/// SSOT #1117: clamp speculative draft depth into [1, 15].
+/// SSOT #1117/#1712: clamp speculative draft depth into [1, 31].
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn q38_mtp_spec_clamp_k_1117_ir(k: u64) -> u64 {
-    ({ let _a = ({ let _a = k; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 15u64; if _a <= _b { _a } else { _b } })
+    ({ let _a = ({ let _a = k; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 31u64; if _a <= _b { _a } else { _b } })
 }
 
-/// SSOT #1117: effective verify window min(max(k_max, reserved), 15).
+/// SSOT #1117/#1712: effective verify window min(max(k_max, reserved), 31).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn q38_mtp_spec_window_1117_ir(k_max: u64, reserved: u64) -> u64 {
-    ({ let _a = ({ let _a = k_max; let _b = reserved; if _a >= _b { _a } else { _b } }); let _b = 15u64; if _a <= _b { _a } else { _b } })
+    ({ let _a = ({ let _a = k_max; let _b = reserved; if _a >= _b { _a } else { _b } }); let _b = 31u64; if _a <= _b { _a } else { _b } })
 }
 
 /// SSOT #1117: check whether VRAM verify checkpoints already satisfy k_max.
@@ -8921,12 +8921,12 @@ pub const fn q4_loop_kv_scale_bytes_1259_ir(kv_mode: u64, max_ctx: u64) -> u64 {
     (if ((kv_mode) == (2u64)) { (max_ctx).saturating_mul(32u64) } else { (if ((kv_mode) == (1u64)) { (max_ctx).saturating_mul(4u64) } else { 0u64 }) })
 }
 
-/// SSOT #1259: DMTP tail tap buffer capacity clamped to `[16, 2048]`.
+/// SSOT #1259/#1712: DMTP tail tap buffer capacity clamped to `[32, 2048]`.
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn q38_dmtp_tail_tap_cap_1259_ir(prefill_width: u64) -> u64 {
-    ({ let _a = ({ let _a = prefill_width; let _b = 2048u64; if _a <= _b { _a } else { _b } }); let _b = 16u64; if _a >= _b { _a } else { _b } })
+    ({ let _a = ({ let _a = prefill_width; let _b = 2048u64; if _a <= _b { _a } else { _b } }); let _b = 32u64; if _a >= _b { _a } else { _b } })
 }
 
 /// SSOT #1259: active DMTP SWA ring lower bound `max(lo, ctx_end.satSub(2048))`.
@@ -13671,6 +13671,54 @@ pub const fn ink2_prefer_sublayer_hot_pool_1711_ir(spec_k: u64, prompt_limit: u6
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_df2_prune_cliff_singleton_1709_ir(draft_len: u64) -> u64 {
     (if ((draft_len) == (8u64)) { 7u64 } else { draft_len })
+}
+
+/// Issue #1712: computes pre-Engram GDDR7 reservation so 48/48 Z24 target + MTP VRAM MoE + DMTP fit without OOM.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_drafter_engram_reserve_bytes_1712_ir(base_reserve: u64, want_mtp: bool, want_dmtp: bool) -> u64 {
+    ({ let _a = base_reserve; let _b = (if want_dmtp { 3355443200u64 } else { (if want_mtp { 2013265920u64 } else { 0u64 }) }); if _a >= _b { _a } else { _b } })
+}
+
+/// Issue #1712: resolves Qwen3.8 --spec auto / --drafter dmtp verify cap up to K=31 (B=32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_cli_spec_auto_k_1712_ir(spec_auto: bool, want_dmtp: bool, explicit_k: u64) -> u64 {
+    (if (spec_auto || (want_dmtp && ((explicit_k) == (0u64)))) { 31u64 } else { ({ let _a = explicit_k; let _b = 31u64; if _a <= _b { _a } else { _b } }) })
+}
+
+/// Issue #1712: gates DMTP block draft by model expected rate, consecutive k_df=0 rejections (< 2), and empirical tok/ms EMA.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_dmtp_should_run_1712_ir(model_rate_ok: bool, consec_zero_k: u64, emp_ready: bool, dmtp_rate_scaled: u64, mtp_rate_scaled: u64) -> bool {
+    (model_rate_ok && (((consec_zero_k) < (2u64)) && ((!(emp_ready)) || (((mtp_rate_scaled).saturating_mul(103u64)) <= ((dmtp_rate_scaled).saturating_mul(100u64))))))
+}
+
+/// Issue #1712: true when DMTP drafted a block that choose_verify_k_df pruned to k_df=0, triggering pos_hit_ema[1] decay.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_dmtp_zero_k_should_decay_1712_ir(ran_dmtp: bool, chosen_k_df: u64) -> bool {
+    (ran_dmtp && ((chosen_k_df) == (0u64)))
+}
+
+/// Issue #1713: clamps requested LEANSONIC_SEQS concurrency for Qwen3.8 into [1, 16].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_multislot_clamp_1713_ir(requested_seqs: u64) -> u64 {
+    ({ let _a = ({ let _a = requested_seqs; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Issue #1713: computes safe per-slot QSA KV capacity (<= req_ctx) for (n_seqs - 1) extra Qwen3.8 slots inside free VRAM.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_multislot_per_slot_ctx_1713_ir(req_ctx: u64, n_seqs: u64, free_bytes: u64, kv_int8: bool) -> u64 {
+    (if ((n_seqs) <= (1u64)) { req_ctx } else { ({ let _a = req_ctx; let _b = (match (((free_bytes).saturating_sub(536870912u64)).saturating_sub(((n_seqs).saturating_sub(1u64)).saturating_mul(117669888u64))).checked_div(({ let _a = ((n_seqs).saturating_sub(1u64)).saturating_mul((if kv_int8 { 21504u64 } else { 32256u64 })); let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) })
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

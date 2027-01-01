@@ -166,6 +166,7 @@ import LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721
 import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
 import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
 import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
+import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2691,6 +2692,28 @@ private def emitRustSpecPart3 : List String :=
     , "pub const INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT: u64 = "
       ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2SpilledPoolDf2TauBps1711 ++ ";"
     , ""
+    , "// Issues `#1712`, `#1713`: Qwen3.8-Flash-Next Wide B<=32 Hybrid Verify, Pre-Engram Drafter Reserve & C=16 Multi-Slot SSOT"
+    , "pub const Q38_SPEC_AUTO_MAX_K_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38SpecAutoMaxK1712 ++ ";"
+    , "pub const Q38_FLIST_DP4A_CSR_MAX_B_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38FlistDp4aCsrMaxB1712 ++ ";"
+    , "pub const Q38_DMTP_PURE_MAX_DF_PROPOSALS_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38DmtpPureMaxDfProposals1712 ++ ";"
+    , "pub const Q38_MTP_VRAM_RESERVE_BYTES_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MtpVramReserveBytes1712 ++ ";"
+    , "pub const Q38_DMTP_EXTRA_VRAM_RESERVE_BYTES_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38DmtpExtraVramReserveBytes1712 ++ ";"
+    , "pub const Q38_MTP_DMTP_COMBINED_RESERVE_BYTES_1712_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MtpDmtpCombinedReserveBytes1712 ++ ";"
+    , "pub const Q38_MAX_CONCURRENT_SLOTS_1713_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MaxConcurrentSlots1713 ++ ";"
+    , "pub const Q38_MIN_SLOT_CTX_1713_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MinSlotCtx1713 ++ ";"
+    , "pub const Q38_QSA_PTR_TABLE_STRIDE_1713_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38QsaPtrTableStride1713 ++ ";"
+    , "pub const Q38_BURST_COALESCE_MICROS_1713_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38BurstCoalesceMicros1713 ++ ";"
+    , ""
     ]
 
 def emitRustSpec : String :=
@@ -3212,6 +3235,10 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kInk2Df2PinnedSlotBytes1709 = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedSlotBytes1709 ++ "u;"
     , "static constexpr uint32_t kInk2Df2PinnedConfOff1709   = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2Df2PinnedConfOff1709 ++ "u;"
     , "static constexpr int kInk2HotPoolColdStageSlots1711 = " ++ toString LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.ink2HotPoolColdStageSlots1711 ++ ";"
+    , "static constexpr int kQ38MoeBuildActiveMaxPairs1712 = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MoeBuildActiveMaxPairs1712 ++ ";"
+    , "static constexpr int kQ38MaxConcurrentSlots1713     = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MaxConcurrentSlots1713 ++ ";"
+    , "static constexpr int kQ38Q4GemmB16TileGroups1713    = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38Q4GemmB16SwzTileGroups1713 ++ ";"
+    , "static constexpr int kQ38QsaPtrTableStride1713      = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38QsaPtrTableStride1713 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
@@ -4222,6 +4249,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724.nemoChonkWave2_1702_1715_1716_1724Fns ++
         LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Wave3_1706_1714_1720Fns ++
         LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.inkling2Wave4_1709_1710_1711Fns ++
+        LeanSonic.Proofs.Qwen38Wave5_1712_1713.qwen38Wave5_1712_1713Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

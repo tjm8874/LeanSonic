@@ -67,9 +67,9 @@ theorem qwen38_mtp_kernels_valid :
 -- Issue #901: DMTP Tail-2048 Prefill Tap Capture Window Intersection & VRAM Cap
 -- ============================================================================
 
-/-- Tail tap window capacity clamped to `[16, 2048]` rows (`≤ 100 MiB` at `51,200 B/row`; `#901`). -/
+/-- Tail tap window capacity clamped to `[32, 2048]` rows (`≤ 100 MiB` at `51,200 B/row`; `#901`/`#1712`). -/
 def dmtpTailTapCap901 (width : Nat) : Nat :=
-  max 16 (min width 2048)
+  max 32 (min width 2048)
 
 /-- Intersection start `first = min(chunkEnd, max(chunkStart, totalEnd - 2048))` (`#901`). -/
 def dmtpTailTapFirst901 (chunkStart chunkEnd totalEnd : Nat) : Nat :=

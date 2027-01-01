@@ -1020,6 +1020,150 @@ pub fn extrapolate_gapped_or_min_suffix_with_decimal_1709(
             }
         }
 
+        // Rule 1b (`#1712`): Multi-digit integer arithmetic progression for `\p{N}` single-digit
+        // BPE tokenizers (e.g. `Qwen3.8-Flash-Next`, where `'0'..'9'` are 1-token digits `15..=24`
+        // and multi-digit integers like `"10"`, `"20"`, `"105"` are contiguous `1..=6`-digit runs).
+        // Handles carry rollovers (`9 -> 10`, `19 -> 20`, `98 -> 105`), multi-digit products
+        // (`value = id * 7`), and mid-number prefix continuations (`"value": 1` -> `"40"`).
+        if m_act >= 3 {
+            if let Some(tbl) = decimal_table.filter(|t| t.is_single_digit_bpe()) {
+                let p_pre = if out.is_empty() {
+                    let mut p = 0usize;
+                    while p < 5 && p < n && tbl.num_for_id(at(n - 1 - p)).is_some() {
+                        p += 1;
+                    }
+                    p
+                } else {
+                    0usize
+                };
+                if p_pre > 0 || tbl.num_for_id(at(curs[0])).is_some() {
+                    let pre_boundary_ok = (!out.is_empty()
+                        || n <= p_pre
+                        || tbl.num_for_id(at(n - p_pre - 1)).is_none())
+                        && (0..3).all(|j| {
+                            curs[j] >= p_pre
+                                && (curs[j] == p_pre
+                                    || tbl.num_for_id(at(curs[j] - p_pre - 1)).is_none())
+                                && (0..p_pre)
+                                    .all(|off| at(curs[j] - p_pre + off) == at(n - p_pre + off))
+                        });
+                    if pre_boundary_ok {
+                        let parse_run = |start: usize| -> Option<(i64, usize)> {
+                            let lim = n.min(start + 6);
+                            let mut end = start;
+                            let mut val = 0i64;
+                            let mut first_d = 0u16;
+                            while end < lim {
+                                let Some(d) = tbl.num_for_id(at(end)) else {
+                                    break;
+                                };
+                                if end == start {
+                                    first_d = d;
+                                }
+                                val = val * 10 + i64::from(d);
+                                end += 1;
+                            }
+                            let len = end - start;
+                            if len == 0 || (len > 1 && first_d == 0) || end >= n {
+                                return None;
+                            }
+                            Some((val, end))
+                        };
+                        if let (Some((v0, end0)), Some((v1, end1)), Some((v2, end2))) = (
+                            parse_run(curs[0] - p_pre),
+                            parse_run(curs[1] - p_pre),
+                            parse_run(curs[2] - p_pre),
+                        ) {
+                            let d_after = at(end0);
+                            if end0 > curs[0] && at(end1) == d_after && at(end2) == d_after {
+                                let d01 = v0 - v1;
+                                let d12 = v1 - v2;
+                                if d01 != 0 && d01 == d12 {
+                                    let v_next = v0 + d01;
+                                    if !(0..=999_999).contains(&v_next) {
+                                        break;
+                                    }
+                                    let s_next = v_next.to_string();
+                                    let sb = s_next.as_bytes();
+                                    let mut next_tids = [0u32; 6];
+                                    let mut all_valid = sb.len() <= 6;
+                                    for (i, &ch) in sb.iter().enumerate().take(6) {
+                                        if let Some(tid) = tbl.id_for_num((ch - b'0') as usize) {
+                                            if (tid as usize) < vocab_size {
+                                                next_tids[i] = tid;
+                                            } else {
+                                                all_valid = false;
+                                            }
+                                        } else {
+                                            all_valid = false;
+                                        }
+                                    }
+                                    if !all_valid
+                                        || sb.len() <= p_pre
+                                        || !(0..p_pre)
+                                            .all(|off| next_tids[off] == at(n - p_pre + off))
+                                    {
+                                        break;
+                                    }
+                                    let rem_digs = &next_tids[p_pre..sb.len()];
+                                    if out.len() + rem_digs.len() > max_ext {
+                                        if out.len() >= 4 {
+                                            out.pop();
+                                        }
+                                        break;
+                                    }
+                                    let start0 = curs[0] - p_pre;
+                                    let len0 = end0 - start0;
+                                    let is_key_advance = p_pre == 0
+                                        && sb.len() <= 4
+                                        && cur_nv.is_some_and(|nv| {
+                                            nv.len == len0 && slice_matches(start0, nv)
+                                        });
+                                    out.extend_from_slice(rem_digs);
+                                    if is_key_advance {
+                                        let mut toks4 = [0u32; 4];
+                                        for (i, &t) in next_tids.iter().enumerate().take(sb.len()) {
+                                            toks4[i] = t;
+                                        }
+                                        let mut j_rev = (m_act - 1).min(7);
+                                        while j_rev >= 1 {
+                                            old_vars[j_rev] = old_vars[j_rev - 1];
+                                            j_rev -= 1;
+                                        }
+                                        old_vars[0] = cur_nv;
+                                        cur_nv = Some(VarSlice4 {
+                                            len: sb.len(),
+                                            toks: toks4,
+                                        });
+                                    }
+                                    curs[0] = end0;
+                                    curs[1] = end1;
+                                    curs[2] = end2;
+                                    let mut next_m = m_act;
+                                    for (j_idx, c_j) in
+                                        curs.iter_mut().enumerate().take(m_act).skip(3)
+                                    {
+                                        if *c_j >= p_pre {
+                                            if let Some((_, ej)) = parse_run(*c_j - p_pre) {
+                                                if at(ej) == d_after {
+                                                    *c_j = ej;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        next_m = j_idx;
+                                        break;
+                                    }
+                                    m_act = next_m;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Rule 2: Invariant template token across recent occurrences.
         let t0 = at(curs[0]);
         if at(curs[1]) == t0 && (m_act < 3 || at(curs[2]) == t0) {
@@ -1108,7 +1252,12 @@ pub fn extrapolate_gapped_or_min_suffix_with_decimal_1709(
             if delta != 0 && delta == (v1 - v2) && delta.abs() <= 16 {
                 let vn = v0 + delta;
                 if vn >= 0 && (vn as usize) < vocab_size {
-                    next_step_tok = Some(vn as u32);
+                    let digit_escape = decimal_table.is_some_and(|t| {
+                        t.num_for_id(at(curs[0])).is_some() && t.num_for_id(vn as u32).is_none()
+                    });
+                    if !digit_escape {
+                        next_step_tok = Some(vn as u32);
+                    }
                 }
             }
             if next_step_tok.is_none() {
@@ -1716,6 +1865,90 @@ mod tests {
             assert!(super::extrapolate_decimal_series_1675(&rand_stream[..end], &tbl).is_none());
         }
     }
+
+    #[test]
+    fn red_green_1712_qwen38_single_digit_bpe_multidigit_progression_and_rollover() {
+        // Simulate Qwen3.8 `\p{N}` single-digit BPE where `'0'..'9'` -> tokens `15..=24`
+        // (and token `25` is ASCII `':'`, NOT `'10'`!).
+        let tbl = super::DecimalTokenTable1675::from_roundtrip_callbacks(
+            248_044,
+            &[],
+            |s| {
+                let b = s.as_bytes();
+                if b.len() == 1 && b[0].is_ascii_digit() {
+                    Some(vec![15 + u32::from(b[0] - b'0')])
+                } else {
+                    Some(b.iter().map(|&c| 15 + u32::from(c - b'0')).collect())
+                }
+            },
+            |id| {
+                if (15..=24).contains(&id) {
+                    vec![b'0' + (id - 15) as u8]
+                } else {
+                    vec![b':']
+                }
+            },
+            |_| false,
+        );
+        assert!(tbl.is_single_digit_bpe());
+
+        let cats = [6918u32, 18549, 31151, 19639];
+        let enc_num = |mut v: usize| -> Vec<u32> { s_digits(&mut v) };
+        fn s_digits(v: &mut usize) -> Vec<u32> {
+            v.to_string()
+                .bytes()
+                .map(|c| 15 + u32::from(c - b'0'))
+                .collect()
+        }
+        let build_obj = |id: usize| -> Vec<u32> {
+            let mut t = vec![35607u32, 306, 763];
+            t.extend(enc_num(id));
+            t.extend([1288, 591, 3147, 1163, 62]);
+            t.extend(enc_num(id));
+            t.extend([2129, 5298, 3147, cats[(id - 1) % 4], 2129, 927, 763]);
+            t.extend(enc_num(id * 7));
+            t.extend([
+                1288,
+                2932,
+                763,
+                if (id & 1) == 0 { 1802 } else { 3721 },
+                1288,
+                13679,
+                35580,
+                83,
+                16,
+                2129,
+                83,
+                17,
+                1293,
+            ]);
+            t
+        };
+
+        let mut full = Vec::new();
+        for id in 1..=25 {
+            full.extend(build_obj(id));
+        }
+        // Test right across the `id = 19 -> 20` carry rollover (`'1','9' -> '2','0'`, NEVER `':' = 25`!)
+        // and `value = 133 -> 140` (`3`-digit progression)!
+        let mut prefix = Vec::new();
+        for id in 1..=19 {
+            prefix.extend(build_obj(id));
+        }
+        prefix.extend([35607, 306, 763]); // start of object 20 right before `"id": 20`!
+        let expected_next = &full[prefix.len()..prefix.len() + 31];
+        let (prop, _m) = super::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+            &prefix,
+            &[],
+            1,
+            5,
+            31,
+            248_044,
+            Some(&tbl),
+        )
+        .expect("must synthesize across 19 -> 20 rollover and 133 -> 140 value");
+        assert_eq!(prop.as_slice(), expected_next);
+    }
 }
 
 /// Issue `#1675`: Compact (`~16 KiB <= 64 KiB`, `+0 B` VRAM) host-only `0..=999` canonical
@@ -1835,6 +2068,15 @@ impl DecimalTokenTable1675 {
     #[inline]
     pub fn registered_count(&self) -> u16 {
         self.registered
+    }
+
+    /// True when the tokenizer splits numbers into single ASCII digits (`'0'..'9'` all 1-token,
+    /// `'10'` multi-token, e.g. `\p{N}` pre-tokenized `Qwen3.8-Flash-Next`).
+    #[inline]
+    pub fn is_single_digit_bpe(&self) -> bool {
+        self.registered == 10
+            && self.id_for_num(10).is_none()
+            && (0..10).all(|d| self.id_for_num(d).is_some())
     }
 
     #[inline]

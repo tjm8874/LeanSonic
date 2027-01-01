@@ -571,34 +571,77 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8192);
-            let spec_k = spec_opt
-                .or_else(|| {
+            let n_seqs = env::var("LEANSONIC_SEQS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
+            script_bitsets.prewarm_for_mode(
+                script_filter,
+                leansonic_core::qwen38_gpu::Q38_VOCAB,
+                |id| tok.is_special_token(id),
+                |id| tok.decode_token_bytes(id),
+            );
+            if n_seqs > 1 {
+                let gpu = Qwen38GpuEngine::load_from_dir_for_spec(dir, max_ctx, true, false)?;
+                let backend: Arc<dyn ServingBackend> =
+                    crate::serve_qwen38::Qwen38BatchServingBackend::start(
+                        gpu,
+                        tok,
+                        effort,
+                        n_seqs,
+                        script_filter,
+                        script_bitsets,
+                    )?;
+                let salt_cap = max_ctx.saturating_mul(n_seqs.max(16));
+                return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                    &host,
+                    port,
+                    "qwen3.8-flash-next",
+                    backend,
+                    admission_policy,
+                    salt_cap,
+                )
+                .map_err(|e| format!("server I/O error: {e}"));
+            }
+            let explicit_spec = if spec_auto {
+                None
+            } else {
+                spec_opt.or_else(|| {
                     env::var("LEANSONIC_SPEC_K")
                         .ok()
                         .and_then(|s| s.parse().ok())
                 })
-                .unwrap_or(0)
-                .min(7);
+            };
             let want_dmtp = drafter_path
                 .as_deref()
                 .map(Path::new)
                 .filter(|p| Qwen38DmtpDrafter::is_dmtp_dir(p));
-            let spec_k = if want_dmtp.is_some() && spec_k == 0 {
-                7
-            } else {
-                spec_k
-            };
-            let gpu = Qwen38GpuEngine::load_from_dir_for_spec(
+            let spec_k = leansonic_core::generated_low_ir::q38_cli_spec_auto_k_1712_ir(
+                spec_auto,
+                want_dmtp.is_some(),
+                explicit_spec.unwrap_or(0) as u64,
+            ) as usize;
+            let gpu = Qwen38GpuEngine::load_from_dir_for_spec_and_dmtp(
                 dir,
                 max_ctx,
                 true,
                 spec_k > 0 || want_dmtp.is_some(),
+                want_dmtp.is_some(),
             )?;
+            let mtp_extra_reserve = if want_dmtp.is_some() {
+                leansonic_core::generated_spec::Q38_DMTP_EXTRA_VRAM_RESERVE_BYTES_1712_SSOT
+            } else {
+                128 << 20
+            };
             let mtp_opt = if spec_k > 0
                 && gpu.supports_batched_verify()
                 && Qwen38MtpDrafter::has_mtp_weights(&gpu)
             {
-                Some(Qwen38MtpDrafter::load_for_engine(&gpu)?)
+                Some(Qwen38MtpDrafter::load_for_engine_with_reserve(
+                    &gpu,
+                    mtp_extra_reserve,
+                )?)
             } else {
                 None
             };
@@ -608,13 +651,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
                 None
             };
             let active_spec = if mtp_opt.is_some() { spec_k } else { 0 };
-            let script_bitsets = Arc::new(leansonic_core::serving::CjkScriptBitsetCache::new());
-            script_bitsets.prewarm_for_mode(
-                script_filter,
-                leansonic_core::qwen38_gpu::Q38_VOCAB,
-                |id| tok.is_special_token(id),
-                |id| tok.decode_token_bytes(id),
-            );
             let device_name = gpu.ctx.device_name.clone();
             let backend: Arc<dyn ServingBackend> = Arc::new(QwenGpuServingBackend {
                 gpu: Mutex::new((
