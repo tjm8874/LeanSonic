@@ -646,6 +646,22 @@ impl SwaGqaDenseNvfp4Engine {
         })
     }
 
+    /// Remaining context headroom (`max_ctx - slot_pos[slot]`) for multi-slot suffix-skip guards (`#1740`).
+    #[inline]
+    pub fn slot_rem_ctx_1740(&self, slot: usize) -> usize {
+        self.slot_pos
+            .get(slot)
+            .map_or(0, |&p| self.max_ctx.saturating_sub(p))
+    }
+
+    /// Runtime toggle for `C = 2` shared 32-row NVFP4 DFlash-2 tree pass (`#1740`, default enabled).
+    #[inline]
+    pub fn mg_df2_c2_tree_default_enabled_1740() -> bool {
+        std::env::var("LEANSONIC_MG_DF2_C2_TREE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    }
+
     /// Runs one concurrent batched DFlash-2 draft + adaptive block-K target verify cycle (`C = 1..=16`).
     /// Adaptive `verify_k`: `16` for `C <= 4`, `8` for `C = 5..=8`, `4` for `C = 9..=16`, keeping
     /// target verify `B = C * verify_k <= 64`, reading drafter + `lm_head` + `fc` weights ONCE!
@@ -653,6 +669,25 @@ impl SwaGqaDenseNvfp4Engine {
         &mut self,
         slots: &[usize],
         anchors: &[u32],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        self.decode_batch_slots_df2_with_copy_1740(
+            slots,
+            anchors,
+            None,
+            Self::mg_df2_c2_tree_default_enabled_1740(),
+        )
+    }
+
+    /// Issue `#1740` (`basalt#5771`, `TensorFold#12910`): Multi-slot DFlash-2 decode supporting:
+    /// - Per-slot suffix-skip neural drafting (`u_miss == 0` skips 5L drafter + `lm_head` completely;
+    ///   `1 <= u_miss < n_slots` drafts ONLY missing slots while keeping all `n_slots` in packed verify!),
+    /// - `C = 2` shared 32-row (`2 x 16`) tree verification pass + ascending non-clobber KV/tap compaction.
+    pub fn decode_batch_slots_df2_with_copy_1740(
+        &mut self,
+        slots: &[usize],
+        anchors: &[u32],
+        pre_copied: Option<&[Option<Vec<u32>>]>,
+        allow_c2_tree: bool,
     ) -> Result<Vec<Vec<u32>>, String> {
         let _ = self.ctx.bind_current();
         let n_slots = slots.len();
@@ -666,6 +701,7 @@ impl SwaGqaDenseNvfp4Engine {
             ));
         }
         let verify_k = mg_df2_adaptive_verify_k_v370_ir(n_slots as u64) as usize;
+        let n_draft = verify_k - 1;
         let b = n_slots * verify_k; // ALWAYS <= 64!
         let stream = self.ctx.compute_stream;
         let lg_ptr = self
@@ -674,8 +710,120 @@ impl SwaGqaDenseNvfp4Engine {
             .ok_or("batch_logits_buf not initialized")?
             .ptr;
 
-        // 1. Batched 5L DFlash-2 draft ONCE across all `n_slots` active slots!
-        {
+        let mut miss_logical = [0usize; 16];
+        let mut miss_slots = [0usize; 16];
+        let mut miss_anchors = [0u32; 16];
+        let mut u_miss = 0usize;
+        let mut host_tok_ids = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        for i in 0..n_slots {
+            let base = i * verify_k;
+            if let Some(hit) = pre_copied
+                .and_then(|arr| arr.get(i))
+                .and_then(|opt| opt.as_deref())
+                .filter(|v| v.len() >= n_draft)
+            {
+                host_tok_ids[base] = anchors[i] as i32;
+                for k in 0..n_draft {
+                    host_tok_ids[base + 1 + k] = hit[k] as i32;
+                }
+            } else {
+                miss_logical[u_miss] = i;
+                miss_slots[u_miss] = slots[i];
+                miss_anchors[u_miss] = anchors[i];
+                u_miss += 1;
+            }
+        }
+
+        let apply_copy_skip = crate::generated_low_ir::mg_df2_apply_copy_skip_batch_1740_ir(
+            u_miss as u64,
+            n_slots as u64,
+            verify_k as u64,
+        );
+        let c2_tree_active = crate::generated_low_ir::mg_df2_c2_tree_enabled_1740_ir(
+            n_slots as u64,
+            verify_k as u64,
+            self.basin_cfg.is_some(),
+            allow_c2_tree && !apply_copy_skip,
+        );
+        let mut tree_meta_ptr: CUdeviceptr = 0;
+
+        // 1. Zero-draft (`u_miss == 0`), compact partial-miss (`verify_k < 16`), or full `n_slots` draft!
+        if apply_copy_skip && u_miss == 0 {
+            unsafe {
+                self.tok_ids_buf
+                    .copy_from_host_bytes_fenced(core::slice::from_raw_parts(
+                        host_tok_ids.as_ptr().cast::<u8>(),
+                        b * 4,
+                    ))?;
+            }
+        } else if apply_copy_skip {
+            unsafe {
+                self.tok_ids_buf
+                    .copy_from_host_bytes_fenced(core::slice::from_raw_parts(
+                        host_tok_ids.as_ptr().cast::<u8>(),
+                        b * 4,
+                    ))?;
+            }
+            let mut df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
+            let res: Result<(), String> = (|| {
+                if u_miss == 1 && verify_k == DF2_BLOCK {
+                    df2.draft_block_slot(
+                        &self.ctx,
+                        stream,
+                        miss_slots[0],
+                        miss_anchors[0],
+                        self.use_graph,
+                        &self.embed_tokens,
+                        &self.lm_head,
+                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        |s, wg, wu, x, mp, m, k, bb| {
+                            self.launch_nvfp4_swiglu(s, wg, wu, x, mp, m, k, bb)
+                        },
+                        |s, w, x, y, m, k, bb| {
+                            self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb)
+                        },
+                    )?;
+                } else {
+                    df2.draft_block_batch(
+                        &self.ctx,
+                        stream,
+                        &miss_slots[..u_miss],
+                        &miss_anchors[..u_miss],
+                        verify_k,
+                        lg_ptr,
+                        df2.draft_ids_buf.ptr,
+                        false,
+                        &self.embed_tokens,
+                        &self.lm_head,
+                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        |s, wg, wu, x, mp, m, k, bb| {
+                            self.launch_nvfp4_swiglu(s, wg, wu, x, mp, m, k, bb)
+                        },
+                        |s, w, x, y, m, k, bb| {
+                            self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb)
+                        },
+                    )?;
+                }
+                for (m, &logical_idx) in miss_logical[..u_miss].iter().enumerate() {
+                    let src_off = (m * verify_k * 4) as u64;
+                    let dst_off = (logical_idx * verify_k * 4) as u64;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                self.tok_ids_buf.ptr + dst_off,
+                                df2.draft_ids_buf.ptr + src_off,
+                                verify_k * 4,
+                                stream,
+                            ),
+                            "cuMemcpyDtoDAsync(batch_df2_partial_miss_1740)",
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            self.df2 = Some(df2);
+            res?;
+        } else {
             let mut df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
             let res: Result<(), String> = if mg_is_single_row_1236_ir(n_slots as u64) {
                 df2.draft_block_slot(
@@ -704,6 +852,9 @@ impl SwaGqaDenseNvfp4Engine {
                     )
                 }
             } else {
+                if c2_tree_active {
+                    tree_meta_ptr = df2.tree_meta_buf.ptr;
+                }
                 df2.draft_block_batch(
                     &self.ctx,
                     stream,
@@ -712,6 +863,7 @@ impl SwaGqaDenseNvfp4Engine {
                     verify_k,
                     lg_ptr,
                     self.tok_ids_buf.ptr,
+                    c2_tree_active,
                     &self.embed_tokens,
                     &self.lm_head,
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
@@ -770,6 +922,7 @@ impl SwaGqaDenseNvfp4Engine {
             true,
             false,
             false,
+            tree_meta_ptr,
         )?;
 
         // 4. Final RMSNorm (`centered=0`) + SINGLE LM Head + Argmax across all `B <= 64` rows!
@@ -839,25 +992,125 @@ impl SwaGqaDenseNvfp4Engine {
                 ))?;
         }
 
+        let mut tree_parent_i32 = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        if c2_tree_active {
+            let df2_ref = self.df2.as_ref().ok_or("DFlash-2 not loaded")?;
+            unsafe {
+                df2_ref
+                    .tree_parent_buf
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        tree_parent_i32.as_mut_ptr().cast::<u8>(),
+                        b * 4,
+                    ))?;
+            }
+        }
+
         let mut accepted_all: Vec<Vec<u32>> = Vec::with_capacity(n_slots);
-        let mut commit_items: Vec<(usize, usize, usize)> = Vec::with_capacity(n_slots);
+        let mut commit_row_vecs: Vec<Vec<usize>> = Vec::with_capacity(n_slots);
+        let kv_row_bytes = MG_KV_DIM * 2;
         for (i, &s) in slots.iter().enumerate() {
             let base = i * verify_k;
+            let pos_before_s = self.slot_pos[s];
             let mut acc = Vec::with_capacity(verify_k);
-            let mut all_matched = true;
-            for k in 0..(verify_k - 1) {
-                let t_tok = target_i32[base + k] as u32;
-                acc.push(t_tok);
-                if t_tok != (draft_i32[base + k + 1] as u32) {
-                    all_matched = false;
-                    break;
+            let mut acc_rows = Vec::with_capacity(verify_k);
+            if c2_tree_active {
+                let mut cur_u = 0usize;
+                let mut local_us = Vec::with_capacity(verify_k);
+                loop {
+                    let t_tok = target_i32[base + cur_u] as u32;
+                    acc.push(t_tok);
+                    acc_rows.push(base + cur_u);
+                    local_us.push(cur_u);
+                    let mut next_u: Option<usize> = None;
+                    for cand_u in (cur_u + 1)..verify_k {
+                        if tree_parent_i32[base + cand_u] == (cur_u as i32)
+                            && (draft_i32[base + cand_u] as u32) == t_tok
+                        {
+                            next_u = Some(cand_u);
+                            break;
+                        }
+                    }
+                    match next_u {
+                        Some(nu) => cur_u = nu,
+                        None => break,
+                    }
+                }
+                // Strictly ascending non-clobber KV compaction (`mg_df2_compaction_src_gt_prev_dst_1740`):
+                for (r, &u_r) in local_us.iter().enumerate() {
+                    if u_r > r {
+                        let full_src_off =
+                            ((s * self.gpu_full_cap + pos_before_s + u_r) * kv_row_bytes) as u64;
+                        let full_dst_off =
+                            ((s * self.gpu_full_cap + pos_before_s + r) * kv_row_bytes) as u64;
+                        for fi in 0..MG_FULL_LAYERS {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        self.full_k[fi].ptr + full_dst_off,
+                                        self.full_k[fi].ptr + full_src_off,
+                                        kv_row_bytes,
+                                        stream,
+                                    ),
+                                    "cuMemcpyDtoDAsync(tree_compact_full_k_1740)",
+                                )?;
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        self.full_v[fi].ptr + full_dst_off,
+                                        self.full_v[fi].ptr + full_src_off,
+                                        kv_row_bytes,
+                                        stream,
+                                    ),
+                                    "cuMemcpyDtoDAsync(tree_compact_full_v_1740)",
+                                )?;
+                            }
+                        }
+                        let swa_src_slot = (pos_before_s + u_r) % self.swa_ring_cap;
+                        let swa_dst_slot = (pos_before_s + r) % self.swa_ring_cap;
+                        let swa_src_off =
+                            ((s * self.swa_ring_cap + swa_src_slot) * kv_row_bytes) as u64;
+                        let swa_dst_off =
+                            ((s * self.swa_ring_cap + swa_dst_slot) * kv_row_bytes) as u64;
+                        for si in 0..MG_SWA_LAYERS {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        self.swa_k[si].ptr + swa_dst_off,
+                                        self.swa_k[si].ptr + swa_src_off,
+                                        kv_row_bytes,
+                                        stream,
+                                    ),
+                                    "cuMemcpyDtoDAsync(tree_compact_swa_k_1740)",
+                                )?;
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        self.swa_v[si].ptr + swa_dst_off,
+                                        self.swa_v[si].ptr + swa_src_off,
+                                        kv_row_bytes,
+                                        stream,
+                                    ),
+                                    "cuMemcpyDtoDAsync(tree_compact_swa_v_1740)",
+                                )?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut all_matched = true;
+                for k in 0..(verify_k - 1) {
+                    let t_tok = target_i32[base + k] as u32;
+                    acc.push(t_tok);
+                    acc_rows.push(base + k);
+                    if t_tok != (draft_i32[base + k + 1] as u32) {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                if all_matched {
+                    acc.push(target_i32[base + verify_k - 1] as u32);
+                    acc_rows.push(base + verify_k - 1);
                 }
             }
-            if all_matched {
-                acc.push(target_i32[base + verify_k - 1] as u32);
-            }
             let n_acc = acc.len();
-            let pos_before_s = self.slot_pos[s];
             self.slot_pos[s] += n_acc;
             self.slot_full_pos[s] += n_acc;
             if s == 0 {
@@ -865,14 +1118,19 @@ impl SwaGqaDenseNvfp4Engine {
                 self.full_pos = self.slot_full_pos[0];
                 self.written_high_water = self.written_high_water.max(pos_before_s + verify_k);
             }
-            commit_items.push((s, base, n_acc));
+            commit_row_vecs.push(acc_rows);
             accepted_all.push(acc);
         }
+        let commit_refs: Vec<(usize, &[usize])> = slots
+            .iter()
+            .copied()
+            .zip(commit_row_vecs.iter().map(Vec::as_slice))
+            .collect();
         let mut df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
-        let commit_res = df2.commit_context_taps_batch(
+        let commit_res = df2.commit_context_taps_batch_rows_1740(
             &self.ctx,
             stream,
-            &commit_items,
+            &commit_refs,
             |st, w, x, y, m, k, bb| self.launch_nvfp4_gemv(st, w, x, y, m, k, bb),
         );
         self.df2 = Some(df2);

@@ -308,6 +308,8 @@ pub(crate) struct MuseGlimmerDflash2Gpu {
     commit_src_rows_buf: DeviceBuf, // [64] I32
     commit_slots_buf: DeviceBuf,    // [64] I32
     commit_pos_buf: DeviceBuf,      // [64] I32
+    pub tree_meta_buf: DeviceBuf,   // [64] U32 `(anc_mask << 16) | depth` (#1740)
+    pub tree_parent_buf: DeviceBuf, // [64] I32 `parent_idx` (#1740)
     pub ctx_len: usize,
     /// Issue `#1548`: Monotonic exclusive write high-water mark for slot-0 DFlash-2 SWA KV ring
     /// (updated ONLY on actual KV commits; never lowered by `set_ctx_len_slot0` or `rollback_slot`).
@@ -425,6 +427,8 @@ impl MuseGlimmerDflash2Gpu {
         let commit_src_rows_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
         let commit_slots_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
         let commit_pos_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
+        let tree_meta_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
+        let tree_parent_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
         let mut w_u8_arr = [0u64; 10];
         let mut w_sc_arr = [0u64; 10];
         let mut w_sc2_arr = [0f32; 10];
@@ -521,6 +525,8 @@ impl MuseGlimmerDflash2Gpu {
             commit_src_rows_buf,
             commit_slots_buf,
             commit_pos_buf,
+            tree_meta_buf,
+            tree_parent_buf,
             ctx_len: 0,
             written_high_water_slot0: 0,
             max_slots: n_slots,
@@ -1138,13 +1144,13 @@ impl MuseGlimmerDflash2Gpu {
 
     /// Batched multi-slot tap commit: gathers all accepted taps across `C` slots into ONE contiguous
     /// batch (`<= 64` rows) and runs `fc + hidden_norm + 5*(k_proj + v_proj)` ONCE!
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn commit_context_taps_batch<F>(
         &mut self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
         items: &[(usize, usize, usize)], // (slot, tap_row_off, n_acc)
-        mut launch_nvfp4: F,
+        launch_nvfp4: F,
     ) -> Result<(), String>
     where
         F: FnMut(
@@ -1181,6 +1187,107 @@ impl MuseGlimmerDflash2Gpu {
                 }
             }
         }
+        self.commit_context_taps_gathered(
+            ctx,
+            stream,
+            &src_rows,
+            &dst_slots,
+            &dst_pos,
+            total,
+            launch_nvfp4,
+        )
+    }
+
+    /// Batched multi-slot tap commit accepting explicit accepted row indices per slot (`Issue #1740`),
+    /// supporting non-contiguous tree paths `[base + u_0, ..., base + u_{m-1}]` with zero extra tap copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_context_taps_batch_rows_1740<F>(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        items: &[(usize, &[usize])],
+        launch_nvfp4: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+    {
+        if items.len() == 1 {
+            let (s, rows) = items[0];
+            if rows.is_empty() {
+                return Ok(());
+            }
+            if rows.windows(2).all(|w| w[1] == w[0] + 1) {
+                return self.commit_context_taps_slot(
+                    ctx,
+                    stream,
+                    s,
+                    rows[0],
+                    rows.len(),
+                    launch_nvfp4,
+                );
+            }
+        }
+        let mut src_rows = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        let mut dst_slots = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        let mut dst_pos = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        let mut total = 0usize;
+        for &(s, rows) in items {
+            let base_p = self.slot_ctx_len[s];
+            for (k, &row) in rows.iter().enumerate() {
+                src_rows[total] = row as i32;
+                dst_slots[total] = s as i32;
+                dst_pos[total] = (base_p + k) as i32;
+                total += 1;
+            }
+            self.slot_ctx_len[s] += rows.len();
+            if s == 0 {
+                self.ctx_len = self.slot_ctx_len[0];
+                if !rows.is_empty() {
+                    self.written_high_water_slot0 = self.written_high_water_slot0.max(self.ctx_len);
+                }
+            }
+        }
+        self.commit_context_taps_gathered(
+            ctx,
+            stream,
+            &src_rows,
+            &dst_slots,
+            &dst_pos,
+            total,
+            launch_nvfp4,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_context_taps_gathered<F>(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        src_rows: &[i32; MG_DF2_BATCH_LOGITS_CAP_SSOT],
+        dst_slots: &[i32; MG_DF2_BATCH_LOGITS_CAP_SSOT],
+        dst_pos: &[i32; MG_DF2_BATCH_LOGITS_CAP_SSOT],
+        total: usize,
+        mut launch_nvfp4: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+    {
         if !mg_non_empty_1236_ir(total as u64) {
             return Ok(());
         }
@@ -2206,7 +2313,10 @@ impl MuseGlimmerDflash2Gpu {
             };
             let mut n_draft_arg: i32 = DF2_N_DRAFT as i32;
             let mut probs_ptr: CUdeviceptr = self.draft_probs_buf.ptr;
-            let mut params: [*mut c_void; 9] = [
+            let mut null_tmeta: CUdeviceptr = 0;
+            let mut null_tpar: CUdeviceptr = 0;
+            let mut en_tree: i32 = 0;
+            let mut params: [*mut c_void; 12] = [
                 (&mut anc as *mut i32).cast(),
                 (&mut cp as *mut CUdeviceptr).cast(),
                 (&mut gp as *mut CUdeviceptr).cast(),
@@ -2216,6 +2326,9 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut anc_opt as *mut CUdeviceptr).cast(),
                 (&mut n_draft_arg as *mut i32).cast(),
                 (&mut probs_ptr as *mut CUdeviceptr).cast(),
+                (&mut null_tmeta as *mut CUdeviceptr).cast(),
+                (&mut null_tpar as *mut CUdeviceptr).cast(),
+                (&mut en_tree as *mut i32).cast(),
             ];
             unsafe {
                 check_cu(
@@ -2252,6 +2365,7 @@ impl MuseGlimmerDflash2Gpu {
         verify_k: usize,
         logits_scratch_ptr: CUdeviceptr, // >= C * (verify_k - 1) * MG_VOCAB * 4
         out_tok_ids_ptr: CUdeviceptr,    // >= C * verify_k * 4
+        enable_tree: bool,
         target_embed: &Nvfp4WeightGpu,
         target_lm_head: &Nvfp4WeightGpu,
         mut launch_nvfp4: F1,
@@ -2771,7 +2885,10 @@ impl MuseGlimmerDflash2Gpu {
             let mut anc_ptr = self.batch_anchors_buf.ptr;
             let mut nd = n_draft as i32;
             let mut null_probs: CUdeviceptr = 0;
-            let mut params: [*mut c_void; 9] = [
+            let mut tmeta_ptr: CUdeviceptr = self.tree_meta_buf.ptr;
+            let mut tpar_ptr: CUdeviceptr = self.tree_parent_buf.ptr;
+            let mut en_tree: i32 = i32::from(enable_tree);
+            let mut params: [*mut c_void; 12] = [
                 (&mut anc as *mut i32).cast(),
                 (&mut cp as *mut CUdeviceptr).cast(),
                 (&mut gp as *mut CUdeviceptr).cast(),
@@ -2781,6 +2898,9 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut anc_ptr as *mut CUdeviceptr).cast(),
                 (&mut nd as *mut i32).cast(),
                 (&mut null_probs as *mut CUdeviceptr).cast(),
+                (&mut tmeta_ptr as *mut CUdeviceptr).cast(),
+                (&mut tpar_ptr as *mut CUdeviceptr).cast(),
+                (&mut en_tree as *mut i32).cast(),
             ];
             unsafe {
                 check_cu(

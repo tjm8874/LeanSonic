@@ -8111,24 +8111,58 @@ extern "C" __global__ void __launch_bounds__(512) mg_df2_select(
     int32_t* __restrict__ draft_ids_base,  // [n_slots * (n_draft + 1)]
     const int32_t* __restrict__ anchors_opt,
     int n_draft,
-    float* __restrict__ draft_probs_opt) { // optional [n_draft] top-16 softmax prob (#1260)
+    float* __restrict__ draft_probs_opt,   // optional [n_draft] top-16 softmax prob (#1260)
+    uint32_t* __restrict__ tree_meta_base, // optional [n_slots * (n_draft + 1)] `(anc_mask << 16) | depth` (#1740)
+    int32_t* __restrict__ tree_parent_base,// optional [n_slots * (n_draft + 1)] `parent_idx` (#1740)
+    int enable_tree) {                     // `1` for C=2 shared 32-row tree pass (#1740), `0` for linear
     const int slot_i = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int anchor = (anchors_opt != nullptr) ? anchors_opt[slot_i] : anchor_single;
+    const int win_len = n_draft + 1;
     const int32_t* cand = cand_base + static_cast<size_t>(slot_i * n_draft) * 32;
     const float* g = g_base + static_cast<size_t>(slot_i * n_draft) * kDfRank;
-    int32_t* draft_ids = draft_ids_base + static_cast<size_t>(slot_i) * (n_draft + 1);
+    int32_t* draft_ids = draft_ids_base + static_cast<size_t>(slot_i) * win_len;
+    uint32_t* tree_meta_depths = (tree_meta_base != nullptr)
+        ? (tree_meta_base + static_cast<size_t>(slot_i) * win_len)
+        : nullptr;
+    uint32_t* tree_meta_yblk = (tree_meta_base != nullptr)
+        ? (tree_meta_base + 32 + static_cast<size_t>(slot_i) * 8)
+        : nullptr;
+    int32_t* tree_parent = (tree_parent_base != nullptr)
+        ? (tree_parent_base + static_cast<size_t>(slot_i) * win_len)
+        : nullptr;
+
+    constexpr int kTreeNodes = leansonic::verified::kMgDf2TreeNodesPerStream1740;
+    constexpr int kMainCapAlt = leansonic::verified::kMgDf2TreeMainCapWithAlt1740;
+    constexpr int kAltMarginX100 = leansonic::verified::kMgDf2TreeAltMarginMaxX100_1740;
 
     __shared__ float s_sc[16];
     __shared__ int s_id[16];
     __shared__ int s_prev;
+    __shared__ int s_lin_id[kTreeNodes];
+    __shared__ int s_alt_id[3];
+    __shared__ int s_alt0_child;
+    __shared__ int s_extra_tok[4];
+    __shared__ int s_extra_par_kind[4];
+    __shared__ int s_chain_cnt[2];
+    __shared__ int s_chain_dstart[2];
+    __shared__ int s_chain_anc_len[2];
+    __shared__ uint32_t s_depths[kTreeNodes];
 
     if (threadIdx.x == 0) {
         s_prev = anchor;
         draft_ids[0] = anchor;
+        s_lin_id[0] = anchor;
+        s_alt_id[0] = -1;
+        s_alt_id[1] = -1;
+        s_alt_id[2] = -1;
+        s_alt0_child = -1;
     }
     __syncthreads();
+
+    const bool can_tree = (enable_tree != 0) && (win_len == kTreeNodes) && (slot_i < 2) &&
+                          (tree_meta_depths != nullptr) && (tree_parent != nullptr);
 
     for (int d = 0; d < n_draft; ++d) {
         const int prev = s_prev;
@@ -8167,6 +8201,24 @@ extern "C" __global__ void __launch_bounds__(512) mg_df2_select(
             const int chosen = s_id[best];
             s_prev = chosen;
             draft_ids[d + 1] = chosen;
+            if (d + 1 < kTreeNodes) {
+                s_lin_id[d + 1] = chosen;
+            }
+            if (can_tree && d < 3 && chosen >= 0 && chosen < kDfVocab) {
+                int best2 = -1;
+                float bv2 = -3.0e38f;
+                for (int c = 0; c < 16; ++c) {
+                    const int id_c = s_id[c];
+                    if (c == best || id_c < 0 || id_c >= kDfVocab || id_c == chosen) continue;
+                    if (s_sc[c] > bv2) {
+                        bv2 = s_sc[c];
+                        best2 = c;
+                    }
+                }
+                if (best2 >= 0 && ((bv - bv2) * 100.0f <= static_cast<float>(kAltMarginX100))) {
+                    s_alt_id[d] = s_id[best2];
+                }
+            }
             if (draft_probs_opt != nullptr && slot_i == 0) {
                 float sum_exp = 0.0f;
                 for (int c = 0; c < 16; ++c) {
@@ -8177,6 +8229,167 @@ extern "C" __global__ void __launch_bounds__(512) mg_df2_select(
             }
         }
         __syncthreads();
+    }
+
+    // Issue `#1740` (`TensorFold#12910`): 2-Stream Shared 32-Row Tree Builder + Zero-Pass Linear Fallback.
+    if (!can_tree) {
+        if (static_cast<int>(threadIdx.x) < win_len) {
+            const int t = static_cast<int>(threadIdx.x);
+            if (tree_meta_depths != nullptr) {
+                tree_meta_depths[t] = static_cast<uint32_t>(t);
+            }
+            if (tree_parent != nullptr) {
+                tree_parent[t] = t - 1;
+            }
+        }
+        if (threadIdx.x == 0 && tree_meta_yblk != nullptr && slot_i < 2 && win_len == kTreeNodes) {
+            tree_meta_yblk[0] = 0u | (8u << 8) | (0u << 16);
+            tree_meta_yblk[1] = 0u;
+            tree_meta_yblk[2] = 8u | (8u << 8) | (8u << 16);
+            tree_meta_yblk[3] = 0u;
+            tree_meta_yblk[4] = 0u;
+            tree_meta_yblk[5] = 0u;
+            tree_meta_yblk[6] = 0u;
+            tree_meta_yblk[7] = 0u;
+        }
+        return;
+    }
+
+    // Optional 1-step bilinear continuation `alt0 -> alt0_child` using existing `cand[1]` & `g[1]`.
+    if (s_alt_id[0] >= 0 && n_draft >= 2) {
+        const int alt0 = s_alt_id[0];
+        const int cid1 = cand[1 * 32 + warp];
+        const bool vc1 = (cid1 >= 0 && cid1 < kDfVocab);
+        const float raw1 = vc1 ? __int_as_float(cand[1 * 32 + 16 + warp]) : -3.0e38f;
+        float acc1 = 0.0f;
+        if (vc1) {
+            const float* g1 = g + 1 * kDfRank;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int pi = lane * 4 + j;
+                const uint32_t pp = pred[static_cast<size_t>(alt0) * 128 + pi];
+                const uint32_t sp = succ[static_cast<size_t>(cid1) * 128 + pi];
+                acc1 = fmaf(bf16_to_f32(static_cast<uint16_t>(pp & 0xFFFFu)) * g1[2 * pi],
+                            bf16_to_f32(static_cast<uint16_t>(sp & 0xFFFFu)), acc1);
+                acc1 = fmaf(bf16_to_f32(static_cast<uint16_t>(pp >> 16)) * g1[2 * pi + 1],
+                            bf16_to_f32(static_cast<uint16_t>(sp >> 16)), acc1);
+            }
+            acc1 = warp_sum(acc1);
+        }
+        if (lane == 0) {
+            s_sc[warp] = vc1 ? (raw1 + acc1) : -3.0e38f;
+            s_id[warp] = vc1 ? cid1 : 0x7fffffff;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int b1 = 0;
+            float bv1 = s_sc[0];
+            for (int c = 1; c < 16; ++c) {
+                if (s_sc[c] > bv1) {
+                    bv1 = s_sc[c];
+                    b1 = c;
+                }
+            }
+            if (s_id[b1] >= 0 && s_id[b1] < kDfVocab) {
+                s_alt0_child = s_id[b1];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int max_extra = (kTreeNodes - 1) - kMainCapAlt; // 3 extra branch slots max
+        for (int e = 0; e < 4; ++e) {
+            s_extra_tok[e] = -1;
+            s_extra_par_kind[e] = -1;
+        }
+        int n_extra = 0;
+        int n_chains = 0;
+        s_chain_cnt[0] = 0; s_chain_cnt[1] = 0;
+        s_chain_dstart[0] = 0; s_chain_dstart[1] = 0;
+        s_chain_anc_len[0] = 0; s_chain_anc_len[1] = 0;
+
+        if (s_alt_id[0] >= 0 && n_extra < max_extra && n_chains < 2) {
+            s_extra_tok[n_extra] = s_alt_id[0];
+            s_extra_par_kind[n_extra] = 0;
+            ++n_extra;
+            int c0_cnt = 1;
+            if (s_alt0_child >= 0 && n_extra < max_extra) {
+                s_extra_tok[n_extra] = s_alt0_child;
+                s_extra_par_kind[n_extra] = -2;
+                ++n_extra;
+                c0_cnt = 2;
+            }
+            s_chain_cnt[n_chains] = c0_cnt;
+            s_chain_dstart[n_chains] = 1;
+            s_chain_anc_len[n_chains] = 1 + c0_cnt;
+            ++n_chains;
+        }
+        if (s_alt_id[1] >= 0 && n_extra < max_extra && n_chains < 2) {
+            s_extra_tok[n_extra] = s_alt_id[1];
+            s_extra_par_kind[n_extra] = 1;
+            ++n_extra;
+            s_chain_cnt[n_chains] = 1;
+            s_chain_dstart[n_chains] = 2;
+            s_chain_anc_len[n_chains] = 3;
+            ++n_chains;
+        }
+        if (s_alt_id[2] >= 0 && n_extra < max_extra && n_chains < 2) {
+            s_extra_tok[n_extra] = s_alt_id[2];
+            s_extra_par_kind[n_extra] = 2;
+            ++n_extra;
+            s_chain_cnt[n_chains] = 1;
+            s_chain_dstart[n_chains] = 3;
+            s_chain_anc_len[n_chains] = 4;
+            ++n_chains;
+        }
+
+        // Clean zero-pass fallback to full 16-node linear chain when no alt branch qualifies!
+        const int main_len = (kTreeNodes - 1) - n_extra; // 15 when n_extra==0, else 12..14
+        for (int t = 0; t <= main_len; ++t) {
+            draft_ids[t] = s_lin_id[t];
+            tree_parent[t] = t - 1;
+            s_depths[t] = static_cast<uint32_t>(t);
+            tree_meta_depths[t] = s_depths[t];
+        }
+        const int alt0_slot = main_len + 1;
+        for (int e = 0; e < n_extra; ++e) {
+            const int t = main_len + 1 + e;
+            const int p = (s_extra_par_kind[e] == -2) ? alt0_slot : s_extra_par_kind[e];
+            draft_ids[t] = s_extra_tok[e];
+            tree_parent[t] = p;
+            s_depths[t] = s_depths[p] + 1u;
+            tree_meta_depths[t] = s_depths[t];
+        }
+
+        // Emit 4 `y_sub` Split-KV logical-position descriptors for exact `0-ULP` attention reduction!
+        tree_meta_yblk[0] = 0u | (8u << 8) | (0u << 16) | (0u << 24);
+        tree_meta_yblk[1] = 0u;
+        const uint32_t y1_cnt = static_cast<uint32_t>((main_len + 1) - 8);
+        tree_meta_yblk[2] = 8u | (y1_cnt << 8) | (8u << 16) | (0u << 24);
+        tree_meta_yblk[3] = 0u;
+
+        int u_cur = main_len + 1;
+        for (int ci = 0; ci < 2; ++ci) {
+            if (ci < n_chains && s_chain_cnt[ci] > 0) {
+                const uint32_t cnt = static_cast<uint32_t>(s_chain_cnt[ci]);
+                const uint32_t ds = static_cast<uint32_t>(s_chain_dstart[ci]);
+                const uint32_t alen = static_cast<uint32_t>(s_chain_anc_len[ci]);
+                uint32_t nibbles = 0u;
+                // Walk from last node of chain `u_cur + cnt - 1` back to root `0` to pack `anc_off[0..alen-1]`
+                int walk = u_cur + static_cast<int>(cnt) - 1;
+                for (int d = static_cast<int>(alen) - 1; d >= 0; --d) {
+                    nibbles |= (static_cast<uint32_t>(walk & 0xF) << (d * 4));
+                    walk = (walk > 0) ? tree_parent[walk] : -1;
+                }
+                tree_meta_yblk[4 + ci * 2] = static_cast<uint32_t>(u_cur) | (cnt << 8) | (ds << 16) | (alen << 24);
+                tree_meta_yblk[4 + ci * 2 + 1] = nibbles;
+                u_cur += static_cast<int>(cnt);
+            } else {
+                tree_meta_yblk[4 + ci * 2] = 0u;
+                tree_meta_yblk[4 + ci * 2 + 1] = 0u;
+            }
+        }
     }
 }
 

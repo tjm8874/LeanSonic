@@ -31,6 +31,7 @@ impl SwaGqaDenseNvfp4Engine {
             capture_df2_taps,
             use_basin_stage,
             prefill_kv_only,
+            0,
         )
     }
 
@@ -49,6 +50,7 @@ impl SwaGqaDenseNvfp4Engine {
         capture_df2_taps: bool,
         use_basin_stage: bool,
         prefill_kv_only: bool,
+        tree_meta_ptr_opt: CUdeviceptr,
     ) -> Result<(), String> {
         let batched_slots = batched_block > 0;
         let b_u32 = b as u32;
@@ -690,7 +692,8 @@ impl SwaGqaDenseNvfp4Engine {
                 let mut cap = cache_cap;
                 let mut blk_sz = batched_block as i32;
                 let mut in_gs: CUdeviceptr = if use_lt_qkvg { self.x0_gs.ptr } else { 0 };
-                let mut params: [*mut c_void; 15] = [
+                let mut tmeta_opt: CUdeviceptr = tree_meta_ptr_opt;
+                let mut params: [*mut c_void; 16] = [
                     (&mut q_ptr as *mut CUdeviceptr).cast(),
                     (&mut k_ptr as *mut CUdeviceptr).cast(),
                     (&mut v_ptr as *mut CUdeviceptr).cast(),
@@ -706,6 +709,7 @@ impl SwaGqaDenseNvfp4Engine {
                     (&mut qs2 as *mut f32).cast(),
                     (&mut ks2 as *mut f32).cast(),
                     (&mut vs2 as *mut f32).cast(),
+                    (&mut tmeta_opt as *mut CUdeviceptr).cast(),
                 ];
                 unsafe {
                     check_cu(
@@ -844,7 +848,8 @@ impl SwaGqaDenseNvfp4Engine {
                 let mut sids = self.batch_slots_buf.ptr;
                 let mut spos = layer_batch_pos_ptr;
                 let mut blk_sz = batched_block as i32;
-                let mut part_params: [*mut c_void; 16] = [
+                let mut tmeta_opt: CUdeviceptr = tree_meta_ptr_opt;
+                let mut part_params: [*mut c_void; 17] = [
                     (&mut q_ptr as *mut CUdeviceptr).cast(),
                     (&mut kc as *mut CUdeviceptr).cast(),
                     (&mut vc as *mut CUdeviceptr).cast(),
@@ -861,13 +866,19 @@ impl SwaGqaDenseNvfp4Engine {
                     (&mut spos as *mut CUdeviceptr).cast(),
                     (&mut blk_sz as *mut i32).cast(),
                     (&mut qkvg_rs as *mut i32).cast(),
+                    (&mut tmeta_opt as *mut CUdeviceptr).cast(),
                 ];
+                let part_y_blocks = if tree_meta_ptr_opt != 0 {
+                    n_slots * 4
+                } else {
+                    y_blocks
+                };
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuLaunchKernel)(
                             self.fns.gqa16_splitkv_part_tc,
                             MG_KV_HEADS as u32,
-                            y_blocks as u32,
+                            part_y_blocks as u32,
                             splits as u32,
                             256,
                             1,
@@ -1075,7 +1086,8 @@ impl SwaGqaDenseNvfp4Engine {
                     let mut null_sids: CUdeviceptr = 0;
                     let mut null_spos: CUdeviceptr = 0;
                     let mut blk_sz: i32 = 0;
-                    let mut part_params: [*mut c_void; 16] = [
+                    let mut null_tmeta: CUdeviceptr = 0;
+                    let mut part_params: [*mut c_void; 17] = [
                         (&mut q_ptr as *mut CUdeviceptr).cast(),
                         (&mut kc as *mut CUdeviceptr).cast(),
                         (&mut vc as *mut CUdeviceptr).cast(),
@@ -1092,6 +1104,7 @@ impl SwaGqaDenseNvfp4Engine {
                         (&mut null_spos as *mut CUdeviceptr).cast(),
                         (&mut blk_sz as *mut i32).cast(),
                         (&mut qkvg_rs as *mut i32).cast(),
+                        (&mut null_tmeta as *mut CUdeviceptr).cast(),
                     ];
                     unsafe {
                         check_cu(

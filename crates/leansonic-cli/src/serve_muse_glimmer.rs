@@ -67,6 +67,8 @@ struct MgActiveSlot {
     turn_pipe: ServingTurnPipeline<MuseAtemDialect>,
     budget_active: bool,
     script_filter: leansonic_core::serving::TurnScriptFilter,
+    committed_hist: Vec<u32>,
+    copy_ctrl: leansonic_core::spec_copy_controller::SpecCopyController,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -195,6 +197,16 @@ fn spawn_mg_batch_scheduler(
                             if budget_active {
                                 let _ = observe_mg_budget_token(&tok, &mut turn_pipe, first_tok);
                             }
+                            let mut committed_hist =
+                                Vec::with_capacity(job.prompt.len() + job.max_new.min(256));
+                            committed_hist.extend_from_slice(&job.prompt);
+                            committed_hist.push(first_tok);
+                            let copy_ctrl =
+                                leansonic_core::spec_copy_controller::SpecCopyController::new(
+                                    &committed_hist,
+                                    leansonic_core::generated_spec::MG_VOCAB_SSOT,
+                                    16,
+                                );
                             active.push(MgActiveSlot {
                                 slot,
                                 cur_tok: first_tok,
@@ -203,6 +215,8 @@ fn spawn_mg_batch_scheduler(
                                 turn_pipe,
                                 budget_active,
                                 script_filter: job.script_filter,
+                                committed_hist,
+                                copy_ctrl,
                                 events: job.events,
                                 cancel: job.cancel,
                             });
@@ -243,7 +257,39 @@ fn spawn_mg_batch_scheduler(
             // per step — also flushes `<|header_start|>to=self<|message|>` + first visible text in 1 cycle!
             let any_script_filter = active.iter().any(|a| a.script_filter.is_enabled());
             if use_dflash2 && !any_script_filter && engine.can_decode_batch_df2(&slots) {
-                match engine.decode_batch_slots_df2(&slots, &toks) {
+                let verify_k = leansonic_core::generated_low_ir::mg_df2_adaptive_verify_k_v370_ir(
+                    slots.len() as u64,
+                ) as usize;
+                let draft_share = verify_k.saturating_sub(1);
+                let pre_copied: Vec<Option<Vec<u32>>> = active
+                    .iter_mut()
+                    .map(|a| {
+                        a.copy_ctrl.sync_to_committed_history(&a.committed_hist);
+                        let rem_ctx = engine.slot_rem_ctx_1740(a.slot);
+                        let rem_out = a.max_new.saturating_sub(a.emitted);
+                        let dec = a.copy_ctrl.propose_multislot_neural_skip_1740(
+                            &[],
+                            draft_share,
+                            rem_ctx,
+                            rem_out,
+                            true,
+                            true,
+                            a.script_filter.is_enabled(),
+                            None,
+                        );
+                        if dec.skip_neural_drafter {
+                            Some(dec.draft_tokens)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                match engine.decode_batch_slots_df2_with_copy_1740(
+                    &slots,
+                    &toks,
+                    Some(&pre_copied),
+                    MuseGlimmerGpuEngine::mg_df2_c2_tree_default_enabled_1740(),
+                ) {
                     Ok(acc_all) => {
                         let mut i = 0;
                         let mut out_idx = 0;
@@ -268,6 +314,7 @@ fn spawn_mg_batch_scheduler(
                                 let hit_stop = mg_is_stop_tok_1236_ir(tid as u64);
                                 active[i].cur_tok = tid;
                                 active[i].emitted += 1;
+                                active[i].committed_hist.push(tid);
                                 let send_ok =
                                     active[i].events.send(MgBatchEvent::Token(tid)).is_ok();
                                 if mg_batch_should_finish_1236_ir(
@@ -313,6 +360,7 @@ fn spawn_mg_batch_scheduler(
                                         for &ct in &close_seq {
                                             let _ = active[i].events.send(MgBatchEvent::Token(ct));
                                         }
+                                        active[i].committed_hist.extend_from_slice(&close_seq);
                                         active[i].emitted += close_seq.len();
                                         match engine.prefill_slot(slot_id, &close_seq) {
                                             Ok(next_tok) => {
@@ -320,6 +368,7 @@ fn spawn_mg_batch_scheduler(
                                                     mg_is_stop_tok_1236_ir(next_tok as u64);
                                                 active[i].cur_tok = next_tok;
                                                 active[i].emitted += 1;
+                                                active[i].committed_hist.push(next_tok);
                                                 let send_ok = active[i]
                                                     .events
                                                     .send(MgBatchEvent::Token(next_tok))
@@ -399,6 +448,7 @@ fn spawn_mg_batch_scheduler(
                                 let hit_stop = mg_is_stop_tok_1236_ir(tok_id as u64);
                                 active[i].cur_tok = tok_id;
                                 active[i].emitted += 1;
+                                active[i].committed_hist.push(tok_id);
                                 let send_ok =
                                     active[i].events.send(MgBatchEvent::Token(tok_id)).is_ok();
                                 let mut done_now = mg_batch_should_finish_1236_ir(
@@ -436,6 +486,7 @@ fn spawn_mg_batch_scheduler(
                                                 let _ =
                                                     active[i].events.send(MgBatchEvent::Token(ct));
                                             }
+                                            active[i].committed_hist.extend_from_slice(&close_seq);
                                             active[i].emitted += close_seq.len();
                                             match engine.prefill_slot(slot_id, &close_seq) {
                                                 Ok(next_tok) => {
@@ -443,6 +494,7 @@ fn spawn_mg_batch_scheduler(
                                                         mg_is_stop_tok_1236_ir(next_tok as u64);
                                                     active[i].cur_tok = next_tok;
                                                     active[i].emitted += 1;
+                                                    active[i].committed_hist.push(next_tok);
                                                     let ok2 = active[i]
                                                         .events
                                                         .send(MgBatchEvent::Token(next_tok))

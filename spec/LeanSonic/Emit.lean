@@ -169,6 +169,7 @@ import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
+import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2733,6 +2734,8 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2MaxInlineRotOut1726 ++ ";"
     , "pub const FITQ2_IMMA_M16_TILE_1726_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaM16Tile1726 ++ ";"
+    , "pub const FITQ2_IMMA_MT32_TILE_1741_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt32Tile1741 ++ ";"
     , "pub const FITQ2_IMMA_MT64_TILE_1726_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt64Tile1726 ++ ";"
     , "pub const MG_FITQ2_CORE_WEIGHTS_1726_SSOT: usize = "
@@ -2786,6 +2789,20 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.mgAltLogitSoftcap1738 ++ ";"
     , "pub const MG_ALT_OUT_MULT_DENOM_SQ_1738_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.mgAltOutMultDenomSq1738 ++ ";"
+    , ""
+    , "// Issue `#1740`: Multi-Slot Suffix-Skip Neural Drafting & 2-Stream Shared NVFP4 DFlash-2 Tree Pass"
+    , "pub const MS_SUFFIX_SKIP_MIN_MATCH_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.msSuffixSkipMinMatch1740 ++ ";"
+    , "pub const MG_DF2_TREE_MAX_STREAMS_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeMaxStreams1740 ++ ";"
+    , "pub const MG_DF2_TREE_NODES_PER_STREAM_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeNodesPerStream1740 ++ ";"
+    , "pub const MG_DF2_TREE_SHARED_ROWS_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeSharedRows1740 ++ ";"
+    , "pub const MG_DF2_TREE_MAIN_CAP_WITH_ALT_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeMainCapWithAlt1740 ++ ";"
+    , "pub const MG_DF2_TREE_ALT_MARGIN_MAX_X100_1740_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeAltMarginMaxX100_1740 ++ ";"
     , ""
     ]
 
@@ -3315,6 +3332,7 @@ def emitCudaHeader : String :=
     , "static constexpr int kFitq2TileDim1726              = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2TileDim1726 ++ ";"
     , "static constexpr int kFitq2A8Block1726              = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2A8Block1726 ++ ";"
     , "static constexpr int kFitq2ImmaM16StrideU32_1726    = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaM16StrideU32_1726 ++ ";"
+    , "static constexpr int kFitq2ImmaMt32Tile1741         = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt32Tile1741 ++ ";"
     , "static constexpr int kFitq2ImmaMt64StrideU32_1726   = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt64StrideU32_1726 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
@@ -3329,6 +3347,11 @@ def emitCudaHeader : String :=
     , "// Issue `#1738`: Self-SSOT % Audit #36 CUDA Constants (`routed_moe_w8a8_sm120.cuh`, `dory2_sm120.cu`)"
     , "static constexpr uint32_t kInk2PoolExpU128_1738 = " ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ "u;"
     , "static constexpr int kDory2W8BnPerTile1738      = " ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.dory2W8BnPerTile1738 ++ ";"
+    , ""
+    , "// Issue `#1740`: 2-Stream Shared 32-Row NVFP4 DFlash-2 Tree Selector Constants"
+    , "static constexpr int kMgDf2TreeNodesPerStream1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeNodesPerStream1740 ++ ";"
+    , "static constexpr int kMgDf2TreeMainCapWithAlt1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeMainCapWithAlt1740 ++ ";"
+    , "static constexpr int kMgDf2TreeAltMarginMaxX100_1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeAltMarginMaxX100_1740 ++ ";"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -4333,6 +4356,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38Wave5_1712_1713.qwen38Wave5_1712_1713Fns ++
         LeanSonic.Proofs.Fitq2Resident1726.fitq2Resident1726Fns ++
         LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.wave6HardeningAndSsot36_1728_1739Fns ++
+        LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.multiSlotSuffixSkipAndTree1740Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

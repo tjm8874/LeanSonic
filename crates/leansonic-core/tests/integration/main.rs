@@ -50,6 +50,7 @@ mod lachesis_hwfloat_1450;
 mod mg_1661_16gb_residency;
 mod mg_1662_hybrid_suffix_wide_verify;
 mod model_opt_synthesis_1374;
+mod multislot_suffix_skip_and_tree_1740;
 mod qsa_fused_verify_1598;
 mod qsa_int8_select_1567;
 mod qwen38_1653_topp_exact_bound;

@@ -2119,6 +2119,7 @@ pub const FITQ2_NUM_CODES_1726_SSOT: usize = 15;
 pub const FITQ2_MAX_ROT_IN_1726_SSOT: usize = 1024;
 pub const FITQ2_MAX_INLINE_ROT_OUT_1726_SSOT: usize = 128;
 pub const FITQ2_IMMA_M16_TILE_1726_SSOT: usize = 16;
+pub const FITQ2_IMMA_MT32_TILE_1741_SSOT: usize = 32;
 pub const FITQ2_IMMA_MT64_TILE_1726_SSOT: usize = 64;
 pub const MG_FITQ2_CORE_WEIGHTS_1726_SSOT: usize = 25163726848;
 // Issues `#1728`, `#1730`, `#1738`, `#1739`: Wave 6 Hardening & Self-SSOT % Audits #35/#36
@@ -2146,3 +2147,11 @@ pub const INK2_SCALE_COND_SYMBOLS_1738_SSOT: usize = 256;
 pub const INK2_NEEDLE_EXAMPLE_MAX_NEW_1738_SSOT: usize = 512;
 pub const MG_ALT_LOGIT_SOFTCAP_1738_SSOT: usize = 20;
 pub const MG_ALT_OUT_MULT_DENOM_SQ_1738_SSOT: usize = 26;
+
+// Issue `#1740`: Multi-Slot Suffix-Skip Neural Drafting & 2-Stream Shared NVFP4 DFlash-2 Tree Pass
+pub const MS_SUFFIX_SKIP_MIN_MATCH_1740_SSOT: usize = 16;
+pub const MG_DF2_TREE_MAX_STREAMS_1740_SSOT: usize = 2;
+pub const MG_DF2_TREE_NODES_PER_STREAM_1740_SSOT: usize = 16;
+pub const MG_DF2_TREE_SHARED_ROWS_1740_SSOT: usize = 32;
+pub const MG_DF2_TREE_MAIN_CAP_WITH_ALT_1740_SSOT: usize = 12;
+pub const MG_DF2_TREE_ALT_MARGIN_MAX_X100_1740_SSOT: usize = 350;

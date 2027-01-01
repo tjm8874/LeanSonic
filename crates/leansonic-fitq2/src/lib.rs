@@ -29,4 +29,7 @@ pub use format::{
     Fitq2TensorRecord, FITQ2_A8_BLOCK_SIZE, FITQ2_ALIGN_BYTES, FITQ2_CODES, FITQ2_K0, FITQ2_K1,
     FITQ2_SHARD_ALIGN_BYTES, FITQ2_TILE_DIM,
 };
-pub use runtime::{Fitq2GpuGroup, Fitq2GpuMatrix, Fitq2Scratch};
+pub use runtime::{
+    fitq2_mt32_mode_1741, select_imma_tile_and_kernel_1741, set_fitq2_mt32_mode_1741,
+    Fitq2GpuGroup, Fitq2GpuMatrix, Fitq2Scratch,
+};

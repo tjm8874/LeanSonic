@@ -13729,6 +13729,14 @@ pub const fn fitq2_imma_tile_m_1726_ir(m_tokens: u64) -> u64 {
     (if ((16u64) < (m_tokens)) { 64u64 } else { 16u64 })
 }
 
+/// Issue #1741: selects M_TILE=16 for M<=16, M_TILE=32 for 17<=M<=32 (C=2 DFlash-2 verify), and M_TILE=64 for M>=33.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fitq2_imma_tile_m_1741_ir(m_tokens: u64) -> u64 {
+    (if ((m_tokens) <= (16u64)) { 16u64 } else { (if ((m_tokens) <= (32u64)) { 32u64 } else { 64u64 }) })
+}
+
 /// Issue #1726: true iff FITQ 2.0 code_id >= 12 (fq5, fq5p5, fq6) requires ^ 0x80808080 signed-i8 shift.
 #[inline]
 #[rustfmt::skip]
@@ -13863,6 +13871,78 @@ pub const fn utf16_decode_surrogate_pair_1739_ir(hi: u64, lo: u64) -> u64 {
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn reasoning_watch_should_close_1739_ir(watch_enabled: bool, in_thinking: bool, in_structured_span: bool, think_toks: u64, shingle_hits: u64, recent_repeat_count: u64) -> bool {
     (watch_enabled && (in_thinking && ((!(in_structured_span)) && (((32u64) <= (think_toks)) && (((6u64) <= (shingle_hits)) || ((14u64) <= (recent_repeat_count)))))))
+}
+
+/// SSOT #1740: true iff a packed multi-slot request can skip its neural draft pass using a full-share verbatim SuffixDrafter copy.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_slot_skip_neural_draft_ir(suffix_match_len: u64, copied_len: u64, slot_draft_share: u64, rem_ctx: u64, rem_out: u64, active_count_stable: bool, script_guard_active: bool, grammar_preview_ok: bool) -> bool {
+    (((16u64) <= (suffix_match_len)) && (((1u64) <= (slot_draft_share)) && (((slot_draft_share) <= (copied_len)) && (((slot_draft_share) <= (rem_ctx)) && (((slot_draft_share) <= (rem_out)) && (active_count_stable && ((!(script_guard_active)) && grammar_preview_ok)))))))
+}
+
+/// SSOT #1740 (TensorFold#12961): excludes zero-draft, suffix-copied, and grammar-forced rows from neural drafter acceptance EMA.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_ema_calibrate_neural_window_1740_ir(drafted_len: u64, is_suffix_copy: bool, is_grammar_forced: bool) -> bool {
+    (((1u64) <= (drafted_len)) && ((!(is_suffix_copy)) && (!(is_grammar_forced))))
+}
+
+/// SSOT #1740 (TensorFold#12910): enables 2-stream shared 32-row NVFP4 DFlash-2 tree drafting and multi-stream tree verify.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_c2_tree_enabled_1740_ir(n_slots: u64, verify_k: u64, has_basin_kv: bool, tree_opt_in: bool) -> bool {
+    (tree_opt_in && ((!(has_basin_kv)) && (((n_slots) == (2u64)) && ((verify_k) == (16u64)))))
+}
+
+/// SSOT #1740: validates topological parent (parent < node_idx), depth <= node_idx, and 16-bit ancestor mask bounds.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_tree_node_valid_1740_ir(node_idx: u64, parent_plus1: u64, anc_mask: u64, depth: u64) -> bool {
+    ((((node_idx) == (0u64)) && (((parent_plus1) == (0u64)) && (((anc_mask) == (1u64)) && ((depth) == (0u64))))) || (((0u64) < (node_idx)) && (((node_idx) < (16u64)) && (((1u64) <= (parent_plus1)) && (((parent_plus1) <= (node_idx)) && (((1u64) <= (depth)) && (((depth) <= (node_idx)) && (((1u64) <= (anc_mask)) && ((anc_mask) < (65536u64))))))))))
+}
+
+/// SSOT #1740: Roofline gate for Muse-Glimmer multi-slot copy-skip (all-hit u_miss==0 at any C, or partial-miss compaction when verify_k < 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_apply_copy_skip_batch_1740_ir(u_miss: u64, n_slots: u64, verify_k: u64) -> bool {
+    (((u_miss) < (n_slots)) && (((u_miss) == (0u64)) || ((verify_k) < (16u64))))
+}
+
+/// SSOT #1740: true iff committed history extends the controller history monotonically.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_history_prefix_append_1740_ir(prefix_eq: bool, cur_len: u64, new_len: u64) -> bool {
+    (prefix_eq && ((cur_len) <= (new_len)))
+}
+
+/// SSOT #1740: precheck requiring greedy decoding, non-zero slot draft share, and zero rejection cooldown.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_skip_precheck_1740_ir(is_greedy: bool, slot_draft_share: u64, cooldown_rem: u64) -> bool {
+    (is_greedy && (((1u64) <= (slot_draft_share)) && ((cooldown_rem) == (0u64))))
+}
+
+/// SSOT #1740: updates consecutive suffix-skip rejection streak (reset to 0 when >=50% matched, capped at 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_skip_next_streak_1740_ir(matched_len: u64, proposed_len: u64, prev_streak: u64) -> u64 {
+    (if ((proposed_len) == (0u64)) { prev_streak } else { (if ((proposed_len) <= ((2u64).saturating_mul(matched_len))) { 0u64 } else { ({ let _a = (prev_streak).saturating_add(1u64); let _b = 4u64; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1740: computes exponential suffix-skip cooldown steps (0 when >=50% matched, else 2..16 steps).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_skip_next_cooldown_1740_ir(matched_len: u64, proposed_len: u64, prev_streak: u64) -> u64 {
+    (if ((proposed_len) == (0u64)) { 0u64 } else { (if ((proposed_len) <= ((2u64).saturating_mul(matched_len))) { 0u64 } else { ({ let _s = ({ let _a = (prev_streak).saturating_add(1u64); let _b = 4u64; if _a <= _b { _a } else { _b } }); if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } }) }) })
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

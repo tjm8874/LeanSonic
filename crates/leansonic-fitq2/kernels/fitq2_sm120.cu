@@ -458,13 +458,13 @@ __device__ __forceinline__ void gemm_loop_imma_m16_t(
 // `M_TILE = 64` (`8` `n=8` `IMMA.16832` tiles) Prefill loop: reuses each decoded `(a0, a1, a2, a3)`
 // weight fragment across `64` tokens (`4x` less GDDR7 weight traffic & `4x` less bit-unpacking ALU,
 // `0-ULP` == `M = 1` and `M = 16`!).
-template <int CODE_ID>
+template <int CODE_ID, int T = 64>
 __device__ __forceinline__ void gemm_loop_imma_m64_t(
     bool active_warp,
     const uint32_t* row_tile_base,
     uint32_t* warp_smem,
-    uint32_t smem_a64[64][68],
-    float smem_sc64[2][64],
+    uint32_t smem_a64[T][68],
+    float smem_sc64[2][T],
     const uint32_t* __restrict__ a_q8_u32,
     const float* __restrict__ a_scale,
     int n_ablocks,
@@ -477,7 +477,7 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
     int tid_in_grp,
     int c0,
     int c1,
-    float f_acc[8][4]) {
+    float f_acc[T / 8][4]) {
     // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int w_words =
         (CODE_ID == 0) ? 4 : (CODE_ID == 1) ? 6 : (CODE_ID == 2) ? 8 : (CODE_ID == 3) ? 10 :
@@ -486,12 +486,16 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
         (CODE_ID == 12) ? 40 : (CODE_ID == 13) ? 44 : 48;
     // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int n_vec4 = w_words >> 1;
+    // Lean theorem: `fitq2_mt32_valid_row_coord_equiv_1741`
+    constexpr int kH = T >> 3;
+    // Lean theorem: `fitq2_mt32_valid_row_coord_equiv_1741`
+    constexpr int kTShift = (T == 32) ? 5 : 6;
     uint4* smem_v4 = reinterpret_cast<uint4*>(warp_smem);
 
     for (int b_base = 0; b_base < n_ablocks; b_base += 2) {
         const int chunk_blks = ((n_ablocks - b_base) < 2) ? (n_ablocks - b_base) : 2;
         const int chunk_v4 = chunk_blks * 8;
-        for (int idx = tid; idx < 64 * 16; idx += 256) {
+        for (int idx = tid; idx < T * 16; idx += 256) {
             const int tm = idx >> 4;
             const int tk4 = idx & 15;
             uint4 v = {0u, 0u, 0u, 0u};
@@ -501,9 +505,9 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
             }
             reinterpret_cast<uint4*>(smem_a64[tm])[tk4] = v;
         }
-        if (tid < 128) {
-            const int sub = tid >> 6;
-            const int tm = tid & 63;
+        if (tid < 2 * T) {
+            const int sub = tid >> kTShift;
+            const int tm = tid & (T - 1);
             smem_sc64[sub][tm] = (sub < chunk_blks && tm < m_cnt)
                 ? __ldg(a_scale + static_cast<size_t>(m_base + tm) * n_ablocks + b_base + sub)
                 : 0.0f;
@@ -517,9 +521,9 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
 
         if (active_warp) {
             for (int sub = 0; sub < chunk_blks; ++sub) {
-                int32_t d_acc[8][4];
+                int32_t d_acc[kH][4];
                 #pragma unroll
-                for (int h = 0; h < 8; ++h) {
+                for (int h = 0; h < kH; ++h) {
                     d_acc[h][0] = 0; d_acc[h][1] = 0; d_acc[h][2] = 0; d_acc[h][3] = 0;
                 }
 
@@ -542,7 +546,7 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
                     const int k_off = sub * 32 + pair * 8;
 #if __CUDA_ARCH__ >= 800
                     #pragma unroll
-                    for (int h = 0; h < 8; ++h) {
+                    for (int h = 0; h < kH; ++h) {
                         const uint32_t b0 = smem_a64[h * 8 + grp][k_off + tid_in_grp];
                         const uint32_t b1 = smem_a64[h * 8 + grp][k_off + 4 + tid_in_grp];
                         asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -558,7 +562,7 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
                 }
 
                 #pragma unroll
-                for (int h = 0; h < 8; ++h) {
+                for (int h = 0; h < kH; ++h) {
                     const float sc0 = smem_sc64[sub][h * 8 + c0];
                     const float sc1 = smem_sc64[sub][h * 8 + c1];
                     f_acc[h][0] = __fadd_rn(f_acc[h][0], __fmul_rn(static_cast<float>(d_acc[h][0]), sc0));
@@ -966,6 +970,14 @@ union Fitq2ImmaM16Smem {
     float y[16][128];
 };
 
+union Fitq2ImmaM32Smem {
+    struct {
+        alignas(16) uint32_t a[32][68];
+        float sc[2][32];
+    } k;
+    float y[16][128];
+};
+
 union Fitq2ImmaM64Smem {
     struct {
         alignas(16) uint32_t a[64][68];
@@ -1164,6 +1176,7 @@ __device__ __forceinline__ void cta_gemm_imma_s8_body(
         u_smem.y, out_signs, y_out, cta_row_base, n_rows, y_row_stride, m_base, m_cnt, rot_out, y_is_fp16, tid);
 }
 
+template <int T = 64, typename SmemU = Fitq2ImmaM64Smem>
 __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
     int local_bx,
     const uint32_t* __restrict__ streams_rm,
@@ -1183,8 +1196,12 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
     int32_t rot_out,
     int32_t y_is_fp16,
     uint32_t smem_w[8][100],
-    float smem_tok_sum[64],
-    Fitq2ImmaM64Smem& u_smem) {
+    float smem_tok_sum[T],
+    SmemU& u_smem) {
+    // Lean theorem: `fitq2_mt32_valid_row_coord_equiv_1741`
+    constexpr int kH = T >> 3;
+    // Lean theorem: `fitq2_mt32_valid_row_coord_equiv_1741`
+    constexpr int kPasses = T >> 4;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -1193,8 +1210,8 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
 
     const int cta_row_base = local_bx * 128;
     const int warp_tile_n = local_bx * 8 + warp_id;
-    const int m_base = blockIdx.y * 64;
-    const int m_cnt = ((m_tokens - m_base) < 64) ? (m_tokens - m_base) : 64;
+    const int m_base = blockIdx.y * T;
+    const int m_cnt = ((m_tokens - m_base) < T) ? (m_tokens - m_base) : T;
     if (m_cnt <= 0) return;
 
     const int n_ktiles = k_cols >> 4;
@@ -1204,7 +1221,7 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
     const int w_words = static_cast<int>(cm.w_words);
     const float eff_centre = (code_id >= 12) ? (centre - 128.0f) : centre;
 
-    if (tid < 64) {
+    if (tid < T) {
         float ts = 0.0f;
         if (tid < m_cnt) {
             const size_t base_bi = static_cast<size_t>(m_base + tid) * n_ablocks;
@@ -1217,9 +1234,9 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
         smem_tok_sum[tid] = ts;
     }
 
-    float f_acc[8][4];
+    float f_acc[kH][4];
     #pragma unroll
-    for (int h = 0; h < 8; ++h) {
+    for (int h = 0; h < kH; ++h) {
         f_acc[h][0] = 0.0f; f_acc[h][1] = 0.0f; f_acc[h][2] = 0.0f; f_acc[h][3] = 0.0f;
     }
 
@@ -1230,21 +1247,21 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
         streams_rm + static_cast<size_t>(warp_tile_n) * n_ktiles * w_words;
 
     switch (code_id) {
-        case 0:  gemm_loop_imma_m64_t<0>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 1:  gemm_loop_imma_m64_t<1>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 2:  gemm_loop_imma_m64_t<2>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 3:  gemm_loop_imma_m64_t<3>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 4:  gemm_loop_imma_m64_t<4>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 5:  gemm_loop_imma_m64_t<5>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 6:  gemm_loop_imma_m64_t<6>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 7:  gemm_loop_imma_m64_t<7>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 8:  gemm_loop_imma_m64_t<8>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 9:  gemm_loop_imma_m64_t<9>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 10: gemm_loop_imma_m64_t<10>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 11: gemm_loop_imma_m64_t<11>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 12: gemm_loop_imma_m64_t<12>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        case 13: gemm_loop_imma_m64_t<13>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
-        default: gemm_loop_imma_m64_t<14>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 0:  gemm_loop_imma_m64_t<0, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 1:  gemm_loop_imma_m64_t<1, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 2:  gemm_loop_imma_m64_t<2, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 3:  gemm_loop_imma_m64_t<3, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 4:  gemm_loop_imma_m64_t<4, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 5:  gemm_loop_imma_m64_t<5, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 6:  gemm_loop_imma_m64_t<6, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 7:  gemm_loop_imma_m64_t<7, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 8:  gemm_loop_imma_m64_t<8, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 9:  gemm_loop_imma_m64_t<9, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 10: gemm_loop_imma_m64_t<10, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 11: gemm_loop_imma_m64_t<11, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 12: gemm_loop_imma_m64_t<12, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        case 13: gemm_loop_imma_m64_t<13, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
+        default: gemm_loop_imma_m64_t<14, T>(active_warp, row_tile_base, smem_w[warp_id], u_smem.k.a, u_smem.k.sc, a_q8_u32, a_scale, n_ablocks, k_u32, m_base, m_cnt, tid, lane, grp, tid_in_grp, c0, c1, f_acc); break;
     }
 
     const int r0 = warp_tile_n * 16 + grp;
@@ -1255,7 +1272,7 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
     const int lc1 = lc0 + 8;
 
     #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < kPasses; ++pass) {
         const int tok_off = pass * 16;
         if (tok_off < m_cnt) {
             const int sub_cnt = ((m_cnt - tok_off) < 16) ? (m_cnt - tok_off) : 16;
@@ -1348,6 +1365,71 @@ extern "C" __global__ FITQ2_IMMA_LAUNCH_BOUNDS void fitq2_grouped4_gemm_imma_s8(
     while (g + 1 < n_groups && bx >= grp_args.cta_end[g]) ++g;
     const int local_bx = bx - ((g > 0) ? grp_args.cta_end[g - 1] : 0);
     fitq2::cta_gemm_imma_s8_body(
+        local_bx,
+        grp_args.streams_rm[g],
+        grp_args.s_row[g],
+        grp_args.out_signs[g],
+        a_q8_u32,
+        a_scale,
+        a_sum_i32,
+        grp_args.y_out[g],
+        grp_args.n_rows[g],
+        k_cols,
+        m_tokens,
+        grp_args.y_row_stride[g],
+        grp_args.code_id[g],
+        grp_args.unit[g],
+        grp_args.centre[g],
+        grp_args.rot_out[g],
+        y_is_fp16,
+        smem_w,
+        smem_tok_sum,
+        u_smem);
+}
+
+extern "C" __global__ FITQ2_IMMA_LAUNCH_BOUNDS void fitq2_gemm_imma_s8_mt32(
+    const uint32_t* __restrict__ streams_rm,
+    const float* __restrict__ s_row,
+    const uint32_t* __restrict__ out_signs,
+    const uint32_t* __restrict__ a_q8_u32,
+    const float* __restrict__ a_scale,
+    const int32_t* __restrict__ a_sum_i32,
+    void* __restrict__ y_out,
+    int32_t n_rows,
+    int32_t k_cols,
+    int32_t m_tokens,
+    int32_t y_row_stride,
+    int32_t code_id,
+    float unit,
+    float centre,
+    int32_t rot_out,
+    int32_t y_is_fp16) {
+    __shared__ alignas(16) uint32_t smem_w[8][100];
+    __shared__ float smem_tok_sum[32];
+    __shared__ fitq2::Fitq2ImmaM32Smem u_smem;
+    fitq2::cta_gemm_imma_s8_mt64_body<32, fitq2::Fitq2ImmaM32Smem>(
+        blockIdx.x, streams_rm, s_row, out_signs, a_q8_u32, a_scale, a_sum_i32,
+        y_out, n_rows, k_cols, m_tokens, y_row_stride, code_id, unit, centre, rot_out, y_is_fp16,
+        smem_w, smem_tok_sum, u_smem);
+}
+
+extern "C" __global__ FITQ2_IMMA_LAUNCH_BOUNDS void fitq2_grouped4_gemm_imma_s8_mt32(
+    Fitq2Group4Args grp_args,
+    const uint32_t* __restrict__ a_q8_u32,
+    const float* __restrict__ a_scale,
+    const int32_t* __restrict__ a_sum_i32,
+    int32_t k_cols,
+    int32_t m_tokens,
+    int32_t n_groups,
+    int32_t y_is_fp16) {
+    __shared__ alignas(16) uint32_t smem_w[8][100];
+    __shared__ float smem_tok_sum[32];
+    __shared__ fitq2::Fitq2ImmaM32Smem u_smem;
+    const int bx = blockIdx.x;
+    int g = 0;
+    while (g + 1 < n_groups && bx >= grp_args.cta_end[g]) ++g;
+    const int local_bx = bx - ((g > 0) ? grp_args.cta_end[g - 1] : 0);
+    fitq2::cta_gemm_imma_s8_mt64_body<32, fitq2::Fitq2ImmaM32Smem>(
         local_bx,
         grp_args.streams_rm[g],
         grp_args.s_row[g],

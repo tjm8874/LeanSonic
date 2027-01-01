@@ -1073,6 +1073,18 @@ fn spec_round_with_modes_1540(
         .map(inkling_spec_need_think_trunc_1523)
         .collect();
     let dec_tbl_opt = gpu.decimal_table_1675.clone();
+    let seq_rem_ctxs_1740: Vec<usize> = active[..n]
+        .iter()
+        .map(|a| gpu.seq_rem_ctx_1540(a.seq))
+        .collect();
+    let seq_sf_enabled_1740: Vec<bool> = active[..n]
+        .iter()
+        .map(|a| {
+            sf_ctx
+                .as_ref()
+                .is_some_and(|(_, sfs)| a.seq < sfs.len() && sfs[a.seq].is_enabled())
+        })
+        .collect();
     let mut probed_wide = vec![false; n];
     let mut drafts: Vec<Vec<u32>> = active[..n]
         .iter_mut()
@@ -1118,11 +1130,18 @@ fn spec_round_with_modes_1540(
                     }
                 }
             }
-            a.copy.run(
+            let direct_k = k.min(leansonic_core::generated_spec::INK2_COPY_DIRECT_MAX_K_1709_SSOT);
+            if let Some(skip_toks) = a.copy.propose_multislot_skip_1740(
                 &a.hist,
                 a.cur,
-                k.min(leansonic_core::generated_spec::INK2_COPY_DIRECT_MAX_K_1709_SSOT),
-            )
+                direct_k,
+                seq_rem_ctxs_1740[idx],
+                a.max_new.saturating_sub(a.emitted),
+                seq_sf_enabled_1740[idx],
+            ) {
+                return skip_toks;
+            }
+            a.copy.run(&a.hist, a.cur, direct_k)
         })
         .collect();
     // Issue `#1523`: Record whether context copy proposed candidates BEFORE truncating at
@@ -1327,8 +1346,14 @@ fn spec_round_with_modes_1540(
         }
         if run.len() > 1 {
             let drafted_n = (run.len() - 1) as u64;
-            let rate = (acc as f32) / (drafted_n as f32);
-            active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
+            if leansonic_core::spec_copy_controller::should_calibrate_neural_ema_1740(
+                drafted_n as usize,
+                copy_proposed[i] || probed_wide[i],
+                is_forced_batch[i],
+            ) {
+                let rate = (acc as f32) / (drafted_n as f32);
+                active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
+            }
             active[i].wide_sfx_cooldown =
                 leansonic_core::generated_low_ir::nc_wide_suffix_next_cooldown_1678_ir(
                     probed_wide[i],
