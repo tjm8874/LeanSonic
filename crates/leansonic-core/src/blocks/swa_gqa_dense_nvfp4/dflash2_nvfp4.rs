@@ -58,6 +58,22 @@ pub fn find_muse_glimmer_assistant_dir(target_dir: &Path) -> Option<PathBuf> {
     if sib.join("model.safetensors").exists() {
         return Some(sib);
     }
+    if let Some(parent) = target_dir.parent() {
+        for cand in [
+            parent.join("muse-glimmer-1.5-30b-nvfp4-assistant"),
+            parent.join("Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+            parent
+                .join("canonical")
+                .join("muse-glimmer-1.5-30b-nvfp4-assistant"),
+            parent
+                .join("canonical")
+                .join("Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+        ] {
+            if cand.join("model.safetensors").exists() {
+                return Some(cand);
+            }
+        }
+    }
     None
 }
 

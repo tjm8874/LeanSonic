@@ -167,6 +167,7 @@ import LeanSonic.Proofs.NemoChonkWave2_1702_1715_1716_1724
 import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
 import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 import LeanSonic.Proofs.Qwen38Wave5_1712_1713
+import LeanSonic.Proofs.Fitq2Resident1726
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2713,6 +2714,28 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38QsaPtrTableStride1713 ++ ";"
     , "pub const Q38_BURST_COALESCE_MICROS_1713_SSOT: u64 = "
       ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38BurstCoalesceMicros1713 ++ ";"
+    , "pub const FITQ2_TILE_DIM_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2TileDim1726 ++ ";"
+    , "pub const FITQ2_TILE_VALS_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2TileVals1726 ++ ";"
+    , "pub const FITQ2_A8_BLOCK_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2A8Block1726 ++ ";"
+    , "pub const FITQ2_ALIGN_BYTES_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2AlignBytes1726 ++ ";"
+    , "pub const FITQ2_SHARD_ALIGN_BYTES_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ShardAlignBytes1726 ++ ";"
+    , "pub const FITQ2_NUM_CODES_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2NumCodes1726 ++ ";"
+    , "pub const FITQ2_MAX_ROT_IN_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2MaxRotIn1726 ++ ";"
+    , "pub const FITQ2_MAX_INLINE_ROT_OUT_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2MaxInlineRotOut1726 ++ ";"
+    , "pub const FITQ2_IMMA_M16_TILE_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaM16Tile1726 ++ ";"
+    , "pub const FITQ2_IMMA_MT64_TILE_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt64Tile1726 ++ ";"
+    , "pub const MG_FITQ2_CORE_WEIGHTS_1726_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Fitq2Resident1726.mgFitq2CoreWeights1726 ++ ";"
     , ""
     ]
 
@@ -3239,6 +3262,10 @@ def emitCudaHeader : String :=
     , "static constexpr int kQ38MaxConcurrentSlots1713     = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38MaxConcurrentSlots1713 ++ ";"
     , "static constexpr int kQ38Q4GemmB16TileGroups1713    = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38Q4GemmB16SwzTileGroups1713 ++ ";"
     , "static constexpr int kQ38QsaPtrTableStride1713      = " ++ toString LeanSonic.Proofs.Qwen38Wave5_1712_1713.q38QsaPtrTableStride1713 ++ ";"
+    , "static constexpr int kFitq2TileDim1726              = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2TileDim1726 ++ ";"
+    , "static constexpr int kFitq2A8Block1726              = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2A8Block1726 ++ ";"
+    , "static constexpr int kFitq2ImmaM16StrideU32_1726    = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaM16StrideU32_1726 ++ ";"
+    , "static constexpr int kFitq2ImmaMt64StrideU32_1726   = " ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt64StrideU32_1726 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupK1680       = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupK1680 ++ ";"
     , "static constexpr int kNcMoeDedupMaxGroupsB16_1680   = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncMoeDedupMaxGroupsB16_1680 ++ ";"
     , "static constexpr int kNcNvfp4B16SmemTileSb1680      = " ++ toString LeanSonic.Proofs.NemoChonkMultiSlotServing1680.ncNvfp4B16SmemTileSb1680 ++ ";"
@@ -4250,6 +4277,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2Wave3_1706_1714_1720.dory2Wave3_1706_1714_1720Fns ++
         LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.inkling2Wave4_1709_1710_1711Fns ++
         LeanSonic.Proofs.Qwen38Wave5_1712_1713.qwen38Wave5_1712_1713Fns ++
+        LeanSonic.Proofs.Fitq2Resident1726.fitq2Resident1726Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

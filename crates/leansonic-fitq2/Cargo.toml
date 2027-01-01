@@ -1,0 +1,10 @@
+[package]
+name = "leansonic-fitq2"
+version = "3.15.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/tjm8874/LeanSonic"
+description = "Standalone zero-dependency FITQ 2.0 (0.50-8.00 bpw) runtime, verifier, and dp4a / s8x8 IMMA CUDA kernels"
+
+[dependencies]

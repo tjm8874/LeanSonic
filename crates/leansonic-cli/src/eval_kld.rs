@@ -1,5 +1,6 @@
-//! Score teacher-forced Inkling / Qwen3.8 logits against a llama.cpp _logits_ reference.
+//! Score teacher-forced Inkling / Qwen3.8 / Qwen4 / Muse-Glimmer logits against a `_logits_` reference.
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, VOCAB};
+use leansonic_core::muse_glimmer_gpu::{is_muse_glimmer_dir, MuseGlimmerGpuEngine, MG_VOCAB};
 use leansonic_core::qwen38_gpu::{Qwen38GpuEngine, Q38_VOCAB};
 use leansonic_core::qwen4_gpu::{is_qwen4_35b_dir, Qwen4GpuEngine, Q4_VOCAB};
 use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_THINK_CLOSE};
@@ -30,7 +31,10 @@ impl Reference {
         let ctx = u32_at(8) as usize;
         let vocab = u32_at(12) as usize;
         let chunks = u32_at(16) as usize;
-        if (vocab != VOCAB && vocab != Q38_VOCAB) || ctx < 3 || chunks == 0 {
+        if (!matches!(vocab, VOCAB | Q38_VOCAB | MG_VOCAB) && vocab != Q4_VOCAB)
+            || ctx < 3
+            || chunks == 0
+        {
             return Err(format!(
                 "incompatible reference: ctx={ctx}, vocab={vocab}, chunks={chunks}"
             )
@@ -94,6 +98,7 @@ struct Score {
     nll_ref: f64,
     kld: f64,
     same_top: bool,
+    same_top5: bool,
     target_at_ref_floor: bool,
 }
 
@@ -103,16 +108,22 @@ fn score_row(logits: &[f32], row: &[u8], target: usize) -> Result<Score> {
     if !scale.is_finite() || scale < 0.0 || !min_lp.is_finite() {
         return Err("invalid reference scale or offset".into());
     }
-    let mut top = 0;
+    let mut top5 = [(f32::NEG_INFINITY, 0usize); 5];
     for (i, &value) in logits.iter().enumerate() {
         if !value.is_finite() {
             return Err("non-finite model logit".into());
         }
-        if value > logits[top] {
-            top = i;
+        if value > top5[4].0 {
+            top5[4] = (value, i);
+            let mut k = 4;
+            while k > 0 && top5[k].0 > top5[k - 1].0 {
+                top5.swap(k, k - 1);
+                k -= 1;
+            }
         }
     }
-    let max = logits[top];
+    let top = top5[0].1;
+    let max = top5[0].0;
     let sum: f64 = logits.iter().map(|&v| f64::from((v - max).exp())).sum();
     let lse = max + sum.ln() as f32;
     let code = |i: usize| {
@@ -137,11 +148,13 @@ fn score_row(logits: &[f32], row: &[u8], target: usize) -> Result<Score> {
             kld += f64::from(logp.exp() * (logp - value + lse));
         }
     }
+    let same_top5 = top5.iter().any(|&(_, idx)| idx == ref_top);
     Ok(Score {
         nll: f64::from(lse - logits[target]),
         nll_ref: -f64::from(lp(target)),
         kld,
         same_top: top == ref_top,
+        same_top5,
         target_at_ref_floor: code(target) == 0,
     })
 }
@@ -156,6 +169,7 @@ enum Qwen4EvalMode {
 enum LogitsSource {
     Inkling(Box<Inkling2GpuEngine>),
     Qwen38(Box<Qwen38GpuEngine>),
+    MuseGlimmer(Box<MuseGlimmerGpuEngine>),
     Qwen4 {
         engine: Box<Qwen4GpuEngine>,
         mode: Qwen4EvalMode,
@@ -181,6 +195,15 @@ impl LogitsSource {
             Self::Qwen38(engine) => {
                 if pos == ids.len() / 2 {
                     engine.reset()?;
+                    engine.prefill_tokens(&ids[..=pos])?;
+                } else {
+                    engine.forward_greedy_token(ids[pos])?;
+                }
+                Ok(engine.read_last_logits()?)
+            }
+            Self::MuseGlimmer(engine) => {
+                if pos == ids.len() / 2 {
+                    engine.reset();
                     engine.prefill_tokens(&ids[..=pos])?;
                 } else {
                     engine.forward_greedy_token(ids[pos])?;
@@ -491,7 +514,14 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut source = match (weights, replay) {
         (Some(path), None) => {
-            if is_qwen4_35b_dir(Path::new(path)) {
+            if is_muse_glimmer_dir(Path::new(path)) || reference.vocab == MG_VOCAB {
+                LogitsSource::MuseGlimmer(Box::new(MuseGlimmerGpuEngine::load_from_dir_with_hints(
+                    Path::new(path),
+                    reference.ctx + 16,
+                    false,
+                    1,
+                )?))
+            } else if is_qwen4_35b_dir(Path::new(path)) {
                 LogitsSource::Qwen4 {
                     engine: Box::new(Qwen4GpuEngine::load_from_dir(path, reference.ctx)?),
                     mode: q4_mode,
@@ -523,7 +553,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let mut row = vec![0; row_bytes(reference.vocab)];
     let mut klds = Vec::new();
-    let (mut sum_nll, mut sum_ref, mut matches) = (0.0, 0.0, 0usize);
+    let (mut sum_nll, mut sum_ref, mut matches, mut top5_matches) = (0.0, 0.0, 0usize, 0usize);
     let mut ref_floor_targets = 0usize;
     let mut worst = (f64::NEG_INFINITY, start, 0);
     for chunk in start..start + chunks {
@@ -544,6 +574,7 @@ pub fn run(args: &[String]) -> Result<()> {
             sum_nll += s.nll;
             sum_ref += s.nll_ref;
             matches += usize::from(s.same_top);
+            top5_matches += usize::from(s.same_top5);
             ref_floor_targets += usize::from(s.target_at_ref_floor);
         }
     }
@@ -566,7 +597,8 @@ pub fn run(args: &[String]) -> Result<()> {
             "{{\"chunks\":{},\"context\":{},\"rows\":{},\"ppl\":{},\"ref_ppl\":{},",
             "\"mean_kld\":{},\"median_kld\":{},\"p99_kld\":{},\"max_kld\":{},",
             "\"start_chunk\":{},\"max_kld_chunk\":{},\"max_kld_position\":{},",
-            "\"ref_floor_targets\":{},\"top1_matches\":{},\"top1_agreement\":{}}}"
+            "\"ref_floor_targets\":{},\"top1_matches\":{},\"top1_agreement\":{},",
+            "\"top5_matches\":{},\"top5_agreement\":{}}}"
         ),
         chunks,
         reference.ctx,
@@ -582,7 +614,9 @@ pub fn run(args: &[String]) -> Result<()> {
         worst.2,
         ref_floor_targets,
         matches,
-        matches as f64 / n
+        matches as f64 / n,
+        top5_matches,
+        top5_matches as f64 / n
     );
     Ok(())
 }
