@@ -913,7 +913,7 @@ extern "C" __global__ __launch_bounds__(128) void q38_prefill_packed_gemm(
                     &tile[slot].a[(warp / 2) * 32 + i * 16 + lane % 16][h * 16 + (lane / 16) * 8]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                              : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
-                             : "r"(addr));
+                             : "r"(addr) : "memory");
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -922,7 +922,7 @@ extern "C" __global__ __launch_bounds__(128) void q38_prefill_packed_gemm(
                          .b[(warp % 2) * 32 + j * 8 + lane % 8][h * 16 + ((lane / 8) % 2) * 8]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                              : "=r"(b[j][0]), "=r"(b[j][1])
-                             : "r"(addr));
+                             : "r"(addr) : "memory");
             }
 #pragma unroll
             for (int i = 0; i < 2; ++i) {

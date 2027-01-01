@@ -112,6 +112,7 @@ template <int CODE_ID>
 __device__ __forceinline__ uint32_t decode_tile_quad_s8x4_t(
     const uint32_t* smem_tile,
     const int q_idx) {
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr CodeMeta cm =
         (CODE_ID == 0)  ? CodeMeta{19, 16, 32,  8, 0, 1, 0,  4} :
         (CODE_ID == 1)  ? CodeMeta{17, 16, 32, 12, 0, 1, 0,  6} :
@@ -129,9 +130,13 @@ __device__ __forceinline__ uint32_t decode_tile_quad_s8x4_t(
         (CODE_ID == 13) ? CodeMeta{ 2,  4, 24,  6, 4, 3, 4, 44} :
                           CodeMeta{ 3,  4, 32,  8, 4, 3, 4, 48};
 
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int shift_q = (cm.v == 16) ? 2 : ((cm.v == 8) ? 1 : 0);
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int ns = 256 >> (shift_q + 2);
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int b_bits = ns * static_cast<int>(cm.ks_c);
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int wc = b_bits >> 5;
 
     const int step_t = q_idx >> shift_q;
@@ -233,6 +238,7 @@ __device__ __forceinline__ void decode_imma_a_frag_s8_t(
     uint32_t& a1,
     uint32_t& a2,
     uint32_t& a3) {
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int w_words =
         (CODE_ID == 0) ? 4 : (CODE_ID == 1) ? 6 : (CODE_ID == 2) ? 8 : (CODE_ID == 3) ? 10 :
         (CODE_ID == 4) ? 12 : (CODE_ID == 5) ? 14 : (CODE_ID == 6) ? 16 : (CODE_ID == 7) ? 20 :
@@ -277,11 +283,13 @@ __device__ __forceinline__ void gemv_loop_dp4a_t(
     int r_in_tile,
     float& acc_f32,
     float& sum_f32) {
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int w_words =
         (CODE_ID == 0) ? 4 : (CODE_ID == 1) ? 6 : (CODE_ID == 2) ? 8 : (CODE_ID == 3) ? 10 :
         (CODE_ID == 4) ? 12 : (CODE_ID == 5) ? 14 : (CODE_ID == 6) ? 16 : (CODE_ID == 7) ? 20 :
         (CODE_ID == 8) ? 24 : (CODE_ID == 9) ? 28 : (CODE_ID == 10) ? 32 : (CODE_ID == 11) ? 36 :
         (CODE_ID == 12) ? 40 : (CODE_ID == 13) ? 44 : 48;
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int n_vec4 = w_words >> 1; // 2..24 <= 32 lanes; 16B-aligned for every even kt!
 
     const int total_pairs = n_ablocks * 4;
@@ -348,11 +356,13 @@ __device__ __forceinline__ void gemm_loop_imma_m16_t(
     int c1,
     float f_lo[4],
     float f_hi[4]) {
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int w_words =
         (CODE_ID == 0) ? 4 : (CODE_ID == 1) ? 6 : (CODE_ID == 2) ? 8 : (CODE_ID == 3) ? 10 :
         (CODE_ID == 4) ? 12 : (CODE_ID == 5) ? 14 : (CODE_ID == 6) ? 16 : (CODE_ID == 7) ? 20 :
         (CODE_ID == 8) ? 24 : (CODE_ID == 9) ? 28 : (CODE_ID == 10) ? 32 : (CODE_ID == 11) ? 36 :
         (CODE_ID == 12) ? 40 : (CODE_ID == 13) ? 44 : 48;
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int n_vec4 = w_words >> 1;
     uint4* smem_v4 = reinterpret_cast<uint4*>(warp_smem);
 
@@ -468,11 +478,13 @@ __device__ __forceinline__ void gemm_loop_imma_m64_t(
     int c0,
     int c1,
     float f_acc[8][4]) {
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int w_words =
         (CODE_ID == 0) ? 4 : (CODE_ID == 1) ? 6 : (CODE_ID == 2) ? 8 : (CODE_ID == 3) ? 10 :
         (CODE_ID == 4) ? 12 : (CODE_ID == 5) ? 14 : (CODE_ID == 6) ? 16 : (CODE_ID == 7) ? 20 :
         (CODE_ID == 8) ? 24 : (CODE_ID == 9) ? 28 : (CODE_ID == 10) ? 32 : (CODE_ID == 11) ? 36 :
         (CODE_ID == 12) ? 40 : (CODE_ID == 13) ? 44 : 48;
+    // Lean theorem: `fitq2_code_words_even_vec4_1738`
     constexpr int n_vec4 = w_words >> 1;
     uint4* smem_v4 = reinterpret_cast<uint4*>(warp_smem);
 
@@ -1286,8 +1298,10 @@ __device__ __forceinline__ void cta_gemm_imma_s8_mt64_body(
 } // namespace fitq2
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+// Lean theorem: `fitq2_code_words_even_vec4_1738`
 #define FITQ2_IMMA_LAUNCH_BOUNDS __launch_bounds__(256, 1)
 #else
+// Lean theorem: `fitq2_code_words_even_vec4_1738`
 #define FITQ2_IMMA_LAUNCH_BOUNDS __launch_bounds__(256, 2)
 #endif
 

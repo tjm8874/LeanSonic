@@ -664,63 +664,10 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_str(&mut self) -> Result<String, String> {
-        if self.bump() != Some(b'"') {
-            return Err(self.err("expected `\"`"));
-        }
-        let mut s = String::new();
-        while let Some(b) = self.bump() {
-            match b {
-                b'"' => return Ok(s),
-                b'\\' => match self.bump() {
-                    Some(b'"') => s.push('"'),
-                    Some(b'\\') => s.push('\\'),
-                    Some(b'/') => s.push('/'),
-                    Some(b'b') => s.push('\u{0008}'),
-                    Some(b'f') => s.push('\u{000C}'),
-                    Some(b'n') => s.push('\n'),
-                    Some(b'r') => s.push('\r'),
-                    Some(b't') => s.push('\t'),
-                    Some(b'u') => {
-                        let mut hex = [0u8; 4];
-                        for slot in &mut hex {
-                            *slot = self
-                                .bump()
-                                .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
-                        }
-                        let hex_s = std::str::from_utf8(&hex)
-                            .map_err(|_| self.err("invalid UTF-8 in \\uXXXX"))?;
-                        let code = u32::from_str_radix(hex_s, 16)
-                            .map_err(|_| self.err("invalid hex in \\uXXXX"))?;
-                        let ch = char::from_u32(code)
-                            .ok_or_else(|| self.err("invalid Unicode scalar"))?;
-                        s.push(ch);
-                    }
-                    _ => return Err(self.err("invalid escape sequence")),
-                },
-                b if b < 0x20 => return Err(self.err("unescaped control character in string")),
-                b => {
-                    // Decode UTF-8 cleanly
-                    let start = self.pos - 1;
-                    let width = if b < 0x80 {
-                        1
-                    } else if b & 0xE0 == 0xC0 {
-                        2
-                    } else if b & 0xF0 == 0xE0 {
-                        3
-                    } else {
-                        4
-                    };
-                    for _ in 1..width {
-                        self.bump()
-                            .ok_or_else(|| self.err("truncated UTF-8 sequence"))?;
-                    }
-                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| self.err("invalid UTF-8 in string"))?;
-                    s.push_str(slice);
-                }
-            }
-        }
-        Err(self.err("unterminated string literal"))
+        let (s, next) = crate::json_string::quoted(self.bytes, self.pos)
+            .map_err(|e| self.err(e.to_string()))?;
+        self.pos = next;
+        Ok(s)
     }
 
     fn parse_num(&mut self) -> Result<JsonVal, String> {

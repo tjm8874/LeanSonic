@@ -2375,7 +2375,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_packed_gemm_128
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -2386,7 +2386,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_packed_gemm_128
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b[j][0]), "=r"(b[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -2484,7 +2484,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_packed_gemm_64x
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -2494,7 +2494,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_packed_gemm_64x
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b[j][0]), "=r"(b[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -2583,7 +2583,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_gr_up_mix_packed64(
                     asm volatile(
                         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                         : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
-                        : "r"(addr));
+                        : "r"(addr) : "memory");
                 }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -2593,7 +2593,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_gr_up_mix_packed64(
                     asm volatile(
                         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                         : "=r"(b[j][0]), "=r"(b[j][1])
-                        : "r"(addr));
+                        : "r"(addr) : "memory");
                 }
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
@@ -3368,7 +3368,7 @@ __device__ __forceinline__ void grouped_tile128(
                         asm volatile(
                             "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-                            : "r"(addr));
+                            : "r"(addr) : "memory");
                         q38_prefill::mma(ga[nt], a, bg[h * 2], bg[h * 2 + 1]);
                         if constexpr (!Down) {
                             q38_prefill::mma(ua[nt], a, bu[h * 2], bu[h * 2 + 1]);
@@ -3580,7 +3580,7 @@ __device__ __forceinline__ void grouped_tile64(
                         asm volatile(
                             "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-                            : "r"(addr));
+                            : "r"(addr) : "memory");
                         q38_prefill::mma(ga[nt], a, bg[h * 2], bg[h * 2 + 1]);
                         if constexpr (!Down) {
                             q38_prefill::mma(ua[nt], a, bu[h * 2], bu[h * 2 + 1]);
@@ -4005,7 +4005,7 @@ __device__ __forceinline__ void grouped_spilled64(
                         asm volatile(
                             "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-                            : "r"(addr));
+                            : "r"(addr) : "memory");
                         q38_prefill::mma(ga[nt], a, bg[h * 2], bg[h * 2 + 1]);
                         if constexpr (!Down) {
                             q38_prefill::mma(ua[nt], a, bu[h * 2], bu[h * 2 + 1]);
@@ -4802,7 +4802,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_i8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a0[i][0]), "=r"(a0[i][1]), "=r"(a0[i][2]), "=r"(a0[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -4813,7 +4813,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_i8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b0[j][0]), "=r"(b0[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -4834,7 +4834,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_i8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a1[i][0]), "=r"(a1[i][1]), "=r"(a1[i][2]), "=r"(a1[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -4845,7 +4845,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_i8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b1[j][0]), "=r"(b1[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -5013,7 +5013,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a0[i][0]), "=r"(a0[i][1]), "=r"(a0[i][2]), "=r"(a0[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -5023,7 +5023,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b0[j][0]), "=r"(b0[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -5043,7 +5043,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a1[i][0]), "=r"(a1[i][1]), "=r"(a1[i][2]), "=r"(a1[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -5053,7 +5053,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b1[j][0]), "=r"(b1[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -5275,13 +5275,13 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_up_t
                 unsigned addr_bu0 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_bu[stg][rb][ob0]));
                 unsigned addr_bu1 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_bu[stg][rb][ob1]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bg0[0]), "=r"(bg0[1]) : "r"(addr_bg0));
+                    : "=r"(bg0[0]), "=r"(bg0[1]) : "r"(addr_bg0) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bg1[0]), "=r"(bg1[1]) : "r"(addr_bg1));
+                    : "=r"(bg1[0]), "=r"(bg1[1]) : "r"(addr_bg1) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bu0[0]), "=r"(bu0[1]) : "r"(addr_bu0));
+                    : "=r"(bu0[0]), "=r"(bu0[1]) : "r"(addr_bu0) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bu1[0]), "=r"(bu1[1]) : "r"(addr_bu1));
+                    : "=r"(bu1[0]), "=r"(bu1[1]) : "r"(addr_bu1) : "memory");
             }
             const float2 gsc = *reinterpret_cast<const float2*>(&smem_gsc[stg][c_m]);
             const float2 usc = *reinterpret_cast<const float2*>(&smem_usc[stg][c_m]);
@@ -5296,9 +5296,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_up_t
                 unsigned addr_a0 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[stg][ra][oa0]));
                 unsigned addr_a1 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[stg][ra][oa1]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                    : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(addr_a0));
+                    : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(addr_a0) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                    : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(addr_a1));
+                    : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(addr_a1) : "memory");
 
                 const float asc0 = smem_sx[stg][nt * 16 + ar];
                 const float asc1 = smem_sx[stg][nt * 16 + ar + 8];
@@ -5510,9 +5510,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_down
                 unsigned addr_b0 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_bg[stg][rb][ob0]));
                 unsigned addr_b1 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_bg[stg][rb][ob1]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bg0[0]), "=r"(bg0[1]) : "r"(addr_b0));
+                    : "=r"(bg0[0]), "=r"(bg0[1]) : "r"(addr_b0) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(bg1[0]), "=r"(bg1[1]) : "r"(addr_b1));
+                    : "=r"(bg1[0]), "=r"(bg1[1]) : "r"(addr_b1) : "memory");
             }
             const float2 bsc = *reinterpret_cast<const float2*>(&smem_gsc[stg][c_m]);
 
@@ -5526,9 +5526,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_moe_prefill_i8_z24_down
                 unsigned addr_a0 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[stg][ra][oa0]));
                 unsigned addr_a1 = static_cast<unsigned>(__cvta_generic_to_shared(&smem_a[stg][ra][oa1]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                    : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(addr_a0));
+                    : "=r"(a0[0]), "=r"(a0[1]), "=r"(a0[2]), "=r"(a0[3]) : "r"(addr_a0) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                    : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(addr_a1));
+                    : "=r"(a1[0]), "=r"(a1[1]), "=r"(a1[2]), "=r"(a1[3]) : "r"(addr_a1) : "memory");
 
                 const float asc0 = smem_sx[stg][nt * 16 + ar];
                 const float asc1 = smem_sx[stg][nt * 16 + ar + 8];
@@ -6543,7 +6543,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_mxfp8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a0[i][0]), "=r"(a0[i][1]), "=r"(a0[i][2]), "=r"(a0[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -6554,7 +6554,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_mxfp8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b0[j][0]), "=r"(b0[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -6576,7 +6576,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_mxfp8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a1[i][0]), "=r"(a1[i][1]), "=r"(a1[i][2]), "=r"(a1[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -6587,7 +6587,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_mxfp8_gemm_128(
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b1[j][0]), "=r"(b1[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -6744,7 +6744,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x1
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a0[i][0]), "=r"(a0[i][1]), "=r"(a0[i][2]), "=r"(a0[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -6754,7 +6754,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x1
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b0[j][0]), "=r"(b0[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -6775,7 +6775,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x1
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a1[i][0]), "=r"(a1[i][1]), "=r"(a1[i][2]), "=r"(a1[i][3])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -6785,7 +6785,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x1
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
                     : "=r"(b1[j][0]), "=r"(b1[j][1])
-                    : "r"(addr));
+                    : "r"(addr) : "memory");
             }
             #pragma unroll
             for (int i = 0; i < 2; ++i) {

@@ -1071,6 +1071,7 @@ pub(crate) struct Ink2HotExpertPoolGpu {
     pub(crate) slot_owner: Vec<(usize, usize)>,
     pub(crate) freq: Vec<[u32; N_EXP]>,
     pub(crate) h_sample_hits: PinnedHostBuf,
+    pub(crate) h_lut_stage: PinnedHostBuf,
     pub(crate) sample_in_flight: bool,
     pub(crate) sample_ev: CUevent,
     pub(crate) detach_ev: CUevent,
@@ -1117,6 +1118,8 @@ impl Ink2HotExpertPoolGpu {
 impl Drop for Ink2HotExpertPoolGpu {
     fn drop(&mut self) {
         unsafe {
+            let _ = (self.ctx.api.cuStreamSynchronize)(self.ctx.compute_stream);
+            let _ = (self.ctx.api.cuStreamSynchronize)(self.ctx.h2d_stream);
             let _ = (self.ctx.api.cuEventDestroy_v2)(self.sample_ev);
             let _ = (self.ctx.api.cuEventDestroy_v2)(self.detach_ev);
             let _ = (self.ctx.api.cuEventDestroy_v2)(self.upload_ev);
@@ -1260,7 +1263,7 @@ impl PrefillBuffers {
         multi_seq: bool,
         aliased: bool,
     ) -> PrefillArenaPlan {
-        const ARENA_SMALL_SPEC: usize = 16;
+        const ARENA_SMALL_SPEC: usize = crate::generated_spec::INK2_ARENA_SMALL_SPEC_1738_SSOT;
         let bd_bytes = align128_bytes(capacity * D * 4);
         let msg_small_rows = if multi_seq {
             48 * MAX_MS_ROWS.min(capacity).max(ARENA_SMALL_SPEC)

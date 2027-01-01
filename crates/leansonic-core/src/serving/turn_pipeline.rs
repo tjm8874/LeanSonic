@@ -14,8 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::generated_low_ir::{
-    serving_turn_pause_spec_1554_ir, serving_turn_step_decision_1554_ir,
-    spec_effective_draft_cap_1210_ir,
+    reasoning_watch_should_close_1739_ir, serving_turn_pause_spec_1554_ir,
+    serving_turn_step_decision_1554_ir, spec_effective_draft_cap_1210_ir,
+};
+use crate::generated_spec::{
+    FNV1A_64_PRIME_1633_SSOT, REASONING_WATCH_RING_SLOTS_1739_SSOT,
+    REASONING_WATCH_SHINGLE_K_1739_SSOT, REASONING_WATCH_WINDOW_LEN_1739_SSOT,
 };
 use crate::grammar::AllowBitset;
 use crate::serving::{GenerationRequest, OpenAiToolDef, ReasoningBudgetGuard, ToolChoiceEnforcer};
@@ -68,9 +72,179 @@ impl TurnStepDecision {
     }
 }
 
+/// Issue `#1739` (`Strata#12932`): Bounded-memory `O(1)`-per-token 5-token shingle watch for
+/// catching unspaced CJK (`> 64`-char) and shuffled short-phrase reasoning loops inside `<think>`
+/// without per-step heap allocations or false triggers inside fenced code, JSON objects, or tables.
+#[derive(Clone)]
+pub struct ReasoningNgramWatch1739 {
+    enabled: bool,
+    think_toks: usize,
+    tok_ring: [u32; REASONING_WATCH_SHINGLE_K_1739_SSOT],
+    ring_fill: usize,
+    ring_cursor: usize,
+    table_keys: [u64; REASONING_WATCH_RING_SLOTS_1739_SSOT],
+    table_counts: [u8; REASONING_WATCH_RING_SLOTS_1739_SSOT],
+    recent_repeats: [bool; REASONING_WATCH_WINDOW_LEN_1739_SSOT],
+    recent_cursor: usize,
+    recent_repeat_sum: usize,
+    in_code_fence: bool,
+    backtick_run: u8,
+    brace_depth: u16,
+    line_is_table: bool,
+}
+
+impl ReasoningNgramWatch1739 {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            think_toks: 0,
+            tok_ring: [0; REASONING_WATCH_SHINGLE_K_1739_SSOT],
+            ring_fill: 0,
+            ring_cursor: 0,
+            table_keys: [0; REASONING_WATCH_RING_SLOTS_1739_SSOT],
+            table_counts: [0; REASONING_WATCH_RING_SLOTS_1739_SSOT],
+            recent_repeats: [false; REASONING_WATCH_WINDOW_LEN_1739_SSOT],
+            recent_cursor: 0,
+            recent_repeat_sum: 0,
+            in_code_fence: false,
+            backtick_run: 0,
+            brace_depth: 0,
+            line_is_table: false,
+        }
+    }
+
+    pub fn from_env_default() -> Self {
+        // Lean theorem: audit35_36_static_registry_contract_1738
+        static ENV_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ENV_ON.get_or_init(|| {
+            std::env::var("LEANSONIC_REASONING_LOOP_WATCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
+        Self::new(on)
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[inline]
+    fn observe_span_bytes(&mut self, raw_bytes: &[u8]) {
+        for &b in raw_bytes {
+            if b == b'`' {
+                self.backtick_run = self.backtick_run.saturating_add(1);
+                if self.backtick_run == 3 {
+                    self.in_code_fence = !self.in_code_fence;
+                    self.backtick_run = 0;
+                }
+            } else {
+                self.backtick_run = 0;
+                if !self.in_code_fence {
+                    match b {
+                        b'{' => self.brace_depth = self.brace_depth.saturating_add(1),
+                        b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                        b'\n' => self.line_is_table = false,
+                        b'|' => self.line_is_table = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn in_structured_span(&self) -> bool {
+        self.in_code_fence || self.brace_depth > 0 || self.line_is_table
+    }
+
+    /// Observes one thinking token in `O(1)` time (`0` allocations) and returns `true` iff
+    /// Lean 4 `reasoning_watch_should_close_1739_ir` triggers a graceful thinking close.
+    pub fn observe_thinking_token(&mut self, token_id: u32, raw_bytes: &[u8]) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let was_structured = self.in_structured_span();
+        self.observe_span_bytes(raw_bytes);
+        let in_structured = was_structured || self.in_structured_span();
+        self.think_toks = self.think_toks.saturating_add(1);
+        if in_structured {
+            self.ring_fill = 0;
+            return reasoning_watch_should_close_1739_ir(
+                self.enabled,
+                true,
+                true,
+                self.think_toks as u64,
+                0,
+                self.recent_repeat_sum as u64,
+            );
+        }
+        self.tok_ring[self.ring_cursor] = token_id;
+        self.ring_cursor = (self.ring_cursor + 1) % REASONING_WATCH_SHINGLE_K_1739_SSOT;
+        if self.ring_fill < REASONING_WATCH_SHINGLE_K_1739_SSOT {
+            self.ring_fill += 1;
+            if self.ring_fill < REASONING_WATCH_SHINGLE_K_1739_SSOT {
+                return false;
+            }
+        }
+        let mut h = FNV1A_64_PRIME_1633_SSOT;
+        for off in 0..REASONING_WATCH_SHINGLE_K_1739_SSOT {
+            let t = self.tok_ring[(self.ring_cursor + off) % REASONING_WATCH_SHINGLE_K_1739_SSOT];
+            h ^= u64::from(t).wrapping_add(1);
+            h = h.wrapping_mul(FNV1A_64_PRIME_1633_SSOT);
+        }
+        let key = if h == 0 { 1 } else { h };
+        let mask = REASONING_WATCH_RING_SLOTS_1739_SSOT - 1;
+        let s0 = (key as usize) & mask;
+        let s1 = ((key >> 16) as usize) & mask;
+        let slot = if self.table_keys[s0] == key || self.table_counts[s0] == 0 {
+            s0
+        } else if self.table_keys[s1] == key || self.table_counts[s1] == 0 {
+            s1
+        } else if self.table_counts[s0] <= self.table_counts[s1] {
+            s0
+        } else {
+            s1
+        };
+        let hits = if self.table_keys[slot] == key {
+            self.table_counts[slot] = self.table_counts[slot].saturating_add(1);
+            self.table_counts[slot] as usize
+        } else {
+            self.table_keys[slot] = key;
+            self.table_counts[slot] = 1;
+            1
+        };
+        let is_repeat = hits >= 2;
+        let old = self.recent_repeats[self.recent_cursor];
+        if old {
+            self.recent_repeat_sum = self.recent_repeat_sum.saturating_sub(1);
+        }
+        self.recent_repeats[self.recent_cursor] = is_repeat;
+        if is_repeat {
+            self.recent_repeat_sum += 1;
+        }
+        self.recent_cursor = (self.recent_cursor + 1) % REASONING_WATCH_WINDOW_LEN_1739_SSOT;
+
+        reasoning_watch_should_close_1739_ir(
+            self.enabled,
+            true,
+            self.in_structured_span(),
+            self.think_toks as u64,
+            hits as u64,
+            self.recent_repeat_sum as u64,
+        )
+    }
+}
+
 /// Unified per-turn serving controller wiring [`ReasoningBudgetGuard`], optional
 /// [`ToolChoiceEnforcer`], thinking lockout (`#897`), cancellation propagation (`#750`/`#809`),
-/// and dialect stop/channel transitions governed by `Wave2AServingAndSpec1554.lean`.
+/// runtime `ReasoningNgramWatch1739` (`#1739`), and dialect stop/channel transitions governed by
+/// `Wave2AServingAndSpec1554.lean`.
 pub struct ServingTurnPipeline<D: ChannelDialect> {
     pub dialect: D,
     pub budget_guard: ReasoningBudgetGuard,
@@ -78,6 +252,7 @@ pub struct ServingTurnPipeline<D: ChannelDialect> {
     pub forbid_thinking: bool,
     pub max_new_tokens: usize,
     pub generated_tokens: usize,
+    pub reasoning_watch: ReasoningNgramWatch1739,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -96,6 +271,7 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
             forbid_thinking: false,
             max_new_tokens,
             generated_tokens: 0,
+            reasoning_watch: ReasoningNgramWatch1739::from_env_default(),
             cancel,
         }
     }
@@ -117,8 +293,16 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
             forbid_thinking,
             max_new_tokens,
             generated_tokens: 0,
+            reasoning_watch: ReasoningNgramWatch1739::from_env_default(),
             cancel,
         }
+    }
+
+    /// Explicitly enables or disables runtime `ReasoningNgramWatch1739` (`#1739`).
+    #[inline]
+    pub fn with_reasoning_loop_watch(mut self, enabled: bool) -> Self {
+        self.reasoning_watch.set_enabled(enabled);
+        self
     }
 
     #[inline]
@@ -219,9 +403,21 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
         }
     }
 
-    /// Observes a committed token ID, updating `ToolChoiceEnforcer`, `ReasoningBudgetGuard`,
-    /// token counters, and cancellation status deterministically via `serving_turn_step_decision_1554_ir`.
+    /// Observes a committed token ID (without decoded byte inspection), delegating to
+    /// [`Self::observe_token_with_bytes`].
+    #[inline]
     pub fn observe_token(&mut self, token_id: u32) -> TurnStepDecision {
+        self.observe_token_with_bytes(token_id, &[])
+    }
+
+    /// Observes a committed token ID and its decoded UTF-8 bytes, updating `ToolChoiceEnforcer`,
+    /// `ReasoningBudgetGuard`, `ReasoningNgramWatch1739` (`#1739`), token counters, and
+    /// cancellation status deterministically via `serving_turn_step_decision_1554_ir`.
+    pub fn observe_token_with_bytes(
+        &mut self,
+        token_id: u32,
+        raw_bytes: &[u8],
+    ) -> TurnStepDecision {
         let cancelled = self.is_cancelled();
         if !cancelled {
             self.observe_tool_token(token_id);
@@ -236,7 +432,13 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
             && !is_think_close
         {
             let (_take, should_close) = self.accept_thinking_step();
-            should_close
+            let loop_close = self
+                .reasoning_watch
+                .observe_thinking_token(token_id, raw_bytes);
+            if loop_close {
+                self.forbid_thinking = true;
+            }
+            should_close || loop_close
         } else {
             false
         };

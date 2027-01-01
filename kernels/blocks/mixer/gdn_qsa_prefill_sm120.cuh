@@ -125,7 +125,7 @@ __device__ __forceinline__ void q4_ldmatrix_x4_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(s_addr));
+        : "r"(s_addr) : "memory");
 #else
     (void)smem_ptr;
     r0 = r1 = r2 = r3 = 0u;
@@ -139,7 +139,7 @@ __device__ __forceinline__ void q4_ldmatrix_x4_trans_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(s_addr));
+        : "r"(s_addr) : "memory");
 #else
     (void)smem_ptr;
     r0 = r1 = r2 = r3 = 0u;

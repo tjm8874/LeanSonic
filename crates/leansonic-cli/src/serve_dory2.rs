@@ -23,12 +23,12 @@ use leansonic_core::generated_low_ir::{
     dory2_c2_chunk_fork_admit_1720_ir, dory2_cold_long_short_out_skip_draft_1491_ir,
     dory2_gamma_clamp_1465_ir, dory2_max1_host_answer_eligible_1485_ir,
     dory2_ms_json_row_eligible_1706_ir, dory2_multislot_batch_compatible_1682_ir,
-    dory2_multislot_defer_long_prefill_1682_ir, dory2_serve_max_new_clamp_1465_ir,
-    dory2_serve_need_first_logits_1465_ir, dory2_serve_prefill_chunks_1465_ir,
-    dory2_serve_prompt_fits_ctx_1465_ir, dory2_stream_latch_tool_xml_1681_ir,
-    dory2_stream_safe_vis_limit_1681_ir, dory2_tool_none_spec_eligible_1473_ir,
-    dory2_tool_none_spec_worth_draft_1473_ir, dory2_valid_num_loops_1423_ir,
-    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+    dory2_serve_max_new_clamp_1465_ir, dory2_serve_need_first_logits_1465_ir,
+    dory2_serve_prefill_chunks_1465_ir, dory2_serve_prompt_fits_ctx_1465_ir,
+    dory2_stream_latch_tool_xml_1681_ir, dory2_stream_safe_vis_limit_1681_ir,
+    dory2_tool_none_spec_eligible_1473_ir, dory2_tool_none_spec_worth_draft_1473_ir,
+    dory2_valid_num_loops_1423_ir, serving_tool_choice_none_mask_active_1443_ir,
+    serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::{
     DORY2_FORK_CHUNK_TOKENS_1720_SSOT, DORY2_JSON_MASK_WORDS_1706_SSOT,
@@ -60,11 +60,13 @@ enum Dory2BatchEvent1682 {
 
 struct Dory2BatchJob1682 {
     prompt_ids: Vec<u32>,
+    wait_rounds: usize,
     max_new: usize,
     num_loops: usize,
     in_think: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<Dory2Dialect>,
     events: Sender<Dory2BatchEvent1682>,
@@ -91,6 +93,7 @@ struct Dory2ActiveSlot1682 {
     in_think: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<Dory2Dialect>,
     events: Sender<Dory2BatchEvent1682>,
@@ -204,6 +207,7 @@ fn select_dory2_slot_token_1682(
     in_think: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<&mut CompiledGrammar>,
+    rf_arbiter: &leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: &mut leansonic_core::serving::TurnScriptFilter,
     vocab_bytes: &[Vec<u8>],
     turn_pipe: &mut ServingTurnPipeline<Dory2Dialect>,
@@ -252,7 +256,9 @@ fn select_dory2_slot_token_1682(
         return Ok(chosen);
     }
     if let Some(cg) = grammar {
-        if !in_think {
+        if let Some(base_bs) =
+            rf_arbiter.effective_allow_bitset(cg, in_think, false, &[DORY2_TOK_TOOL_CALL])
+        {
             let mut logits = match logits_opt {
                 Some(v) => v,
                 None => engine.read_logits_row(row_idx)?,
@@ -265,10 +271,10 @@ fn select_dory2_slot_token_1682(
                 );
             }
             let chosen = if let Some(sf_bs) = script_filter.active_bitset() {
-                let eff = cg.allow_bitset().intersect_if_nonempty(sf_bs);
+                let eff = base_bs.intersect_if_nonempty(sf_bs);
                 masked_argmax_dory2(&logits, &eff)
             } else {
-                masked_argmax_dory2(&logits, cg.allow_bitset())
+                masked_argmax_dory2(&logits, &base_bs)
             };
             let _ = script_filter.observe_emitted_token(chosen, dory2_is_special_tok_1685, |id| {
                 vocab_bytes
@@ -349,7 +355,7 @@ fn commit_dory2_active_slot_token_1682(
         &mut slot_st.in_think,
         &mut r_tmp,
         &mut v_tmp,
-        slot_st.grammar.as_mut(),
+        Some((&mut slot_st.grammar, &mut slot_st.rf_arbiter)),
     );
     let mut send_ok = true;
     for &rt in &r_tmp {
@@ -439,6 +445,7 @@ fn finalize_dory2_prefilled_slot_1682(
         job.in_think,
         job.suppress_tool_call_tok,
         job.grammar.as_mut(),
+        &job.rf_arbiter,
         &mut job.script_filter,
         vocab_bytes,
         &mut job.turn_pipe,
@@ -455,6 +462,7 @@ fn finalize_dory2_prefilled_slot_1682(
                 in_think: job.in_think,
                 suppress_tool_call_tok: job.suppress_tool_call_tok,
                 grammar: job.grammar,
+                rf_arbiter: job.rf_arbiter,
                 script_filter: job.script_filter,
                 turn_pipe: job.turn_pipe,
                 events: job.events,
@@ -694,28 +702,24 @@ fn spawn_dory2_batch_scheduler_1682(
                 }
             }
 
-            while !pending.is_empty() && !free_slots.is_empty() {
-                let next_len = pending[0].prompt_ids.len();
-                if dory2_multislot_defer_long_prefill_1682_ir(
-                    admitted_long,
-                    !active.is_empty(),
-                    next_len as u64,
-                ) {
-                    // Check if a short prompt behind it can enter immediately without starving long!
-                    if let Some(short_pos) = pending.iter().position(|j| {
-                        !dory2_multislot_defer_long_prefill_1682_ir(
-                            admitted_long,
-                            !active.is_empty(),
-                            j.prompt_ids.len() as u64,
-                        )
-                    }) {
-                        let job = pending.remove(short_pos).unwrap();
-                        pending.push_front(job);
-                    } else {
-                        break;
-                    }
-                }
-                let job = pending.pop_front().unwrap();
+            let mut aged_head_this_round = false;
+            while !free_slots.is_empty() {
+                let Some(job) =
+                    leansonic_core::serving::prefill_yield::pop_next_starvation_bounded_multislot_job_1739(
+                        &mut pending,
+                        admitted_long,
+                        false,
+                        !active.is_empty(),
+                        leansonic_core::generated_spec::DORY2_MULTISLOT_LONG_PROMPT_TOK_1682_SSOT,
+                        leansonic_core::generated_spec::SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT,
+                        &mut aged_head_this_round,
+                        |j| j.prompt_ids.len(),
+                        |j| j.wait_rounds,
+                        |j| &mut j.wait_rounds,
+                    )
+                else {
+                    break;
+                };
                 if job.cancel.load(Ordering::Relaxed) || job.max_new == 0 {
                     let _ = job.events.send(Dory2BatchEvent1682::Done {
                         token_ids: Vec::new(),
@@ -738,6 +742,9 @@ fn spawn_dory2_batch_scheduler_1682(
                     need_logits,
                 ) {
                     Ok((raw_first, logits_opt)) => {
+                        if is_long {
+                            admitted_long = true;
+                        }
                         sync_fork_metrics(&engine);
                         finalize_dory2_prefilled_slot_1682(
                             slot,
@@ -809,13 +816,17 @@ fn spawn_dory2_batch_scheduler_1682(
                     let mut tmp_words = [0u32; DORY2_JSON_MASK_WORDS_1706_SSOT];
                     for (row_idx, &act_idx) in cohort_indices.iter().enumerate() {
                         let a = &mut active[act_idx];
-                        if dory2_ms_json_row_eligible_1706_ir(
-                            a.grammar.is_some(),
-                            a.in_think,
-                            a.pending_forced_tok.is_some(),
-                            a.turn_pipe.is_tool_forcing_active(),
-                            a.turn_pipe.tool_enforcer_ref().is_some(),
-                        ) {
+                        if !a
+                            .rf_arbiter
+                            .unions_tool_opener(a.in_think, a.turn_pipe.is_tool_forcing_active())
+                            && dory2_ms_json_row_eligible_1706_ir(
+                                a.grammar.is_some(),
+                                a.in_think,
+                                a.pending_forced_tok.is_some(),
+                                a.turn_pipe.is_tool_forcing_active(),
+                                a.turn_pipe.tool_enforcer_ref().is_some(),
+                            )
+                        {
                             if let Some(ref mut cg) = a.grammar {
                                 pack_dory2_json_row_mask_1706(
                                     cg,
@@ -867,6 +878,7 @@ fn spawn_dory2_batch_scheduler_1682(
                                     a.in_think,
                                     a.suppress_tool_call_tok,
                                     a.grammar.as_mut(),
+                                    &a.rf_arbiter,
                                     &mut a.script_filter,
                                     &vocab_bytes,
                                     &mut a.turn_pipe,
@@ -1176,14 +1188,13 @@ impl ServingBackend for Dory2ServingBackend {
                 prompt_len as u64,
                 self.max_ctx as u64,
             ) as usize;
-            let grammar = req.response_format.as_ref().and_then(|rf| {
-                CompiledGrammar::from_response_format_shared(
-                    rf,
+            let (grammar, rf_arbiter) =
+                leansonic_core::serving::compile_request_response_format_1730(
+                    req,
                     &self.grammar_vocab,
                     DORY2_STOP_TOKENS.to_vec(),
                     256,
-                )
-            });
+                );
             let in_think = enable_thinking;
             let tool_enforcer_opt = if forced_tool_choice {
                 let forced_prefix = match req.tool_choice.as_ref() {
@@ -1238,11 +1249,13 @@ impl ServingBackend for Dory2ServingBackend {
                 sender
                     .send(Dory2BatchJob1682 {
                         prompt_ids,
+                        wait_rounds: 0,
                         max_new,
                         num_loops: req_loops,
                         in_think,
                         suppress_tool_call_tok,
                         grammar,
+                        rf_arbiter,
                         script_filter,
                         turn_pipe,
                         events: ev_tx,
@@ -1358,14 +1371,13 @@ impl ServingBackend for Dory2ServingBackend {
             self.max_ctx as u64,
         ) as usize;
 
-        let mut grammar = req.response_format.as_ref().and_then(|rf| {
-            CompiledGrammar::from_response_format_shared(
-                rf,
+        let (mut grammar, mut rf_arbiter) =
+            leansonic_core::serving::compile_request_response_format_1730(
+                req,
                 &self.grammar_vocab,
                 DORY2_STOP_TOKENS.to_vec(),
                 256,
-            )
-        });
+            );
 
         let mut in_think = enable_thinking;
         let need_first_logits = dory2_serve_need_first_logits_1465_ir(
@@ -1550,6 +1562,7 @@ impl ServingBackend for Dory2ServingBackend {
                     snap.first_tok,
                     snap.first_logits.as_deref(),
                     grammar.as_mut(),
+                    &rf_arbiter,
                     in_think,
                     suppress_tool_call_tok,
                 );
@@ -1570,7 +1583,7 @@ impl ServingBackend for Dory2ServingBackend {
                 &mut in_think,
                 &mut reasoning_ids,
                 &mut visible_ids,
-                grammar.as_mut(),
+                Some((&mut grammar, &mut rf_arbiter)),
                 &mut streamer,
                 on_event,
             );
@@ -1596,7 +1609,7 @@ impl ServingBackend for Dory2ServingBackend {
                 )?
             };
 
-            let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
+            let (all_generated, hit_stop) = if grammar.is_some() {
                 let mut gen = Vec::with_capacity(max_new.min(4096));
                 let mut cur = if !in_think {
                     let mut logits = match first_logits_opt {
@@ -1610,11 +1623,19 @@ impl ServingBackend for Dory2ServingBackend {
                             &[DORY2_TOK_TOOL_CALL as usize],
                         );
                     }
+                    let base_bs = rf_arbiter
+                        .effective_allow_bitset(
+                            grammar.as_mut().unwrap(),
+                            false,
+                            false,
+                            &[DORY2_TOK_TOOL_CALL],
+                        )
+                        .unwrap();
                     let chosen = if let Some(sf_bs) = turn_sf.active_bitset() {
-                        let eff = cg.allow_bitset().intersect_if_nonempty(sf_bs);
+                        let eff = base_bs.intersect_if_nonempty(sf_bs);
                         masked_argmax_dory2(&logits, &eff)
                     } else {
-                        masked_argmax_dory2(&logits, cg.allow_bitset())
+                        masked_argmax_dory2(&logits, &base_bs)
                     };
                     let _ =
                         turn_sf.observe_emitted_token(chosen, dory2_is_special_tok_1685, |id| {
@@ -1652,7 +1673,7 @@ impl ServingBackend for Dory2ServingBackend {
                         &mut in_think,
                         &mut reasoning_ids,
                         &mut visible_ids,
-                        Some(cg),
+                        Some((&mut grammar, &mut rf_arbiter)),
                         &mut streamer,
                         on_event,
                     );
@@ -1690,17 +1711,23 @@ impl ServingBackend for Dory2ServingBackend {
                             {
                                 break;
                             }
-                            cur = if suppress_tool_call_tok {
-                                let mut bs = cg.allow_bitset().clone();
-                                bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                            cur = if let Some(ref mut cg) = grammar {
+                                let mut bs = rf_arbiter
+                                    .effective_allow_bitset(
+                                        cg,
+                                        false,
+                                        false,
+                                        &[DORY2_TOK_TOOL_CALL],
+                                    )
+                                    .unwrap();
+                                if suppress_tool_call_tok {
+                                    bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                                }
                                 guard
                                     .gpu
                                     .forward_token_sparse_masked_1484(DORY2_TOK_THINK_END, &bs)?
                             } else {
-                                guard.gpu.forward_token_sparse_masked_1484(
-                                    DORY2_TOK_THINK_END,
-                                    cg.allow_bitset(),
-                                )?
+                                guard.gpu.forward_token(DORY2_TOK_THINK_END)?
                             };
                             continue;
                         }
@@ -1722,10 +1749,16 @@ impl ServingBackend for Dory2ServingBackend {
                     // Issue `#1480` + `#1484`: When outside `<think>` and grammar can propose 2..=6
                     // deterministic structural tokens, verify the batch in ONE target pass (`#1480`);
                     // otherwise run direct sparse masked Q8 LM head + 1,024-CTA argmax (`#1484`)!
-                    if !sf_enabled && !in_think && self.spec_enabled && req_loops == 4 {
+                    if !sf_enabled
+                        && !in_think
+                        && self.spec_enabled
+                        && req_loops == 4
+                        && !rf_arbiter.unions_tool_opener(in_think, false)
+                        && grammar.is_some()
+                    {
                         let rem_now = max_new - gen.len();
                         let (g_drafts, g_masks) = Dory2GpuEngine::propose_grammar_draft_window_1480(
-                            cg,
+                            grammar.as_mut().unwrap(),
                             rem_now.saturating_sub(1),
                             suppress_tool_call_tok,
                         );
@@ -1742,7 +1775,7 @@ impl ServingBackend for Dory2ServingBackend {
                                         &mut in_think,
                                         &mut reasoning_ids,
                                         &mut visible_ids,
-                                        Some(cg),
+                                        Some((&mut grammar, &mut rf_arbiter)),
                                         &mut streamer,
                                         on_event,
                                     );
@@ -1770,34 +1803,57 @@ impl ServingBackend for Dory2ServingBackend {
                         }
                     }
                     cur = if !in_think {
-                        // Issue `#1484` + `#1454`: Sparse masked Q8 LM head (when <= 4,096 allowed)
-                        // or full masked Solo CUDA Graph (`4 B` D2H, `+0 B` VRAM, `0-ULP`!).
-                        let chosen = if suppress_tool_call_tok || turn_sf.active_bitset().is_some()
-                        {
-                            let mut bs = match turn_sf.active_bitset() {
-                                Some(sf_bs) => cg.allow_bitset().intersect_if_nonempty(sf_bs),
-                                None => cg.allow_bitset().clone(),
-                            };
-                            if suppress_tool_call_tok {
-                                bs.disallow(DORY2_TOK_TOOL_CALL as usize);
-                            }
-                            guard.gpu.forward_token_sparse_masked_1484(cur, &bs)?
+                        if let Some(base_bs) = grammar.as_mut().and_then(|cg| {
+                            rf_arbiter.effective_allow_bitset(
+                                cg,
+                                false,
+                                false,
+                                &[DORY2_TOK_TOOL_CALL],
+                            )
+                        }) {
+                            let chosen =
+                                if suppress_tool_call_tok || turn_sf.active_bitset().is_some() {
+                                    let mut bs = match turn_sf.active_bitset() {
+                                        Some(sf_bs) => base_bs.intersect_if_nonempty(sf_bs),
+                                        None => base_bs,
+                                    };
+                                    if suppress_tool_call_tok {
+                                        bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                                    }
+                                    guard.gpu.forward_token_sparse_masked_1484(cur, &bs)?
+                                } else {
+                                    guard.gpu.forward_token_sparse_masked_1484(cur, &base_bs)?
+                                };
+                            let _ = turn_sf.observe_emitted_token(
+                                chosen,
+                                dory2_is_special_tok_1685,
+                                |id| {
+                                    self.vocab_bytes
+                                        .get(id as usize)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[])
+                                },
+                            );
+                            chosen
                         } else {
-                            guard
-                                .gpu
-                                .forward_token_sparse_masked_1484(cur, cg.allow_bitset())?
-                        };
-                        let _ = turn_sf.observe_emitted_token(
-                            chosen,
-                            dory2_is_special_tok_1685,
-                            |id| {
-                                self.vocab_bytes
-                                    .get(id as usize)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[])
-                            },
-                        );
-                        chosen
+                            let raw_next = guard.gpu.forward_token(cur)?;
+                            if sf_enabled {
+                                turn_sf.filter_and_observe_token(
+                                    raw_next,
+                                    DORY2_TOK_IM_END,
+                                    dory2_is_special_tok_1685,
+                                    |id| {
+                                        self.vocab_bytes
+                                            .get(id as usize)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[])
+                                    },
+                                    || guard.gpu.read_last_logits(),
+                                )?
+                            } else {
+                                raw_next
+                            }
+                        }
                     } else {
                         let raw_next = guard.gpu.forward_token(cur)?;
                         if sf_enabled {
@@ -2484,7 +2540,10 @@ fn dory2_observe_and_stream_token_1681(
     in_think: &mut bool,
     reasoning_ids: &mut Vec<u32>,
     visible_ids: &mut Vec<u32>,
-    grammar: Option<&mut CompiledGrammar>,
+    grammar_and_arbiter: Option<(
+        &mut Option<CompiledGrammar>,
+        &mut leansonic_core::serving::ResponseFormatToolArbiter1730,
+    )>,
     streamer: &mut Dory2ChannelStreamer1681<'_>,
     on_event: &mut dyn FnMut(StreamDelta<'_>),
 ) -> (TurnStepDecision, bool) {
@@ -2496,7 +2555,7 @@ fn dory2_observe_and_stream_token_1681(
         in_think,
         reasoning_ids,
         visible_ids,
-        grammar,
+        grammar_and_arbiter,
     );
     if reasoning_ids.len() > prev_r {
         streamer.on_reasoning_token(tok, on_event);
@@ -2520,7 +2579,10 @@ fn dory2_observe_committed_token_1605(
     in_think: &mut bool,
     reasoning_ids: &mut Vec<u32>,
     visible_ids: &mut Vec<u32>,
-    grammar: Option<&mut CompiledGrammar>,
+    grammar_and_arbiter: Option<(
+        &mut Option<CompiledGrammar>,
+        &mut leansonic_core::serving::ResponseFormatToolArbiter1730,
+    )>,
 ) -> (TurnStepDecision, bool) {
     turn_pipe.dialect.in_thinking = *in_think;
     let prev_emitted = turn_pipe.budget_guard.emitted_thinking_tokens();
@@ -2551,8 +2613,8 @@ fn dory2_observe_committed_token_1605(
     } else if *in_think {
         reasoning_ids.push(tok);
     } else {
-        if let Some(cg) = grammar {
-            let _ = cg.advance_token(tok);
+        if let Some((g_opt, arb)) = grammar_and_arbiter {
+            arb.observe_committed_token(g_opt, tok, false, &[DORY2_TOK_TOOL_CALL]);
         }
         visible_ids.push(tok);
     }
@@ -2570,11 +2632,14 @@ fn select_first_token_from_host_1485(
     first_tok: u32,
     first_logits: Option<&[f32]>,
     grammar: Option<&mut CompiledGrammar>,
+    rf_arbiter: &leansonic_core::serving::ResponseFormatToolArbiter1730,
     in_think: bool,
     suppress_tool_call_tok: bool,
 ) -> u32 {
     if let Some(cg) = grammar {
-        if !in_think {
+        if let Some(base_bs) =
+            rf_arbiter.effective_allow_bitset(cg, in_think, false, &[DORY2_TOK_TOOL_CALL])
+        {
             let fl = first_logits.expect("checked by dory2_max1_host_answer_eligible_1485_ir");
             if suppress_tool_call_tok {
                 let mut local_logits = fl.to_vec();
@@ -2583,9 +2648,9 @@ fn select_first_token_from_host_1485(
                     Some(&ToolChoice::None),
                     &[DORY2_TOK_TOOL_CALL as usize],
                 );
-                return masked_argmax_dory2(&local_logits, cg.allow_bitset());
+                return masked_argmax_dory2(&local_logits, &base_bs);
             }
-            return masked_argmax_dory2(fl, cg.allow_bitset());
+            return masked_argmax_dory2(fl, &base_bs);
         }
         return first_tok;
     }
@@ -2841,12 +2906,13 @@ mod tests {
                 16,
                 None,
             );
-            let mut cg = CompiledGrammar::with_shared_vocab(
+            let mut cg_opt = Some(CompiledGrammar::with_shared_vocab(
                 GrammarState::from_json_schema(JsonSchema::Integer),
                 &shared_vocab,
                 vec![DORY2_TOK_IM_END],
                 32,
-            );
+            ));
+            let mut g_arb = leansonic_core::serving::ResponseFormatToolArbiter1730::strict_json();
             let mut g_in_think = true;
             let mut g_reasoning = Vec::new();
             let mut g_visible = Vec::new();
@@ -2860,7 +2926,7 @@ mod tests {
                     &mut g_in_think,
                     &mut g_reasoning,
                     &mut g_visible,
-                    Some(&mut cg),
+                    Some((&mut cg_opt, &mut g_arb)),
                 );
                 if dec == TurnStepDecision::ForceCloseThinking {
                     g_close_step = Some(if keep { step + 1 } else { step });
@@ -2887,7 +2953,7 @@ mod tests {
                 assert!(!g_in_think);
                 assert!(!g_visible.is_empty());
                 assert!(
-                    cg.is_accepting(),
+                    cg_opt.as_ref().unwrap().is_accepting(),
                     "grammar must advance on visible digits after forced </think> for budget={budget:?}"
                 );
             }
@@ -3117,6 +3183,7 @@ mod tests {
             in_think: true,
             suppress_tool_call_tok: false,
             grammar: None,
+            rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
             script_filter: leansonic_core::serving::TurnScriptFilter::disabled(),
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),
@@ -3152,6 +3219,7 @@ mod tests {
             in_think: true,
             suppress_tool_call_tok: false,
             grammar: None,
+            rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
             script_filter: leansonic_core::serving::TurnScriptFilter::disabled(),
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 Dory2Dialect::new(true, DORY2_TOK_THINK, DORY2_TOK_THINK_END),

@@ -12,13 +12,13 @@ use leansonic_core::generated_low_ir::{
     nc_channel_next_state_1367_ir, nc_cursor_has_more_1387_ir,
     nc_exact_resend_live_gdp_republish_1568_ir, nc_exact_resend_live_gdp_skip_eligible_1568_ir,
     nc_finish_reason_tool_calls_1367_ir, nc_grammar_argmax_block_idx_1368_ir,
-    nc_grammar_fast_argmax_ok_1368_ir, nc_multislot_defer_long_prefill_1680_ir,
-    nc_prefill_is_last_chunk_1387_ir, nc_prefix_copy_is_legacy_1387_ir,
-    nc_prefix_exact_resend_eligible_1390_ir, nc_prefix_reuse_mode_1353_ir,
-    nc_serve_budget_check_active_1387_ir, nc_serve_grammar_cand_valid_1387_ir,
-    nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
-    nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
-    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_text_nonempty_1387_ir,
+    nc_grammar_fast_argmax_ok_1368_ir, nc_prefill_is_last_chunk_1387_ir,
+    nc_prefix_copy_is_legacy_1387_ir, nc_prefix_exact_resend_eligible_1390_ir,
+    nc_prefix_reuse_mode_1353_ir, nc_serve_budget_check_active_1387_ir,
+    nc_serve_grammar_cand_valid_1387_ir, nc_serve_grammar_track_visible_1387_ir,
+    nc_serve_max_new_clamped_1353_ir, nc_serve_prefix_pinned_eligible_1387_ir,
+    nc_serve_save_prefix_eligible_1387_ir, nc_serve_take_one_1387_ir,
+    nc_tekken_is_stop_tok_1285_ir, nc_tekken_text_nonempty_1387_ir,
     nc_tool_force_mode0_eligible_1513_ir, park_on_opening_divergence_1651_ir,
     serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
@@ -717,14 +717,13 @@ impl ServingBackend for NemoChonkServingBackend {
             ));
         }
 
-        let mut grammar = req.response_format.as_ref().and_then(|rf| {
-            CompiledGrammar::from_response_format_shared(
-                rf,
+        let (mut grammar, mut rf_arbiter) =
+            leansonic_core::serving::compile_request_response_format_1730(
+                req,
                 &self.grammar_vocab,
                 vec![TOK_EOS],
                 256,
-            )
-        });
+            );
         let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
         let tools_active =
             serving_tools_allow_call_1443_ir(!req.tools.is_empty(), tool_choice_none);
@@ -802,6 +801,7 @@ impl ServingBackend for NemoChonkServingBackend {
                     prompt_ids,
                     max_new,
                     grammar,
+                    rf_arbiter,
                     turn_sf,
                     tools_active,
                     suppress_tool_call_tok,
@@ -1049,20 +1049,38 @@ impl ServingBackend for NemoChonkServingBackend {
             let grammar_nvfp4_masked = nc_grammar_nvfp4_masked_enabled();
             let grammar_sparse_tile = nc_grammar_nvfp4_sparse_tile_mode(gpu.is_offloaded());
             let mut grammar_stats = NcGrammarSelectStats::default();
-            let mut cur = if let Some(ref mut cg) = grammar {
-                select_token_with_grammar(
-                    gpu,
-                    cg,
-                    Some(first_tok),
-                    grammar_fast,
-                    grammar_gpu_masked,
-                    &mut grammar_stats,
-                )?
-            } else if turn_pipe.is_tool_forcing_active() {
+            let mut cur = if turn_pipe.is_tool_forcing_active() {
                 let mut logits = gpu.read_logits()?;
                 turn_pipe
                     .select_forced_token_from_logits(&mut logits, TOK_EOS as usize)
                     .unwrap_or(first_tok)
+            } else if let Some(ref mut cg) = grammar {
+                if rf_arbiter.unions_tool_opener(false, false) {
+                    let logits = gpu.read_logits()?;
+                    let base_bs = rf_arbiter
+                        .effective_allow_bitset(cg, false, false, &[tok_tool_calls])
+                        .unwrap();
+                    let eff_bs = match turn_sf.active_bitset() {
+                        Some(sf_bs) => base_bs.intersect_if_nonempty(sf_bs),
+                        None => base_bs,
+                    };
+                    let chosen = masked_argmax_with_allow(&logits, &eff_bs);
+                    let _ = turn_sf.observe_emitted_token(
+                        chosen,
+                        |id| id < 1000,
+                        |id| tok_ref.decode_token_bytes(id),
+                    );
+                    chosen
+                } else {
+                    select_token_with_grammar(
+                        gpu,
+                        cg,
+                        Some(first_tok),
+                        grammar_fast,
+                        grammar_gpu_masked,
+                        &mut grammar_stats,
+                    )?
+                }
             } else if suppress_tool_call_tok && first_tok == tok_tool_calls {
                 let mut logits = gpu.read_logits()?;
                 leansonic_core::serving::mask_logits_for_tool_choice_none(
@@ -1121,101 +1139,137 @@ impl ServingBackend for NemoChonkServingBackend {
                             break;
                         }
                         let after_think_cand = gpu.forward_token(TOK_THINK_END, true)?;
-                        cur = if let Some(ref mut cg) = grammar {
-                            select_token_with_grammar(
-                                gpu,
-                                cg,
-                                after_think_cand,
-                                grammar_fast,
-                                grammar_gpu_masked,
-                                &mut grammar_stats,
-                            )?
+                        cur = if turn_pipe.is_tool_forcing_active() {
+                            let mut logits = gpu.read_logits()?;
+                            turn_pipe
+                                .select_forced_token_from_logits(&mut logits, TOK_EOS as usize)
+                                .unwrap_or_else(|| after_think_cand.unwrap_or(TOK_EOS))
+                        } else if let Some(ref mut cg) = grammar {
+                            if rf_arbiter.unions_tool_opener(false, false) {
+                                let logits = gpu.read_logits()?;
+                                let base_bs = rf_arbiter
+                                    .effective_allow_bitset(cg, false, false, &[tok_tool_calls])
+                                    .unwrap();
+                                let eff_bs = match turn_sf.active_bitset() {
+                                    Some(sf_bs) => base_bs.intersect_if_nonempty(sf_bs),
+                                    None => base_bs,
+                                };
+                                let chosen = masked_argmax_with_allow(&logits, &eff_bs);
+                                let _ = turn_sf.observe_emitted_token(
+                                    chosen,
+                                    |id| id < 1000,
+                                    |id| tok_ref.decode_token_bytes(id),
+                                );
+                                chosen
+                            } else {
+                                select_token_with_grammar(
+                                    gpu,
+                                    cg,
+                                    after_think_cand,
+                                    grammar_fast,
+                                    grammar_gpu_masked,
+                                    &mut grammar_stats,
+                                )?
+                            }
                         } else {
                             after_think_cand.unwrap_or(TOK_EOS)
                         };
                         continue;
                     }
                 }
-                if let Some(ref mut cg) = grammar {
-                    if nc_serve_grammar_track_visible_1387_ir(ch_dec.in_reasoning(), cur as u64) {
-                        let _ = cg.advance_token(cur);
-                    }
-                }
+                let track_vis =
+                    nc_serve_grammar_track_visible_1387_ir(ch_dec.in_reasoning(), cur as u64);
+                rf_arbiter.observe_committed_token(
+                    &mut grammar,
+                    cur,
+                    !track_vis,
+                    &[tok_tool_calls],
+                );
                 ch_dec.push_tok(cur, tok_ref, &mut all_generated, on_event);
                 turn_pipe.dialect.in_thinking = ch_dec.in_reasoning();
                 turn_pipe.observe_tool_token(cur);
                 if !nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                     break;
                 }
-                cur = if let Some(ref mut cg) = grammar {
-                    if !ch_dec.in_reasoning() {
-                        let (tok, ..) = forward_and_select_visible_grammar_token(
-                            gpu,
-                            cg,
-                            cur,
-                            grammar_fast,
-                            grammar_gpu_masked,
-                            grammar_nvfp4_masked,
-                            grammar_sparse_tile,
-                            false,
-                            false,
-                            &mut grammar_stats,
-                        )?;
-                        tok
-                    } else {
-                        gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
-                    }
-                } else {
-                    if let Some(enf) = turn_pipe.tool_enforcer_ref() {
-                        if enf.is_forcing_active() {
-                            let arm_mode = if req.reasoning_budget_tokens.is_none()
-                                && !suppress_tool_call_tok
-                            {
-                                2u8
-                            } else {
-                                0u8
-                            };
-                            let mut tf_stats = NcToolForceStats1513::default();
-                            forward_and_select_tool_force_1513(
-                                gpu,
-                                enf,
-                                cur,
-                                arm_mode,
-                                &mut tf_stats,
-                            )?
+                let tool_forcing_now = turn_pipe
+                    .tool_enforcer_ref()
+                    .is_some_and(|enf| enf.is_forcing_active());
+                cur = if tool_forcing_now {
+                    let enf = turn_pipe.tool_enforcer_ref().unwrap();
+                    let arm_mode =
+                        if req.reasoning_budget_tokens.is_none() && !suppress_tool_call_tok {
+                            2u8
                         } else {
-                            gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
-                        }
-                    } else {
-                        let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
-                        if suppress_tool_call_tok && next_raw == tok_tool_calls {
-                            let mut logits = gpu.read_logits()?;
-                            leansonic_core::serving::mask_logits_for_tool_choice_none(
-                                &mut logits,
-                                Some(&ToolChoice::None),
-                                &[tok_tool_calls as usize],
-                            );
-                            if let Some(sf_bs) = turn_sf.active_bitset() {
-                                sf_bs.apply_to_logits(&mut logits);
-                            }
-                            let chosen = argmax_nc_f32(&logits);
+                            0u8
+                        };
+                    let mut tf_stats = NcToolForceStats1513::default();
+                    forward_and_select_tool_force_1513(gpu, enf, cur, arm_mode, &mut tf_stats)?
+                } else if let Some(ref mut cg) = grammar {
+                    if !ch_dec.in_reasoning() {
+                        if rf_arbiter.unions_tool_opener(false, false) {
+                            let _ = gpu.forward_token(cur, true)?;
+                            let logits = gpu.read_logits()?;
+                            let base_bs = rf_arbiter
+                                .effective_allow_bitset(cg, false, false, &[tok_tool_calls])
+                                .unwrap();
+                            let eff_bs = match turn_sf.active_bitset() {
+                                Some(sf_bs) => base_bs.intersect_if_nonempty(sf_bs),
+                                None => base_bs,
+                            };
+                            let chosen = masked_argmax_with_allow(&logits, &eff_bs);
                             let _ = turn_sf.observe_emitted_token(
                                 chosen,
                                 |id| id < 1000,
                                 |id| tok_ref.decode_token_bytes(id),
                             );
                             chosen
-                        } else if sf_enabled {
-                            turn_sf.filter_and_observe_token(
-                                next_raw,
-                                TOK_EOS,
-                                |id| id < 1000,
-                                |id| tok_ref.decode_token_bytes(id),
-                                || gpu.read_logits(),
-                            )?
                         } else {
-                            next_raw
+                            let (tok, ..) = forward_and_select_visible_grammar_token(
+                                gpu,
+                                cg,
+                                cur,
+                                grammar_fast,
+                                grammar_gpu_masked,
+                                grammar_nvfp4_masked,
+                                grammar_sparse_tile,
+                                false,
+                                false,
+                                &mut grammar_stats,
+                            )?;
+                            tok
                         }
+                    } else {
+                        gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
+                    }
+                } else {
+                    let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
+                    if suppress_tool_call_tok && next_raw == tok_tool_calls {
+                        let mut logits = gpu.read_logits()?;
+                        leansonic_core::serving::mask_logits_for_tool_choice_none(
+                            &mut logits,
+                            Some(&ToolChoice::None),
+                            &[tok_tool_calls as usize],
+                        );
+                        if let Some(sf_bs) = turn_sf.active_bitset() {
+                            sf_bs.apply_to_logits(&mut logits);
+                        }
+                        let chosen = argmax_nc_f32(&logits);
+                        let _ = turn_sf.observe_emitted_token(
+                            chosen,
+                            |id| id < 1000,
+                            |id| tok_ref.decode_token_bytes(id),
+                        );
+                        chosen
+                    } else if sf_enabled {
+                        turn_sf.filter_and_observe_token(
+                            next_raw,
+                            TOK_EOS,
+                            |id| id < 1000,
+                            |id| tok_ref.decode_token_bytes(id),
+                            || gpu.read_logits(),
+                        )?
+                    } else {
+                        next_raw
                     }
                 };
             }
@@ -1405,12 +1459,14 @@ enum NcBatchEvent1680 {
 
 struct NcBatchJob1680 {
     prompt_ids: Vec<u32>,
+    wait_rounds: usize,
     max_new: usize,
     thinking_disabled: bool,
     has_budget: bool,
     tools_active: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<TekkenDialect>,
     events: mpsc::Sender<NcBatchEvent1680>,
@@ -1433,6 +1489,7 @@ struct NcActiveSlot1680 {
     tools_active: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: leansonic_core::serving::TurnScriptFilter,
     turn_pipe: ServingTurnPipeline<TekkenDialect>,
     events: mpsc::Sender<NcBatchEvent1680>,
@@ -1449,6 +1506,7 @@ fn select_nc_slot_token_1680(
     in_reasoning: bool,
     suppress_tool_call_tok: bool,
     grammar: Option<&mut CompiledGrammar>,
+    rf_arbiter: &leansonic_core::serving::ResponseFormatToolArbiter1730,
     script_filter: &mut leansonic_core::serving::TurnScriptFilter,
     turn_pipe: &ServingTurnPipeline<TekkenDialect>,
 ) -> Result<u32, String> {
@@ -1463,11 +1521,13 @@ fn select_nc_slot_token_1680(
         }
     }
     if let Some(cg) = grammar {
-        if !in_reasoning {
+        if let Some(base_allow) =
+            rf_arbiter.effective_allow_bitset(cg, in_reasoning, false, &[tok_tool_calls])
+        {
             let eff_allow = if let Some(sf_bs) = script_filter.active_bitset() {
-                cg.allow_bitset().intersect_if_nonempty(sf_bs)
+                base_allow.intersect_if_nonempty(sf_bs)
             } else {
-                cg.allow_bitset().clone()
+                base_allow
             };
             let mut logits = match pre_logits {
                 Some(v) => v,
@@ -1561,11 +1621,13 @@ fn commit_nc_active_slot_token_1680(
         }
     }
 
-    if let Some(ref mut cg) = slot_st.grammar {
-        if nc_serve_grammar_track_visible_1387_ir(in_reasoning, tok as u64) {
-            let _ = cg.advance_token(tok);
-        }
-    }
+    let track_vis = nc_serve_grammar_track_visible_1387_ir(in_reasoning, tok as u64);
+    slot_st.rf_arbiter.observe_committed_token(
+        &mut slot_st.grammar,
+        tok,
+        !track_vis,
+        &[leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS],
+    );
 
     let tok_tool_calls = leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
     let tok_args = leansonic_core::nemochonk_gpu::tekken::TOK_ARGS;
@@ -1640,31 +1702,27 @@ fn spawn_nc_batch_scheduler_1680(
                 }
             }
 
-            // Admit waiting jobs into free slots, deferring at most a second `> 512`-token prefill
-            // for one batched decode tick when active slots are already running (`#1680`).
+            // Admit waiting jobs into free slots, deferring a second `> 512`-token prefill when
+            // active slots are running, bounded by Lean 4 `multislot_defer_long_bounded_1739_ir` (`#1739`).
             let mut admitted_long = false;
-            while !pending.is_empty() && !free_slots.is_empty() {
-                let next_len = pending[0].prompt_ids.len();
-                if nc_multislot_defer_long_prefill_1680_ir(
-                    admitted_long,
-                    !active.is_empty(),
-                    next_len as u64,
-                ) {
-                    if let Some(short_pos) = pending.iter().position(|j| {
-                        !nc_multislot_defer_long_prefill_1680_ir(
-                            admitted_long,
-                            !active.is_empty(),
-                            j.prompt_ids.len() as u64,
-                        )
-                    }) {
-                        let short_job = pending.remove(short_pos).unwrap();
-                        pending.push_front(short_job);
-                    } else {
-                        break;
-                    }
-                }
-
-                let mut job = pending.pop_front().unwrap();
+            let mut aged_head_this_round = false;
+            while !free_slots.is_empty() {
+                let Some(mut job) =
+                    leansonic_core::serving::prefill_yield::pop_next_starvation_bounded_multislot_job_1739(
+                        &mut pending,
+                        admitted_long,
+                        false,
+                        !active.is_empty(),
+                        NC_MULTISLOT_LONG_PROMPT_TOK_1680_SSOT,
+                        leansonic_core::generated_spec::SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT,
+                        &mut aged_head_this_round,
+                        |j| j.prompt_ids.len(),
+                        |j| j.wait_rounds,
+                        |j| &mut j.wait_rounds,
+                    )
+                else {
+                    break;
+                };
                 if job.cancel.load(Ordering::Relaxed) || job.max_new == 0 {
                     let _ = job.events.send(NcBatchEvent1680::Done { hit_stop: false });
                     continue;
@@ -1690,6 +1748,7 @@ fn spawn_nc_batch_scheduler_1680(
                             false,
                             job.suppress_tool_call_tok,
                             job.grammar.as_mut(),
+                            &job.rf_arbiter,
                             &mut job.script_filter,
                             &job.turn_pipe,
                         );
@@ -1708,6 +1767,7 @@ fn spawn_nc_batch_scheduler_1680(
                                     tools_active: job.tools_active,
                                     suppress_tool_call_tok: job.suppress_tool_call_tok,
                                     grammar: job.grammar,
+                                    rf_arbiter: job.rf_arbiter,
                                     script_filter: job.script_filter,
                                     turn_pipe: job.turn_pipe,
                                     events: job.events,
@@ -1769,6 +1829,7 @@ fn spawn_nc_batch_scheduler_1680(
                                 in_reasoning,
                                 slot_st.suppress_tool_call_tok,
                                 slot_st.grammar.as_mut(),
+                                &slot_st.rf_arbiter,
                                 &mut slot_st.script_filter,
                                 &slot_st.turn_pipe,
                             )
@@ -1825,6 +1886,7 @@ impl NemoChonkServingBackend {
         prompt_ids: Vec<u32>,
         max_new: usize,
         grammar: Option<CompiledGrammar>,
+        rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
         script_filter: leansonic_core::serving::TurnScriptFilter,
         tools_active: bool,
         suppress_tool_call_tok: bool,
@@ -1837,12 +1899,14 @@ impl NemoChonkServingBackend {
         let (ev_tx, ev_rx) = mpsc::channel::<NcBatchEvent1680>();
         let job = NcBatchJob1680 {
             prompt_ids,
+            wait_rounds: 0,
             max_new,
             thinking_disabled: req.thinking_disabled(),
             has_budget: req.reasoning_budget_tokens.is_some(),
             tools_active,
             suppress_tool_call_tok,
             grammar,
+            rf_arbiter,
             script_filter,
             turn_pipe,
             events: ev_tx,

@@ -2053,6 +2053,9 @@ impl Inkling2GpuEngine {
         else {
             return Ok(());
         };
+        let Ok(h_lut_stage) = PinnedHostBuf::alloc_zeroed(&self.ctx, 16) else {
+            return Ok(());
+        };
         let make_ev = || -> Result<CUevent, String> {
             let mut ev: CUevent = core::ptr::null_mut();
             unsafe {
@@ -2141,6 +2144,7 @@ impl Inkling2GpuEngine {
             slot_owner,
             freq,
             h_sample_hits,
+            h_lut_stage,
             sample_in_flight: false,
             sample_ev,
             detach_ev,
@@ -2164,6 +2168,9 @@ impl Inkling2GpuEngine {
         if let Some(promo) = pool.pending_promo {
             if promo.phase == 1 {
                 let q = unsafe { (self.ctx.api.cuEventQuery)(pool.detach_ev) };
+                if q != 0 && q != 600 {
+                    check_cu(q, "cuEventQuery(hot_pool_detach)")?;
+                }
                 if q == 0 {
                     let il = pool.spilled_layers[promo.spilled_idx];
                     if let TierBuf::HostPinned(ref hp) = self.expert_weights[il][0] {
@@ -2188,16 +2195,21 @@ impl Inkling2GpuEngine {
                 return Ok(());
             } else {
                 let q = unsafe { (self.ctx.api.cuEventQuery)(pool.upload_ev) };
+                if q != 0 && q != 600 {
+                    check_cu(q, "cuEventQuery(hot_pool_upload)")?;
+                }
                 if q == 0 {
                     let lut_idx = promo.spilled_idx * N_EXP + promo.new_expert;
                     let slot_i32 = promo.pool_slot as i32;
                     pool.h_slot_lut[lut_idx] = slot_i32;
                     pool.slot_owner[promo.pool_slot] = (promo.spilled_idx, promo.new_expert);
                     unsafe {
+                        let stage_ptr = pool.h_lut_stage.host_ptr.cast::<i32>().add(1);
+                        stage_ptr.write(slot_i32);
                         check_cu(
                             (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                                 pool.d_slot_lut.ptr + (lut_idx * 4) as u64,
-                                (&slot_i32 as *const i32).cast(),
+                                stage_ptr.cast(),
                                 4,
                                 self.ctx.compute_stream,
                             ),
@@ -2213,6 +2225,9 @@ impl Inkling2GpuEngine {
         if pool.sample_in_flight {
             let q = unsafe { (self.ctx.api.cuEventQuery)(pool.sample_ev) };
             if q != 0 {
+                if q != 600 {
+                    check_cu(q, "cuEventQuery(hot_pool_sample)")?;
+                }
                 return Ok(());
             }
             pool.sample_in_flight = false;
@@ -2247,13 +2262,14 @@ impl Inkling2GpuEngine {
             }
             if let Some((_, si, slot, old_ex, new_ex)) = best_swap {
                 let old_lut_idx = si * N_EXP + old_ex;
-                let detached: i32 = -1;
                 pool.h_slot_lut[old_lut_idx] = -1;
                 unsafe {
+                    let stage_ptr = pool.h_lut_stage.host_ptr.cast::<i32>();
+                    stage_ptr.write(-1);
                     check_cu(
                         (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                             pool.d_slot_lut.ptr + (old_lut_idx * 4) as u64,
-                            (&detached as *const i32).cast(),
+                            stage_ptr.cast(),
                             4,
                             self.ctx.compute_stream,
                         ),

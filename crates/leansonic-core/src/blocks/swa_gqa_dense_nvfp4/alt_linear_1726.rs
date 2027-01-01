@@ -33,8 +33,9 @@ use super::{
     MG_INTER, MG_KV_DIM, MG_LAYERS, MG_Q_DIM, MG_VOCAB,
 };
 
+/// Lean theorem: audit35_36_static_registry_contract_1738 (`1 / sqrt(26)`).
 pub const MG_OUT_MULT: f32 = 0.196_116_13;
-pub const MG_LOGIT_SOFTCAP: f32 = 20.0;
+pub const MG_LOGIT_SOFTCAP: f32 = crate::generated_spec::MG_ALT_LOGIT_SOFTCAP_1738_SSOT as f32;
 
 /// True when `dir` is a `Muse-Glimmer-1.5` FITQ 2.0 checkpoint (`fitq_manifest.json`).
 #[inline]

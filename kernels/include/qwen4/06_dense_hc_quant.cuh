@@ -252,7 +252,7 @@ __device__ __forceinline__ void ldmatrix_x2_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
         : "=r"(r0), "=r"(r1)
-        : "r"(s_addr));
+        : "r"(s_addr) : "memory");
 #else
     (void)smem_ptr;
     r0 = r1 = 0u;

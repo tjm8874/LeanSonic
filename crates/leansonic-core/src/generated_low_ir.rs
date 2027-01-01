@@ -13753,6 +13753,118 @@ pub const fn mg_fitq2_host_mapped_embed_1726_ir(total_vram_bytes: u64) -> bool {
     ((total_vram_bytes) <= (21474836480u64))
 }
 
+/// SSOT #1730: true iff tool_choice_code is Required (2) or NamedFunction (3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tool_choice_is_forced_1730_ir(tool_choice_code: u64) -> bool {
+    (((tool_choice_code) == (2u64)) || ((tool_choice_code) == (3u64)))
+}
+
+/// SSOT #1730: compiles response_format JSON grammar iff present and not superseded by forced tool_choice.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_compile_response_format_1730_ir(has_response_format: bool, tools_nonempty: bool, tool_choice_code: u64) -> bool {
+    (has_response_format && ((!(tools_nonempty)) || (!((((tool_choice_code) == (2u64)) || ((tool_choice_code) == (3u64)))))))
+}
+
+/// SSOT #1730: initial ResponseFormat x ToolChoice phase (0=Disabled, 1=StrictJson, 2=AutoDecide).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_rf_tool_init_phase_1730_ir(has_grammar: bool, tools_nonempty: bool, tool_choice_code: u64) -> u64 {
+    (if (!(has_grammar)) { 0u64 } else { (if ((!(tools_nonempty)) || ((tool_choice_code) == (0u64))) { 1u64 } else { (if ((tool_choice_code) == (1u64)) { 2u64 } else { 0u64 }) }) })
+}
+
+/// SSOT #1730: true iff CompiledGrammar masks the current visible token (!tool_forcing_active && !in_thinking && active JSON phase).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_grammar_masks_step_1730_ir(rf_phase: u64, in_thinking: bool, tool_forcing_active: bool) -> bool {
+    ((!(tool_forcing_active)) && ((!(in_thinking)) && (((rf_phase) == (1u64)) || (((rf_phase) == (2u64)) || ((rf_phase) == (4u64))))))
+}
+
+/// SSOT #1730: true on the initial visible decision step under tools + tool_choice=auto + response_format.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_grammar_union_tool_opener_1730_ir(rf_phase: u64, in_thinking: bool, tool_forcing_active: bool) -> bool {
+    ((!(tool_forcing_active)) && ((!(in_thinking)) && ((rf_phase) == (2u64))))
+}
+
+/// SSOT #1730: advances ResponseFormat x ToolChoice phase on each committed token.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_rf_tool_next_phase_1730_ir(rf_phase: u64, in_thinking: bool, emitted_is_tool_opener: bool) -> u64 {
+    (if in_thinking { rf_phase } else { (if ((rf_phase) == (2u64)) { (if emitted_is_tool_opener { 3u64 } else { 4u64 }) } else { rf_phase }) })
+}
+
+/// SSOT #1730: requires saw_args == true ([ARGS] explicitly observed) before flushing a Tekken tool call.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tekken_can_flush_tool_call_1730_ir(tools_active: bool, saw_args: bool, is_declared: bool, name_nonempty: bool, args_valid_json_obj: bool) -> bool {
+    (tools_active && (saw_args && (is_declared && (name_nonempty && args_valid_json_obj))))
+}
+
+/// SSOT #1730: resets saw_args=false on [TOOL_CALLS] and latches saw_args=true on ToolName -> [ARGS].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tekken_next_saw_args_1730_ir(cur_saw_args: bool, is_tool_calls_tok: bool, is_tool_args_transition: bool) -> bool {
+    ((!(is_tool_calls_tok)) && (cur_saw_args || is_tool_args_transition))
+}
+
+/// SSOT #1739: defers/bypasses a long prompt only while wait_rounds < max_wait_rounds (anti-starvation).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn multislot_defer_long_bounded_1739_ir(admitted_long: bool, defer_first_long: bool, active_nonempty: bool, prompt_len: u64, wait_rounds: u64, long_tok_threshold: u64, max_wait_rounds: u64) -> bool {
+    (active_nonempty && (((long_tok_threshold) < (prompt_len)) && ((admitted_long || defer_first_long) && ((wait_rounds) < (max_wait_rounds)))))
+}
+
+/// SSOT #1739: true iff UTF-16 code unit lies in high-surrogate range 0xD800..=0xDBFF.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf16_is_high_surrogate_1739_ir(code: u64) -> bool {
+    (((55296u64) <= (code)) && ((code) <= (56319u64)))
+}
+
+/// SSOT #1739: true iff UTF-16 code unit lies in low-surrogate range 0xDC00..=0xDFFF.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf16_is_low_surrogate_1739_ir(code: u64) -> bool {
+    (((56320u64) <= (code)) && ((code) <= (57343u64)))
+}
+
+/// SSOT #1739: true iff UTF-16 code unit is a direct BMP Unicode scalar (<= 0xFFFF and outside 0xD800..=0xDFFF).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf16_is_bmp_non_surrogate_1739_ir(code: u64) -> bool {
+    (((code) <= (65535u64)) && (((code) < (55296u64)) || ((57343u64) < (code))))
+}
+
+/// SSOT #1739: decodes valid UTF-16 surrogate pair (hi, lo) into supplementary Unicode scalar in 0x10000..=0x10FFFF.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn utf16_decode_surrogate_pair_1739_ir(hi: u64, lo: u64) -> u64 {
+    ((65536u64).saturating_add(((hi).saturating_sub(55296u64)).saturating_mul(1024u64))).saturating_add((lo).saturating_sub(56320u64))
+}
+
+/// SSOT #1739: triggers graceful thinking close when O(1) 5-token shingle watch detects CJK or shuffled reasoning loop outside code/JSON/table spans.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reasoning_watch_should_close_1739_ir(watch_enabled: bool, in_thinking: bool, in_structured_span: bool, think_toks: u64, shingle_hits: u64, recent_repeat_count: u64) -> bool {
+    (watch_enabled && (in_thinking && ((!(in_structured_span)) && (((32u64) <= (think_toks)) && (((6u64) <= (shingle_hits)) || ((14u64) <= (recent_repeat_count)))))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

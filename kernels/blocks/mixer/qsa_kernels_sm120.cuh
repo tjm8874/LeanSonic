@@ -678,9 +678,9 @@ __device__ __forceinline__ void sparse_tc_gqa_core(
                     __cvta_generic_to_shared(&smem_kv.k[rk_ld][ks * 8 + k_half4]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a_frag[0]), "=r"(a_frag[1]), "=r"(a_frag[2]), "=r"(a_frag[3])
-                    : "r"(aq));
+                    : "r"(aq) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(b0), "=r"(b1) : "r"(ak));
+                    : "=r"(b0), "=r"(b1) : "r"(ak) : "memory");
                 mma_m16n8k16_f16(acc0, a_frag, b0, b1);
             }
             const int c0 = warp_id * 8 + kp_off * 2;
@@ -715,9 +715,9 @@ __device__ __forceinline__ void sparse_tc_gqa_core(
                     __cvta_generic_to_shared(&smem_kv.k[rk_ld][ks * 8 + k_half4]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(a_frag[0]), "=r"(a_frag[1]), "=r"(a_frag[2]), "=r"(a_frag[3])
-                    : "r"(aq));
+                    : "r"(aq) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-                    : "=r"(b0), "=r"(b1) : "r"(ak));
+                    : "=r"(b0), "=r"(b1) : "r"(ak) : "memory");
                 mma_m16n8k16_f16(acc1, a_frag, b0, b1);
             }
             const int c1 = 32 + warp_id * 8 + kp_off * 2;
@@ -824,7 +824,7 @@ __device__ __forceinline__ void sparse_tc_gqa_core(
                 __cvta_generic_to_shared(&smem_p[lane & 15][ks * 8 + (lane >> 4) * 4]));
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                 : "=r"(p_frag[0]), "=r"(p_frag[1]), "=r"(p_frag[2]), "=r"(p_frag[3])
-                : "r"(ap));
+                : "r"(ap) : "memory");
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 const int d_col = warp_id * 64 + nt * 8 + ar;
@@ -855,7 +855,7 @@ __device__ __forceinline__ void sparse_tc_gqa_core(
                     __cvta_generic_to_shared(&smem_p[lane & 15][16 + ks * 8 + (lane >> 4) * 4]));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                     : "=r"(p_frag[0]), "=r"(p_frag[1]), "=r"(p_frag[2]), "=r"(p_frag[3])
-                    : "r"(ap));
+                    : "r"(ap) : "memory");
                 #pragma unroll
                 for (int nt = 0; nt < 8; ++nt) {
                     const int d_col = warp_id * 64 + nt * 8 + ar;

@@ -7341,7 +7341,7 @@ __device__ __forceinline__ uint32_t q4_dsmem_ld_u32_1209(
         "mapa.shared::cluster.u32 %0, %2, %3;\n\t"
         "ld.shared::cluster.u32 %1, [%0];"
         : "=&r"(remote), "=r"(val)
-        : "r"(local), "r"(target_rank));
+        : "r"(local), "r"(target_rank) : "memory");
     (void)remote;
     return val;
 }

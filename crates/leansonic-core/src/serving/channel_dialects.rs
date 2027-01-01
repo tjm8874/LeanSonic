@@ -3285,6 +3285,7 @@ pub struct TekkenChannelDecoder {
     pub vis_utf8: Vec<u8>,
     pub cur_tool_name: Vec<u8>,
     pub cur_tool_args: Vec<u8>,
+    pub saw_args: bool,
     pub live_streamer: crate::serving::JsonLiveToolStreamer,
     pub tool_calls_json: Vec<String>,
 }
@@ -3303,6 +3304,7 @@ impl TekkenChannelDecoder {
             vis_utf8: Vec::new(),
             cur_tool_name: Vec::new(),
             cur_tool_args: Vec::new(),
+            saw_args: false,
             live_streamer: crate::serving::JsonLiveToolStreamer::new(),
             tool_calls_json: Vec::new(),
         }
@@ -3341,8 +3343,13 @@ impl TekkenChannelDecoder {
             Some(declared) => declared.iter().any(|t| t == name),
             None => true,
         };
-        let name_allowed = serving_tool_call_name_allowed_1483_ir(self.tools_active, is_declared);
-        if name_allowed && nc_tool_call_args_accept_1389_ir(!name.is_empty(), args_valid_json_obj) {
+        if crate::generated_low_ir::tekken_can_flush_tool_call_1730_ir(
+            self.tools_active,
+            self.saw_args,
+            is_declared,
+            !name.is_empty(),
+            args_valid_json_obj,
+        ) {
             let mut obj = String::with_capacity(name.len() + args_val.len() + 32);
             obj.push_str("{\"name\":\"");
             push_tekken_json_escaped(&mut obj, name);
@@ -3353,6 +3360,7 @@ impl TekkenChannelDecoder {
         }
         self.cur_tool_name.clear();
         self.cur_tool_args.clear();
+        self.saw_args = false;
     }
 
     pub fn push_tok(
@@ -3397,6 +3405,8 @@ impl TekkenChannelDecoder {
             });
             self.live_streamer.close_call(&mut *on_ev);
             self.flush_current_tool_call();
+            self.saw_args =
+                crate::generated_low_ir::tekken_next_saw_args_1730_ir(self.saw_args, true, false);
             self.state = next_state;
             return;
         }
@@ -3406,6 +3416,8 @@ impl TekkenChannelDecoder {
             self.tok_args as u64,
             NC_CH_TOOL_NAME_1367_SSOT,
         ) {
+            self.saw_args =
+                crate::generated_low_ir::tekken_next_saw_args_1730_ir(self.saw_args, false, true);
             let name_str = String::from_utf8_lossy(&self.cur_tool_name);
             let name = name_str.trim();
             let is_declared = match &self.declared_tools {

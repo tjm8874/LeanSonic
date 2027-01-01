@@ -1097,4 +1097,92 @@ theorem mutation_legacy_unsynced_memset_race_rejected_1521 :
     nonBlockingStreamMemsetSafe1521 .nonBlockingComputeStream .asyncOnH2dStream = false := by
   decide
 
+-- ============================================================================
+-- Issue #1729: Inline PTX `volatile` + `"memory"` Clobber Safety (`tessera#5296, #5299`)
+-- ============================================================================
+
+/-- Inline PTX instruction categories for extended GCC/NVCC `asm` blocks (`#1729`).
+    Any opcode reading/writing shared memory, distributed cluster SMEM (`ld.shared::cluster`),
+    issuing `cp.async` / `ldmatrix` / `stmatrix`, or synchronizing threads/warps/barriers
+    aliases C++ shared/global arrays invisibly when addresses are passed as integer registers. -/
+inductive PtxInlineOp1729 where
+  | cpAsync
+  | ldShared
+  | stShared
+  | ldMatrix
+  | stMatrix
+  | barSync
+  | barrier
+  | mbarrier
+  | fence
+  | pureAluReg
+  deriving Repr, DecidableEq
+
+/-- True iff an inline PTX instruction touches shared/cluster/async memory or a barrier/fence
+    and therefore requires both `volatile` and `"memory"` clobber in extended `asm` (`#1729`). -/
+def ptxTouchesMemoryOrBarrier1729 : PtxInlineOp1729 → Bool
+  | .pureAluReg => false
+  | _ => true
+
+/-- Extended inline PTX site descriptor extracted by `tools/audit_ptx_lean.py` (`#1729`). -/
+structure PtxInlineAsmSite1729 where
+  op : PtxInlineOp1729
+  hasVolatile : Bool
+  hasMemoryClobber : Bool
+  deriving Repr, DecidableEq
+
+/-- `PtxInlineAsmMemSafety` (`#1729`):
+    Every inline PTX site touching memory or a barrier must carry BOTH `volatile`
+    (preventing dead-code elimination / CSE hoisting) AND `"memory"` in its clobber list
+    (preventing compiler reordering of surrounding C++ SMEM/DSMEM loads & stores across
+    `cp.async`, `ld.shared::cluster`, `ldmatrix`, `bar.sync`, `mbarrier`, or `fence`). -/
+def ptxInlineAsmMemSafe1729 (site : PtxInlineAsmSite1729) : Bool :=
+  if ptxTouchesMemoryOrBarrier1729 site.op then
+    site.hasVolatile && site.hasMemoryClobber
+  else
+    true
+
+/-- **Theorem (`ptx_inline_asm_mem_safe_sound_1729`, Issue #1729)**:
+    Whenever `ptxTouchesMemoryOrBarrier1729 site.op = true`, `ptxInlineAsmMemSafe1729 site = true`
+    holds if and only if both `hasVolatile = true` and `hasMemoryClobber = true`. -/
+theorem ptx_inline_asm_mem_safe_sound_1729
+    (site : PtxInlineAsmSite1729)
+    (hTouch : ptxTouchesMemoryOrBarrier1729 site.op = true) :
+    ptxInlineAsmMemSafe1729 site = true ↔
+      (site.hasVolatile = true ∧ site.hasMemoryClobber = true) := by
+  unfold ptxInlineAsmMemSafe1729
+  simp [hTouch]
+
+/-- **Theorem (`ptx_pure_alu_allows_no_mem_clobber_1729`, Issue #1729)**:
+    Pure register-to-register math/ALU inline PTX (`ex2.approx`, `tanh.approx`, `rcp.approx`,
+    `lop3`, `prmt`, `mma.sync` register accumulators) does not touch memory/barriers and may
+    freely schedule in registers without forcing a `"memory"` compiler barrier. -/
+theorem ptx_pure_alu_allows_no_mem_clobber_1729 (v m : Bool) :
+    ptxInlineAsmMemSafe1729 { op := .pureAluReg, hasVolatile := v, hasMemoryClobber := m } = true := by
+  cases v <;> cases m <;> decide
+
+/-- **Mutation Theorem (`mutation_missing_memory_clobber_rejected_1729`, Issue #1729)**:
+    Omitting `"memory"` clobber on `cp.async`, `ld.shared` (including `ld.shared::cluster`),
+    `st.shared`, `ldmatrix`, `stmatrix`, `bar.sync`, `barrier`, `mbarrier`, or `fence`
+    strictly violates `PtxInlineAsmMemSafety` even when `volatile` is present. -/
+theorem mutation_missing_memory_clobber_rejected_1729 :
+    ptxInlineAsmMemSafe1729 { op := .cpAsync, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .ldShared, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .stShared, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .ldMatrix, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .stMatrix, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .barSync, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .barrier, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .mbarrier, hasVolatile := true, hasMemoryClobber := false } = false ∧
+    ptxInlineAsmMemSafe1729 { op := .fence, hasVolatile := true, hasMemoryClobber := false } = false := by
+  decide
+
+/-- **Mutation Theorem (`mutation_missing_volatile_rejected_1729`, Issue #1729)**:
+    Omitting `volatile` on any memory/barrier inline PTX statement is rejected even when
+    `"memory"` clobber is present. -/
+theorem mutation_missing_volatile_rejected_1729 (op : PtxInlineOp1729)
+    (hTouch : ptxTouchesMemoryOrBarrier1729 op = true) :
+    ptxInlineAsmMemSafe1729 { op := op, hasVolatile := false, hasMemoryClobber := true } = false := by
+  cases op <;> simp_all [ptxTouchesMemoryOrBarrier1729, ptxInlineAsmMemSafe1729]
+
 end LeanSonic.Proofs.PtxKernelSafety

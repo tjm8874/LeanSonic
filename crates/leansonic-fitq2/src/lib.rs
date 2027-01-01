@@ -18,6 +18,7 @@ pub mod json;
 pub mod runtime;
 
 /// Raw NVRTC / `nvcc`-compatible CUDA C++ source for FITQ 2.0 `RHT + A8` & `dp4a / IMMA` kernels.
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_CUDA_KERNEL_SOURCE: &str = include_str!("../kernels/fitq2_sm120.cu");
 
 pub use device_abi::{Fitq2CudaBackend, Fitq2DeviceBuffer, Fitq2DevicePtr, Fitq2Stream};
