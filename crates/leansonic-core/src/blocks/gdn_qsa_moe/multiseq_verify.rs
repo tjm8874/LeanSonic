@@ -3307,30 +3307,49 @@ impl Qwen4GpuEngine {
                 )?;
             } else {
                 let mut ns = [0usize; 32];
+                let mut skipped_1740 = [false; 32];
+                let mut any_enqueued = false;
                 let mut si = 0usize;
                 while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
-                    let sl = slots[si];
-                    df2.select_seq(sl)?;
-                    ns[si] = df2.enqueue_draft_nosync(
-                        embed_ptr,
-                        target_head,
-                        None::<&crate::blocks::gdn_qsa_moe::cert_head::Q4CertHeadGpu>,
-                        cur_toks[si],
-                        k,
-                        false,
-                    )?;
+                    let full_hit = is_greedy
+                        && suffix_overlay
+                            .get(si)
+                            .and_then(|o| o.as_deref())
+                            .is_some_and(|hit| hit.len() >= k);
+                    if full_hit {
+                        skipped_1740[si] = true;
+                    } else {
+                        let sl = slots[si];
+                        df2.select_seq(sl)?;
+                        ns[si] = df2.enqueue_draft_nosync(
+                            embed_ptr,
+                            target_head,
+                            None::<&crate::blocks::gdn_qsa_moe::cert_head::Q4CertHeadGpu>,
+                            cur_toks[si],
+                            k,
+                            false,
+                        )?;
+                        any_enqueued = true;
+                    }
                     si += 1;
                 }
-                self.ctx.sync_compute()?;
+                if any_enqueued {
+                    self.ctx.sync_compute()?;
+                }
                 let mut si = 0usize;
                 while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
-                    let sl = slots[si];
-                    df2.select_seq(sl)?;
-                    let (toks, _, _, _) = df2.read_draft_out_after_sync(ns[si]);
+                    let drafted_toks = if skipped_1740[si] {
+                        Vec::new()
+                    } else {
+                        let sl = slots[si];
+                        df2.select_seq(sl)?;
+                        let (toks, _, _, _) = df2.read_draft_out_after_sync(ns[si]);
+                        toks
+                    };
                     let chosen = suffix_overlay
                         .get(si)
                         .and_then(|o| o.as_deref())
-                        .unwrap_or(toks.as_slice());
+                        .unwrap_or(drafted_toks.as_slice());
                     max_drafted = max_drafted.max(chosen.len());
                     all_toks[si][0] = cur_toks[si];
                     let mut j = 0usize;

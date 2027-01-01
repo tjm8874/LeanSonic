@@ -89,3 +89,5 @@ Blackwell `sm_120+` GPU（例: RTX PRO 4500 / RTX PRO 5000）でQwen4-35B-A3Bを
 - `LEANSONIC_HIVE_PUBLISH_OPT_IN`（既定未設定/`0`・`--execute` と併用して `1` を明示設定）：分離された `leansonic hive publish` の実 GitHub 起票オプトイン（既定はドライラン、GPU ワーカーからは使用不可）。
 - `LEANSONIC_HIVE_BOOT_ID`（`/proc/sys/kernel/random/boot_id` が無い非 Linux 環境用の任意フォールバック）：再起動安全リース回収（`hive_lease_reclaimable_1498_ir`）に用いるブート識別子。
 - `LEANSONIC_HIVE_HOST_ID`（マルチホスト `hive worker` / `serve-coord` 用の任意ホスト識別子オーバーライド）：Coordinator の RAM 内でのみハッシュ化して物理ホスト単位で再起動リース回収をスコープ（`hive_cross_host_unexpired_lease_never_reclaimed_1498`）。公開レシートや台帳 JSON には一切出力しない。
+- `LEANSONIC_MG_DF2_C2_TREE`（既定 `1` / ON・`0` または `false` で線形 `C = 2` 検証へ固定）：追加 VRAM `+0 B` の 2 ストリーム（`C = 2, verify_k < 16`）共有 32 行 `DFlash-2` ツリードラフト＆論理位置 `0-ULP` Split-KV ツリー検証を制御（`Issue #1740`・Lean 4 `mg_df2_c2_tree_enabled_1740_ir`）。
+- `LEANSONIC_FITQ2_MT32_MODE`（既定 `auto` / `mt32`・`ABCCBA` 比較検証用に `mt64` または `mt16x2` を指定可）：`FITQ 2.0` の `16 < M <= 32` `s8x8 IMMA.16832` タイル選択を制御（`Issue #1741`・Lean 4 `fitq2_imma_tile_m_1741_ir` / `fitq2_mt32_sm120_32kib_carveout_1741`）。

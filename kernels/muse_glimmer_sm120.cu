@@ -109,6 +109,8 @@ __device__ __forceinline__ uint32_t hmul2_u32(uint32_t a, uint32_t b) {
 #endif
 }
 
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b);
+
 __device__ __forceinline__ uint32_t fp8_e4m3_to_f16x2_splat(uint8_t b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     uint32_t h01;
@@ -1657,15 +1659,29 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
     const int32_t* __restrict__ slot_ids, // optional (batched block-K DF2 verify!)
     const int32_t* __restrict__ slot_pos,
     int blk_sz,
-    int q_stride) {
+    int q_stride,
+    const uint32_t* __restrict__ tree_meta_opt) {
     const int kv_h   = static_cast<int>(blockIdx.x); // 0..1
     const int by     = static_cast<int>(blockIdx.y);
     const int split  = static_cast<int>(blockIdx.z); // 0..num_splits-1
-    const bool batched = (slot_ids != nullptr);
-    const int slot_i = batched ? ((blk_sz > 8) ? (by >> 1) : by) : 0;
-    const int blk_b0 = batched ? ((blk_sz > 8) ? ((by & 1) * 8) : 0) : (by * 8);
-    const int b0     = batched ? (slot_i * blk_sz + blk_b0) : (by * 8);
-    const int b_cnt  = batched ? ((blk_sz > 8) ? 8 : blk_sz) : ((B - b0 < 8) ? (B - b0) : 8);
+    const bool batched  = (slot_ids != nullptr);
+    const bool has_tree = batched && (tree_meta_opt != nullptr);
+    const uint32_t tw0  = has_tree ? tree_meta_opt[32 + by * 2] : 0u;
+    const uint32_t tw1  = has_tree ? tree_meta_opt[32 + by * 2 + 1] : 0u;
+    const int slot_i = has_tree ? (by >> 2) : (batched ? ((blk_sz > 8) ? (by >> 1) : by) : 0);
+    const int u_start = has_tree
+        ? static_cast<int>(tw0 & 0xFFu)
+        : (batched ? ((blk_sz > 8) ? ((by & 1) * 8) : 0) : 0);
+    const int d_start = has_tree ? static_cast<int>((tw0 >> 16) & 0xFFu) : u_start;
+    const int chain_len = has_tree ? static_cast<int>((tw0 >> 24) & 0xFFu) : 0;
+    const int blk_b0 = has_tree ? ((d_start >= 8) ? 8 : 0) : u_start;
+    const int b0     = batched ? (slot_i * blk_sz + u_start) : (by * 8);
+    const int b_cnt  = has_tree
+        ? static_cast<int>((tw0 >> 8) & 0xFFu)
+        : (batched ? ((blk_sz > 8) ? 8 : blk_sz) : ((B - b0 < 8) ? (B - b0) : 8));
+    if (b_cnt <= 0) {
+        return;
+    }
     const int tid    = static_cast<int>(threadIdx.x);
     const int warp   = tid >> 5;                     // 0..7 -> up to 8 tokens
     const int lane   = tid & 31;
@@ -1681,8 +1697,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
     const int p_base      = batched
         ? slot_pos[slot_i]
         : ((pos_base >= 0) ? pos_base : step_meta[1]);
+    const int win_cnt     = has_tree ? 8 : b_cnt;
     const int q_pos_first = p_base + blk_b0;
-    const int q_pos_last  = p_base + blk_b0 + b_cnt - 1;
+    const int q_pos_last  = p_base + blk_b0 + win_cnt - 1;
     const int t_start_all = (is_sliding && (q_pos_first + 1 > kMgSwaWindow))
         ? (q_pos_first + 1 - kMgSwaWindow) : 0;
     const int t_end_all   = q_pos_last + 1;
@@ -1693,10 +1710,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
     const int t_end_raw   = t_start + tiles_per * 64;
     const int t_end       = (t_end_raw < t_end_all) ? t_end_raw : t_end_all;
 
-    const bool valid_tok = (warp < b_cnt);
-    const int  q_pos     = p_base + blk_b0 + warp;
-    const int  t_min     = (is_sliding && (q_pos + 1 > kMgSwaWindow)) ? (q_pos + 1 - kMgSwaWindow) : 0;
-    const int  h_base    = kv_h * 16;
+    const bool valid_tok  = (warp < b_cnt);
+    const int  q_pos      = p_base + d_start + warp;
+    const int  t_min      = (is_sliding && (q_pos + 1 > kMgSwaWindow)) ? (q_pos + 1 - kMgSwaWindow) : 0;
+    const int  h_base     = kv_h * 16;
 
     const int n_tiles = (t_start < t_end) ? ((t_end - t_start + 63) >> 6) : 0;
     if (n_tiles == 0) {
@@ -1756,8 +1773,16 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
         #pragma unroll
         for (int step = 0; step < 4; ++step) {
             const int r = ld_r0 + step * 16;
-            const bool ok = (t0 + r) < t_end;
-            const int t_abs = ok ? (t0 + r) : 0;
+            const int log_t = t0 + r;
+            const bool ok = log_t < t_end;
+            int t_abs = ok ? log_t : 0;
+            if (ok && chain_len > 0 && log_t >= p_base) {
+                const int rel = log_t - p_base;
+                const int phys_off = (rel < chain_len)
+                    ? static_cast<int>((tw1 >> (rel * 4)) & 0xFu)
+                    : 0;
+                t_abs = p_base + phys_off;
+            }
             const int slot = is_sliding ? (t_abs % cache_cap) : t_abs;
             kv_off_cur[step] = static_cast<uint32_t>(slot) * (kMgKvHeads * kMgHeadDim) + kv_h_off;
             if (ok) mask |= (1u << step);
@@ -5100,7 +5125,8 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write_batched(
     int row_stride,
     float q_s2,
     float k_s2,
-    float v_s2) {
+    float v_s2,
+    const uint32_t* __restrict__ tree_meta_opt) {
     const int blk  = static_cast<int>(blockIdx.x);
     const int b    = static_cast<int>(blockIdx.y);
     const int i    = static_cast<int>(threadIdx.x);
@@ -5108,6 +5134,10 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write_batched(
     const int blk_off = (blk_sz > 1) ? (b - slot_i * blk_sz) : 0;
     const int slot_id = slot_ids[slot_i];
     const int pos     = slot_pos[slot_i] + blk_off;
+    const int rope_off = (blk_sz > 1 && tree_meta_opt != nullptr)
+        ? static_cast<int>(tree_meta_opt[b] & 0xFFFFu)
+        : blk_off;
+    const int rope_pos = slot_pos[slot_i] + rope_off;
     const float gs    = (in_gs != nullptr) ? in_gs[b] : 1.0f;
     const size_t q_step  = (row_stride > 0) ? static_cast<size_t>(row_stride) : static_cast<size_t>(kMgQDim);
     const size_t kv_step = (row_stride > 0) ? static_cast<size_t>(row_stride) : static_cast<size_t>(kMgKvDim);
@@ -5116,7 +5146,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write_batched(
     float sin_v = 0.0f;
     if (is_sliding) {
         const float freq = mg_fast_rope_freq(2 * i);
-        const float ang = static_cast<float>(pos) * freq;
+        const float ang = static_cast<float>(rope_pos) * freq;
         __sincosf(ang, &sin_v, &cos_v);
     }
 

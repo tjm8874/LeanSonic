@@ -489,6 +489,7 @@ static constexpr int kQ38QsaPtrTableStride1713      = 6;
 static constexpr int kFitq2TileDim1726              = 16;
 static constexpr int kFitq2A8Block1726              = 128;
 static constexpr int kFitq2ImmaM16StrideU32_1726    = 260;
+static constexpr int kFitq2ImmaMt32Tile1741         = 32;
 static constexpr int kFitq2ImmaMt64StrideU32_1726   = 68;
 static constexpr int kNcMoeDedupMaxGroupK1680       = 3;
 static constexpr int kNcMoeDedupMaxGroupsB16_1680   = 160;
@@ -503,6 +504,11 @@ static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers
 // Issue `#1738`: Self-SSOT % Audit #36 CUDA Constants (`routed_moe_w8a8_sm120.cuh`, `dory2_sm120.cu`)
 static constexpr uint32_t kInk2PoolExpU128_1738 = 165888u;
 static constexpr int kDory2W8BnPerTile1738      = 8;
+
+// Issue `#1740`: 2-Stream Shared 32-Row NVFP4 DFlash-2 Tree Selector Constants
+static constexpr int kMgDf2TreeNodesPerStream1740 = 16;
+static constexpr int kMgDf2TreeMainCapWithAlt1740 = 12;
+static constexpr int kMgDf2TreeAltMarginMaxX100_1740 = 350;
 
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");

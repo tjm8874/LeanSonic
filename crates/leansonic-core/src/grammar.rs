@@ -4448,6 +4448,20 @@ impl CompiledGrammar {
         plan
     }
 
+    /// Issue `#1740` (`basalt#5771`): Non-mutating grammar preview for multi-slot `SpecCopyController`
+    /// neural-draft skip. Returns `true` iff `draft_tokens` is non-empty and every token in
+    /// `draft_tokens` is accepted verbatim by a cloned snapshot of `self` without requiring any
+    /// forced literal insertion (`is_forced[i] == false`), leaving `self`'s state untouched.
+    pub fn preview_accepts_unforced_draft_1740(&self, draft_tokens: &[u32]) -> bool {
+        if !grammar_nonzero_len_1153_ir(draft_tokens.len() as u64) {
+            return false;
+        }
+        let plan = self.walk_forced_spec_drafts(draft_tokens, draft_tokens.len());
+        plan.tokens.len() == draft_tokens.len()
+            && plan.tokens == draft_tokens
+            && plan.is_forced.iter().all(|&forced| !forced)
+    }
+
     /// Prune a speculative draft sequence (`DFlash 2` / `MTP` / `Suffix`) against the grammar,
     /// returning the exact longest grammar-valid prefix (`prune_draft_all_valid` in `GrammarBitset.lean`).
     pub fn prune_spec_draft(&self, draft_tokens: &[u32]) -> Vec<u32> {

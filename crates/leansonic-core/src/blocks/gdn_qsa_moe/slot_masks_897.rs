@@ -359,15 +359,34 @@ impl Qwen4GpuEngine {
             2 => c / 2,
             _ => 0,
         };
+        let full_share_skip_1740 = u_miss == 1
+            && u_miss < c
+            && u_miss <= max_u_compact
+            && (0..c).all(
+                |si| match suffix_overlay.get(si).and_then(|o| o.as_deref()) {
+                    Some(hit) => crate::generated_low_ir::ms_slot_skip_neural_draft_ir(
+                        crate::generated_spec::MS_SUFFIX_SKIP_MIN_MATCH_1740_SSOT as u64,
+                        hit.len() as u64,
+                        k as u64,
+                        k as u64,
+                        k as u64,
+                        true,
+                        false,
+                        true,
+                    ),
+                    None => true,
+                },
+            );
         let use_compact = mode_923 != 0
             && is_greedy
             && !suffix_overlay.is_empty()
             && c <= 32
-            && crate::generated_low_ir::dflash2_partial_suffix_dispatch_923_ir(
-                c as u64,
-                u_miss as u64,
-                max_u_compact as u64,
-            ) == 2;
+            && (full_share_skip_1740
+                || crate::generated_low_ir::dflash2_partial_suffix_dispatch_923_ir(
+                    c as u64,
+                    u_miss as u64,
+                    max_u_compact as u64,
+                ) == 2);
 
         if use_compact {
             let miss_toks = df2.draft_tokens_batch(

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13709,
-  "module_count": 250,
+  "theorem_count": 13735,
+  "module_count": 251,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1668,6 +1668,7 @@
     "FITQ2_MAX_ROT_IN_1726_SSOT",
     "FITQ2_MAX_INLINE_ROT_OUT_1726_SSOT",
     "FITQ2_IMMA_M16_TILE_1726_SSOT",
+    "FITQ2_IMMA_MT32_TILE_1741_SSOT",
     "FITQ2_IMMA_MT64_TILE_1726_SSOT",
     "MG_FITQ2_CORE_WEIGHTS_1726_SSOT",
     "TOOL_CHOICE_NONE_1730_SSOT",
@@ -1693,7 +1694,13 @@
     "INK2_SCALE_COND_SYMBOLS_1738_SSOT",
     "INK2_NEEDLE_EXAMPLE_MAX_NEW_1738_SSOT",
     "MG_ALT_LOGIT_SOFTCAP_1738_SSOT",
-    "MG_ALT_OUT_MULT_DENOM_SQ_1738_SSOT"
+    "MG_ALT_OUT_MULT_DENOM_SQ_1738_SSOT",
+    "MS_SUFFIX_SKIP_MIN_MATCH_1740_SSOT",
+    "MG_DF2_TREE_MAX_STREAMS_1740_SSOT",
+    "MG_DF2_TREE_NODES_PER_STREAM_1740_SSOT",
+    "MG_DF2_TREE_SHARED_ROWS_1740_SSOT",
+    "MG_DF2_TREE_MAIN_CAP_WITH_ALT_1740_SSOT",
+    "MG_DF2_TREE_ALT_MARGIN_MAX_X100_1740_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
@@ -2082,12 +2089,16 @@
     "kFitq2TileDim1726",
     "kFitq2A8Block1726",
     "kFitq2ImmaM16StrideU32_1726",
+    "kFitq2ImmaMt32Tile1741",
     "kFitq2ImmaMt64StrideU32_1726",
     "kNcMoeDedupMaxGroupK1680",
     "kNcMoeDedupMaxGroupsB16_1680",
     "kNcNvfp4B16SmemTileSb1680",
     "kInk2PoolExpU128_1738",
-    "kDory2W8BnPerTile1738"
+    "kDory2W8BnPerTile1738",
+    "kMgDf2TreeNodesPerStream1740",
+    "kMgDf2TreeMainCapWithAlt1740",
+    "kMgDf2TreeAltMarginMaxX100_1740"
   ],
   "assumed_unproved_optimizations": [
     "cuda_driver_runtime_ffi",

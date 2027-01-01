@@ -1,6 +1,59 @@
 //! FITQ 2.0 Streaming GPU Weight Loader, Grouped Projection Runner, and CPU==GPU Differential Tests.
 
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Runtime MT32 dispatch mode for Issue #1741 ABBA benchmarking:
+/// - `1` (default candidate): `2..=16 -> MT16`, `17..=32 -> MT32`, `>=33 -> MT64`
+/// - `0` (Arm A baseline):    `2..=16 -> MT16`, `>=17 -> MT64`
+/// - `2` (Arm C diagnostic):  `2..=32 -> MT16`, `>=33 -> MT64`
+/// - `255` (uninitialized -> read `LEANSONIC_FITQ2_MT32_MODE` once)
+static FITQ2_MT32_MODE_1741: AtomicU8 = AtomicU8::new(255);
+
+#[inline]
+pub fn fitq2_mt32_mode_1741() -> u8 {
+    let cur = FITQ2_MT32_MODE_1741.load(Ordering::Relaxed);
+    if cur != 255 {
+        return cur;
+    }
+    let parsed = match std::env::var("LEANSONIC_FITQ2_MT32_MODE").ok().as_deref() {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    };
+    FITQ2_MT32_MODE_1741.store(parsed, Ordering::Relaxed);
+    parsed
+}
+
+#[inline]
+pub fn set_fitq2_mt32_mode_1741(mode: u8) {
+    FITQ2_MT32_MODE_1741.store(mode.min(2), Ordering::Relaxed);
+}
+
+#[inline]
+pub fn select_imma_tile_and_kernel_1741(m_tokens: usize, grouped: bool) -> (u32, &'static str) {
+    let mode = fitq2_mt32_mode_1741();
+    let tile_m = if m_tokens <= 16 {
+        16u32
+    } else if m_tokens <= 32 {
+        match mode {
+            0 => 64u32,
+            2 => 16u32,
+            _ => 32u32,
+        }
+    } else {
+        64u32
+    };
+    let kname = match (grouped, tile_m) {
+        (false, 16) => "fitq2_gemm_imma_s8",
+        (false, 32) => "fitq2_gemm_imma_s8_mt32",
+        (false, _) => "fitq2_gemm_imma_s8_mt64",
+        (true, 16) => "fitq2_grouped4_gemm_imma_s8",
+        (true, 32) => "fitq2_grouped4_gemm_imma_s8_mt32",
+        (true, _) => "fitq2_grouped4_gemm_imma_s8_mt64",
+    };
+    (tile_m, kname)
+}
 
 use crate::device_abi::{Fitq2CudaBackend, Fitq2DeviceBuffer, Fitq2DevicePtr, Fitq2Stream};
 use crate::format::{
@@ -222,13 +275,7 @@ impl<B: Fitq2DeviceBuffer> Fitq2GpuMatrix<B> {
                         &mut args,
                     )?;
                 } else {
-                    let use_mt64 = m_tokens > 16;
-                    let tile_m = if use_mt64 { 64u32 } else { 16u32 };
-                    let kname = if use_mt64 {
-                        "fitq2_gemm_imma_s8_mt64"
-                    } else {
-                        "fitq2_gemm_imma_s8"
-                    };
+                    let (tile_m, kname) = select_imma_tile_and_kernel_1741(m_tokens, false);
                     let gx = (self.n_rows as u32).div_ceil(128);
                     let gy = (m_tokens as u32).div_ceil(tile_m);
                     let mut mt = m_tokens as i32;
@@ -500,13 +547,7 @@ impl<B: Fitq2DeviceBuffer> Fitq2GpuGroup<B> {
                 &mut args,
             )
         } else {
-            let use_mt64 = m_tokens > 16;
-            let tile_m = if use_mt64 { 64u32 } else { 16u32 };
-            let kname = if use_mt64 {
-                "fitq2_grouped4_gemm_imma_s8_mt64"
-            } else {
-                "fitq2_grouped4_gemm_imma_s8"
-            };
+            let (tile_m, kname) = select_imma_tile_and_kernel_1741(m_tokens, true);
             let gy = (m_tokens as u32).div_ceil(tile_m);
             let mut mt = m_tokens as i32;
             let mut args: [*mut c_void; 8] = [

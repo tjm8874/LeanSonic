@@ -1540,6 +1540,7 @@ pub struct ContextCopyIndex {
     /// `BASE^min_match`.
     base_pow: u64,
     last_end: std::collections::HashMap<u64, usize, std::hash::BuildHasherDefault<MixHasher>>,
+    copy_ctrl_1740: Option<Box<crate::spec_copy_controller::SpecCopyController>>,
 }
 
 /// The keys are already hashes; one multiply spreads them over the table's bits.
@@ -1567,6 +1568,7 @@ impl ContextCopyIndex {
             prefix: vec![0],
             base_pow: (0..min_match).fold(1u64, |p, _| p.wrapping_mul(Self::BASE)),
             last_end: Default::default(),
+            copy_ctrl_1740: None,
         }
     }
 
@@ -1577,6 +1579,44 @@ impl ContextCopyIndex {
     /// Hash of the window ending at `end`, given the prefix hash at `end`.
     fn window(&self, at_end: u64, end: usize) -> u64 {
         at_end.wrapping_sub(self.prefix[end - self.min_match].wrapping_mul(self.base_pow))
+    }
+
+    /// Evaluates Lean-governed (`MIN_MATCH = 16`) multi-slot neural-draft skip (`Issue #1740`).
+    pub fn propose_multislot_skip_1740(
+        &mut self,
+        history: &[u32],
+        next_tok: u32,
+        slot_draft_share: usize,
+        rem_ctx: usize,
+        rem_out: usize,
+        script_guard_active: bool,
+    ) -> Option<Vec<u32>> {
+        if slot_draft_share == 0 {
+            return None;
+        }
+        let ctrl = self.copy_ctrl_1740.get_or_insert_with(|| {
+            Box::new(crate::spec_copy_controller::SpecCopyController::new(
+                history,
+                crate::generated_spec::INK2_VOCAB_SSOT,
+                16,
+            ))
+        });
+        ctrl.sync_to_committed_history(history);
+        let dec = ctrl.propose_multislot_neural_skip_1740(
+            &[next_tok],
+            slot_draft_share,
+            rem_ctx,
+            rem_out,
+            true,
+            true,
+            script_guard_active,
+            None,
+        );
+        if dec.skip_neural_drafter {
+            Some(dec.draft_tokens)
+        } else {
+            None
+        }
     }
 
     /// `history` must only grow between calls (prompt, then accepted tokens).

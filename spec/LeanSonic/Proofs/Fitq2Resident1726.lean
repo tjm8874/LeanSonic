@@ -41,6 +41,8 @@ abbrev fitq2GemvSmemBytes1726 : Nat := 3712
 abbrev fitq2ImmaM16Tile1726 : Nat := 16
 abbrev fitq2ImmaM16StrideU32_1726 : Nat := 260
 abbrev fitq2ImmaM16SmemBytes1726 : Nat := 20416
+abbrev fitq2ImmaMt32Tile1741 : Nat := 32
+abbrev fitq2ImmaMt32SmemBytes1741 : Nat := 12288
 abbrev fitq2ImmaMt64Tile1726 : Nat := 64
 abbrev fitq2ImmaMt64StrideU32_1726 : Nat := 68
 abbrev fitq2ImmaMt64SmemBytes1726 : Nat := 21376
@@ -193,6 +195,27 @@ theorem fitq2_blackwell_sm120_smem_carveout_bounds_1726 :
     2 * (fitq2ImmaMt64SmemBytes1726 + 1024) ≤ 65536 := by
   decide
 
+/-- Issue `#1741`: `MT32` (`17 <= M <= 32`) halves `smem_a` (`32 x 68 x 4 = 8,704 B`), `smem_sc` (`256 B`),
+    and `smem_tok_sum` (`128 B`), dropping CTA shared memory to `12,288 B` user + `1,024 B` driver = `13,312 B`
+    so `2 CTAs/SM = 26,624 B <= 32,768 B` fits inside Blackwell's **`32 KiB` SMEM carveout (`96 KiB` L1)**! -/
+theorem fitq2_mt32_sm120_32kib_carveout_1741 :
+    3200 + 128 + (32 * fitq2ImmaMt64StrideU32_1726 * 4 + 2 * 32 * 4) = fitq2ImmaMt32SmemBytes1741 ∧
+    16 * 128 * 4 ≤ 32 * fitq2ImmaMt64StrideU32_1726 * 4 + 2 * 32 * 4 ∧
+    fitq2ImmaMt32SmemBytes1741 + 1024 = 13312 ∧
+    2 * (fitq2ImmaMt32SmemBytes1741 + 1024) ≤ 32768 := by
+  decide
+
+/-- Issue `#1741`: For any `17 <= mTokens <= 32`, `h < 8`, `lane < 32`, and `i < 2`, the `IMMA.16832`
+    output row coordinate `tok = 8 * h + 2 * (lane % 4) + i` satisfies `tok < mTokens` if and only if
+    `h < 4 ∧ tok < mTokens` (`h in 4..7` is 100% padding rows `>= 32 >= mTokens`). -/
+theorem fitq2_mt32_valid_row_coord_equiv_1741
+    (mTokens h lane i : Nat)
+    (hm : mTokens ≤ fitq2ImmaMt32Tile1741)
+    (_hh : h < 8) (_hl : lane < 32) (hi : i < 2) :
+    (8 * h + 2 * (lane % 4) + i < mTokens) ↔ (h < 4 ∧ 8 * h + 2 * (lane % 4) + i < mTokens) := by
+  dsimp [fitq2ImmaMt32Tile1741] at hm
+  omega
+
 /-- Bank-conflict-free & `uint4`-aligned `IMMA.16832` `smem_a` strides (`260` for `M16`, `68` for `MT64`):
     every row is 16-byte (`4`-word) aligned (`stride % 4 = 0`), and for every warp lane `lane < 32`
     (`grp = lane / 4`, `tid = lane % 4`) and 8-word-aligned `kOff = 8 * p`, the accessed shared-memory
@@ -266,8 +289,48 @@ theorem fitq2_imma_tile_m_ir_matches_spec_1726 (mTokens : Nat) (_hBound : mToken
   · simp [evalU64, evalBool, fitq2ImmaM16Tile1726, hGt,
       show Nat.min u64MaxNat 16 = 16 by decide]
 
+def fitq2ImmaTileM1741Spec (mTokens : Nat) : Nat :=
+  if mTokens ≤ fitq2ImmaM16Tile1726 then fitq2ImmaM16Tile1726
+  else if mTokens ≤ fitq2ImmaMt32Tile1741 then fitq2ImmaMt32Tile1741
+  else fitq2ImmaMt64Tile1726
+
+def irFitq2ImmaTileM1741Fn : FnDecl :=
+  { name := "fitq2_imma_tile_m_1741_ir"
+    doc := "Issue #1741: selects M_TILE=16 for M<=16, M_TILE=32 for 17<=M<=32 (C=2 DFlash-2 verify), and M_TILE=64 for M>=33."
+    params := [("m_tokens", .u64)]
+    body := .retU64
+      (.ite (.le (.var "m_tokens") (.lit fitq2ImmaM16Tile1726))
+        (.lit fitq2ImmaM16Tile1726)
+        (.ite (.le (.var "m_tokens") (.lit fitq2ImmaMt32Tile1741))
+          (.lit fitq2ImmaMt32Tile1741)
+          (.lit fitq2ImmaMt64Tile1726))) }
+
+theorem fitq2_imma_tile_m_1741_ir_matches_spec (mTokens : Nat) (_hBound : mTokens ≤ u64MaxNat) :
+    let env : Env :=
+      { u64Val := fun s => match s with | "m_tokens" => mTokens | _ => 0
+        boolVal := fun _ => false }
+    evalU64 env
+      (.ite (.le (.var "m_tokens") (.lit fitq2ImmaM16Tile1726))
+        (.lit fitq2ImmaM16Tile1726)
+        (.ite (.le (.var "m_tokens") (.lit fitq2ImmaMt32Tile1741))
+          (.lit fitq2ImmaMt32Tile1741)
+          (.lit fitq2ImmaMt64Tile1726))) = fitq2ImmaTileM1741Spec mTokens := by
+  unfold fitq2ImmaTileM1741Spec
+  by_cases h16 : mTokens ≤ 16
+  · simp [evalU64, evalBool, fitq2ImmaM16Tile1726, h16,
+      show Nat.min u64MaxNat 16 = 16 by decide]
+  · by_cases h32 : mTokens ≤ 32
+    · simp [evalU64, evalBool, fitq2ImmaM16Tile1726, fitq2ImmaMt32Tile1741, h16, h32,
+        show Nat.min u64MaxNat 16 = 16 by decide,
+        show Nat.min u64MaxNat 32 = 32 by decide]
+    · simp [evalU64, evalBool, fitq2ImmaM16Tile1726, fitq2ImmaMt32Tile1741, fitq2ImmaMt64Tile1726, h16, h32,
+        show Nat.min u64MaxNat 16 = 16 by decide,
+        show Nat.min u64MaxNat 32 = 32 by decide,
+        show Nat.min u64MaxNat 64 = 64 by decide]
+
 def fitq2Resident1726Fns : List FnDecl :=
   [ irFitq2ImmaTileM1726Fn
+  , irFitq2ImmaTileM1741Fn
   , irFitq2NeedsXor80_1726Fn
   , irFitq2InlineRotOut1726Fn
   , irMgFitq2HostMappedEmbed1726Fn

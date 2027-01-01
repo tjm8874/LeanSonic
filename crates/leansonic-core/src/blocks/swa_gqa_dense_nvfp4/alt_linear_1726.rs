@@ -106,6 +106,8 @@ impl MgFitq2CudaAdapter {
             "fitq2_grouped4_gemv_dp4a_m1",
             "fitq2_gemm_imma_s8",
             "fitq2_grouped4_gemm_imma_s8",
+            "fitq2_gemm_imma_s8_mt32",
+            "fitq2_grouped4_gemm_imma_s8_mt32",
             "fitq2_gemm_imma_s8_mt64",
             "fitq2_grouped4_gemm_imma_s8_mt64",
             "fitq2_plain8_gemm_dp4a",
@@ -128,6 +130,10 @@ impl MgFitq2CudaAdapter {
             }
             fns.insert(name.to_string(), f);
         }
+        debug_assert_eq!(
+            crate::generated_low_ir::fitq2_imma_tile_m_1741_ir(32),
+            crate::generated_spec::FITQ2_IMMA_MT32_TILE_1741_SSOT as u64
+        );
         Ok(Self {
             ctx: Arc::clone(ctx),
             _module: module,
