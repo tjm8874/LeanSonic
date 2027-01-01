@@ -2544,7 +2544,7 @@ fn qwen4_scheduler_with_cache(
             let hists: Vec<&[u32]> = active.iter().map(|a| a.hist.as_slice()).collect();
             let any_guided = active.iter().any(|a| a.grammar.is_some());
             let raw_batch_k = active.iter().map(q4_spec_draft_cap_1210).min().unwrap_or(0);
-            let batch_k = leansonic_core::generated_low_ir::ms_spilled_cap_k_draft_1660_ir(
+            let batch_k = leansonic_core::generated_low_ir::ms_spilled_cap_k_draft_1753_ir(
                 gpu.spilled_layers as u64,
                 active.len() as u64,
                 raw_batch_k as u64,

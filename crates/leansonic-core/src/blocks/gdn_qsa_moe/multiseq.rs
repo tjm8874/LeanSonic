@@ -588,6 +588,8 @@ impl Qwen4GpuEngine {
             ));
         }
         let c_i32 = c as i32;
+        self.ensure_verify_pf_scratch_1660(c.max(32))?;
+        self.maybe_grow_vmm_pool_for_decode_1664b()?;
         for &sl in slots {
             let sp = self.slot_pos(sl);
             self.ensure_slot_kv_rw(sl, sp, sp + 1)?;

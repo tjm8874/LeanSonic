@@ -1086,7 +1086,7 @@ impl Qwen4GpuEngine {
                 })
             })
             .unwrap_or(65_536);
-        let unified_nvfp4_opt = crate::generated_low_ir::q4_16gb_unified_pool_admit_1664_ir(
+        let unified_nvfp4_opt = crate::generated_low_ir::q4_16gb_unified_pool_admit_1753_ir(
             is_nvfp4,
             target_resident as u64,
             unified_env_mode,

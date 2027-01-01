@@ -1950,33 +1950,65 @@ impl SwaGqaDenseNvfp4Engine {
         let mut is_swiz = w.is_swiz_i32();
         let grid_x = (m as u32).div_ceil(4);
         if mg_is_single_row_1236_ir(b as u64) {
-            let mut params: [*mut c_void; 8] = [
-                (&mut w_ptr as *mut CUdeviceptr).cast(),
-                (&mut s_ptr as *mut CUdeviceptr).cast(),
-                (&mut sc2 as *mut f32).cast(),
-                (&mut xp as *mut CUdeviceptr).cast(),
-                (&mut yp as *mut CUdeviceptr).cast(),
-                (&mut m_arg as *mut i32).cast(),
-                (&mut k_arg as *mut i32).cast(),
-                (&mut is_swiz as *mut i32).cast(),
-            ];
-            unsafe {
-                check_cu(
-                    (self.ctx.api.cuLaunchKernel)(
-                        self.fns.nvfp4_gemv,
-                        grid_x,
-                        1,
-                        1,
-                        128,
-                        1,
-                        1,
-                        0,
-                        stream,
-                        params.as_mut_ptr(),
-                        core::ptr::null_mut(),
-                    ),
-                    "mg_nvfp4_gemv_f32",
-                )?;
+            if mg_nvfp4_gemv_r4_swiz_eligible_1753_ir(b as u64, is_swiz as u64, m as u64, k as u64)
+            {
+                let mut params: [*mut c_void; 7] = [
+                    (&mut w_ptr as *mut CUdeviceptr).cast(),
+                    (&mut s_ptr as *mut CUdeviceptr).cast(),
+                    (&mut sc2 as *mut f32).cast(),
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut yp as *mut CUdeviceptr).cast(),
+                    (&mut m_arg as *mut i32).cast(),
+                    (&mut k_arg as *mut i32).cast(),
+                ];
+                let r4_grid_x = (m as u32) / 8;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.nvfp4_gemv_r4_swiz,
+                            r4_grid_x,
+                            1,
+                            1,
+                            64,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_nvfp4_gemv_r4_swiz_f32",
+                    )?;
+                }
+            } else {
+                let mut params: [*mut c_void; 8] = [
+                    (&mut w_ptr as *mut CUdeviceptr).cast(),
+                    (&mut s_ptr as *mut CUdeviceptr).cast(),
+                    (&mut sc2 as *mut f32).cast(),
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut yp as *mut CUdeviceptr).cast(),
+                    (&mut m_arg as *mut i32).cast(),
+                    (&mut k_arg as *mut i32).cast(),
+                    (&mut is_swiz as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.nvfp4_gemv,
+                            grid_x,
+                            1,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_nvfp4_gemv_f32",
+                    )?;
+                }
             }
             Ok(None)
         } else if mg_use_solo_w4a4_fused_1260_ir(b as u64) {
