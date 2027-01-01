@@ -104,6 +104,11 @@ impl SuffixDrafter {
         d
     }
 
+    #[inline]
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
     pub fn len(&self) -> usize {
         self.history.len()
     }

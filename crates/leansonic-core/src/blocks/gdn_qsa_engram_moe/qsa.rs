@@ -87,16 +87,16 @@ impl QsaFastKernels {
 pub(crate) const QSA_ATTN_SPLITS: usize = crate::generated_spec::Q38_QSA_ATTN_SPLITS_1633_SSOT;
 
 pub(crate) struct QsaDecodeScratch {
-    pub(crate) sel_blocks: DeviceBuf, // [512] i32
-    pub(crate) part_m: DeviceBuf,     // [24 * 66] f32
-    pub(crate) part_l: DeviceBuf,     // [24 * 66] f32
-    pub(crate) part_o: DeviceBuf,     // [24 * 66 * 256] f32
+    pub(crate) sel_blocks: DeviceBuf, // [Q38_MAX_VERIFY_BATCH, 512] i32
+    pub(crate) part_m: DeviceBuf,     // [Q38_MAX_VERIFY_BATCH, 24 * 66] f32
+    pub(crate) part_l: DeviceBuf,     // [Q38_MAX_VERIFY_BATCH, 24 * 66] f32
+    pub(crate) part_o: DeviceBuf,     // [Q38_MAX_VERIFY_BATCH, 24 * 66 * 256] f32
 }
 
 impl QsaDecodeScratch {
     pub(crate) fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         Ok(Self {
-            sel_blocks: DeviceBuf::alloc_zeroed(ctx, 512 * 4)?,
+            sel_blocks: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 512 * 4)?,
             part_m: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 4)?,
             part_l: DeviceBuf::alloc_zeroed(ctx, Q38_MAX_VERIFY_BATCH * 24 * QSA_ATTN_SPLITS * 4)?,
             part_o: DeviceBuf::alloc_zeroed(

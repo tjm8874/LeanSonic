@@ -71,12 +71,29 @@ impl Qwen38GpuEngine {
         enable_cuda_graph: bool,
         reserve_for_mtp: bool,
     ) -> Result<Self, String> {
-        let q38_src = super::cuda_qwen38_src_nvrtc();
-        Self::load_from_dir_for_spec_with_cuda(
+        Self::load_from_dir_for_spec_and_dmtp(
             dir,
             max_ctx,
             enable_cuda_graph,
             reserve_for_mtp,
+            false,
+        )
+    }
+
+    pub fn load_from_dir_for_spec_and_dmtp(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        enable_cuda_graph: bool,
+        reserve_for_mtp: bool,
+        reserve_for_dmtp: bool,
+    ) -> Result<Self, String> {
+        let q38_src = super::cuda_qwen38_src_nvrtc();
+        Self::load_from_dir_for_spec_and_dmtp_with_cuda(
+            dir,
+            max_ctx,
+            enable_cuda_graph,
+            reserve_for_mtp,
+            reserve_for_dmtp,
             &q38_src,
             crate::qwen38_engram::CUDA_ENGRAM_SRC,
         )

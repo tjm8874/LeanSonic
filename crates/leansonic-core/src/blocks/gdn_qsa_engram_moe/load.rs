@@ -15,6 +15,27 @@ impl Qwen38GpuEngine {
         q38_inlined_cuda_src: &str,
         engram_cuda_src: &str,
     ) -> Result<Self, String> {
+        Self::load_from_dir_for_spec_and_dmtp_with_cuda(
+            dir,
+            max_ctx,
+            enable_cuda_graph,
+            reserve_for_mtp,
+            false,
+            q38_inlined_cuda_src,
+            engram_cuda_src,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_dir_for_spec_and_dmtp_with_cuda(
+        dir: impl AsRef<Path>,
+        max_ctx: usize,
+        enable_cuda_graph: bool,
+        reserve_for_mtp: bool,
+        reserve_for_dmtp: bool,
+        q38_inlined_cuda_src: &str,
+        engram_cuda_src: &str,
+    ) -> Result<Self, String> {
         // Structural & cliff validation of the declarative Qwen3.8 ModelBlueprint (`#1555`, `#1570`).
         // Actual free-VRAM residency/offload admission is enforced below against live CUDA `mem_info`
         // via `VramAdmission` / `VramBudgetLedger` (`usize::MAX` here isolates structural checks).
@@ -466,10 +487,68 @@ impl Qwen38GpuEngine {
         // per step: on RTX PRO 5000 `--spec auto` went `194 -> 221 tok/s` (code edit) and
         // `206 -> 218` (JSON), `180 -> 175` (prose), with `K = 3` instead of `K = 2` verify
         // checkpoints in VRAM.
-        let mtp_moe_vram = std::env::var("LEANSONIC_Q38_MTP_MOE").as_deref() == Ok("vram");
+        let mtp_moe_vram = std::env::var("LEANSONIC_Q38_MTP_MOE")
+            .map(|v| v != "host" && v != "pinned")
+            .unwrap_or(true);
         let (init_free_vram, _) = ctx.mem_info()?;
-        let vram_reserve_bytes: usize = if reserve_for_mtp && mtp_moe_vram {
-            2_048 * 1024 * 1024
+        let has_flist_moe_hint = FlistExpertMatrixGpu::exists_in_sharded(
+            &st,
+            "language_model.model.layers.0.mlp.switch_mlp.w13_weight",
+        );
+        // Note: `init_free_vram` is queried AFTER Pass 1 dense trunk (~2.5 GiB) is already in VRAM.
+        // - For `Z24` (`48 * 1,425 MiB = 68,400 MiB`), `--spec auto` (MTP-only) fits `48/48` target
+        //   layers in `72 GB` VRAM (`#306`, `mtp.moe_in_vram = false` + hot expert cache); when
+        //   `reserve_for_dmtp` is requested and `init_free_vram` cannot fit `48/48` Z24 + drafters,
+        //   reserving `Q38_MTP_VRAM_RESERVE_BYTES_1712_SSOT` (`1,920 MiB` pre-CertHead -> `~1,650 MiB`
+        //   post-CertHead) spills only `1/48` Z24 layer (`98.9%` hot VRAM) so `DMTP` (`~1,180 MiB`)
+        //   + `MTP` dense/KV + `verify_ckpt` load with `0 OOM`.
+        // - For `FLIST` (`~32 GiB`), Pass 3 (`init_engram_tiering`) reserves the full `3,200 MiB`
+        //   (`q38_drafter_engram_reserve_bytes_1712_ir`) so `48/48` target + `MTP` (`moe_in_vram=true`)
+        //   + `DMTP` all stay 100% resident in GDDR7 VRAM.
+        let req_multislot_1713 = crate::generated_low_ir::q38_multislot_clamp_1713_ir(
+            std::env::var("LEANSONIC_SEQS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1),
+        ) as usize;
+        let z24_slabs_bytes = Q38_LAYERS * SW_Z24_LAYER_BYTES;
+        let tight_z24_vram =
+            !has_flist_moe_hint && init_free_vram < z24_slabs_bytes.saturating_add(6 << 30);
+        let multislot_vram_need_1713 = if req_multislot_1713 > 1 {
+            if tight_z24_vram {
+                let est_ctx = max_ctx.clamp(512, 1024);
+                (req_multislot_1713 - 1)
+                    .saturating_mul(117_669_888 + est_ctx * 21_504 + (2 << 20))
+                    .saturating_add(928 << 20)
+            } else {
+                let est_ctx = max_ctx.clamp(512, 4096);
+                (req_multislot_1713 - 1)
+                    .saturating_mul(117_669_888 + est_ctx * 21_504 + (4 << 20))
+                    .saturating_add(1408 << 20)
+            }
+        } else {
+            0
+        };
+        let want_z24_mtp_vram =
+            reserve_for_mtp && std::env::var("LEANSONIC_Q38_MTP_MOE").as_deref() == Ok("vram");
+        let z24_extra_reserve = if want_z24_mtp_vram {
+            (crate::generated_low_ir::q38_drafter_engram_reserve_bytes_1712_ir(
+                multislot_vram_need_1713 as u64,
+                true,
+                reserve_for_dmtp,
+            ) as usize)
+                .saturating_add(480 << 20)
+        } else if reserve_for_dmtp {
+            crate::generated_spec::Q38_MTP_VRAM_RESERVE_BYTES_1712_SSOT
+                .max(multislot_vram_need_1713)
+        } else {
+            multislot_vram_need_1713
+        };
+        let vram_reserve_bytes: usize = if !has_flist_moe_hint
+            && z24_extra_reserve > 0
+            && init_free_vram < z24_slabs_bytes.saturating_add(z24_extra_reserve)
+        {
+            z24_extra_reserve
         } else if init_free_vram < (68usize << 30) {
             432 * 1024 * 1024
         } else {
@@ -981,6 +1060,24 @@ impl Qwen38GpuEngine {
                 .unwrap_or(false),
             dmtp_taps: None,
             hot_env: Q38HotEnvCache::from_env(),
+            decimal_table_1675: crate::qwen_bpe::QwenBpeTokenizer::load_from_file(
+                dir.join("tokenizer.json"),
+            )
+            .ok()
+            .map(|tok| {
+                Arc::new(crate::pattern_extrap::DecimalTokenTable1675::from_qwen_bpe(
+                    &tok,
+                    Q38_VOCAB,
+                    &[
+                        crate::qwen_bpe::QWEN_TOK_IM_END,
+                        crate::qwen_bpe::QWEN_TOK_ENDOFTEXT,
+                    ],
+                ))
+            }),
+            extra_slots_1713: Vec::new(),
+            multislot_ptrs_1713: None,
+            active_slot_1713: 0,
+            slot_max_ctx_1713: None,
         };
 
         if let Ok(adapter_path) = std::env::var("LEANSONIC_LOOP_ADAPTER") {
@@ -1021,11 +1118,23 @@ impl Qwen38GpuEngine {
                 .ok()
                 .as_deref(),
         );
-        let vram_reserve_bytes = EngramPolicy::parse_vram_reserve_bytes(
+        let base_engram_reserve = EngramPolicy::parse_vram_reserve_bytes(
             std::env::var("LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB")
                 .ok()
                 .as_deref(),
         );
+        let multislot_engram_reserve_1713 = if req_multislot_1713 > 1 {
+            (req_multislot_1713 - 1)
+                .saturating_mul(117_669_888 + max_ctx.min(8192) * 21_504 + (2 << 20))
+                .saturating_add(640 << 20)
+        } else {
+            0
+        };
+        let vram_reserve_bytes = crate::generated_low_ir::q38_drafter_engram_reserve_bytes_1712_ir(
+            base_engram_reserve.max(multislot_engram_reserve_1713) as u64,
+            reserve_for_mtp && mtp_moe_vram,
+            reserve_for_dmtp,
+        ) as usize;
         let q38_engram_env = std::env::var("LEANSONIC_Q38_ENGRAM").ok();
         let ple_quant_mode = crate::ple_quant::PleQuantMode::from_env()?;
         if ple_quant_mode.is_4bit() {
@@ -1549,6 +1658,9 @@ impl Qwen38GpuEngine {
             }
         }
         self.kv_cap = new_cap;
+        if self.active_slot_1713 == 0 && self.multislot_ptrs_1713.is_some() {
+            self.rebuild_multislot_ptr_table_1713()?;
+        }
 
         if self.enable_cuda_graph
             && self.compact_expert_layers == 0

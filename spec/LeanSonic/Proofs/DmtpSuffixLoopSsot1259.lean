@@ -71,7 +71,7 @@ def q38DmtpSkFc1259 : Nat := 20
 def q38DmtpSkCond1259 : Nat := 8
 def q38DmtpHeadBlocks1259 : Nat := 880
 def q38DmtpMaxCommitGraphRows1259 : Nat := 9
-def q38DmtpMinVerifyBatch1259 : Nat := 16
+def q38DmtpMinVerifyBatch1259 : Nat := 32
 
 -- 1d. Shared SuffixDrafter, DraftPolicy & DiracSuffixScaler (`qwen38_suffix_drafter.rs`)
 def suffixMaxDraft1259 : Nat := 15
@@ -341,7 +341,7 @@ def irQ4LoopKvScaleBytes1259Fn : FnDecl :=
 -- 2c. Qwen3.8 DMTP IR
 def irQ38DmtpTailTapCap1259Fn : FnDecl :=
   { name := "q38_dmtp_tail_tap_cap_1259_ir"
-    doc := "SSOT #1259: DMTP tail tap buffer capacity clamped to `[16, 2048]`."
+    doc := "SSOT #1259/#1712: DMTP tail tap buffer capacity clamped to `[32, 2048]`."
     params := [("prefill_width", .u64)]
     body := .retU64 (.max (.min (.var "prefill_width") (.lit q38DmtpWindow1259))
                           (.lit q38DmtpMinVerifyBatch1259)) }

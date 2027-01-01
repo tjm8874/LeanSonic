@@ -126,16 +126,27 @@ impl Qwen38MtpDrafter {
     pub fn load_for_engine(
         eng: &crate::blocks::gdn_qsa_engram_moe::Qwen38GpuEngine,
     ) -> Result<Self, String> {
+        Self::load_for_engine_with_reserve(eng, 0)
+    }
+
+    /// Issue `#1712`: Loads `language_model.mtp.*` while keeping `extra_vram_reserve` bytes free
+    /// (e.g. `1,280 MiB` when `Qwen38DmtpDrafter` loads immediately after + `K = 31` verify ckpt).
+    pub fn load_for_engine_with_reserve(
+        eng: &crate::blocks::gdn_qsa_engram_moe::Qwen38GpuEngine,
+        extra_vram_reserve: usize,
+    ) -> Result<Self, String> {
+        let reserve = extra_vram_reserve.max(128 << 20);
         let mut mtp = Self::load(
             eng.cuda_ctx(),
             eng.sharded_safetensors(),
             eng.max_ctx,
             eng.zero_centered_norms(),
-            128 << 20,
+            reserve,
         )?;
         // Hot-expert VRAM cache for a pinned MoE slab (#306): `LEANSONIC_Q38_MTP_CACHE_MIB`.
-        // When unset, leave >= 292 MiB free so all 36 GDN speculative verify checkpoints
-        // (`~205 MiB` + `16 MiB` VerifyCkptSlab reserve) and `batch_bufs` (`~40 MiB`) stay 100% in VRAM.
+        // When unset, leave >= (384 MiB + extra_vram_reserve) free so `Qwen38DmtpDrafter`,
+        // all 36 GDN verify checkpoints, and `B <= 32` `batch_bufs` stay 100% in VRAM.
+        let ckpt_and_extra = (384usize << 20).saturating_add(extra_vram_reserve);
         let cache_mib: usize = match std::env::var("LEANSONIC_Q38_MTP_CACHE_MIB")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -145,7 +156,7 @@ impl Qwen38MtpDrafter {
                 .cuda_ctx()
                 .mem_info()
                 .map(|(free, _)| {
-                    (free.saturating_sub(292 << 20) >> 20).min(DEFAULT_EXPERT_CACHE_MIB)
+                    (free.saturating_sub(ckpt_and_extra) >> 20).min(DEFAULT_EXPERT_CACHE_MIB)
                 })
                 .unwrap_or(DEFAULT_EXPERT_CACHE_MIB),
         };
@@ -259,7 +270,7 @@ pub fn spec_reserve_verify(
     }
     depths.push(k_max);
     if adaptive {
-        depths.extend([8, 3, 2, 1].into_iter().filter(|&k| k < k_max));
+        depths.extend([15, 8, 3, 2, 1].into_iter().filter(|&k| k < k_max));
     }
     for &k in &depths {
         if !low_ir::q38_mtp_reserve_fits_vram_1117_ir(
@@ -269,6 +280,13 @@ pub fn spec_reserve_verify(
             MARGIN as u64,
         ) {
             eng.release_prefill_workspace()?;
+            while !low_ir::q38_mtp_reserve_fits_vram_1117_ir(
+                free(eng) as u64,
+                k as u64,
+                row as u64,
+                MARGIN as u64,
+            ) && eng.demote_one_vram_engram_shard()?
+            {}
         }
         if low_ir::q38_mtp_reserve_fits_vram_1117_ir(
             free(eng) as u64,
@@ -645,12 +663,18 @@ pub fn spec_decode_tokens_auto_with_filter_1685(
     let window =
         low_ir::q38_mtp_spec_window_1117_ir(k_max as u64, eng.reserved_verify_rows() as u64)
             as usize;
+    let allow_wide_template =
+        crate::pattern_extrap::pattern_extrap_env_enabled() && row_filter.is_none();
+    let mut wide_sfx_streak: u64 = 0;
+    let mut wide_sfx_cooldown: u64 = 0;
+    let mut wide_sfx_backoff: u64 = 0;
     let mut cur = first_tok;
     // The drafter's first draft for `cur` and its confidence (`None`: the next cycle is a pure
     // suffix copy, so the drafter only wrote its KV row).
     let mut first: Option<(u32, f32)> = Some((first_draft, mtp.last_conf()));
     let mut copy: Vec<u32> = Vec::new();
     let mut copy_tier = 0usize;
+    let mut probed_wide_suffix: bool;
     let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
@@ -683,6 +707,7 @@ pub fn spec_decode_tokens_auto_with_filter_1685(
         let q0 = mtp.position();
         seq.clear();
         seq.push(cur);
+        probed_wide_suffix = false;
         let mut drafts = CycleDrafts::default();
         let mtp_led = first.is_some();
         if let Some((d1, c1)) = first {
@@ -714,24 +739,60 @@ pub fn spec_decode_tokens_auto_with_filter_1685(
                 d = mtp.step(hc_out, d, embed, lm_head)?;
                 c = mtp.last_conf();
             }
-            // Lookup chain: copied tokens (or greedy pattern extrapolation `#1297`) that continue `.. cur, d1..dk`.
+            // Lookup / gapped-template chain (`#1712`): extend `.. cur, d1..dk` up to `window <= 31`.
             let room = cap - drafts.mtp_confs.len();
             if low_ir::df2_nonzero_len_1153_ir(room as u64) {
-                if let Some((prop, anchor_opt)) = suffix.propose_with_anchor_or_pattern(
-                    &seq[1..],
-                    room,
-                    crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
-                    true,
-                    false,
-                    max_new_tokens.saturating_sub(out.len()),
-                ) {
-                    let l = policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
-                    if low_ir::df2_nonzero_len_1153_ir(l as u64) {
-                        seq.extend_from_slice(&prop.tokens[..l]);
-                        drafts.suffix = Some((suffix_tier(prop.match_len), l));
-                        stats.suffix_drafted += l;
-                        if let Some(anchor) = anchor_opt {
-                            suffix.arm_cursor(anchor, prop.match_len);
+                let mut added_wide = false;
+                if allow_wide_template && wide_sfx_cooldown == 0 && !drafts.mtp_confs.is_empty() {
+                    let min_direct = if wide_sfx_streak > 0 {
+                        crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                    } else {
+                        crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                    };
+                    if let Some((toks, eff_m)) =
+                        crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                            suffix.history(),
+                            &seq[1..],
+                            wide_sfx_streak,
+                            min_direct,
+                            room,
+                            crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                            eng.decimal_table_1675.as_deref(),
+                        )
+                    {
+                        let take = toks.len().min(room);
+                        if low_ir::nc_wide_suffix_post_admit_1678_ir(
+                            false,
+                            wide_sfx_streak,
+                            eff_m as u64,
+                            take as u64,
+                        ) {
+                            seq.extend_from_slice(&toks[..take]);
+                            drafts.suffix = Some((suffix_tier(eff_m), take));
+                            stats.suffix_drafted += take;
+                            probed_wide_suffix = true;
+                            added_wide = true;
+                        }
+                    }
+                }
+                if !added_wide {
+                    if let Some((prop, anchor_opt)) = suffix.propose_with_anchor_or_pattern(
+                        &seq[1..],
+                        room,
+                        crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                        true,
+                        false,
+                        max_new_tokens.saturating_sub(out.len()),
+                    ) {
+                        let l =
+                            policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
+                        if low_ir::df2_nonzero_len_1153_ir(l as u64) {
+                            seq.extend_from_slice(&prop.tokens[..l]);
+                            drafts.suffix = Some((suffix_tier(prop.match_len), l));
+                            stats.suffix_drafted += l;
+                            if let Some(anchor) = anchor_opt {
+                                suffix.arm_cursor(anchor, prop.match_len);
+                            }
                         }
                     }
                 }
@@ -742,6 +803,7 @@ pub fn spec_decode_tokens_auto_with_filter_1685(
             drafts.suffix = Some((copy_tier, copy.len()));
             stats.suffix_cycles += 1;
             stats.suffix_drafted += copy.len();
+            probed_wide_suffix = true;
         }
         stats.drafted += seq.len() - 1;
         let verify_was_cold = !eng.has_verify_graph(seq.len());
@@ -796,21 +858,81 @@ pub fn spec_decode_tokens_auto_with_filter_1685(
         if stopped || stop_tokens.contains(&next) {
             break;
         }
+        if probed_wide_suffix {
+            if a >= 3 {
+                wide_sfx_streak = wide_sfx_streak.saturating_add(1).min(4);
+                wide_sfx_backoff = 0;
+            } else {
+                wide_sfx_streak = 0;
+                wide_sfx_backoff = wide_sfx_backoff.saturating_add(1).min(4);
+                wide_sfx_cooldown = crate::generated_spec::INK2_STAGE_A_COOLDOWN_1709_SSOT as u64
+                    * wide_sfx_backoff;
+            }
+        } else {
+            wide_sfx_cooldown = wide_sfx_cooldown.saturating_sub(1);
+        }
         // Context for the next cycle: accepted drafts, then `next`.
         suffix.extend(&seq[1..=a]);
         suffix.push(next);
         let remaining = max_new_tokens - out.len();
         let next_cap = remaining.saturating_sub(1).min(window);
-        let proposal_with_anchor = suffix.propose_with_anchor_or_pattern(
-            &[],
-            next_cap,
-            crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
-            true,
-            false,
-            remaining,
-        );
-        let proposal = proposal_with_anchor.as_ref().map(|(p, _)| p.clone());
-        let copy_len = policy.prefer_suffix(proposal.as_ref(), next_cap.max(1));
+        let mut wide_stage_a: Option<(Vec<u32>, usize)> = None;
+        if allow_wide_template && wide_sfx_cooldown == 0 && next_cap >= 3 {
+            let min_direct = if wide_sfx_streak > 0 {
+                crate::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+            } else {
+                crate::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+            };
+            if let Some((toks, eff_m)) =
+                crate::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                    suffix.history(),
+                    &[],
+                    wide_sfx_streak,
+                    min_direct,
+                    next_cap,
+                    crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                    eng.decimal_table_1675.as_deref(),
+                )
+            {
+                let grad_cap =
+                    low_ir::ink2_stage_a_grad_cap_1709_ir(wide_sfx_streak, next_cap as u64)
+                        as usize;
+                let take = toks.len().min(grad_cap);
+                if low_ir::nc_wide_suffix_pre_admit_1678_ir(
+                    false,
+                    wide_sfx_streak,
+                    eff_m as u64,
+                    take as u64,
+                ) {
+                    wide_stage_a = Some((toks[..take].to_vec(), eff_m));
+                }
+            }
+        }
+        let proposal_with_anchor = if wide_stage_a.is_none() {
+            suffix.propose_with_anchor_or_pattern(
+                &[],
+                next_cap,
+                crate::blocks::gdn_qsa_engram_moe::Q38_VOCAB,
+                true,
+                false,
+                remaining,
+            )
+        } else {
+            None
+        };
+        let proposal = if let Some((ref toks, eff_m)) = wide_stage_a {
+            Some(crate::copy_drafter::suffix_policy::SuffixProposal {
+                tokens: toks.clone(),
+                match_len: eff_m.max(8),
+            })
+        } else {
+            proposal_with_anchor.as_ref().map(|(p, _)| p.clone())
+        };
+        let copy_len = if let Some((ref toks, _)) = wide_stage_a {
+            Some(toks.len())
+        } else {
+            policy.prefer_suffix(proposal.as_ref(), next_cap.max(1))
+        };
         if copy_len.is_some() {
             if let Some((ref p, Some(anchor))) = proposal_with_anchor {
                 suffix.arm_cursor(anchor, p.match_len);

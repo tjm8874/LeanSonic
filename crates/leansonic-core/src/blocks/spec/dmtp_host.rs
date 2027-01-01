@@ -45,10 +45,10 @@ use crate::generated_low_ir::{
     q38_dmtp_can_run_budget_1259_ir, q38_dmtp_clamp_max_k_1259_ir, q38_dmtp_fast_alpha_1259_ir,
     q38_dmtp_fast_rate_alpha_1259_ir, q38_dmtp_has_rows_1259_ir, q38_dmtp_is_solo_width_1259_ir,
     q38_dmtp_more_rows_1259_ir, q38_dmtp_reached_limit_1259_ir, q38_dmtp_rewind_clamp_1259_ir,
-    q38_dmtp_ring_eff_lo_1259_ir, q38_dmtp_should_probe_1259_ir, q38_dmtp_tail_first_1259_ir,
-    q38_dmtp_tail_tap_cap_1259_ir, q38_dmtp_token_in_vocab_1259_ir,
+    q38_dmtp_ring_eff_lo_1259_ir, q38_dmtp_should_probe_1259_ir, q38_dmtp_should_run_1712_ir,
+    q38_dmtp_tail_first_1259_ir, q38_dmtp_tail_tap_cap_1259_ir, q38_dmtp_token_in_vocab_1259_ir,
     q38_dmtp_use_commit_graph_1259_ir, q38_dmtp_valid_verify_width_1259_ir,
-    q38_dmtp_verify_k_cap_1259_ir,
+    q38_dmtp_verify_k_cap_1259_ir, q38_dmtp_zero_k_should_decay_1712_ir,
 };
 use crate::generated_spec::{
     Q38_DMTP_BLOCK_SSOT, Q38_DMTP_CHUNKS_SSOT, Q38_DMTP_DYN_SSOT, Q38_DMTP_D_SSOT,
@@ -197,6 +197,8 @@ pub struct DmtpAdaptivePolicy {
     pub valid_dmtp_rate_samples: u64,
     pub valid_mtp_rate_samples: u64,
     pub skipped_capture_obs: u64,
+    /// Consecutive DMTP drafts pruned to `k_df == 0` by `choose_verify_k_df` (`#1712`).
+    pub consec_zero_k: u64,
     /// Periodic exploration probe interval (every 32 cycles probe DMTP even if currently bypassed).
     probe_interval: u64,
 }
@@ -229,6 +231,7 @@ impl DmtpAdaptivePolicy {
             valid_dmtp_rate_samples: 0,
             valid_mtp_rate_samples: 0,
             skipped_capture_obs: 0,
+            consec_zero_k: 0,
             probe_interval: 32,
         }
     }
@@ -293,7 +296,30 @@ impl DmtpAdaptivePolicy {
                 best_dmtp_rate = r;
             }
         }
-        best_dmtp_rate > rate_mtp_only * 1.02
+        let model_rate_ok = best_dmtp_rate > rate_mtp_only * 1.02;
+        let emp_ready = self.valid_dmtp_rate_samples >= 2 && self.valid_mtp_rate_samples >= 1;
+        let dmtp_scaled = (self.dmtp_tok_per_ms_ema.max(0.0) * 100_000.0) as u64;
+        let mtp_scaled = (self.mtp_tok_per_ms_ema.max(0.0) * 100_000.0) as u64;
+        q38_dmtp_should_run_1712_ir(
+            model_rate_ok,
+            self.consec_zero_k,
+            emp_ready,
+            dmtp_scaled,
+            mtp_scaled,
+        )
+    }
+
+    /// Issue `#1712`: Records whether a DMTP draft block was pruned to `k_df == 0` by
+    /// `choose_verify_k_df`, decaying `pos_hit_ema[1]` and advancing `consec_zero_k` so high-entropy
+    /// `conv` backs off immediately instead of re-launching `dmtp.draft_block` on frozen priors.
+    pub fn observe_zero_k_choice_1712(&mut self, ran_dmtp: bool, chosen_k_df: usize) {
+        if q38_dmtp_zero_k_should_decay_1712_ir(ran_dmtp, chosen_k_df as u64) {
+            self.consec_zero_k = self.consec_zero_k.saturating_add(1);
+            self.pos_hit_ema[1] *= 0.72;
+            self.pos_hit_ema[2] *= 0.80;
+        } else if ran_dmtp {
+            self.consec_zero_k = 0;
+        }
     }
 
     /// After DMTP returns per-token calibrated confidences `df_confs[0..n]`, chooses the optimal

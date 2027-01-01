@@ -1215,32 +1215,44 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4096)
             .max(prompt_ids.len() + n_gen + 64);
-        let mut spec_k = spec_opt
-            .or_else(|| {
+        let explicit_spec = if spec_auto {
+            None
+        } else {
+            spec_opt.or_else(|| {
                 env::var("LEANSONIC_SPEC_K")
                     .ok()
                     .and_then(|s| s.parse().ok())
             })
-            .unwrap_or(0)
-            .min(8);
+        };
         let want_dmtp = drafter_path
             .as_deref()
             .map(Path::new)
             .filter(|p| Qwen38DmtpDrafter::is_dmtp_dir(p));
-        if want_dmtp.is_some() && spec_k == 0 {
-            spec_k = 7;
-        }
-        let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec(
+        let mut spec_k = leansonic_core::generated_low_ir::q38_cli_spec_auto_k_1712_ir(
+            spec_auto,
+            want_dmtp.is_some(),
+            explicit_spec.unwrap_or(0) as u64,
+        ) as usize;
+        let mut gpu = Qwen38GpuEngine::load_from_dir_for_spec_and_dmtp(
             dir_path,
             max_ctx,
             use_graph,
             spec_k > 0 || want_dmtp.is_some(),
+            want_dmtp.is_some(),
         )?;
+        let mtp_extra_reserve = if want_dmtp.is_some() {
+            leansonic_core::generated_spec::Q38_DMTP_EXTRA_VRAM_RESERVE_BYTES_1712_SSOT
+        } else {
+            128 << 20
+        };
         let mut mtp_opt = if spec_k > 0
             && gpu.supports_batched_verify()
             && Qwen38MtpDrafter::has_mtp_weights(&gpu)
         {
-            Some(Qwen38MtpDrafter::load_for_engine(&gpu)?)
+            Some(Qwen38MtpDrafter::load_for_engine_with_reserve(
+                &gpu,
+                mtp_extra_reserve,
+            )?)
         } else {
             None
         };
@@ -1268,7 +1280,11 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<(), String> {
                         &prompt_ids,
                         n_gen > 0,
                     )?;
-                    let _ = q38_spec_reserve_verify(&mut gpu, 8, false)?;
+                    let _ = q38_spec_reserve_verify(
+                        &mut gpu,
+                        leansonic_core::generated_spec::Q38_SPEC_AUTO_MAX_K_1712_SSOT,
+                        true,
+                    )?;
                     r
                 } else if let Some(mtp) = mtp_opt.as_mut() {
                     let r = q38_spec_prefill_prompt(&mut gpu, mtp, refs, &prompt_ids, n_gen > 0)?;

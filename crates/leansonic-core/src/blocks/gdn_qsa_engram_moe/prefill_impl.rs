@@ -3,7 +3,8 @@
 use super::*;
 
 impl Qwen38GpuEngine {
-    pub(crate) fn launch_q4_gemm_b8(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_q4_gemm_b8_mode(
         &self,
         stream: CUstream,
         lin: &Q4LinearGpu,
@@ -11,6 +12,7 @@ impl Qwen38GpuEngine {
         y_batch_ptr: CUdeviceptr,
         b_count: usize,
         post_mode: i32,
+        exact_0ulp: bool,
     ) -> Result<(), String> {
         if b_count == 1 {
             return self.launch_q4_gemv(stream, lin, x_batch_ptr, y_batch_ptr, post_mode);
@@ -44,7 +46,7 @@ impl Qwen38GpuEngine {
             );
         }
         let tc_min_b: usize = self.hot_env.tc_b8_min_b;
-        if b_count >= tc_min_b && (cols & 31) == 0 {
+        if !exact_0ulp && b_count >= tc_min_b && (cols & 31) == 0 {
             if let Some(f_tc) = self.fns.q4_gemm_b8_tc_bf16 {
                 let grid_x = (rows as u32).div_ceil(32);
                 let grid_y = (b_count as u32).div_ceil(16);
@@ -71,18 +73,36 @@ impl Qwen38GpuEngine {
                 "q38_q4_gemv_2560_b4",
             );
         }
-        if let Some(f_hw) = self.fns.q4_gemm_b9_hw {
-            let grid_x = (rows as u32).div_ceil(16);
-            let grid_y = (b_count as u32).div_ceil(9);
-            let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
-            return self.launch_kern(
-                stream,
-                f_hw,
-                (grid_x, grid_y),
-                256,
-                &mut p,
-                "q38_q4_gemm_b9_hw",
-            );
+        if exact_0ulp && (cols & 63) == 0 {
+            if let Some(ms) = self.fns.multislot_1713.as_ref() {
+                let grid_x = (rows as u32).div_ceil(32);
+                let grid_y = (b_count as u32)
+                    .div_ceil(crate::generated_spec::Q38_MAX_CONCURRENT_SLOTS_1713_SSOT as u32);
+                let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
+                return self.launch_kern(
+                    stream,
+                    ms.q4_gemm_b16_0ulp,
+                    (grid_x, grid_y),
+                    512,
+                    &mut p,
+                    "q38_q4_gemm_b16_0ulp_1713",
+                );
+            }
+        }
+        if !exact_0ulp {
+            if let Some(f_hw) = self.fns.q4_gemm_b9_hw {
+                let grid_x = (rows as u32).div_ceil(16);
+                let grid_y = (b_count as u32).div_ceil(9);
+                let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, bc, mode];
+                return self.launch_kern(
+                    stream,
+                    f_hw,
+                    (grid_x, grid_y),
+                    256,
+                    &mut p,
+                    "q38_q4_gemm_b9_hw",
+                );
+            }
         }
         let grid_x = (rows as u32).div_ceil(32);
         let grid_y = (b_count as u32).div_ceil(9);
@@ -137,7 +157,7 @@ impl Qwen38GpuEngine {
             )?;
         }
 
-        self.launch_hc_projections(
+        self.launch_hc_projections_mode(
             stream,
             hc,
             normed,
@@ -145,6 +165,41 @@ impl Qwen38GpuEngine {
             bb.d_b_hc_inj4.ptr,
             bb.mixed_ptr(b_count),
             b_count,
+            false,
+        )
+    }
+
+    pub(crate) fn launch_hc_pre_batch_0ulp_1713(
+        &self,
+        stream: CUstream,
+        hc: &HyperConnGpu,
+        bb: &Qwen38BatchBuffers,
+        b_count: usize,
+        prepacked_hc: bool,
+    ) -> Result<(), String> {
+        let b_u32 = b_count as u32;
+        let (mut hc_in, mut gam, mut normed) =
+            (bb.d_b_hc.ptr, hc.hc_norm.ptr, bb.d_b_hc_normed.ptr);
+        if !prepacked_hc {
+            let mut p_norm = kargs![hc_in, gam, normed];
+            self.launch_kern(
+                stream,
+                self.fns.hc_norm4_batch,
+                (4, b_u32),
+                256,
+                &mut p_norm,
+                "q38_hc_norm4_batch",
+            )?;
+        }
+        self.launch_hc_projections_mode(
+            stream,
+            hc,
+            normed,
+            bb.hc_low_ptr(),
+            bb.d_b_hc_inj4.ptr,
+            bb.mixed_ptr(b_count),
+            b_count,
+            true,
         )
     }
 
@@ -153,11 +208,26 @@ impl Qwen38GpuEngine {
         &self,
         stream: CUstream,
         hc: &HyperConnGpu,
+        normed: CUdeviceptr,
+        low_p: CUdeviceptr,
+        inj4_p: CUdeviceptr,
+        mixed: CUdeviceptr,
+        b_count: usize,
+    ) -> Result<(), String> {
+        self.launch_hc_projections_mode(stream, hc, normed, low_p, inj4_p, mixed, b_count, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_hc_projections_mode(
+        &self,
+        stream: CUstream,
+        hc: &HyperConnGpu,
         mut normed: CUdeviceptr,
         mut low_p: CUdeviceptr,
         mut inj4_p: CUdeviceptr,
         mut mixed: CUdeviceptr,
         b_count: usize,
+        exact_0ulp_1713: bool,
     ) -> Result<(), String> {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
@@ -301,6 +371,24 @@ impl Qwen38GpuEngine {
                     )?;
                 }
             }
+        } else if let (true, true, Some(ms)) = (
+            exact_0ulp_1713,
+            b_count >= 5,
+            self.fns.multislot_1713.as_ref(),
+        ) {
+            let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
+            let grid_b16 =
+                b_u32.div_ceil(crate::generated_spec::Q38_MAX_CONCURRENT_SLOTS_1713_SSOT as u32);
+            let mut p_di =
+                kargs![dw_p, dsc_p, dbi_p, iw_p, isc_p, ibi_p, normed, low_p, inj4_p, bc, has_inj];
+            self.launch_kern(
+                stream,
+                ms.hc_down_inj_10k_b16_0ulp,
+                (grid_di, grid_b16),
+                256,
+                &mut p_di,
+                "q38_hc_down_inj_10k_b16_0ulp_1713",
+            )?;
         } else if let (true, Some(f_b9)) = (b_count >= 5, self.fns.hc_down_inj_10k_b9) {
             let grid_di = if has_inj == 1 { 41u32 } else { 40u32 };
             let grid_b5 = b_u32.div_ceil(5);
@@ -330,6 +418,23 @@ impl Qwen38GpuEngine {
         }
 
         let (mut uw_p, mut usc_p, mut ubi_p) = (up.w.ptr, up.sc.ptr, up.bi.ptr);
+        if let (true, true, Some(ms)) = (
+            exact_0ulp_1713,
+            b_count >= 5,
+            self.fns.multislot_1713.as_ref(),
+        ) {
+            let grid_b16 =
+                b_u32.div_ceil(crate::generated_spec::Q38_MAX_CONCURRENT_SLOTS_1713_SSOT as u32);
+            let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed, bc];
+            return self.launch_kern(
+                stream,
+                ms.hc_up_mix4_b16_0ulp,
+                (320, grid_b16),
+                256,
+                &mut p_um,
+                "q38_hc_up_mix4_b16_0ulp_1713",
+            );
+        }
         if let Some(f_up9) = self.fns.hc_up_mix4_b9 {
             let grid_b9 = b_u32.div_ceil(9);
             let mut p_um = kargs![uw_p, usc_p, ubi_p, low_p, normed, mixed, bc];
@@ -1835,7 +1940,7 @@ impl Qwen38GpuEngine {
             )?;
 
             if let SwitchMlpTier::FlistVram { w13, w2 } = &layer.switch_mlp {
-                self.run_flist_moe_batch(
+                self.run_flist_moe_batch_mode(
                     stream,
                     bb,
                     layer,
@@ -1847,6 +1952,7 @@ impl Qwen38GpuEngine {
                     bb.branch_out_ptr(b_count),
                     b_count,
                     active_lora,
+                    false,
                 )?;
             } else {
                 let (

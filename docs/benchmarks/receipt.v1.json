@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13615,
-  "module_count": 247,
+  "theorem_count": 13628,
+  "module_count": 248,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1648,7 +1648,17 @@
     "INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT",
     "INK2_DF2_PINNED_CONF_OFF_1709_SSOT",
     "INK2_DF2_BATCH_MAX_KEEP_1710_SSOT",
-    "INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT"
+    "INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT",
+    "Q38_SPEC_AUTO_MAX_K_1712_SSOT",
+    "Q38_FLIST_DP4A_CSR_MAX_B_1712_SSOT",
+    "Q38_DMTP_PURE_MAX_DF_PROPOSALS_1712_SSOT",
+    "Q38_MTP_VRAM_RESERVE_BYTES_1712_SSOT",
+    "Q38_DMTP_EXTRA_VRAM_RESERVE_BYTES_1712_SSOT",
+    "Q38_MTP_DMTP_COMBINED_RESERVE_BYTES_1712_SSOT",
+    "Q38_MAX_CONCURRENT_SLOTS_1713_SSOT",
+    "Q38_MIN_SLOT_CTX_1713_SSOT",
+    "Q38_QSA_PTR_TABLE_STRIDE_1713_SSOT",
+    "Q38_BURST_COALESCE_MICROS_1713_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
@@ -2030,6 +2040,10 @@
     "kInk2Df2PinnedSlotBytes1709",
     "kInk2Df2PinnedConfOff1709",
     "kInk2HotPoolColdStageSlots1711",
+    "kQ38MoeBuildActiveMaxPairs1712",
+    "kQ38MaxConcurrentSlots1713",
+    "kQ38Q4GemmB16TileGroups1713",
+    "kQ38QsaPtrTableStride1713",
     "kNcMoeDedupMaxGroupK1680",
     "kNcMoeDedupMaxGroupsB16_1680",
     "kNcNvfp4B16SmemTileSb1680"

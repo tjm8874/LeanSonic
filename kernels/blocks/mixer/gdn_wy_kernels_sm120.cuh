@@ -1871,7 +1871,7 @@ extern "C" __global__ __launch_bounds__(512) void q38_moe_build_active_b8(
     int32_t* expert_offsets,               // [513]
     int32_t* expert_pairs,                 // [b_count * 10]
     int32_t* active_experts) {             // [b_count * 10 + 1] (`512` = shared, `-1` = inactive)
-    __shared__ int32_t smem_sel[160];
+    __shared__ int32_t smem_sel[leansonic::verified::kQ38MoeBuildActiveMaxPairs1712];
     __shared__ int32_t smem_warp_tot[16];
     __shared__ int32_t smem_act_tot[16];
 
@@ -2444,6 +2444,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_packed_gemm_128
     q38_gdn_wy::pdl_trigger();
 }
 
+
 // 15b. `64 x 128 x 32` 2-Stage XOR-Swizzled Packed GEMM (`Block 256`, `24 KiB` SMEM -> `2` CTAs/SM = `16` warps/SM!)
 // Saturates all `110` SMs on narrow/medium `N` projections (`hc.down+inj`, `router`, `sh_gu`, `out_proj`).
 extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_packed_gemm_64x128(
@@ -2533,6 +2534,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_packed_gemm_64x
     }
     q38_gdn_wy::pdl_trigger();
 }
+
 
 // 16b. `64 x 128` Unpacked-Weight Tensor Core `hc.up` + 4-Stream Mix + Dual FP32/FP16 Output
 // (`Grid (20, ceil(tokens / 64))`, `Block 256`, `24 KiB` SMEM -> `2` CTAs/SM = `16` warps/SM!)
@@ -2729,6 +2731,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_gr_up_mix_packed64(
     }
     q38_gdn_wy::pdl_trigger();
 }
+
 
 // ----------------------------------------------------------------------------
 // 16. `64`-Token-Tiled Tensor Core `hc.up` + 4-Stream Mix (`Grid (320, ceil(T/64))`, `Block 128`)
@@ -4963,6 +4966,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_i8_gemm_128(
     q38_gdn_wy::pdl_trigger();
 }
 
+
 // 2-MMA S32-Accumulated Group-64 Symmetric `INT8` Dense GEMM (`64x128`, `Block 256`, `2` CTAs/SM)
 extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
     const uint8_t* x_i8,
@@ -5127,6 +5131,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_i8_gemm_64x128(
     }
     q38_gdn_wy::pdl_trigger();
 }
+
 
 // 35. Zero-Dead-Warp `16-warp_n` (`Block 512`, `N = 128` cols/CTA, `Tile = 112` tokens)
 // Register-Prefetched `fx16` 2-MMA S32-Accumulated Group-64 Symmetric `INT8 x Z24` MoE Up + SwiGLU
@@ -6684,6 +6689,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void q38_prefill_mxfp8_gemm_128(
     q38_gdn_wy::pdl_trigger();
 }
 
+
 // 49. Full-Rate GeForce `mxf8f6f4` Unit-Scale `0x7F` Dense GEMM (`64x128`, `Block 256`, `2` CTAs/SM)
 extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x128(
     const uint8_t* x_e4m3,
@@ -6831,6 +6837,127 @@ extern "C" __global__ __launch_bounds__(256, 2) void q38_prefill_mxfp8_gemm_64x1
                 }
             }
         }
+    }
+    q38_gdn_wy::pdl_trigger();
+}
+
+// ----------------------------------------------------------------------------
+// Issue `#1713`: Batched Multi-Slot (`M = 2..16`) `0-ULP` Register-Cached GDN Step
+// (`Grid (48, M)`, `Block 512`, `__launch_bounds__(512, 2)`).
+// Collapses `16 * 36 = 576` serial `48`-CTA launches into `36` `768`-CTA full-SM sweeps!
+// ----------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(512, 2) void q38_gdn_recurrent_step_r32_multislot_1713(
+    const float* qkv_conv_batch,              // [M, 10240]
+    const float* gdn_in_batch,                // [M, 16480] (`zba` at `+ 10240`)
+    const float* __restrict__ a_log,          // [48]
+    const float* __restrict__ dt_bias,        // [48]
+    const float* __restrict__ norm_w,         // [128]
+    int32_t use_sigmoid_gate,
+    const int32_t* __restrict__ active_slots, // [M]
+    uint64_t* const __restrict__ layer_state_ptrs, // [16] (`float*` per slot)
+    float* gdn_out_batch) {                   // [M, 6144]
+    __shared__ float smem_q[128];
+    __shared__ float smem_k[128];
+    __shared__ float smem_part[4][129];
+    __shared__ float smem_q_red[4];
+    __shared__ float smem_k_red[4];
+    __shared__ float smem_gate[2];
+
+    const int vh = blockIdx.x;
+    const int r = blockIdx.y;
+    const int kh = vh / 3;
+    const int tid = threadIdx.x;
+    const int ty = tid >> 7;
+    const int dv = tid & 127;
+    const int warp_in_stripe = (tid >> 5) & 3;
+    const int lane = tid & 31;
+    const int dk_base = ty * 32;
+
+    q38_gdn_wy::pdl_wait();
+    const int slot = active_slots[r];
+    float* state_f32 = reinterpret_cast<float*>(layer_state_ptrs[slot]);
+    float* S_vh = state_f32 + static_cast<size_t>(vh) * 16384u;
+    const float* qkv_conv = qkv_conv_batch + static_cast<size_t>(r) * 10240u;
+    const float* zba_buf = gdn_in_batch + static_cast<size_t>(r) * 16480u + 10240u;
+    float* gdn_out = gdn_out_batch + static_cast<size_t>(r) * 6144u;
+
+    float s_reg[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        s_reg[i] = S_vh[(dk_base + i) * 128 + dv];
+    }
+
+    if (ty == 0) {
+        float qv = qkv_conv[kh * 128 + dv];
+        float kv = qkv_conv[2048 + kh * 128 + dv];
+        float q_sq = q38_gdn_wy::warp_sum(qv * qv);
+        float k_sq = q38_gdn_wy::warp_sum(kv * kv);
+        if (lane == 0) {
+            smem_q_red[warp_in_stripe] = q_sq;
+            smem_k_red[warp_in_stripe] = k_sq;
+        }
+        smem_q[dv] = qv;
+        smem_k[dv] = kv;
+        if (dv == 0) {
+            float b_raw = zba_buf[6144 + vh];
+            float a_raw = zba_buf[6192 + vh];
+            float g = -q38_gdn_wy::ptx_exp(a_log[vh]) * q38_gdn_wy::ptx_softplus(a_raw + dt_bias[vh]);
+            smem_gate[0] = q38_gdn_wy::ptx_exp(g);
+            smem_gate[1] = q38_gdn_wy::ptx_sigmoid(b_raw);
+        }
+    }
+    __syncthreads();
+
+    if (ty == 0) {
+        float q_tot = smem_q_red[0] + smem_q_red[1] + smem_q_red[2] + smem_q_red[3];
+        float k_tot = smem_k_red[0] + smem_k_red[1] + smem_k_red[2] + smem_k_red[3];
+        float q_inv = q38_gdn_wy::ptx_rsqrt(q_tot + 1e-6f) * 0.08838834764831845f;
+        float k_inv = q38_gdn_wy::ptx_rsqrt(k_tot + 1e-6f);
+        smem_q[dv] *= q_inv;
+        smem_k[dv] *= k_inv;
+    }
+    __syncthreads();
+
+    const float decay = smem_gate[0];
+    const float beta = smem_gate[1];
+
+    float kv_p = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        kv_p += (s_reg[i] * decay) * smem_k[dk_base + i];
+    }
+    smem_part[ty][dv] = kv_p;
+    __syncthreads();
+
+    const float kv_mem = (smem_part[0][dv] + smem_part[1][dv]) + (smem_part[2][dv] + smem_part[3][dv]);
+    const float v_val = qkv_conv[4096 + vh * 128 + dv];
+    const float delta = (v_val - kv_mem) * beta;
+
+    float out_p = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        float s_new = q38_gdn_wy::gdn_update_value(s_reg[i], decay, smem_k[dk_base + i], delta);
+        S_vh[(dk_base + i) * 128 + dv] = s_new;
+        out_p += s_new * smem_q[dk_base + i];
+    }
+    __syncthreads();
+    smem_part[ty][dv] = out_p;
+    __syncthreads();
+
+    if (ty == 0) {
+        float out_v = (smem_part[0][dv] + smem_part[1][dv]) + (smem_part[2][dv] + smem_part[3][dv]);
+        float o_sq = q38_gdn_wy::warp_sum(out_v * out_v);
+        if (lane == 0) smem_q_red[warp_in_stripe] = o_sq;
+        smem_q[dv] = out_v;
+    }
+    __syncthreads();
+
+    if (ty == 0) {
+        float o_tot = smem_q_red[0] + smem_q_red[1] + smem_q_red[2] + smem_q_red[3];
+        float inv_rms = q38_gdn_wy::ptx_rsqrt(o_tot * (1.0f / 128.0f) + 1e-6f);
+        float z_val = zba_buf[vh * 128 + dv];
+        float gate_act = use_sigmoid_gate ? q38_gdn_wy::ptx_sigmoid(z_val) : q38_gdn_wy::ptx_silu(z_val);
+        gdn_out[vh * 128 + dv] = smem_q[dv] * inv_rms * norm_w[dv] * gate_act;
     }
     q38_gdn_wy::pdl_trigger();
 }

@@ -98,7 +98,7 @@ pub const Q38_PLE_SHARDS_SSOT: usize = 128;
 pub const Q38_PLE_SHARD_ROWS_SSOT: i64 = 2500012;
 pub const Q38_PLE_EOS_ID_SSOT: i64 = 248044;
 pub const Q38_MAX_BATCH_SSOT: usize = 64;
-pub const Q38_MAX_VERIFY_BATCH_SSOT: usize = 16;
+pub const Q38_MAX_VERIFY_BATCH_SSOT: usize = 32;
 pub const Q38_PLE_RING_SLOTS_SSOT: usize = 256;
 pub const Q38_GDN_VERIFY_REPLAY_FLOATS_SSOT: usize = 8288;
 pub const Q38_QSA_N_KV_SSOT: usize = 2;
@@ -2098,3 +2098,15 @@ pub const INK2_DF2_PINNED_SLOT_BYTES_1709_SSOT: usize = 128;
 pub const INK2_DF2_PINNED_CONF_OFF_1709_SSOT: usize = 64;
 pub const INK2_DF2_BATCH_MAX_KEEP_1710_SSOT: usize = 8;
 pub const INK2_SPILLED_POOL_DF2_TAU_BPS_1711_SSOT: u64 = 3500;
+
+// Issues `#1712`, `#1713`: Qwen3.8-Flash-Next Wide B<=32 Hybrid Verify, Pre-Engram Drafter Reserve & C=16 Multi-Slot SSOT
+pub const Q38_SPEC_AUTO_MAX_K_1712_SSOT: usize = 31;
+pub const Q38_FLIST_DP4A_CSR_MAX_B_1712_SSOT: usize = 8;
+pub const Q38_DMTP_PURE_MAX_DF_PROPOSALS_1712_SSOT: usize = 6;
+pub const Q38_MTP_VRAM_RESERVE_BYTES_1712_SSOT: usize = 2013265920;
+pub const Q38_DMTP_EXTRA_VRAM_RESERVE_BYTES_1712_SSOT: usize = 1342177280;
+pub const Q38_MTP_DMTP_COMBINED_RESERVE_BYTES_1712_SSOT: usize = 3355443200;
+pub const Q38_MAX_CONCURRENT_SLOTS_1713_SSOT: usize = 16;
+pub const Q38_MIN_SLOT_CTX_1713_SSOT: usize = 512;
+pub const Q38_QSA_PTR_TABLE_STRIDE_1713_SSOT: usize = 6;
+pub const Q38_BURST_COALESCE_MICROS_1713_SSOT: u64 = 2500;

@@ -591,8 +591,14 @@ impl Qwen38GpuEngine {
     }
 
     pub(crate) fn ensure_batch_buffers(&mut self) -> Result<(), String> {
-        if self.batch_bufs.is_none() {
-            let mask_stride = (self.kv_cap / 4) + 16;
+        let mask_stride = (self.kv_cap / 4) + 16;
+        if self
+            .batch_bufs
+            .as_ref()
+            .is_none_or(|bb| bb.mask_stride < mask_stride)
+        {
+            self.verify_graphs = core::array::from_fn(|_| None);
+            self.verify_graphs_p1 = core::array::from_fn(|_| None);
             self.batch_bufs = Some(Qwen38BatchBuffers::alloc(
                 &self.ctx,
                 mask_stride,
@@ -1123,7 +1129,8 @@ impl Qwen38GpuEngine {
     #[inline]
     pub(crate) fn uses_wide_workspace(&self, chunk_len: usize) -> bool {
         let has_spilled = self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0;
-        chunk_len >= prefill::wide_min_rows(has_spilled)
+        let min_rows = prefill::wide_min_rows(has_spilled, self.flist_fns.is_some());
+        chunk_len >= min_rows
             && self
                 .wide_prefill
                 .as_ref()
@@ -1310,7 +1317,13 @@ impl Qwen38GpuEngine {
             let n = prompt_ids.len();
             let mut cursor = 0usize;
             while cursor < n {
-                let end = (cursor + width).min(n);
+                let rem = (n - cursor).min(width);
+                let step = if self.flist_fns.is_some() && !self.uses_wide_workspace(rem) {
+                    rem.min(Q38_MAX_VERIFY_BATCH)
+                } else {
+                    rem
+                };
+                let end = cursor + step;
                 let slice = &prompt_ids[cursor..end];
                 if end < n {
                     let _ = self.forward_batch_chunk(slice, BatchLogitMode::NoLogitsEarlyStop)?;
@@ -1451,7 +1464,7 @@ impl Qwen38GpuEngine {
             gamma_hint.as_deref(),
             Q38_VOCAB,
             Q38_D,
-            Q38_MAX_VERIFY_BATCH,
+            16,
             0.0,
             spilled,
             544 << 20,
@@ -1647,8 +1660,8 @@ impl Qwen38GpuEngine {
         &self,
         stream: CUstream,
         matrix: &DenseProjection,
-        mut input: CUdeviceptr,
-        mut output: CUdeviceptr,
+        input: CUdeviceptr,
+        output: CUdeviceptr,
         batch: usize,
     ) -> Result<(), String> {
         if self.uses_wide_workspace(batch)
@@ -1656,9 +1669,36 @@ impl Qwen38GpuEngine {
         {
             return Ok(());
         }
+        self.launch_dense_projection_inner(stream, matrix, input, output, batch, false)
+    }
+
+    /// Issue `#1713`: `0-ULP` batch-invariant dense projection (`C = 1 == C = 16` bit-exact!).
+    /// Skips wide-prefill `MXFP8` quantization, BF16 Tensor Core `q4_gemm_b8_tc_bf16`, and
+    /// 16-lane half-warp `q4_gemm_b9_hw`, preserving the exact 32-lane `warp_sum` reduction tree
+    /// of solo `B = 1` (`q38_q4_gemv*` / `q38_dense_q8_gemv`).
+    pub(crate) fn launch_dense_projection_0ulp_1713(
+        &self,
+        stream: CUstream,
+        matrix: &DenseProjection,
+        input: CUdeviceptr,
+        output: CUdeviceptr,
+        batch: usize,
+    ) -> Result<(), String> {
+        self.launch_dense_projection_inner(stream, matrix, input, output, batch, true)
+    }
+
+    fn launch_dense_projection_inner(
+        &self,
+        stream: CUstream,
+        matrix: &DenseProjection,
+        mut input: CUdeviceptr,
+        mut output: CUdeviceptr,
+        batch: usize,
+        exact_0ulp: bool,
+    ) -> Result<(), String> {
         match matrix {
             DenseProjection::Q4(linear) => {
-                self.launch_q4_gemm_b8(stream, linear, input, output, batch, 0)
+                self.launch_q4_gemm_b8_mode(stream, linear, input, output, batch, 0, exact_0ulp)
             }
             DenseProjection::Q8 {
                 weights,

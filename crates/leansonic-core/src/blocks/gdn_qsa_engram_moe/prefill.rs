@@ -7,7 +7,7 @@ pub(crate) const I8_TILE_MIN_ROWS: usize = crate::generated_spec::Q38_I8_TILE_MI
 pub(crate) const MAX_PROMPT_ROWS: usize = crate::generated_spec::Q38_MAX_PROMPT_ROWS_SSOT;
 
 #[inline]
-pub(crate) fn wide_min_rows(has_spilled: bool) -> usize {
+pub(crate) fn wide_min_rows(has_spilled: bool, is_flist: bool) -> usize {
     static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         std::env::var("LEANSONIC_Q38_WIDE_MIN_ROWS")
@@ -15,7 +15,16 @@ pub(crate) fn wide_min_rows(has_spilled: bool) -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|n| n.max(16))
     });
-    ov.unwrap_or(if has_spilled { Q38_MAX_BATCH + 1 } else { 32 })
+    // On FLIST (`3.5 bpw`), wide prefill unpacks dense Q4 weights to FP16 and scans all 512
+    // experts via `flist_q38_moe_grouped_tc_i8` (`~85 ms` fixed floor), whereas `<= 32`-row
+    // `dp4a_csr` chunks evaluate only active experts in `~14 ms` (`5x` faster for `< 192` rows!).
+    ov.unwrap_or(if is_flist {
+        192
+    } else if has_spilled {
+        Q38_MAX_BATCH + 1
+    } else {
+        32
+    })
 }
 
 pub(crate) struct PrefillWorkspace {
@@ -730,7 +739,16 @@ impl Qwen38GpuEngine {
     }
 
     pub(crate) fn prefill_width(&mut self, prompt: usize) -> Result<usize, String> {
-        let min_wide = wide_min_rows(self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0);
+        let is_flist = self.flist_fns.is_some();
+        let non_wide_cap = if is_flist {
+            Q38_MAX_VERIFY_BATCH
+        } else {
+            Q38_MAX_BATCH
+        };
+        let min_wide = wide_min_rows(
+            self.mixed_expert_layers > 0 || self.pinned_expert_layers > 0,
+            is_flist,
+        );
         if prompt < min_wide
             || self.fns.gr_prefill.is_none()
             || self.fns.wide_plan.is_none()
@@ -741,7 +759,7 @@ impl Qwen38GpuEngine {
             || self.fns.prefill_up.is_none()
             || self.fns.prefill_down.is_none()
         {
-            return Ok(Q38_MAX_BATCH);
+            return Ok(non_wide_cap);
         }
         let limit = match self.hot_env.prefill_chunk_raw.as_deref() {
             Some(value) => value
@@ -811,7 +829,7 @@ impl Qwen38GpuEngine {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Q38_MAX_BATCH)
+        Ok(non_wide_cap)
     }
 }
 
