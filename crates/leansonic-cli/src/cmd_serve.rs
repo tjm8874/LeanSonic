@@ -644,42 +644,47 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("server I/O error: {e}"));
         }
 
-        if spec_auto {
-            return Err("--spec auto is Qwen3.8-only (use --spec <K> for Inkling)".to_string());
-        }
         let tok = TiktokenBpe::from_model_dir(dir)
             .map_err(|e| format!("load tiktoken from {}: {e}", dir.display()))?;
         let max_ctx = env::var("LEANSONIC_CTX")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8192);
-        let default_spec = if dir.join("mtp.safetensors").exists() {
-            7
+        let has_neural_drafter = dir.join("mtp.safetensors").exists()
+            || leansonic_core::blocks::spec::dflash2_compact_host::find_dflash2(dir).is_some();
+        let default_spec = if has_neural_drafter {
+            leansonic_core::generated_spec::INK2_SPEC_AUTO_C1_MAX_K_1709_SSOT
         } else {
             0
         };
-        let spec_k = spec_opt
-            .or_else(|| {
+        let explicit_spec = if spec_auto {
+            None
+        } else {
+            spec_opt.or_else(|| {
                 env::var("LEANSONIC_SPEC_K")
                     .ok()
                     .and_then(|s| s.parse().ok())
             })
-            .unwrap_or(default_spec);
+        };
+        let spec_k = leansonic_core::generated_low_ir::ink2_cli_spec_auto_k_1709_ir(
+            spec_auto,
+            has_neural_drafter,
+            1,
+            explicit_spec.unwrap_or(default_spec) as u64,
+        ) as usize;
         let n_seqs = env::var("LEANSONIC_SEQS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
         if n_seqs > 1 {
-            // Continuous batching over C sequence slots (#12 / #107); greedy. Per-sequence DSpark
-            // drafts are opt-in here (`--spec K` / `LEANSONIC_SPEC_K`): drafting runs once per
-            // sequence, which only pays off for well-predicted outputs.
-            let spec_k = spec_opt
-                .or_else(|| {
-                    env::var("LEANSONIC_SPEC_K")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                })
-                .unwrap_or(0);
+            // Continuous batching over C sequence slots (#12 / #107 / #1710); greedy.
+            // Under `--spec auto`, enables batched multi-slot DFlash-2 (`spec_k = 7`) when present.
+            let spec_k = leansonic_core::generated_low_ir::ink2_cli_spec_auto_k_1709_ir(
+                spec_auto,
+                has_neural_drafter,
+                n_seqs as u64,
+                explicit_spec.unwrap_or(0) as u64,
+            ) as usize;
             let mut gpu = Inkling2GpuEngine::load_from_dir_with_spec(dir, max_ctx, true, spec_k)?;
             maybe_attach_memt_from_env(&mut gpu)?;
             let backend: Arc<dyn ServingBackend> =

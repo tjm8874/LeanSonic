@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// `--spec <K>` (`0..=8`, MTP depth), `--spec loop_draft` (Dory2.0-4B `gamma = 4`), or `--spec auto`.
+/// `--spec <K>` (`0..=31`), `--spec loop_draft` (Dory2.0-4B `gamma = 4`), or `--spec auto`.
 pub(crate) fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String> {
     if raw == "auto" {
-        // MTP depth cap for `auto`: the whole `W = 8` verify window (#306).
+        // MTP depth cap for `auto`: `W = 8` for MTP models; Inkling-2 promotes `spec_auto` to `31` (#1709).
         return Ok((Some(8), true));
     }
     if raw.eq_ignore_ascii_case("loop_draft") {
@@ -16,7 +16,7 @@ pub(crate) fn parse_spec_flag(raw: &str) -> Result<(Option<usize>, bool), String
     }
     raw.parse::<usize>()
         .map(|k| (Some(k), false))
-        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=8, `loop_draft`, or `auto`)"))
+        .map_err(|_| format!("invalid --spec: {raw} (expected 0..=31, `loop_draft`, or `auto`)"))
 }
 
 pub(crate) fn is_dory2_weights_path(dir: &Path) -> bool {
@@ -307,12 +307,6 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<(), String> {
     let is_qwen4 = !is_dory2 && is_qwen4_35b_dir(dir_path);
     let is_muse_glimmer = !is_dory2 && is_muse_glimmer_dir(dir_path);
     let is_nemochonk = !is_dory2 && is_nemochonk_dir(dir_path);
-    if spec_auto && !is_qwen && !is_qwen4 && !is_muse_glimmer && !is_dory2 {
-        return Err(
-            "--spec auto is Qwen3.8/Qwen4/Muse-Glimmer/Dory2-only (use --spec <K> for Inkling)"
-                .to_string(),
-        );
-    }
     let tspec = tokens_spec.ok_or("missing --tokens <csv|@file|synth:N|chat:@file.txt>")?;
     if is_dory2 {
         let chat_spec = tspec
@@ -1486,18 +1480,29 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let default_spec = if Path::new(&dir).join("mtp.safetensors").exists() {
-        7
+    let has_neural_drafter = Path::new(&dir).join("mtp.safetensors").exists()
+        || leansonic_core::blocks::spec::dflash2_compact_host::find_dflash2(Path::new(&dir))
+            .is_some();
+    let default_spec = if has_neural_drafter {
+        leansonic_core::generated_spec::INK2_SPEC_AUTO_C1_MAX_K_1709_SSOT
     } else {
         0
     };
-    let spec_k = spec_opt
-        .or_else(|| {
+    let explicit_spec = if spec_auto {
+        None
+    } else {
+        spec_opt.or_else(|| {
             env::var("LEANSONIC_SPEC_K")
                 .ok()
                 .and_then(|s| s.parse().ok())
         })
-        .unwrap_or(default_spec);
+    };
+    let spec_k = leansonic_core::generated_low_ir::ink2_cli_spec_auto_k_1709_ir(
+        spec_auto,
+        has_neural_drafter,
+        1,
+        explicit_spec.unwrap_or(default_spec) as u64,
+    ) as usize;
 
     let mut gpu =
         Inkling2GpuEngine::load_for_prompt(dir, max_ctx, use_graph, spec_k, prompt_ids.len())?;
@@ -1577,11 +1582,14 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<(), String> {
                     / (gpu.spec_drafted_total.max(1) as f64);
                 let mean_step = (gpu.spec_accepted_total + gpu.spec_verify_steps) as f64
                     / (gpu.spec_verify_steps as f64);
+                let step_ms = dec_ms / (gpu.spec_verify_steps as f64);
                 println!(
-                    "[run {run_idx}] generated {n_gen} tokens: {:.2} ms ({:.2} ms/tok, {:.1} tok/s) [spec acc={}/{} ({:.1}%), {:.2} tok/step]",
+                    "[run {run_idx}] generated {n_gen} tokens: {:.2} ms ({:.2} ms/tok, {:.1} tok/s) [spec steps={} step_ms={:.2} acc={}/{} ({:.1}%), {:.2} tok/step]",
                     dec_ms,
                     dec_ms / (n_gen as f64),
                     dec_tok_s,
+                    gpu.spec_verify_steps,
+                    step_ms,
                     gpu.spec_accepted_total,
                     gpu.spec_drafted_total,
                     acc_pct,

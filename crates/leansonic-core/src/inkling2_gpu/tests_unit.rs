@@ -1344,4 +1344,99 @@ mod pattern_extrap_1349_tests {
             (mb - ma) / ma * 100.0
         );
     }
+
+    #[test]
+    fn wave4_inkling2_1709_1710_1711_ssot_contracts() {
+        use crate::generated_low_ir::{
+            ink2_cert_head_chunk_rows_1709_ir, ink2_cli_spec_auto_k_1709_ir,
+            ink2_hot_pool_slots_1711_ir, ink2_keep_auto_dflash2_16gb_1711_ir,
+            ink2_router_gemv_b8_ok_1709_ir, ink2_serve_effective_spec_max_1710_ir,
+            ink2_spilled_spec_k_cap_1711_ir, ink2_stage_a_grad_cap_1709_ir,
+            ink2_stage_b_ext_cap_1709_ir, ink2_verify_bucket_rows_1710_ir,
+        };
+        use crate::generated_spec::{
+            INK2_CONV_SEQ_STEPS_SSOT, INK2_EXP_W13_BYTES_1633_SSOT,
+            INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT, INK2_MAX_SPEC_TOKENS_SSOT,
+            INK2_SERVE_BATCH_DF2_SPEC_MAX_1710_SSOT, INK2_SPEC_AUTO_C1_MAX_K_1709_SSOT,
+            INK2_SPEC_AUTO_MS_MAX_K_1709_SSOT,
+        };
+
+        assert_eq!(INK2_MAX_SPEC_TOKENS_SSOT, 32);
+        assert_eq!(INK2_CONV_SEQ_STEPS_SSOT, 35);
+        assert!(ink2_router_gemv_b8_ok_1709_ir(16));
+        assert!(!ink2_router_gemv_b8_ok_1709_ir(17));
+        assert!(!ink2_router_gemv_b8_ok_1709_ir(32));
+
+        // #1709 CLI --spec auto / explicit K resolution
+        assert_eq!(
+            ink2_cli_spec_auto_k_1709_ir(true, true, 1, 0) as usize,
+            INK2_SPEC_AUTO_C1_MAX_K_1709_SSOT
+        );
+        assert_eq!(
+            ink2_cli_spec_auto_k_1709_ir(true, true, 16, 0) as usize,
+            INK2_SPEC_AUTO_MS_MAX_K_1709_SSOT
+        );
+        assert_eq!(ink2_cli_spec_auto_k_1709_ir(false, true, 1, 40), 31);
+
+        // #1709 Stage-A graduated cap + Stage-B DFlash-2 tail extension budget
+        assert_eq!(ink2_stage_a_grad_cap_1709_ir(0, 31), 12);
+        assert_eq!(ink2_stage_a_grad_cap_1709_ir(1, 31), 20);
+        assert_eq!(ink2_stage_a_grad_cap_1709_ir(2, 31), 31);
+        assert_eq!(ink2_stage_b_ext_cap_1709_ir(1, 31), 0);
+        assert_eq!(ink2_stage_b_ext_cap_1709_ir(7, 31), 24);
+
+        // #1709 / #1710 Tiled CertHead greedy dispatch chunks across B = 1..64
+        for b_len in 1u64..=64 {
+            let mut row0 = 0u64;
+            let mut visits = 0usize;
+            while row0 < b_len {
+                let c = ink2_cert_head_chunk_rows_1709_ir(b_len, row0, 16);
+                assert!((1..=16).contains(&c));
+                row0 += c;
+                visits += 1;
+            }
+            assert_eq!(row0, b_len);
+            assert!(visits <= 4);
+        }
+
+        // #1710 serve_batch spec_max promotion & sentinel-padded verify_round buckets
+        assert_eq!(
+            ink2_serve_effective_spec_max_1710_ir(false, 0, true, 4) as usize,
+            INK2_SERVE_BATCH_DF2_SPEC_MAX_1710_SSOT
+        );
+        assert_eq!(ink2_serve_effective_spec_max_1710_ir(true, 6, true, 4), 6);
+        assert_eq!(ink2_verify_bucket_rows_1710_ir(1, 64), 8);
+        assert_eq!(ink2_verify_bucket_rows_1710_ir(19, 64), 24);
+        assert_eq!(ink2_verify_bucket_rows_1710_ir(33, 64), 48);
+        assert_eq!(ink2_verify_bucket_rows_1710_ir(49, 64), 64);
+
+        // #1711 16 GB shared CertHead DFlash-2 retention & Sub-Layer Hot-Expert Pool
+        assert!(ink2_keep_auto_dflash2_16gb_1711_ir(
+            false,
+            true,
+            true,
+            11_500_000_000,
+            12_000_000_000
+        ));
+        assert!(!ink2_keep_auto_dflash2_16gb_1711_ir(
+            false,
+            true,
+            false,
+            11_500_000_000,
+            12_000_000_000
+        ));
+        let free_16g =
+            (INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT + 80 * INK2_EXP_W13_BYTES_1633_SSOT) as u64;
+        assert_eq!(
+            ink2_hot_pool_slots_1711_ir(
+                free_16g,
+                INK2_HOT_POOL_RESERVE_BYTES_1711_SSOT as u64,
+                false,
+                512
+            ),
+            80
+        );
+        assert_eq!(ink2_spilled_spec_k_cap_1711_ir(true, true, true, false), 31);
+        assert_eq!(ink2_spilled_spec_k_cap_1711_ir(false, true, true, true), 2);
+    }
 }

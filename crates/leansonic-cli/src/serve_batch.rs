@@ -87,6 +87,9 @@ struct Active {
     copy: ContextCopyIndex,
     /// Online EMA of speculative acceptance rate for MoE Coupon-Collector `choose_batch_k` (#347).
     accept_ema: f32,
+    wide_sfx_streak: u64,
+    wide_sfx_cooldown: u64,
+    wide_sfx_backoff: u64,
     /// Issue `#809` / `#1502` / `#1554`: Per-slot thinking-channel tracker, exact
     /// `ReasoningBudgetGuard`, `<|content_thinking|>` forbid flag, and `ToolChoiceEnforcer`
     /// unified inside `ServingTurnPipeline<InklingDialect>`.
@@ -209,6 +212,42 @@ pub(crate) fn choose_batch_k(
     let mut inv_sum = c as f64;
     let mut m_rows = c;
     let mut best_h = (c as f64) / (moe_coupon_collector_step_time(m_rows) * inv_sum);
+
+    // Issue `#1710`: Concave Coupon-Collector (`1 - (1 - top_k/E)^M`) has steepest marginal step
+    // cost at `M = C -> C + 1`, which traps 1-slot greedy ascent at `k = [0; C]` for `C >= 8`
+    // because moving 1 slot only changes `inv_sum` by `1/C`. Evaluate balanced uniform horizons
+    // `u = 1..=spec_k` across eligible (`accept_ema >= 0.25`) slots first, then fine-tune per slot!
+    for u in 1..=spec_k {
+        let mut cand_ks = vec![0usize; c];
+        let mut cand_m = c;
+        let mut any_pos = false;
+        for i in 0..c {
+            if accept_emas[i] >= 0.25 && caps[i] > 0 {
+                let ki = u.min(caps[i]);
+                cand_ks[i] = ki;
+                cand_m += ki;
+                any_pos |= ki > 0;
+            }
+        }
+        if !any_pos || cand_m > max_ms_rows {
+            continue;
+        }
+        let mut cand_inv_e = Vec::with_capacity(c);
+        let mut cand_inv_sum = 0.0_f64;
+        for i in 0..c {
+            let ie = 1.0 / expected_accepted_tokens(accept_emas[i], cand_ks[i]);
+            cand_inv_e.push(ie);
+            cand_inv_sum += ie;
+        }
+        let cand_h = (c as f64) / (moe_coupon_collector_step_time(cand_m) * cand_inv_sum);
+        if cand_h > best_h {
+            ks = cand_ks;
+            inv_e = cand_inv_e;
+            inv_sum = cand_inv_sum;
+            m_rows = cand_m;
+            best_h = cand_h;
+        }
+    }
 
     while m_rows < max_ms_rows {
         let t_next = moe_coupon_collector_step_time(m_rows + 1);
@@ -650,6 +689,9 @@ fn scheduler(mut gpu: Inkling2GpuEngine, tok: Arc<TiktokenBpe>, rx: Receiver<Job
                                 hist: p.prompt,
                                 copy: ContextCopyIndex::new(copy_match),
                                 accept_ema: 0.65,
+                                wide_sfx_streak: 0,
+                                wide_sfx_cooldown: 0,
+                                wide_sfx_backoff: 0,
                                 in_thinking: false,
                                 forbid_thinking: p.forbid_thinking,
                                 turn_pipe,
@@ -995,10 +1037,15 @@ fn spec_round_with_modes_1540(
     // Drafting runs per sequence, so it pays off only for a few concurrent sequences
     // (`LEANSONIC_SERVE_SPEC_MAX`, default 4); busier rounds draft nothing. A context copy
     // costs no drafter pass, only verify rows, so it fills the spare rows in every round.
-    let spec_max = std::env::var("LEANSONIC_SERVE_SPEC_MAX")
+    let env_spec_max: Option<usize> = std::env::var("LEANSONIC_SERVE_SPEC_MAX")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(leansonic_core::generated_spec::SB_DEFAULT_SPEC_MAX_1424_SSOT);
+        .and_then(|v| v.parse().ok());
+    let spec_max = leansonic_core::generated_low_ir::ink2_serve_effective_spec_max_1710_ir(
+        env_spec_max.is_some(),
+        env_spec_max.unwrap_or(0) as u64,
+        gpu.has_dflash2_1524(),
+        leansonic_core::generated_spec::SB_DEFAULT_SPEC_MAX_1424_SSOT as u64,
+    ) as usize;
     let drafting = n <= spec_max;
     let extra = leansonic_core::generated_low_ir::sb_spec_extra_rows_1424_ir(
         n as u64,
@@ -1025,10 +1072,58 @@ fn spec_round_with_modes_1540(
         .iter()
         .map(inkling_spec_need_think_trunc_1523)
         .collect();
+    let dec_tbl_opt = gpu.decimal_table_1675.clone();
+    let mut probed_wide = vec![false; n];
     let mut drafts: Vec<Vec<u32>> = active[..n]
         .iter_mut()
         .zip(&budget)
-        .map(|(a, &k)| a.copy.run(&a.hist, a.cur, k))
+        .enumerate()
+        .map(|(idx, (a, &k))| {
+            if k == 0 {
+                return Vec::new();
+            }
+            if !need_trunc[idx]
+                && k >= 2
+                && leansonic_core::generated_low_ir::nc_wide_suffix_pre_eligible_1678_ir(
+                    true,
+                    a.wide_sfx_cooldown,
+                    k as u64,
+                )
+            {
+                let min_direct = if a.wide_sfx_streak > 0 {
+                    leansonic_core::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                } else {
+                    leansonic_core::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                };
+                if let Some((toks, eff_m)) =
+                    leansonic_core::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                        &a.hist,
+                        &[a.cur],
+                        a.wide_sfx_streak,
+                        min_direct,
+                        k,
+                        leansonic_core::generated_spec::INK2_VOCAB_SSOT,
+                        dec_tbl_opt.as_deref(),
+                    )
+                {
+                    let cap = leansonic_core::generated_low_ir::nc_wide_suffix_draft_cap_1678_ir(
+                        a.wide_sfx_streak,
+                        eff_m as u64,
+                        k as u64,
+                    ) as usize;
+                    let take = toks.len().min(cap);
+                    if take > 0 {
+                        probed_wide[idx] = true;
+                        return toks[..take].to_vec();
+                    }
+                }
+            }
+            a.copy.run(
+                &a.hist,
+                a.cur,
+                k.min(leansonic_core::generated_spec::INK2_COPY_DIRECT_MAX_K_1709_SSOT),
+            )
+        })
         .collect();
     // Issue `#1523`: Record whether context copy proposed candidates BEFORE truncating at
     // `TOK_CONTENT_TEXT`; if copy started with `TOK_CONTENT_TEXT`, do NOT re-propose with drafter.
@@ -1054,6 +1149,47 @@ fn spec_round_with_modes_1540(
                 let truncated = truncate_draft_before_think_close_1523(&mut d);
                 if truncated && d.is_empty() {
                     gpu.clear_draft_sel_pending_1523(active[i].seq);
+                }
+            } else {
+                let cur_drafts = d.len();
+                if leansonic_core::generated_low_ir::nc_wide_suffix_post_eligible_1678_ir(
+                    true,
+                    active[i].wide_sfx_cooldown,
+                    cur_drafts as u64,
+                    budget[i] as u64,
+                ) {
+                    let rem_budget = budget[i] - cur_drafts;
+                    let min_direct = if active[i].wide_sfx_streak > 0 {
+                        leansonic_core::generated_spec::NC_WIDE_SUFFIX_POST_MIN_MATCH_1678_SSOT
+                    } else {
+                        leansonic_core::generated_spec::NC_WIDE_SUFFIX_PRE_MIN_MATCH_1678_SSOT
+                    };
+                    let mut anchor = Vec::with_capacity(1 + cur_drafts);
+                    anchor.push(active[i].cur);
+                    anchor.extend_from_slice(&d);
+                    if let Some((ext, eff_m)) =
+                        leansonic_core::pattern_extrap::extrapolate_gapped_or_min_suffix_with_decimal_1709(
+                            &active[i].hist,
+                            &anchor,
+                            active[i].wide_sfx_streak,
+                            min_direct,
+                            rem_budget,
+                            leansonic_core::generated_spec::INK2_VOCAB_SSOT,
+                            dec_tbl_opt.as_deref(),
+                        )
+                    {
+                        let total_cap =
+                            leansonic_core::generated_low_ir::nc_wide_suffix_draft_cap_1678_ir(
+                                active[i].wide_sfx_streak,
+                                eff_m as u64,
+                                budget[i] as u64,
+                            ) as usize;
+                        let take = ext.len().min(total_cap.saturating_sub(cur_drafts));
+                        if take > 0 {
+                            d.extend_from_slice(&ext[..take]);
+                            probed_wide[i] = true;
+                        }
+                    }
                 }
             }
             drafts[i] = d;
@@ -1190,8 +1326,31 @@ fn spec_round_with_modes_1540(
             }
         }
         if run.len() > 1 {
-            let rate = (acc as f32) / ((run.len() - 1) as f32);
+            let drafted_n = (run.len() - 1) as u64;
+            let rate = (acc as f32) / (drafted_n as f32);
             active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
+            active[i].wide_sfx_cooldown =
+                leansonic_core::generated_low_ir::nc_wide_suffix_next_cooldown_1678_ir(
+                    probed_wide[i],
+                    acc as u64,
+                    drafted_n,
+                    active[i].wide_sfx_cooldown,
+                    active[i].wide_sfx_backoff,
+                );
+            active[i].wide_sfx_backoff =
+                leansonic_core::generated_low_ir::nc_wide_suffix_next_backoff_1678_ir(
+                    probed_wide[i],
+                    acc as u64,
+                    drafted_n,
+                    active[i].wide_sfx_backoff,
+                );
+            active[i].wide_sfx_streak =
+                leansonic_core::generated_low_ir::nc_wide_suffix_next_streak_1678_ir(
+                    probed_wide[i],
+                    acc as u64,
+                    drafted_n,
+                    active[i].wide_sfx_streak,
+                );
         }
         let prev_forbid = active[i].forbid_thinking;
         let (keep_len, done_i, closed_mid_block) =
@@ -1576,6 +1735,12 @@ mod tests {
         let ks_full = choose_batch_k(&full_emas, &full_rems, 7, MAX_MS_ROWS);
         assert!(ks_full.iter().all(|&k| k == 0));
         assert_eq!(ks_full.len(), MAX_MS_ROWS);
+
+        // Issue `#1710` Red->Green: C = 16 with max_ms_rows = 64 escapes the k=[0; 16] concave saddle!
+        let c16_emas = vec![0.65_f32; 16];
+        let c16_rems = vec![32usize; 16];
+        let ks_c16 = choose_batch_k(&c16_emas, &c16_rems, 3, 64);
+        assert_eq!(ks_c16, vec![3; 16]);
     }
 
     #[test]
@@ -1592,6 +1757,9 @@ mod tests {
             hist: vec![1, 2, 3],
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: false,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -1791,6 +1959,9 @@ mod tests {
             hist: vec![1, 2],
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: false,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -1812,6 +1983,9 @@ mod tests {
             hist: vec![3, 4],
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.65,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: false,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -1877,6 +2051,9 @@ mod tests {
             hist: vec![1, 2],
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.5,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: false,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -1913,6 +2090,9 @@ mod tests {
             hist: vec![5],
             copy: ContextCopyIndex::new(3),
             accept_ema: 0.5,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: true,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -1967,6 +2147,9 @@ mod tests {
             hist: vec![1, 2],
             copy: ContextCopyIndex::new(4),
             accept_ema: 0.65,
+            wide_sfx_streak: 0,
+            wide_sfx_cooldown: 0,
+            wide_sfx_backoff: 0,
             in_thinking: false,
             forbid_thinking: false,
             turn_pipe: Active::make_turn_pipe(
@@ -2042,6 +2225,9 @@ mod tests {
                 hist: vec![1, TOK_CONTENT_THINKING],
                 copy: ContextCopyIndex::new(4),
                 accept_ema: 0.7,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking,
                 forbid_thinking: forbid,
                 turn_pipe: Active::make_turn_pipe(
@@ -2310,6 +2496,9 @@ mod tests {
                 hist: vec![1, 2, 3],
                 copy: ContextCopyIndex::new(0),
                 accept_ema: 0.72,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking: false,
                 forbid_thinking: true,
                 turn_pipe: Active::make_turn_pipe(
@@ -2790,6 +2979,9 @@ mod tests {
                 hist: prompt.to_vec(),
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking: false,
                 forbid_thinking: true,
                 turn_pipe: Active::make_turn_pipe(
@@ -2924,6 +3116,9 @@ mod tests {
                 hist: p_chat.to_vec(),
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking: false,
                 forbid_thinking: true,
                 turn_pipe: Active::make_turn_pipe(
@@ -2945,6 +3140,9 @@ mod tests {
                 hist: p_tool.to_vec(),
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking: false,
                 forbid_thinking: true,
                 turn_pipe: Active::make_turn_pipe(
@@ -3555,6 +3753,9 @@ mod tests {
                 hist: prompt.to_vec(),
                 copy: ContextCopyIndex::new(spec_copy_match()),
                 accept_ema: 0.65,
+                wide_sfx_streak: 0,
+                wide_sfx_cooldown: 0,
+                wide_sfx_backoff: 0,
                 in_thinking: false,
                 forbid_thinking: false,
                 turn_pipe: Active::make_turn_pipe(

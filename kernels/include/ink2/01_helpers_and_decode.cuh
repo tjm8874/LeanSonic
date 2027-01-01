@@ -2840,13 +2840,12 @@ __device__ __forceinline__ void fused_gate_up_q8(
     }
     __syncthreads();
     pdl_trigger();
-    if (threadIdx.x < 16) {
-        const int lane16 = threadIdx.x;
-        float v = smem_ch[lane16];
+    if (warp_id == 0) {
+        const float v = (lane < 16) ? smem_ch[lane] : 0.0f;
         float amax = fabsf(v);
         #pragma unroll
         for (int mask = 8; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0x0000FFFFu, amax, mask, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
         }
         float sc = amax * (1.0f / 127.0f);
         float inv = (amax > 0.0f) ? (127.0f * ptx_rcp(amax)) : 0.0f;
@@ -2855,13 +2854,13 @@ __device__ __forceinline__ void fused_gate_up_q8(
         if (q > 127) q = 127;
         uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
         uint32_t p4 = qb
-            | (__shfl_sync(0x0000FFFFu, qb, lane16 + 1, 16) << 8)
-            | (__shfl_sync(0x0000FFFFu, qb, lane16 + 2, 16) << 16)
-            | (__shfl_sync(0x0000FFFFu, qb, lane16 + 3, 16) << 24);
-        if ((lane16 & 3) == 0) {
-            out_q8_u32[(k * 288) + blk16 * 4 + (lane16 >> 2)] = p4;
+            | (__shfl_sync(0xffffffffu, qb, (lane + 1) & 15) << 8)
+            | (__shfl_sync(0xffffffffu, qb, (lane + 2) & 15) << 16)
+            | (__shfl_sync(0xffffffffu, qb, (lane + 3) & 15) << 24);
+        if (lane < 16 && (lane & 3) == 0) {
+            out_q8_u32[(k * 288) + blk16 * 4 + (lane >> 2)] = p4;
         }
-        if (lane16 == 0) {
+        if (lane == 0) {
             out_sc16[(k * 72) + blk16] = sc;
         }
     }

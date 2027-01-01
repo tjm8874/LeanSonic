@@ -448,7 +448,7 @@ __device__ __forceinline__ void prep_qkv_and_cache_b_body(
     } else {
         pos = (*pos_ptr) + b;
     }
-    const int cache_row = is_global ? pos : (pos % kv_cap);
+    const int cache_row = (pos < 0) ? 0 : (is_global ? pos : (pos % kv_cap));
 
     float* qrgs = qrgs_base + static_cast<size_t>(b) * qrgs_stride;
     float* q_buf = qrgs;
@@ -500,6 +500,9 @@ __device__ __forceinline__ void prep_qkv_and_cache_b_body(
             rh[lane * 2 + 1] = rv1 * r_f;
         }
     } else if (g_warp < 32) {
+        if constexpr (kMs) {
+            if (pos < 0) return;
+        }
         const int kh = g_warp - 24;
         const float* ks = k_in + kh * 128;
         float kv0 = ks[lane * 4], kv1 = ks[lane * 4 + 1], kv2 = ks[lane * 4 + 2], kv3 = ks[lane * 4 + 3];
@@ -511,6 +514,9 @@ __device__ __forceinline__ void prep_qkv_and_cache_b_body(
         kv_store4(k_cache_fp16, k_scale, cache_row, kh, lane,
                   kv0 * k_f, kv1 * k_f, kv2 * k_f, kv3 * k_f);
     } else if (g_warp < 40) {
+        if constexpr (kMs) {
+            if (pos < 0) return;
+        }
         const int vh = g_warp - 32;
         const float* vs = v_in + vh * 128;
         float vv0 = vs[lane * 4], vv1 = vs[lane * 4 + 1], vv2 = vs[lane * 4 + 2], vv3 = vs[lane * 4 + 3];
@@ -1682,7 +1688,8 @@ extern "C" __global__ void ink2_conv_rewind(
     const int kind = blockIdx.y & 3;
     const int c = blockIdx.x * 256 + threadIdx.x;
 
-    const float* slot_seq = seq_base + static_cast<size_t>(slot) * (6656u * 19u);
+    constexpr uint32_t kSeqSteps = leansonic::verified::kInk2ConvSeqSteps1709;
+    const float* slot_seq = seq_base + static_cast<size_t>(slot) * (6656u * kSeqSteps);
     int ch;
     const float* seq;
     if (kind == 0) {
@@ -1690,13 +1697,13 @@ extern "C" __global__ void ink2_conv_rewind(
         seq = slot_seq;
     } else if (kind == 1) {
         ch = 1024;
-        seq = slot_seq + 1024u * 19u;
+        seq = slot_seq + 1024u * kSeqSteps;
     } else if (kind == 2) {
         ch = 2304;
-        seq = slot_seq + 2048u * 19u;
+        seq = slot_seq + 2048u * kSeqSteps;
     } else {
         ch = 2304;
-        seq = slot_seq + 4352u * 19u;
+        seq = slot_seq + 4352u * kSeqSteps;
     }
 
     if (c < ch) {

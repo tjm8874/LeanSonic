@@ -41,11 +41,11 @@ impl Inkling2GpuEngine {
                 .collect();
             self.d_sel_ids.copy_from_host_at(0, &ids)?;
             for mode in order {
-                let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode)?;
+                let _ = self.enqueue_nvfp4_up(stream, None, w, scales, alpha, mode)?;
                 self.ctx.sync_compute()?;
                 let start = Instant::now();
                 for _ in 0..2 {
-                    let _ = self.enqueue_nvfp4_up(stream, w, scales, alpha, mode)?;
+                    let _ = self.enqueue_nvfp4_up(stream, None, w, scales, alpha, mode)?;
                 }
                 self.ctx.sync_compute()?;
                 times[mode as usize] += start.elapsed();
@@ -1226,7 +1226,7 @@ impl Inkling2GpuEngine {
                         self.enqueue_quant_q8_16(stream, self.d_mlp_h.ptr, 1, D)?;
                     }
                     let q8_fused =
-                        self.enqueue_nvfp4_up(stream, w13, s13, a13, self.stage_host_up)?;
+                        self.enqueue_nvfp4_up(stream, Some(il), w13, s13, a13, self.stage_host_up)?;
                     let (mut pxq, mut pxs) = if q8_fused {
                         (self.d_moe_q8_16.ptr, self.d_moe_sc_16.ptr)
                     } else {
@@ -1947,6 +1947,7 @@ impl Inkling2GpuEngine {
             bkv.borrow_mut().eff_pos += 1;
         }
         self.compact_bounded_kv_global_if_full(self.ctx.compute_stream)?;
+        self.poll_hot_expert_pool_1711()?;
         Ok(out_tok as u32)
     }
 

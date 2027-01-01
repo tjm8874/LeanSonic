@@ -130,7 +130,8 @@ impl Inkling2GpuEngine {
             )?;
         }
 
-        let precompute_all_msgs = self.small_rows(b_len);
+        let precompute_all_msgs =
+            self.small_rows(b_len) && (48 * b_len * D * 4) <= self.prefill.d_b_msgs.byte_len;
         for pass in 0..3 {
             if pass > 0 {
                 if let Some(f_setup) = self.fns.loop_pass_setup_b {
@@ -553,22 +554,32 @@ impl Inkling2GpuEngine {
                 if let Some(ch) = self
                     .cert_head
                     .as_ref()
-                    .filter(|ch| ch.should_dispatch(b_len))
+                    .filter(|ch| ch.should_dispatch_chunked_1709(b_len))
                 {
-                    ch.enqueue_greedy(
-                        &self.ctx,
-                        stream,
-                        self.pdl_all,
-                        self.unembed_q8.codes_ptr(),
-                        self.unembed_q8.scales64_ptr(),
-                        0,
-                        self.prefill.d_b_act_codes.ptr,
-                        self.prefill.d_b_act_scales.ptr,
-                        b_len,
-                        self.d_spec_tokens_out.ptr,
-                        0,
-                        0,
-                    )?;
+                    let max_m = ch.max_m();
+                    let mut row0 = 0usize;
+                    while row0 < b_len {
+                        let chunk_m = crate::generated_low_ir::ink2_cert_head_chunk_rows_1709_ir(
+                            b_len as u64,
+                            row0 as u64,
+                            max_m as u64,
+                        ) as usize;
+                        ch.enqueue_greedy(
+                            &self.ctx,
+                            stream,
+                            self.pdl_all,
+                            self.unembed_q8.codes_ptr(),
+                            self.unembed_q8.scales64_ptr(),
+                            0,
+                            self.prefill.d_b_act_codes.ptr + (row0 * D) as u64,
+                            self.prefill.d_b_act_scales.ptr + (row0 * (D / 64) * 4) as u64,
+                            chunk_m,
+                            self.d_spec_tokens_out.ptr + (row0 * 4) as u64,
+                            0,
+                            0,
+                        )?;
+                        row0 += chunk_m;
+                    }
                 } else {
                     self.enqueue_q8_gemm_ptrs(
                         stream,

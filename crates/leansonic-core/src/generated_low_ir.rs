@@ -7318,7 +7318,7 @@ pub const fn ink2_kv_rows_1208_ir(is_global: bool) -> u64 {
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_is_spec_batch_1208_ir(b_len: u64) -> bool {
-    ((b_len) <= (16u64))
+    ((b_len) <= (32u64))
 }
 
 /// SSOT #1208: bounded SWA ring capacity min(max_ctx, EXTENT + capacity).
@@ -7470,7 +7470,7 @@ pub const fn ink2_long_splits_1208_ir(b_len: u64, host_pos: u64, is_pro4500: boo
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_attn_q816_spec_ok_1208_ir(enabled: bool, b_len: u64) -> bool {
-    (enabled && ((b_len) <= (16u64)))
+    (enabled && ((b_len) <= (32u64)))
 }
 
 /// SSOT #1208: true iff batch has exactly one token row (b_len == 1, GEMV fast path).
@@ -7489,12 +7489,12 @@ pub const fn ink2_is_multi_row_1208_ir(b_len: u64) -> bool {
     ((1u64) < (b_len))
 }
 
-/// SSOT #1208: true iff verify attention selects TC16 BF16 kernel (b_len > 4 && BF16 KV).
+/// SSOT #1208/#1709: true iff verify attention selects TC16 BF16 kernel (4 < b_len <= 16 && BF16 KV).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_use_verify_tc16_1208_ir(b_len: u64, pks_zero: bool) -> bool {
-    (((4u64) < (b_len)) && pks_zero)
+    (((4u64) < (b_len)) && (((b_len) <= (16u64)) && pks_zero))
 }
 
 /// SSOT #1208: true iff multi-sequence row table pointer is active (ms_rows != 0).
@@ -7561,7 +7561,7 @@ pub const fn ink2_slot_kv_matches_1208_ir(is_global: bool, kv_cap: u64, cap: u64
     (is_global || ((kv_cap) == (cap)))
 }
 
-/// SSOT #1208: true iff batch size selects router GEMV (b_len < 16).
+/// SSOT #1208/#1709: true iff batch size selects router GEMV (b_len < 16).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
@@ -7614,7 +7614,7 @@ pub const fn ink2_ms_rows_valid_1208_ir(b_len: u64, max_rows: u64, tokens_len: u
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_ms_max_rows_1208_ir(n_seqs: u64, cap: u64) -> u64 {
-    (if ((1u64) < (n_seqs)) { ({ let _a = 64u64; let _b = cap; if _a <= _b { _a } else { _b } }) } else { 16u64 })
+    (if ((1u64) < (n_seqs)) { ({ let _a = 64u64; let _b = cap; if _a <= _b { _a } else { _b } }) } else { 32u64 })
 }
 
 /// SSOT #1208: true iff verify_round run has valid seq < n_seqs and non-empty toks.
@@ -7750,7 +7750,7 @@ pub const fn ink2_draft_sel_should_explore_1208_ir(since_other: u64, every: u64)
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_q8_verify_row_ok_1208_ir(b_len: u64, ms_rows: u64) -> bool {
-    (((ms_rows) != (0u64)) || ((b_len) <= (16u64)))
+    (((ms_rows) != (0u64)) || ((b_len) <= (32u64)))
 }
 
 /// SSOT #1208: true iff tensor byte/element count matches expected shape product.
@@ -7782,7 +7782,7 @@ pub const fn ink2_pass_needs_setup_1208_ir(pass: u64) -> bool {
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_batch_ge16_single_seq_1208_ir(b_len: u64, ms_rows: u64) -> bool {
-    (((16u64) <= (b_len)) && ((ms_rows) == (0u64)))
+    (((32u64) <= (b_len)) && ((ms_rows) == (0u64)))
 }
 
 /// SSOT #1208: true iff single-seq batch reaches tiled ctrl threshold (b_len >= 64 && ms_rows == 0).
@@ -7857,12 +7857,12 @@ pub const fn ink2_mxfp8_big_batch_1208_ir(b_len: u64) -> bool {
     ((1792u64) <= (b_len))
 }
 
-/// SSOT #1208: true iff verify MoE runs active-group kernel (ready && b_len <= 16).
+/// SSOT #1208/#1710: true iff verify MoE runs active-group kernel (ready && b_len <= 64).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn ink2_verify_active_groups_1208_ir(active: bool, b_len: u64) -> bool {
-    (active && ((b_len) <= (16u64)))
+    (active && ((b_len) <= (64u64)))
 }
 
 /// SSOT #1208: true iff global split-KV decode factor > 0.
@@ -13567,6 +13567,110 @@ pub const fn dory2_c2_chunk_fork_admit_1720_ir(opt_in: bool, max_slots: u64, act
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn dory2_c2_fork_dest_extra_idx_1720_ir(slot_a: u64, slot_b: u64) -> u64 {
     (if ((1u64) <= (slot_b)) { (slot_b).saturating_sub(1u64) } else { (slot_a).saturating_sub(1u64) })
+}
+
+/// Issue #1709: selects single-warp router GEMV for b_len <= 16 and wide regx router for b_len > 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_router_gemv_b8_ok_1709_ir(b_len: u64) -> bool {
+    ((b_len) <= (16u64))
+}
+
+/// Issue #1709: resolves --spec auto / explicit K on Inkling-2-Mini (31 for C=1, 7 for C>1 with neural drafter).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_cli_spec_auto_k_1709_ir(spec_auto: bool, has_neural: bool, n_seqs: u64, explicit_k: u64) -> u64 {
+    (if spec_auto { (if ((n_seqs) <= (1u64)) { 31u64 } else { (if has_neural { 7u64 } else { 0u64 }) }) } else { ({ let _a = explicit_k; let _b = 31u64; if _a <= _b { _a } else { _b } }) })
+}
+
+/// Issue #1709: graduated Stage-A gapped/short-suffix draft cap (12 -> 20 -> 31 by streak).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_stage_a_grad_cap_1709_ir(streak: u64, max_k: u64) -> u64 {
+    ({ let _a = max_k; let _b = (if ((streak) == (0u64)) { 12u64 } else { (if ((streak) == (1u64)) { 20u64 } else { 31u64 }) }); if _a <= _b { _a } else { _b } })
+}
+
+/// Issue #1709: Stage-B zero-cost suffix extension budget after DFlash-2 drafts >= 2 tokens.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_stage_b_ext_cap_1709_ir(df2_len: u64, copy_max_k: u64) -> u64 {
+    (if (((2u64) <= (df2_len)) && ((df2_len) < (copy_max_k))) { (copy_max_k).saturating_sub(df2_len) } else { 0u64 })
+}
+
+/// Issue #1709/#1710: returns 1..=max_m rows for tiled CertifiedHeadGpu greedy dispatch up to B=64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_cert_head_chunk_rows_1709_ir(b_len: u64, row0: u64, max_m: u64) -> u64 {
+    (if ((row0) < (b_len)) { ({ let _a = (b_len).saturating_sub(row0); let _b = max_m; if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
+/// Issue #1710: promotes serve_batch default spec_max from 4 to 16 when batched DFlash-2 is attached.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_serve_effective_spec_max_1710_ir(env_set: bool, env_val: u64, has_df2: bool, default_max: u64) -> u64 {
+    (if env_set { env_val } else { (if has_df2 { ({ let _a = default_max; let _b = 16u64; if _a >= _b { _a } else { _b } }) } else { default_max }) })
+}
+
+/// Issue #1710: maps verify_round row count to sentinel-padded CUDA-Graph bucket {8,16,24,32,48,64}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_verify_bucket_rows_1710_ir(b_len: u64, max_rows: u64) -> u64 {
+    ({ let _a = max_rows; let _b = (if ((b_len) <= (8u64)) { 8u64 } else { (if ((b_len) <= (16u64)) { 16u64 } else { (if ((b_len) <= (24u64)) { 24u64 } else { (if ((b_len) <= (32u64)) { 32u64 } else { (if ((b_len) <= (48u64)) { 48u64 } else { 64u64 }) }) }) }) }); if _a <= _b { _a } else { _b } })
+}
+
+/// Issue #1711: retains 5L DFlash-2 under LEANSONIC_DRAFTER=auto on 16GB when shared CertHead + Tier-1 fit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_keep_auto_dflash2_16gb_1711_ir(all_resident: bool, has_df2: bool, has_shared_cert_head: bool, tier1_bytes: u64, budget_with_df2: u64) -> bool {
+    (all_resident || (has_df2 && (has_shared_cert_head && ((tier1_bytes) <= (budget_with_df2)))))
+}
+
+/// Issue #1711: computes sub-layer NVFP4 w13 hot-expert VRAM pool slot count (>= 16 or 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_hot_pool_slots_1711_ir(free_bytes: u64, reserve_bytes: u64, need_own_stage: bool, max_spilled_slots: u64) -> u64 {
+    (if ((16u64) <= (({ let _a = max_spilled_slots; let _b = (match ((free_bytes).saturating_sub((reserve_bytes).saturating_add((if need_own_stage { 42467328u64 } else { 0u64 })))).checked_div(2654208u64) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }))) { ({ let _a = max_spilled_slots; let _b = (match ((free_bytes).saturating_sub((reserve_bytes).saturating_add((if need_own_stage { 42467328u64 } else { 0u64 })))).checked_div(2654208u64) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
+/// Issue #1711: unlocks K<=31 speculative verify on 16GB when Sub-Layer Hot-Expert Pool is active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_spilled_spec_k_cap_1711_ir(has_hot_pool: bool, has_neural: bool, spilled_fallback: bool, stage_host_up: bool) -> u64 {
+    (if has_hot_pool { 31u64 } else { (if has_neural { (if (spilled_fallback || (!(stage_host_up))) { 2u64 } else { 3u64 }) } else { (if (spilled_fallback || (!(stage_host_up))) { 4u64 } else { 5u64 }) }) })
+}
+
+/// Issue #1711: caps neural DFlash-2 draft horizon to 3 on spilled 16GB Hot-Expert Pool while allowing K<=31 template bursts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_effective_max_k_1711_ir(max_draft: u64, spilled: bool, has_hot_pool: bool) -> u64 {
+    (if (spilled && has_hot_pool) { ({ let _a = max_draft; let _b = 3u64; if _a <= _b { _a } else { _b } }) } else { max_draft })
+}
+
+/// Issue #1711: reserves Tier-1 + sub-layer Hot-Expert Pool for decode/spec workloads while keeping whole-layer + async prefetch for >=4K --spec 0 prefill.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_prefer_sublayer_hot_pool_1711_ir(spec_k: u64, prompt_limit: u64) -> bool {
+    (((0u64) < (spec_k)) || ((prompt_limit) < (4096u64)))
+}
+
+/// Issue #1709: trims singleton 8-token DFlash-2 drafts (B=9) to 7 (B=8) so B>8 verify bucket only fires for >=9-token blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_prune_cliff_singleton_1709_ir(draft_len: u64) -> u64 {
+    (if ((draft_len) == (8u64)) { 7u64 } else { draft_len })
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

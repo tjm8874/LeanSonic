@@ -587,6 +587,7 @@ pub(crate) struct ExpertKernels {
     pub(crate) nvfp4_dp4a_up_situ: Option<CUfunction>,
     pub(crate) nvfp4_dp4a_up_half: Option<CUfunction>,
     pub(crate) nvfp4_dp4a_up_half_q8: Option<CUfunction>,
+    pub(crate) nvfp4_dp4a_up_lut_q8: Option<CUfunction>,
     pub(crate) nvfp4_staged_up: Option<(CUfunction, CUfunction)>,
     pub(crate) nvfp4_dp4a_down: CUfunction,
     /// Expert-parallel decode MoE down (bit-identical to `nvfp4_dp4a_down`).
@@ -609,6 +610,7 @@ pub(crate) struct ExpertKernels {
     pub(crate) mxfp8_grouped_up_situ: CUfunction,
     pub(crate) mxfp8_grouped_down: CUfunction,
     pub(crate) nvfp4_dp4a_verify_up_half_q8: Option<CUfunction>,
+    pub(crate) nvfp4_dp4a_verify_up_lut_q8: Option<CUfunction>,
     pub(crate) nvfp4_dp4a_verify_down: Option<CUfunction>,
     pub(crate) nvfp4_dp4a_verify_down_conv: Option<CUfunction>,
     pub(crate) ternary_verify_up: Option<CUfunction>,
@@ -958,6 +960,7 @@ pub(crate) struct KernelFns {
     pub(crate) kv_conv4_prep_cache: Option<CUfunction>,
     pub(crate) wo_conv4_save_c3072: Option<CUfunction>,
     pub(crate) build_expert_groups_active_b: Option<CUfunction>,
+    pub(crate) stage_cold_nvfp4_w13_b: Option<CUfunction>,
     pub(crate) router_topk8_groups_b: Option<CUfunction>,
     // v0.9.0 Solo Decode 220+ tok/s Breakthrough Kernels (`#152` / `#106`)
     pub(crate) router_topk8_par: Option<CUfunction>,
@@ -1046,6 +1049,83 @@ impl Drop for SpilledPrefetchBuf {
 
 unsafe impl Send for SpilledPrefetchBuf {}
 unsafe impl Sync for SpilledPrefetchBuf {}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingHotPromo1711 {
+    pub(crate) phase: u8,
+    pub(crate) spilled_idx: usize,
+    pub(crate) pool_slot: usize,
+    pub(crate) new_expert: usize,
+}
+
+/// Issue `#1711`: Sub-layer Dual-Tier `NVFP4` `w13` Hot-Expert GDDR7 Pool + Coalesced Cold-Only PCIe Staging.
+pub(crate) struct Ink2HotExpertPoolGpu {
+    pub(crate) ctx: Arc<CudaContextHandle>,
+    pub(crate) d_pool: DeviceBuf,
+    pub(crate) d_own_cold_stage: Option<DeviceBuf>,
+    pub(crate) d_slot_lut: DeviceBuf,
+    pub(crate) d_hit_counts: DeviceBuf,
+    pub(crate) h_slot_lut: Vec<i32>,
+    pub(crate) layer_to_spilled: [Option<usize>; N_LAYER],
+    pub(crate) spilled_layers: Vec<usize>,
+    pub(crate) slot_owner: Vec<(usize, usize)>,
+    pub(crate) freq: Vec<[u32; N_EXP]>,
+    pub(crate) h_sample_hits: PinnedHostBuf,
+    pub(crate) sample_in_flight: bool,
+    pub(crate) sample_ev: CUevent,
+    pub(crate) detach_ev: CUevent,
+    pub(crate) upload_ev: CUevent,
+    pub(crate) pending_promo: Option<PendingHotPromo1711>,
+    pub(crate) step_counter: u64,
+}
+
+impl Ink2HotExpertPoolGpu {
+    pub(crate) const COLD_STAGE_BYTES: usize =
+        crate::generated_spec::INK2_HOT_POOL_COLD_STAGE_SLOTS_1711_SSOT
+            * crate::generated_spec::INK2_EXP_W13_BYTES_1633_SSOT;
+
+    #[inline]
+    pub(crate) fn slot_lut_ptr(&self, spilled_idx: usize) -> CUdeviceptr {
+        self.d_slot_lut.ptr + (spilled_idx * N_EXP * 4) as u64
+    }
+
+    #[inline]
+    pub(crate) fn hit_counts_ptr(&self, spilled_idx: usize) -> CUdeviceptr {
+        self.d_hit_counts.ptr + (spilled_idx * N_EXP * 4) as u64
+    }
+
+    #[inline]
+    pub(crate) fn cold_stage_ptr(
+        &self,
+        pair_output: &ArenaSlice,
+        capacity: usize,
+    ) -> Result<CUdeviceptr, String> {
+        if let Some(ref own) = self.d_own_cold_stage {
+            return Ok(own.ptr);
+        }
+        let safe_off = align128_bytes(capacity * (D + N_EXP) * 4);
+        if pair_output.byte_len >= safe_off + Self::COLD_STAGE_BYTES {
+            Ok(pair_output.ptr + safe_off as u64)
+        } else if pair_output.byte_len >= Self::COLD_STAGE_BYTES {
+            Ok(pair_output.ptr)
+        } else {
+            Err("Ink2HotExpertPoolGpu cold_stage buffer smaller than 16 expert slots".into())
+        }
+    }
+}
+
+impl Drop for Ink2HotExpertPoolGpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.ctx.api.cuEventDestroy_v2)(self.sample_ev);
+            let _ = (self.ctx.api.cuEventDestroy_v2)(self.detach_ev);
+            let _ = (self.ctx.api.cuEventDestroy_v2)(self.upload_ev);
+        }
+    }
+}
+
+unsafe impl Send for Ink2HotExpertPoolGpu {}
+unsafe impl Sync for Ink2HotExpertPoolGpu {}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArenaSlice {
@@ -1180,11 +1260,12 @@ impl PrefillBuffers {
         multi_seq: bool,
         aliased: bool,
     ) -> PrefillArenaPlan {
+        const ARENA_SMALL_SPEC: usize = 16;
         let bd_bytes = align128_bytes(capacity * D * 4);
         let msg_small_rows = if multi_seq {
-            48 * MAX_MS_ROWS.min(capacity).max(MAX_SPEC_TOKENS)
+            48 * MAX_MS_ROWS.min(capacity).max(ARENA_SMALL_SPEC)
         } else {
-            48 * MAX_SPEC_TOKENS
+            48 * ARENA_SMALL_SPEC
         };
         let split_rows = if has_flash_tc && !multi_seq {
             capacity.min(32)
@@ -1195,11 +1276,11 @@ impl PrefillBuffers {
         let part_o_bytes = align128_bytes((split_rows * N_HEAD * splits * HD * 4).max(4));
         let act_codes_bytes = align128_bytes(
             (capacity * (TOP_K * FF).max(3 * N_HEAD * HD))
-                .max(3 * MAX_SPEC_TOKENS * 2 * N_HEAD * HD),
+                .max(3 * ARENA_SMALL_SPEC * 2 * N_HEAD * HD),
         );
         let act_scales_bytes = align128_bytes(
             (capacity * (TOP_K * (FF / 16)).max(3 * N_HEAD * HD / 64) * 4)
-                .max(3 * MAX_SPEC_TOKENS * 2 * (N_HEAD * HD / 16) * 4),
+                .max(3 * ARENA_SMALL_SPEC * 2 * (N_HEAD * HD / 16) * 4),
         );
         let layer_ws_bytes = align128_bytes(capacity * TOP_K * D * 4);
         let msgs_wide_bytes = align128_bytes(4 * capacity * D * 4);
@@ -1593,6 +1674,8 @@ pub struct Inkling2GpuEngine {
     /// Captured decode rounds per row count (captured on a row count's second use).
     pub(crate) ms_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
     pub(crate) ms_round_hits: std::collections::HashMap<usize, u32>,
+    pub(crate) ms_verify_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
+    pub(crate) ms_verify_hits: std::collections::HashMap<usize, u32>,
     /// `LEANSONIC_MS_GRAPH=0` launches every multi-sequence round directly (A/B).
     pub(crate) ms_graph: bool,
     pub resident_expert_layers: usize,
@@ -1717,6 +1800,7 @@ pub struct Inkling2GpuEngine {
     pub spec_copy_rounds: usize,
     /// Issue `#1349`: Greedy pattern extrapolation (`#1297`) toggle & telemetry (`0 B` extra VRAM).
     pub(crate) pattern_extrap: bool,
+    pub decimal_table_1675: Option<Arc<crate::pattern_extrap::DecimalTokenTable1675>>,
     pub spec_pattern_rounds: usize,
     pub spec_pattern_accepted: usize,
     pub spec_verify_steps: usize,
@@ -1726,6 +1810,7 @@ pub struct Inkling2GpuEngine {
     pub(crate) prefill_graph: Option<CapturedGraphExec>,
     pub(crate) stage_events: StageEvents,
     pub(crate) d_w13_prefetch: Option<SpilledPrefetchBuf>,
+    pub(crate) hot_expert_pool: Option<std::cell::RefCell<Ink2HotExpertPoolGpu>>,
     pub(crate) final_norm_hint: Vec<f32>,
     pub(crate) cert_head: Option<crate::certified_head::CertifiedHeadGpu>,
     pub(crate) logits_dirty: std::cell::Cell<bool>,

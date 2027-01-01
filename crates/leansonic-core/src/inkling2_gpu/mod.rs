@@ -25,11 +25,10 @@ const INK2_PART_06_SRC: &str =
     include_str!("../../../../kernels/include/ink2/06_bounded_kv_merge.cuh");
 
 /// Inlines `include/ink2/01..06.cuh`, `include/leansonic_verified.cuh`, and
-/// `include/certified_head_sm120.cuh` for `Inkling-2` NVRTC (`#499`, `#1520`).
+/// `include/certified_head_sm120.cuh` for `Inkling-2` NVRTC (`#499`, `#1520`, `#1709`).
+/// Delegates `include/leansonic_verified.cuh` deduplication to [`crate::common_cuda::inline_common_cuda`]
+/// so multi-part `include/ink2/0*.cuh` expansions emit `leansonic::verified` exactly once per TU.
 pub fn inline_inkling2_cuda(source: &str) -> String {
-    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
-        .replace("#pragma once\n", "")
-        .replace("#include <stdint.h>\n", "");
     let ink2 = source
         .replace(
             "#ifndef __CUDACC_RTC__\n#include \"include/leansonic_verified.cuh\"\n#endif\n",
@@ -58,15 +57,27 @@ pub fn inline_inkling2_cuda(source: &str) -> String {
         .replace(
             "#include \"include/ink2/06_bounded_kv_merge.cuh\"",
             INK2_PART_06_SRC,
-        )
-        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
-        .replace("#include \"include/leansonic_verified.cuh\"", &verified);
+        );
     crate::certified_head::inline_cuda(&ink2)
 }
 
 /// Returns the fully inlined `inkling2_sm120.cu` source ready for NVRTC compilation (`#1520`).
 pub fn cuda_ink2_src_nvrtc() -> String {
     inline_inkling2_cuda(CUDA_KERNEL_SRC)
+}
+
+#[cfg(test)]
+mod nvrtc_dedup_tests_1709 {
+    #[test]
+    fn cuda_ink2_src_nvrtc_emits_verified_header_once() {
+        let src = super::cuda_ink2_src_nvrtc();
+        assert_eq!(
+            src.matches("static constexpr uint32_t kSm120MaxSmemPerSmBytes")
+                .count(),
+            1,
+            "include/leansonic_verified.cuh must be inlined exactly once for NVRTC"
+        );
+    }
 }
 
 #[cfg(test)]
