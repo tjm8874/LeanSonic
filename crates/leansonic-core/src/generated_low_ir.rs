@@ -13721,6 +13721,38 @@ pub const fn q38_multislot_per_slot_ctx_1713_ir(req_ctx: u64, n_seqs: u64, free_
     (if ((n_seqs) <= (1u64)) { req_ctx } else { ({ let _a = req_ctx; let _b = (match (((free_bytes).saturating_sub(536870912u64)).saturating_sub(((n_seqs).saturating_sub(1u64)).saturating_mul(117669888u64))).checked_div(({ let _a = ((n_seqs).saturating_sub(1u64)).saturating_mul((if kv_int8 { 21504u64 } else { 32256u64 })); let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) })
 }
 
+/// Issue #1726: selects M_TILE=16 for M<=16 (DFlash-2 verify) and M_TILE=64 for M>16 (4x weight-reuse prefill).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fitq2_imma_tile_m_1726_ir(m_tokens: u64) -> u64 {
+    (if ((16u64) < (m_tokens)) { 64u64 } else { 16u64 })
+}
+
+/// Issue #1726: true iff FITQ 2.0 code_id >= 12 (fq5, fq5p5, fq6) requires ^ 0x80808080 signed-i8 shift.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fitq2_needs_xor80_1726_ir(code_id: u64) -> bool {
+    ((11u64) < (code_id))
+}
+
+/// Issue #1726: returns rot_out when inline CTA SMEM unrotation applies (rot_out <= 128), else 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn fitq2_inline_rot_out_1726_ir(rot_out: u64) -> u64 {
+    (if ((rot_out) <= (128u64)) { rot_out } else { 1u64 })
+}
+
+/// Issue #1726: places embed_tokens in host-mapped pinned RAM (< 0.95 GiB) on <= 20 GiB VRAM GPUs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_fitq2_host_mapped_embed_1726_ir(total_vram_bytes: u64) -> bool {
+    ((total_vram_bytes) <= (21474836480u64))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

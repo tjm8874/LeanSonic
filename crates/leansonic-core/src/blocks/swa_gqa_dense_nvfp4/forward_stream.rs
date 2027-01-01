@@ -53,7 +53,50 @@ impl SwaGqaDenseNvfp4Engine {
         let batched_slots = batched_block > 0;
         let b_u32 = b as u32;
         // 1. Embed + weightless RMSNorm
-        {
+        if let Some(ref alt) = self.alt_linear {
+            if alt.has_native_head() {
+                alt.record_native_embed_on_stream(
+                    stream,
+                    b,
+                    self.step_meta.ptr,
+                    tok_ids_ptr_opt,
+                    self.h_buf.ptr,
+                )?;
+            } else {
+                let mut w_ptr = self.embed_tokens.weight.ptr;
+                let mut s_ptr = self.embed_tokens.scale.ptr;
+                let mut sc2 = self.embed_tokens.scale2;
+                let mut sm_ptr = self.step_meta.ptr;
+                let mut tids_ptr: CUdeviceptr = tok_ids_ptr_opt;
+                let mut h_ptr = self.h_buf.ptr;
+                let mut params: [*mut c_void; 6] = [
+                    (&mut w_ptr as *mut CUdeviceptr).cast(),
+                    (&mut s_ptr as *mut CUdeviceptr).cast(),
+                    (&mut sc2 as *mut f32).cast(),
+                    (&mut sm_ptr as *mut CUdeviceptr).cast(),
+                    (&mut tids_ptr as *mut CUdeviceptr).cast(),
+                    (&mut h_ptr as *mut CUdeviceptr).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.embed_norm,
+                            1,
+                            b_u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_embed_norm_nvfp4",
+                    )?;
+                }
+            }
+        } else {
             let mut w_ptr = self.embed_tokens.weight.ptr;
             let mut s_ptr = self.embed_tokens.scale.ptr;
             let mut sc2 = self.embed_tokens.scale2;
@@ -96,12 +139,14 @@ impl SwaGqaDenseNvfp4Engine {
         //   + cuBLASLt for O_proj, Gate/Up (BF16), Down, and LMHead!
         // - `B >= 128` (prefill): full cuBLASLt for all projections including Q/K/V/G!
         let b_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
-        let use_lt = mg_use_lt_forward_v370_ir(
-            batched_slots,
-            batched_block as u64,
-            b as u64,
-            self.chunk_cap as u64,
-        ) && self.cublaslt.is_some()
+        let use_lt = self.alt_linear.is_none()
+            && mg_use_lt_forward_v370_ir(
+                batched_slots,
+                batched_block as u64,
+                b as u64,
+                self.chunk_cap as u64,
+            )
+            && self.cublaslt.is_some()
             && self.lt_ws.is_some()
             && self.layers[0].has_qkvg_swiz();
         let use_lt_qkvg = use_lt;
@@ -160,27 +205,47 @@ impl SwaGqaDenseNvfp4Engine {
                 MG_LAYERS as u64,
                 pinned_k as u64,
             );
-            let (lw, offload_slot) = match &self.layers[l] {
-                MgLayerWeightLoc::Resident(res) => (res.as_view(), None),
-                MgLayerWeightLoc::Offloaded(off) => {
-                    let stager = self
-                        .offload_stager
-                        .as_ref()
-                        .ok_or("offload_stager missing for offloaded layer")?;
-                    if layer_mode == 2 {
-                        let base = stager.pinned_layer_ptr(l, stream)?;
-                        (off.view_in_stage(base), None)
-                    } else {
-                        let slot =
-                            mg_offload_stage_slot_1293_ir(l as u64, self.resident_layers as u64)
-                                as usize;
-                        stager.wait_ready(stream, slot)?;
-                        (off.view_in_stage(stager.active_stage_ptr(slot)), Some(slot))
+            let (lw_opt, offload_slot) = if self.alt_linear.is_some() {
+                (None, None)
+            } else {
+                match &self.layers[l] {
+                    MgLayerWeightLoc::Resident(res) => (Some(res.as_view()), None),
+                    MgLayerWeightLoc::Offloaded(off) => {
+                        let stager = self
+                            .offload_stager
+                            .as_ref()
+                            .ok_or("offload_stager missing for offloaded layer")?;
+                        if layer_mode == 2 {
+                            let base = stager.pinned_layer_ptr(l, stream)?;
+                            (Some(off.view_in_stage(base)), None)
+                        } else {
+                            let slot = mg_offload_stage_slot_1293_ir(
+                                l as u64,
+                                self.resident_layers as u64,
+                            ) as usize;
+                            stager.wait_ready(stream, slot)?;
+                            (
+                                Some(off.view_in_stage(stager.active_stage_ptr(slot))),
+                                Some(slot),
+                            )
+                        }
                     }
                 }
             };
             // 2a + 2b. input_layernorm (CenteredRMSNorm) + Q, K, V, Gate projections
-            if use_fused_norm_quant {
+            if let Some(ref alt) = self.alt_linear {
+                alt.record_qkvg_on_stream(
+                    stream,
+                    l,
+                    b,
+                    self.h_buf.ptr,
+                    q_buf_ptr,
+                    k_buf_ptr,
+                    v_buf_ptr,
+                    gate_buf_ptr,
+                )?;
+            } else if use_fused_norm_quant {
+                let lw = lw_opt.unwrap();
                 let mut x0w = self.x0_u8.ptr;
                 let mut x0s = self.x0_sc.ptr;
                 let mut x0g = self.x0_gs.ptr;
@@ -387,6 +452,7 @@ impl SwaGqaDenseNvfp4Engine {
                     }
                 }
             } else {
+                let lw = lw_opt.unwrap();
                 {
                     let mut x_ptr = self.h_buf.ptr;
                     let mut w_ptr = lw.input_ln;
@@ -592,10 +658,26 @@ impl SwaGqaDenseNvfp4Engine {
 
             // 2c. QK-RMSNorm + RoPE (sliding only) + BF16 KV cache write
             let mut qkvg_rs = qkvg_stride;
-            let mut qs2 = if use_lt_qkvg { lw.qkvg_s2[0] } else { 1.0f32 };
-            let mut ks2 = if use_lt_qkvg { lw.qkvg_s2[1] } else { 1.0f32 };
-            let mut vs2 = if use_lt_qkvg { lw.qkvg_s2[2] } else { 1.0f32 };
-            let mut gs2 = if use_lt_qkvg { lw.qkvg_s2[3] } else { 1.0f32 };
+            let mut qs2 = if use_lt_qkvg {
+                lw_opt.unwrap().qkvg_s2[0]
+            } else {
+                1.0f32
+            };
+            let mut ks2 = if use_lt_qkvg {
+                lw_opt.unwrap().qkvg_s2[1]
+            } else {
+                1.0f32
+            };
+            let mut vs2 = if use_lt_qkvg {
+                lw_opt.unwrap().qkvg_s2[2]
+            } else {
+                1.0f32
+            };
+            let mut gs2 = if use_lt_qkvg {
+                lw_opt.unwrap().qkvg_s2[3]
+            } else {
+                1.0f32
+            };
             if batched_slots {
                 let mut q_ptr = q_buf_ptr;
                 let mut k_ptr = k_buf_ptr;
@@ -1170,311 +1252,145 @@ impl SwaGqaDenseNvfp4Engine {
             }
 
             // 2e. o_proj -> post_attention_layernorm (eps=1e-8) + residual add (+ fused pre_ff_ln + quant!)
-            let use_b16_splitk2 = (use_fused_norm_quant && !use_lt && solo_b16_exact)
-                || mg_use_b16_splitk2_v370_ir(
-                    use_fused_norm_quant,
-                    use_lt,
-                    b as u64,
-                    self.chunk_cap as u64,
-                );
-            if use_lt {
-                let lt = self.cublaslt.as_ref().unwrap();
-                let ws = self.lt_ws.as_ref().unwrap();
-                let o_sw_ptr = lw.o_proj.swiz_ptr.unwrap();
-                let mut xp = self.attn_buf.ptr;
-                let mut x0w = self.x0_u8.ptr;
-                let mut x0sw = self.x0_sc_swiz.ptr;
-                let mut x0g = self.x0_gs.ptr;
-                let mut k_arg = MG_Q_DIM as i32;
-                let mut b_arg = b_u32 as i32;
-                let mut qparams: [*mut c_void; 6] = [
-                    (&mut xp as *mut CUdeviceptr).cast(),
-                    (&mut x0w as *mut CUdeviceptr).cast(),
-                    (&mut x0sw as *mut CUdeviceptr).cast(),
-                    (&mut x0g as *mut CUdeviceptr).cast(),
-                    (&mut k_arg as *mut i32).cast(),
-                    (&mut b_arg as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.quant_f16_to_nvfp4_swizzle,
-                            1,
-                            b_pad128,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            qparams.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_quant_f16_to_nvfp4_swizzle(o_proj)",
-                    )?;
-                }
-                lt.gemm_nvfp4_f32(
+            if let Some(ref alt) = self.alt_linear {
+                alt.record_o_proj_and_post_attn_on_stream(
                     stream,
-                    lw.o_proj.weight_ptr,
-                    o_sw_ptr,
-                    lw.o_proj.scale2,
-                    self.x0_u8.ptr,
-                    self.x0_sc_swiz.ptr,
-                    self.branch_buf.ptr,
-                    ws.ptr,
-                    MG_D as i32,
-                    b_lt as i32,
-                    MG_Q_DIM as i32,
-                )?;
-            } else if use_b16_splitk2 {
-                self.launch_nvfp4_gemm_b16_splitk2_view(
-                    stream,
-                    lw.o_proj,
+                    l,
+                    b,
                     self.attn_buf.ptr,
                     self.branch_buf.ptr,
-                    MG_D as i32,
-                    MG_Q_DIM as i32,
-                    b_u32,
+                    self.h_buf.ptr,
                 )?;
-            } else {
-                self.launch_nvfp4_gemv_view(
+                alt.record_mlp_and_post_ff_on_stream(
                     stream,
-                    lw.o_proj,
-                    self.attn_buf.ptr,
+                    l,
+                    b,
                     self.branch_buf.ptr,
-                    MG_D as i32,
-                    MG_Q_DIM as i32,
-                    b_u32,
+                    self.h_buf.ptr,
                 )?;
-            }
-            if use_fused_norm_quant {
-                // Fuses post_attn_ln(branch * in_gs) + res_add + pre_ff_ln + NVFP4 quant (+ direct swizzle)!
-                let mut br_ptr = self.branch_buf.ptr;
-                let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
-                let mut post_w = lw.post_attn_ln;
-                let mut post_eps = MG_EPS_POST_NORM;
-                let mut res_ptr = self.h_buf.ptr;
-                let mut pre_w = lw.pre_ff_ln;
-                let mut pre_eps = MG_EPS_NORM;
-                let mut x0w = self.x0_u8.ptr;
-                let mut x0s: CUdeviceptr = if use_lt { 0 } else { self.x0_sc.ptr };
-                let mut x0sw: CUdeviceptr = if use_lt { self.x0_sc_swiz.ptr } else { 0 };
-                let mut x0g = self.x0_gs.ptr;
-                let mut x1w: CUdeviceptr = 0;
-                let mut x1s: CUdeviceptr = 0;
-                let mut x1g: CUdeviceptr = 0;
-                let mut b_arg = b_u32 as i32;
-                let mut n_splits: i32 = if use_b16_splitk2 { 2 } else { 1 };
-                let mut params: [*mut c_void; 16] = [
-                    (&mut br_ptr as *mut CUdeviceptr).cast(),
-                    (&mut in_gs as *mut CUdeviceptr).cast(),
-                    (&mut post_w as *mut CUdeviceptr).cast(),
-                    (&mut post_eps as *mut f32).cast(),
-                    (&mut res_ptr as *mut CUdeviceptr).cast(),
-                    (&mut pre_w as *mut CUdeviceptr).cast(),
-                    (&mut pre_eps as *mut f32).cast(),
-                    (&mut x0w as *mut CUdeviceptr).cast(),
-                    (&mut x0s as *mut CUdeviceptr).cast(),
-                    (&mut x0sw as *mut CUdeviceptr).cast(),
-                    (&mut x0g as *mut CUdeviceptr).cast(),
-                    (&mut x1w as *mut CUdeviceptr).cast(),
-                    (&mut x1s as *mut CUdeviceptr).cast(),
-                    (&mut x1g as *mut CUdeviceptr).cast(),
-                    (&mut b_arg as *mut i32).cast(),
-                    (&mut n_splits as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.post_norm_res_add_prenorm_quant,
-                            1,
-                            if use_lt { b_pad128 } else { b_u32 },
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_post_norm_res_add_prenorm_quant(attn->ff)",
-                    )?;
-                }
             } else {
-                let mut br_ptr = self.branch_buf.ptr;
-                let mut w_ptr = lw.post_attn_ln;
-                let mut res_ptr = self.h_buf.ptr;
-                let mut eps = MG_EPS_POST_NORM;
-                let mut params: [*mut c_void; 4] = [
-                    (&mut br_ptr as *mut CUdeviceptr).cast(),
-                    (&mut w_ptr as *mut CUdeviceptr).cast(),
-                    (&mut res_ptr as *mut CUdeviceptr).cast(),
-                    (&mut eps as *mut f32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.post_norm_res_add,
-                            1,
-                            b_u32,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_post_norm_res_add_f32(attn)",
-                    )?;
-                }
-            }
-
-            // 2f + 2g. pre_feedforward_layernorm + Fused SwiGLU -> down_proj
-            if use_fused_norm_quant {
+                let lw = lw_opt.unwrap();
+                let use_b16_splitk2 = (use_fused_norm_quant && !use_lt && solo_b16_exact)
+                    || mg_use_b16_splitk2_v370_ir(
+                        use_fused_norm_quant,
+                        use_lt,
+                        b as u64,
+                        self.chunk_cap as u64,
+                    );
                 if use_lt {
                     let lt = self.cublaslt.as_ref().unwrap();
                     let ws = self.lt_ws.as_ref().unwrap();
-                    let gu_sw_ptr = lw.mlp_gu_swiz.unwrap();
-                    let wd_sw_ptr = lw.mlp_down.swiz_ptr.unwrap();
-                    // Single fused Gate+Up (39936 x 6656) BF16 cuBLASLt NVFP4 GEMM (134 us = 1,115 GB/s; >1.0 PFLOPS prefill!)
-                    // -> fused SMEM SwiGLU + NVFP4 Quant + Swizzle -> direct cuBLASLt Down!
-                    lt.gemm_nvfp4_bf16(
-                        stream,
-                        lw.mlp_gu_w,
-                        gu_sw_ptr,
-                        1.0f32,
-                        self.x0_u8.ptr,
-                        self.x0_sc_swiz.ptr,
-                        self.mlp_gu_bf16.ptr,
-                        ws.ptr,
-                        MG_FUSED_GATE_UP_DIM_SSOT as i32,
-                        b_lt as i32,
-                        MG_D as i32,
-                    )?;
-                    {
-                        let mut gup = self.mlp_gu_bf16.ptr;
-                        let mut in_gs = self.x0_gs.ptr;
-                        let mut g_s2 = lw.mlp_gu_s2[0];
-                        let mut u_s2 = lw.mlp_gu_s2[1];
-                        let mut x0w = self.x0_u8.ptr;
-                        let mut x0sw = self.x0_sc_swiz.ptr;
-                        let mut out_gs = self.x0_gs.ptr;
-                        let mut b_arg = b_u32 as i32;
-                        let mut sp: [*mut c_void; 8] = [
-                            (&mut gup as *mut CUdeviceptr).cast(),
-                            (&mut in_gs as *mut CUdeviceptr).cast(),
-                            (&mut g_s2 as *mut f32).cast(),
-                            (&mut u_s2 as *mut f32).cast(),
-                            (&mut x0w as *mut CUdeviceptr).cast(),
-                            (&mut x0sw as *mut CUdeviceptr).cast(),
-                            (&mut out_gs as *mut CUdeviceptr).cast(),
-                            (&mut b_arg as *mut i32).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    self.fns.swiglu_quant_swizzle_nvfp4,
-                                    1,
-                                    b_pad128,
-                                    1,
-                                    512,
-                                    1,
-                                    1,
-                                    0,
-                                    stream,
-                                    sp.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_swiglu_quant_swizzle_nvfp4",
-                            )?;
-                        }
+                    let o_sw_ptr = lw.o_proj.swiz_ptr.unwrap();
+                    let mut xp = self.attn_buf.ptr;
+                    let mut x0w = self.x0_u8.ptr;
+                    let mut x0sw = self.x0_sc_swiz.ptr;
+                    let mut x0g = self.x0_gs.ptr;
+                    let mut k_arg = MG_Q_DIM as i32;
+                    let mut b_arg = b_u32 as i32;
+                    let mut qparams: [*mut c_void; 6] = [
+                        (&mut xp as *mut CUdeviceptr).cast(),
+                        (&mut x0w as *mut CUdeviceptr).cast(),
+                        (&mut x0sw as *mut CUdeviceptr).cast(),
+                        (&mut x0g as *mut CUdeviceptr).cast(),
+                        (&mut k_arg as *mut i32).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.quant_f16_to_nvfp4_swizzle,
+                                1,
+                                b_pad128,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                qparams.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_quant_f16_to_nvfp4_swizzle(o_proj)",
+                        )?;
                     }
                     lt.gemm_nvfp4_f32(
                         stream,
-                        lw.mlp_down.weight_ptr,
-                        wd_sw_ptr,
-                        lw.mlp_down.scale2,
+                        lw.o_proj.weight_ptr,
+                        o_sw_ptr,
+                        lw.o_proj.scale2,
                         self.x0_u8.ptr,
                         self.x0_sc_swiz.ptr,
                         self.branch_buf.ptr,
                         ws.ptr,
                         MG_D as i32,
                         b_lt as i32,
-                        MG_INTER as i32,
+                        MG_Q_DIM as i32,
+                    )?;
+                } else if use_b16_splitk2 {
+                    self.launch_nvfp4_gemm_b16_splitk2_view(
+                        stream,
+                        lw.o_proj,
+                        self.attn_buf.ptr,
+                        self.branch_buf.ptr,
+                        MG_D as i32,
+                        MG_Q_DIM as i32,
+                        b_u32,
                     )?;
                 } else {
-                    let mut wg_w = lw.mlp_gu_w_ptr(0);
-                    let mut wg_s = lw.mlp_gu_sc_ptr(0);
-                    let mut wg_s2 = lw.mlp_gu_s2[0];
-                    let mut wu_w = lw.mlp_gu_w_ptr(1);
-                    let mut wu_s = lw.mlp_gu_sc_ptr(1);
-                    let mut wu_s2 = lw.mlp_gu_s2[1];
+                    self.launch_nvfp4_gemv_view(
+                        stream,
+                        lw.o_proj,
+                        self.attn_buf.ptr,
+                        self.branch_buf.ptr,
+                        MG_D as i32,
+                        MG_Q_DIM as i32,
+                        b_u32,
+                    )?;
+                }
+                if use_fused_norm_quant {
+                    // Fuses post_attn_ln(branch * in_gs) + res_add + pre_ff_ln + NVFP4 quant (+ direct swizzle)!
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
+                    let mut post_w = lw.post_attn_ln;
+                    let mut post_eps = MG_EPS_POST_NORM;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut pre_w = lw.pre_ff_ln;
+                    let mut pre_eps = MG_EPS_NORM;
                     let mut x0w = self.x0_u8.ptr;
-                    let mut x0s = self.x0_sc.ptr;
+                    let mut x0s: CUdeviceptr = if use_lt { 0 } else { self.x0_sc.ptr };
+                    let mut x0sw: CUdeviceptr = if use_lt { self.x0_sc_swiz.ptr } else { 0 };
                     let mut x0g = self.x0_gs.ptr;
                     let mut x1w: CUdeviceptr = 0;
                     let mut x1s: CUdeviceptr = 0;
                     let mut x1g: CUdeviceptr = 0;
-                    let mut mp = self.mlp_mid.ptr;
-                    let mut m_arg = MG_INTER as i32;
-                    let mut k_arg = MG_D as i32;
                     let mut b_arg = b_u32 as i32;
-                    let mut gu_swiz = lw.mlp_gu_is_swiz;
-                    let mut params: [*mut c_void; 17] = [
-                        (&mut wg_w as *mut CUdeviceptr).cast(),
-                        (&mut wg_s as *mut CUdeviceptr).cast(),
-                        (&mut wg_s2 as *mut f32).cast(),
-                        (&mut wu_w as *mut CUdeviceptr).cast(),
-                        (&mut wu_s as *mut CUdeviceptr).cast(),
-                        (&mut wu_s2 as *mut f32).cast(),
+                    let mut n_splits: i32 = if use_b16_splitk2 { 2 } else { 1 };
+                    let mut params: [*mut c_void; 16] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
+                        (&mut in_gs as *mut CUdeviceptr).cast(),
+                        (&mut post_w as *mut CUdeviceptr).cast(),
+                        (&mut post_eps as *mut f32).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
+                        (&mut pre_w as *mut CUdeviceptr).cast(),
+                        (&mut pre_eps as *mut f32).cast(),
                         (&mut x0w as *mut CUdeviceptr).cast(),
                         (&mut x0s as *mut CUdeviceptr).cast(),
+                        (&mut x0sw as *mut CUdeviceptr).cast(),
                         (&mut x0g as *mut CUdeviceptr).cast(),
                         (&mut x1w as *mut CUdeviceptr).cast(),
                         (&mut x1s as *mut CUdeviceptr).cast(),
                         (&mut x1g as *mut CUdeviceptr).cast(),
-                        (&mut mp as *mut CUdeviceptr).cast(),
-                        (&mut m_arg as *mut i32).cast(),
-                        (&mut k_arg as *mut i32).cast(),
                         (&mut b_arg as *mut i32).cast(),
-                        (&mut gu_swiz as *mut i32).cast(),
+                        (&mut n_splits as *mut i32).cast(),
                     ];
-                    let (func, gx, gy, block_x, label) = if mg_is_w4a4_batch128_1236_ir(b as u64) {
-                        (
-                            self.fns.nvfp4_w4a4_swiglu_b128,
-                            b_u32.div_ceil(128),
-                            (MG_INTER as u32).div_ceil(64),
-                            256u32,
-                            "mg_nvfp4_w4a4_swiglu_b128",
-                        )
-                    } else if !solo_b16_exact && mg_is_w4a4_batch32_1236_ir(b as u64) {
-                        (
-                            self.fns.nvfp4_w4a4_swiglu_b64,
-                            b_u32.div_ceil(64),
-                            (MG_INTER as u32).div_ceil(64),
-                            256u32,
-                            "mg_nvfp4_w4a4_swiglu_b64",
-                        )
-                    } else {
-                        (
-                            self.fns.nvfp4_w4a4_swiglu_b16,
-                            (MG_INTER as u32).div_ceil(32),
-                            b_u32.div_ceil(16),
-                            128u32,
-                            "mg_nvfp4_w4a4_swiglu_b16",
-                        )
-                    };
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuLaunchKernel)(
-                                func,
-                                gx,
-                                gy,
+                                self.fns.post_norm_res_add_prenorm_quant,
                                 1,
-                                block_x,
+                                if use_lt { b_pad128 } else { b_u32 },
+                                1,
+                                256,
                                 1,
                                 1,
                                 0,
@@ -1482,49 +1398,24 @@ impl SwaGqaDenseNvfp4Engine {
                                 params.as_mut_ptr(),
                                 core::ptr::null_mut(),
                             ),
-                            label,
+                            "mg_post_norm_res_add_prenorm_quant(attn->ff)",
                         )?;
                     }
-                    if use_b16_splitk2 {
-                        self.launch_nvfp4_gemm_b16_splitk2_view(
-                            stream,
-                            lw.mlp_down,
-                            self.mlp_mid.ptr,
-                            self.branch_buf.ptr,
-                            MG_D as i32,
-                            MG_INTER as i32,
-                            b_u32,
-                        )?;
-                    } else {
-                        self.launch_nvfp4_gemv_view(
-                            stream,
-                            lw.mlp_down,
-                            self.mlp_mid.ptr,
-                            self.branch_buf.ptr,
-                            MG_D as i32,
-                            MG_INTER as i32,
-                            b_u32,
-                        )?;
-                    }
-                }
-            } else {
-                {
-                    let mut x_ptr = self.h_buf.ptr;
-                    let mut w_ptr = lw.pre_ff_ln;
-                    let mut y_ptr = self.norm_buf.ptr;
-                    let mut eps = MG_EPS_NORM;
-                    let mut centered: i32 = 1;
-                    let mut params: [*mut c_void; 5] = [
-                        (&mut x_ptr as *mut CUdeviceptr).cast(),
+                } else {
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut w_ptr = lw.post_attn_ln;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut eps = MG_EPS_POST_NORM;
+                    let mut params: [*mut c_void; 4] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
                         (&mut w_ptr as *mut CUdeviceptr).cast(),
-                        (&mut y_ptr as *mut CUdeviceptr).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
                         (&mut eps as *mut f32).cast(),
-                        (&mut centered as *mut i32).cast(),
                     ];
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuLaunchKernel)(
-                                self.fns.rmsnorm,
+                                self.fns.post_norm_res_add,
                                 1,
                                 b_u32,
                                 1,
@@ -1536,202 +1427,413 @@ impl SwaGqaDenseNvfp4Engine {
                                 params.as_mut_ptr(),
                                 core::ptr::null_mut(),
                             ),
-                            "mg_rmsnorm_f32(pre_ff)",
+                            "mg_post_norm_res_add_f32(attn)",
                         )?;
                     }
                 }
-                {
-                    let mut wg_w = lw.mlp_gu_w_ptr(0);
-                    let mut wg_s = lw.mlp_gu_sc_ptr(0);
-                    let mut wg_s2 = lw.mlp_gu_s2[0];
-                    let mut wu_w = lw.mlp_gu_w_ptr(1);
-                    let mut wu_s = lw.mlp_gu_sc_ptr(1);
-                    let mut wu_s2 = lw.mlp_gu_s2[1];
-                    let mut xp = self.norm_buf.ptr;
-                    let mut mp = self.mlp_mid.ptr;
-                    let mut ma = MG_INTER as i32;
-                    let mut ka = MG_D as i32;
-                    let mut gu_swiz = lw.mlp_gu_is_swiz;
-                    if mg_is_single_row_1236_ir(b as u64) {
-                        let mut p: [*mut c_void; 11] = [
+
+                // 2f + 2g. pre_feedforward_layernorm + Fused SwiGLU -> down_proj
+                if use_fused_norm_quant {
+                    if use_lt {
+                        let lt = self.cublaslt.as_ref().unwrap();
+                        let ws = self.lt_ws.as_ref().unwrap();
+                        let gu_sw_ptr = lw.mlp_gu_swiz.unwrap();
+                        let wd_sw_ptr = lw.mlp_down.swiz_ptr.unwrap();
+                        // Single fused Gate+Up (39936 x 6656) BF16 cuBLASLt NVFP4 GEMM (134 us = 1,115 GB/s; >1.0 PFLOPS prefill!)
+                        // -> fused SMEM SwiGLU + NVFP4 Quant + Swizzle -> direct cuBLASLt Down!
+                        lt.gemm_nvfp4_bf16(
+                            stream,
+                            lw.mlp_gu_w,
+                            gu_sw_ptr,
+                            1.0f32,
+                            self.x0_u8.ptr,
+                            self.x0_sc_swiz.ptr,
+                            self.mlp_gu_bf16.ptr,
+                            ws.ptr,
+                            MG_FUSED_GATE_UP_DIM_SSOT as i32,
+                            b_lt as i32,
+                            MG_D as i32,
+                        )?;
+                        {
+                            let mut gup = self.mlp_gu_bf16.ptr;
+                            let mut in_gs = self.x0_gs.ptr;
+                            let mut g_s2 = lw.mlp_gu_s2[0];
+                            let mut u_s2 = lw.mlp_gu_s2[1];
+                            let mut x0w = self.x0_u8.ptr;
+                            let mut x0sw = self.x0_sc_swiz.ptr;
+                            let mut out_gs = self.x0_gs.ptr;
+                            let mut b_arg = b_u32 as i32;
+                            let mut sp: [*mut c_void; 8] = [
+                                (&mut gup as *mut CUdeviceptr).cast(),
+                                (&mut in_gs as *mut CUdeviceptr).cast(),
+                                (&mut g_s2 as *mut f32).cast(),
+                                (&mut u_s2 as *mut f32).cast(),
+                                (&mut x0w as *mut CUdeviceptr).cast(),
+                                (&mut x0sw as *mut CUdeviceptr).cast(),
+                                (&mut out_gs as *mut CUdeviceptr).cast(),
+                                (&mut b_arg as *mut i32).cast(),
+                            ];
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuLaunchKernel)(
+                                        self.fns.swiglu_quant_swizzle_nvfp4,
+                                        1,
+                                        b_pad128,
+                                        1,
+                                        512,
+                                        1,
+                                        1,
+                                        0,
+                                        stream,
+                                        sp.as_mut_ptr(),
+                                        core::ptr::null_mut(),
+                                    ),
+                                    "mg_swiglu_quant_swizzle_nvfp4",
+                                )?;
+                            }
+                        }
+                        lt.gemm_nvfp4_f32(
+                            stream,
+                            lw.mlp_down.weight_ptr,
+                            wd_sw_ptr,
+                            lw.mlp_down.scale2,
+                            self.x0_u8.ptr,
+                            self.x0_sc_swiz.ptr,
+                            self.branch_buf.ptr,
+                            ws.ptr,
+                            MG_D as i32,
+                            b_lt as i32,
+                            MG_INTER as i32,
+                        )?;
+                    } else {
+                        let mut wg_w = lw.mlp_gu_w_ptr(0);
+                        let mut wg_s = lw.mlp_gu_sc_ptr(0);
+                        let mut wg_s2 = lw.mlp_gu_s2[0];
+                        let mut wu_w = lw.mlp_gu_w_ptr(1);
+                        let mut wu_s = lw.mlp_gu_sc_ptr(1);
+                        let mut wu_s2 = lw.mlp_gu_s2[1];
+                        let mut x0w = self.x0_u8.ptr;
+                        let mut x0s = self.x0_sc.ptr;
+                        let mut x0g = self.x0_gs.ptr;
+                        let mut x1w: CUdeviceptr = 0;
+                        let mut x1s: CUdeviceptr = 0;
+                        let mut x1g: CUdeviceptr = 0;
+                        let mut mp = self.mlp_mid.ptr;
+                        let mut m_arg = MG_INTER as i32;
+                        let mut k_arg = MG_D as i32;
+                        let mut b_arg = b_u32 as i32;
+                        let mut gu_swiz = lw.mlp_gu_is_swiz;
+                        let mut params: [*mut c_void; 17] = [
                             (&mut wg_w as *mut CUdeviceptr).cast(),
                             (&mut wg_s as *mut CUdeviceptr).cast(),
                             (&mut wg_s2 as *mut f32).cast(),
                             (&mut wu_w as *mut CUdeviceptr).cast(),
                             (&mut wu_s as *mut CUdeviceptr).cast(),
                             (&mut wu_s2 as *mut f32).cast(),
-                            (&mut xp as *mut CUdeviceptr).cast(),
+                            (&mut x0w as *mut CUdeviceptr).cast(),
+                            (&mut x0s as *mut CUdeviceptr).cast(),
+                            (&mut x0g as *mut CUdeviceptr).cast(),
+                            (&mut x1w as *mut CUdeviceptr).cast(),
+                            (&mut x1s as *mut CUdeviceptr).cast(),
+                            (&mut x1g as *mut CUdeviceptr).cast(),
                             (&mut mp as *mut CUdeviceptr).cast(),
-                            (&mut ma as *mut i32).cast(),
-                            (&mut ka as *mut i32).cast(),
+                            (&mut m_arg as *mut i32).cast(),
+                            (&mut k_arg as *mut i32).cast(),
+                            (&mut b_arg as *mut i32).cast(),
                             (&mut gu_swiz as *mut i32).cast(),
                         ];
+                        let (func, gx, gy, block_x, label) =
+                            if mg_is_w4a4_batch128_1236_ir(b as u64) {
+                                (
+                                    self.fns.nvfp4_w4a4_swiglu_b128,
+                                    b_u32.div_ceil(128),
+                                    (MG_INTER as u32).div_ceil(64),
+                                    256u32,
+                                    "mg_nvfp4_w4a4_swiglu_b128",
+                                )
+                            } else if !solo_b16_exact && mg_is_w4a4_batch32_1236_ir(b as u64) {
+                                (
+                                    self.fns.nvfp4_w4a4_swiglu_b64,
+                                    b_u32.div_ceil(64),
+                                    (MG_INTER as u32).div_ceil(64),
+                                    256u32,
+                                    "mg_nvfp4_w4a4_swiglu_b64",
+                                )
+                            } else {
+                                (
+                                    self.fns.nvfp4_w4a4_swiglu_b16,
+                                    (MG_INTER as u32).div_ceil(32),
+                                    b_u32.div_ceil(16),
+                                    128u32,
+                                    "mg_nvfp4_w4a4_swiglu_b16",
+                                )
+                            };
                         unsafe {
                             check_cu(
                                 (self.ctx.api.cuLaunchKernel)(
-                                    self.fns.nvfp4_swiglu,
-                                    (MG_INTER as u32).div_ceil(4),
+                                    func,
+                                    gx,
+                                    gy,
                                     1,
-                                    1,
-                                    128,
+                                    block_x,
                                     1,
                                     1,
                                     0,
                                     stream,
-                                    p.as_mut_ptr(),
+                                    params.as_mut_ptr(),
                                     core::ptr::null_mut(),
                                 ),
-                                "mg_nvfp4_swiglu_gemv_f32",
+                                label,
                             )?;
                         }
-                    } else {
-                        let mut ba = b_u32 as i32;
-                        let mut p: [*mut c_void; 12] = [
-                            (&mut wg_w as *mut CUdeviceptr).cast(),
-                            (&mut wg_s as *mut CUdeviceptr).cast(),
-                            (&mut wg_s2 as *mut f32).cast(),
-                            (&mut wu_w as *mut CUdeviceptr).cast(),
-                            (&mut wu_s as *mut CUdeviceptr).cast(),
-                            (&mut wu_s2 as *mut f32).cast(),
-                            (&mut xp as *mut CUdeviceptr).cast(),
-                            (&mut mp as *mut CUdeviceptr).cast(),
-                            (&mut ma as *mut i32).cast(),
-                            (&mut ka as *mut i32).cast(),
-                            (&mut ba as *mut i32).cast(),
-                            (&mut gu_swiz as *mut i32).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    self.fns.nvfp4_swiglu_b8,
-                                    (MG_INTER as u32).div_ceil(4),
-                                    b_u32.div_ceil(4),
-                                    1,
-                                    128,
-                                    1,
-                                    1,
-                                    0,
-                                    stream,
-                                    p.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_nvfp4_swiglu_b8_f32",
+                        if use_b16_splitk2 {
+                            self.launch_nvfp4_gemm_b16_splitk2_view(
+                                stream,
+                                lw.mlp_down,
+                                self.mlp_mid.ptr,
+                                self.branch_buf.ptr,
+                                MG_D as i32,
+                                MG_INTER as i32,
+                                b_u32,
+                            )?;
+                        } else {
+                            self.launch_nvfp4_gemv_view(
+                                stream,
+                                lw.mlp_down,
+                                self.mlp_mid.ptr,
+                                self.branch_buf.ptr,
+                                MG_D as i32,
+                                MG_INTER as i32,
+                                b_u32,
                             )?;
                         }
                     }
+                } else {
+                    {
+                        let mut x_ptr = self.h_buf.ptr;
+                        let mut w_ptr = lw.pre_ff_ln;
+                        let mut y_ptr = self.norm_buf.ptr;
+                        let mut eps = MG_EPS_NORM;
+                        let mut centered: i32 = 1;
+                        let mut params: [*mut c_void; 5] = [
+                            (&mut x_ptr as *mut CUdeviceptr).cast(),
+                            (&mut w_ptr as *mut CUdeviceptr).cast(),
+                            (&mut y_ptr as *mut CUdeviceptr).cast(),
+                            (&mut eps as *mut f32).cast(),
+                            (&mut centered as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    self.fns.rmsnorm,
+                                    1,
+                                    b_u32,
+                                    1,
+                                    256,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    params.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "mg_rmsnorm_f32(pre_ff)",
+                            )?;
+                        }
+                    }
+                    {
+                        let mut wg_w = lw.mlp_gu_w_ptr(0);
+                        let mut wg_s = lw.mlp_gu_sc_ptr(0);
+                        let mut wg_s2 = lw.mlp_gu_s2[0];
+                        let mut wu_w = lw.mlp_gu_w_ptr(1);
+                        let mut wu_s = lw.mlp_gu_sc_ptr(1);
+                        let mut wu_s2 = lw.mlp_gu_s2[1];
+                        let mut xp = self.norm_buf.ptr;
+                        let mut mp = self.mlp_mid.ptr;
+                        let mut ma = MG_INTER as i32;
+                        let mut ka = MG_D as i32;
+                        let mut gu_swiz = lw.mlp_gu_is_swiz;
+                        if mg_is_single_row_1236_ir(b as u64) {
+                            let mut p: [*mut c_void; 11] = [
+                                (&mut wg_w as *mut CUdeviceptr).cast(),
+                                (&mut wg_s as *mut CUdeviceptr).cast(),
+                                (&mut wg_s2 as *mut f32).cast(),
+                                (&mut wu_w as *mut CUdeviceptr).cast(),
+                                (&mut wu_s as *mut CUdeviceptr).cast(),
+                                (&mut wu_s2 as *mut f32).cast(),
+                                (&mut xp as *mut CUdeviceptr).cast(),
+                                (&mut mp as *mut CUdeviceptr).cast(),
+                                (&mut ma as *mut i32).cast(),
+                                (&mut ka as *mut i32).cast(),
+                                (&mut gu_swiz as *mut i32).cast(),
+                            ];
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuLaunchKernel)(
+                                        self.fns.nvfp4_swiglu,
+                                        (MG_INTER as u32).div_ceil(4),
+                                        1,
+                                        1,
+                                        128,
+                                        1,
+                                        1,
+                                        0,
+                                        stream,
+                                        p.as_mut_ptr(),
+                                        core::ptr::null_mut(),
+                                    ),
+                                    "mg_nvfp4_swiglu_gemv_f32",
+                                )?;
+                            }
+                        } else {
+                            let mut ba = b_u32 as i32;
+                            let mut p: [*mut c_void; 12] = [
+                                (&mut wg_w as *mut CUdeviceptr).cast(),
+                                (&mut wg_s as *mut CUdeviceptr).cast(),
+                                (&mut wg_s2 as *mut f32).cast(),
+                                (&mut wu_w as *mut CUdeviceptr).cast(),
+                                (&mut wu_s as *mut CUdeviceptr).cast(),
+                                (&mut wu_s2 as *mut f32).cast(),
+                                (&mut xp as *mut CUdeviceptr).cast(),
+                                (&mut mp as *mut CUdeviceptr).cast(),
+                                (&mut ma as *mut i32).cast(),
+                                (&mut ka as *mut i32).cast(),
+                                (&mut ba as *mut i32).cast(),
+                                (&mut gu_swiz as *mut i32).cast(),
+                            ];
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuLaunchKernel)(
+                                        self.fns.nvfp4_swiglu_b8,
+                                        (MG_INTER as u32).div_ceil(4),
+                                        b_u32.div_ceil(4),
+                                        1,
+                                        128,
+                                        1,
+                                        1,
+                                        0,
+                                        stream,
+                                        p.as_mut_ptr(),
+                                        core::ptr::null_mut(),
+                                    ),
+                                    "mg_nvfp4_swiglu_b8_f32",
+                                )?;
+                            }
+                        }
+                    }
+                    self.launch_nvfp4_gemv_view(
+                        stream,
+                        lw.mlp_down,
+                        self.mlp_mid.ptr,
+                        self.branch_buf.ptr,
+                        MG_D as i32,
+                        MG_INTER as i32,
+                        b_u32,
+                    )?;
                 }
-                self.launch_nvfp4_gemv_view(
-                    stream,
-                    lw.mlp_down,
-                    self.mlp_mid.ptr,
-                    self.branch_buf.ptr,
-                    MG_D as i32,
-                    MG_INTER as i32,
-                    b_u32,
-                )?;
-            }
 
-            // 2h. post_feedforward_layernorm (eps=1e-8) + residual add (+ fused next-layer input_ln + quant!)
-            if use_fused_norm_quant {
-                let has_next = l + 1 < MG_LAYERS;
-                let need_x1_next =
-                    has_next && (solo_b16_exact || !mg_is_w4a4_batch32_1236_ir(b as u64));
-                let mut br_ptr = self.branch_buf.ptr;
-                let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
-                let mut post_w = lw.post_ff_ln;
-                let mut post_eps = MG_EPS_POST_NORM;
-                let mut res_ptr = self.h_buf.ptr;
-                let mut pre_w: CUdeviceptr = if has_next {
-                    self.layers[l + 1].input_ln_ptr()
+                // 2h. post_feedforward_layernorm (eps=1e-8) + residual add (+ fused next-layer input_ln + quant!)
+                if use_fused_norm_quant {
+                    let has_next = l + 1 < MG_LAYERS;
+                    let need_x1_next =
+                        has_next && (solo_b16_exact || !mg_is_w4a4_batch32_1236_ir(b as u64));
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
+                    let mut post_w = lw.post_ff_ln;
+                    let mut post_eps = MG_EPS_POST_NORM;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut pre_w: CUdeviceptr = if has_next {
+                        self.layers[l + 1].input_ln_ptr()
+                    } else {
+                        0
+                    };
+                    let mut pre_eps = MG_EPS_NORM;
+                    let mut x0w = self.x0_u8.ptr;
+                    let mut x0s: CUdeviceptr = if has_next && !use_lt_qkvg {
+                        self.x0_sc.ptr
+                    } else {
+                        0
+                    };
+                    let mut x0sw: CUdeviceptr = if has_next && use_lt_qkvg {
+                        self.x0_sc_swiz.ptr
+                    } else {
+                        0
+                    };
+                    let mut x0g = self.x0_gs.ptr;
+                    let mut x1w: CUdeviceptr = if need_x1_next { self.x1_u8.ptr } else { 0 };
+                    let mut x1s: CUdeviceptr = if need_x1_next { self.x1_sc.ptr } else { 0 };
+                    let mut x1g: CUdeviceptr = if need_x1_next { self.x1_gs.ptr } else { 0 };
+                    let mut b_arg = b_u32 as i32;
+                    let mut n_splits: i32 = if use_b16_splitk2 { 2 } else { 1 };
+                    let mut params: [*mut c_void; 16] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
+                        (&mut in_gs as *mut CUdeviceptr).cast(),
+                        (&mut post_w as *mut CUdeviceptr).cast(),
+                        (&mut post_eps as *mut f32).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
+                        (&mut pre_w as *mut CUdeviceptr).cast(),
+                        (&mut pre_eps as *mut f32).cast(),
+                        (&mut x0w as *mut CUdeviceptr).cast(),
+                        (&mut x0s as *mut CUdeviceptr).cast(),
+                        (&mut x0sw as *mut CUdeviceptr).cast(),
+                        (&mut x0g as *mut CUdeviceptr).cast(),
+                        (&mut x1w as *mut CUdeviceptr).cast(),
+                        (&mut x1s as *mut CUdeviceptr).cast(),
+                        (&mut x1g as *mut CUdeviceptr).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut n_splits as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.post_norm_res_add_prenorm_quant,
+                                1,
+                                if has_next && use_lt_qkvg {
+                                    b_pad128
+                                } else {
+                                    b_u32
+                                },
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_post_norm_res_add_prenorm_quant(ff->next)",
+                        )?;
+                    }
                 } else {
-                    0
-                };
-                let mut pre_eps = MG_EPS_NORM;
-                let mut x0w = self.x0_u8.ptr;
-                let mut x0s: CUdeviceptr = if has_next && !use_lt_qkvg {
-                    self.x0_sc.ptr
-                } else {
-                    0
-                };
-                let mut x0sw: CUdeviceptr = if has_next && use_lt_qkvg {
-                    self.x0_sc_swiz.ptr
-                } else {
-                    0
-                };
-                let mut x0g = self.x0_gs.ptr;
-                let mut x1w: CUdeviceptr = if need_x1_next { self.x1_u8.ptr } else { 0 };
-                let mut x1s: CUdeviceptr = if need_x1_next { self.x1_sc.ptr } else { 0 };
-                let mut x1g: CUdeviceptr = if need_x1_next { self.x1_gs.ptr } else { 0 };
-                let mut b_arg = b_u32 as i32;
-                let mut n_splits: i32 = if use_b16_splitk2 { 2 } else { 1 };
-                let mut params: [*mut c_void; 16] = [
-                    (&mut br_ptr as *mut CUdeviceptr).cast(),
-                    (&mut in_gs as *mut CUdeviceptr).cast(),
-                    (&mut post_w as *mut CUdeviceptr).cast(),
-                    (&mut post_eps as *mut f32).cast(),
-                    (&mut res_ptr as *mut CUdeviceptr).cast(),
-                    (&mut pre_w as *mut CUdeviceptr).cast(),
-                    (&mut pre_eps as *mut f32).cast(),
-                    (&mut x0w as *mut CUdeviceptr).cast(),
-                    (&mut x0s as *mut CUdeviceptr).cast(),
-                    (&mut x0sw as *mut CUdeviceptr).cast(),
-                    (&mut x0g as *mut CUdeviceptr).cast(),
-                    (&mut x1w as *mut CUdeviceptr).cast(),
-                    (&mut x1s as *mut CUdeviceptr).cast(),
-                    (&mut x1g as *mut CUdeviceptr).cast(),
-                    (&mut b_arg as *mut i32).cast(),
-                    (&mut n_splits as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.post_norm_res_add_prenorm_quant,
-                            1,
-                            if has_next && use_lt_qkvg {
-                                b_pad128
-                            } else {
-                                b_u32
-                            },
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_post_norm_res_add_prenorm_quant(ff->next)",
-                    )?;
-                }
-            } else {
-                let mut br_ptr = self.branch_buf.ptr;
-                let mut w_ptr = lw.post_ff_ln;
-                let mut res_ptr = self.h_buf.ptr;
-                let mut eps = MG_EPS_POST_NORM;
-                let mut params: [*mut c_void; 4] = [
-                    (&mut br_ptr as *mut CUdeviceptr).cast(),
-                    (&mut w_ptr as *mut CUdeviceptr).cast(),
-                    (&mut res_ptr as *mut CUdeviceptr).cast(),
-                    (&mut eps as *mut f32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.post_norm_res_add,
-                            1,
-                            b_u32,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_post_norm_res_add_f32(ff)",
-                    )?;
+                    let mut br_ptr = self.branch_buf.ptr;
+                    let mut w_ptr = lw.post_ff_ln;
+                    let mut res_ptr = self.h_buf.ptr;
+                    let mut eps = MG_EPS_POST_NORM;
+                    let mut params: [*mut c_void; 4] = [
+                        (&mut br_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_ptr as *mut CUdeviceptr).cast(),
+                        (&mut res_ptr as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.post_norm_res_add,
+                                1,
+                                b_u32,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_post_norm_res_add_f32(ff)",
+                        )?;
+                    }
                 }
             }
 
@@ -1880,73 +1982,152 @@ impl SwaGqaDenseNvfp4Engine {
         } else if run_lm_head {
             // 3. Final standard RMSNorm (`centered = 0`, `eps = 1e-5`) on the LAST row `(b - 1)`
             let last_row_off = ((b - 1) * MG_D * 4) as u64;
-            {
-                let mut x_ptr = self.h_buf.ptr + last_row_off;
-                let mut w_ptr = self.final_norm.ptr;
-                let mut y_ptr = self.norm_buf.ptr;
-                let mut eps = MG_EPS_NORM;
-                let mut centered: i32 = 0;
-                let mut params: [*mut c_void; 5] = [
-                    (&mut x_ptr as *mut CUdeviceptr).cast(),
-                    (&mut w_ptr as *mut CUdeviceptr).cast(),
-                    (&mut y_ptr as *mut CUdeviceptr).cast(),
-                    (&mut eps as *mut f32).cast(),
-                    (&mut centered as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.rmsnorm,
-                            1,
-                            1,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_rmsnorm_f32(final)",
+            if let Some(ref alt) = self.alt_linear {
+                if alt.has_native_head() {
+                    alt.record_native_lm_head_last_row_on_stream(
+                        stream,
+                        self.h_buf.ptr + last_row_off,
+                        self.final_norm.ptr,
+                        self.logits_buf.ptr,
                     )?;
+                } else {
+                    {
+                        let mut x_ptr = self.h_buf.ptr + last_row_off;
+                        let mut w_ptr = self.final_norm.ptr;
+                        let mut y_ptr = self.norm_buf.ptr;
+                        let mut eps = MG_EPS_NORM;
+                        let mut centered: i32 = 0;
+                        let mut params: [*mut c_void; 5] = [
+                            (&mut x_ptr as *mut CUdeviceptr).cast(),
+                            (&mut w_ptr as *mut CUdeviceptr).cast(),
+                            (&mut y_ptr as *mut CUdeviceptr).cast(),
+                            (&mut eps as *mut f32).cast(),
+                            (&mut centered as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    self.fns.rmsnorm,
+                                    1,
+                                    1,
+                                    1,
+                                    256,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    params.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "mg_rmsnorm_f32(final)",
+                            )?;
+                        }
+                    }
+                    {
+                        let mut w_ptr = self.lm_head.weight.ptr;
+                        let mut s_ptr = self.lm_head.scale.ptr;
+                        let mut sc2 = self.lm_head.scale2;
+                        let mut x_ptr = self.norm_buf.ptr;
+                        let mut lg_ptr = self.logits_buf.ptr;
+                        let mut lm_swiz = self.lm_head.is_swiz_i32();
+                        let mut params: [*mut c_void; 6] = [
+                            (&mut w_ptr as *mut CUdeviceptr).cast(),
+                            (&mut s_ptr as *mut CUdeviceptr).cast(),
+                            (&mut sc2 as *mut f32).cast(),
+                            (&mut x_ptr as *mut CUdeviceptr).cast(),
+                            (&mut lg_ptr as *mut CUdeviceptr).cast(),
+                            (&mut lm_swiz as *mut i32).cast(),
+                        ];
+                        let grid_x = (MG_VOCAB as u32).div_ceil(4);
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    self.fns.lm_head_softcap,
+                                    grid_x,
+                                    1,
+                                    1,
+                                    128,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    params.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "mg_nvfp4_lm_head_softcap_f32",
+                            )?;
+                        }
+                    }
                 }
-            }
+            } else {
+                {
+                    let mut x_ptr = self.h_buf.ptr + last_row_off;
+                    let mut w_ptr = self.final_norm.ptr;
+                    let mut y_ptr = self.norm_buf.ptr;
+                    let mut eps = MG_EPS_NORM;
+                    let mut centered: i32 = 0;
+                    let mut params: [*mut c_void; 5] = [
+                        (&mut x_ptr as *mut CUdeviceptr).cast(),
+                        (&mut w_ptr as *mut CUdeviceptr).cast(),
+                        (&mut y_ptr as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut centered as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.rmsnorm,
+                                1,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_rmsnorm_f32(final)",
+                        )?;
+                    }
+                }
 
-            // 4. LM Head + output_multiplier + tanh softcap(20.0)
-            {
-                let mut w_ptr = self.lm_head.weight.ptr;
-                let mut s_ptr = self.lm_head.scale.ptr;
-                let mut sc2 = self.lm_head.scale2;
-                let mut x_ptr = self.norm_buf.ptr;
-                let mut lg_ptr = self.logits_buf.ptr;
-                let mut lm_swiz = self.lm_head.is_swiz_i32();
-                let mut params: [*mut c_void; 6] = [
-                    (&mut w_ptr as *mut CUdeviceptr).cast(),
-                    (&mut s_ptr as *mut CUdeviceptr).cast(),
-                    (&mut sc2 as *mut f32).cast(),
-                    (&mut x_ptr as *mut CUdeviceptr).cast(),
-                    (&mut lg_ptr as *mut CUdeviceptr).cast(),
-                    (&mut lm_swiz as *mut i32).cast(),
-                ];
-                let grid_x = (MG_VOCAB as u32).div_ceil(4);
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.lm_head_softcap,
-                            grid_x,
-                            1,
-                            1,
-                            128,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_nvfp4_lm_head_softcap_f32",
-                    )?;
+                // 4. LM Head + output_multiplier + tanh softcap(20.0)
+                {
+                    let mut w_ptr = self.lm_head.weight.ptr;
+                    let mut s_ptr = self.lm_head.scale.ptr;
+                    let mut sc2 = self.lm_head.scale2;
+                    let mut x_ptr = self.norm_buf.ptr;
+                    let mut lg_ptr = self.logits_buf.ptr;
+                    let mut lm_swiz = self.lm_head.is_swiz_i32();
+                    let mut params: [*mut c_void; 6] = [
+                        (&mut w_ptr as *mut CUdeviceptr).cast(),
+                        (&mut s_ptr as *mut CUdeviceptr).cast(),
+                        (&mut sc2 as *mut f32).cast(),
+                        (&mut x_ptr as *mut CUdeviceptr).cast(),
+                        (&mut lg_ptr as *mut CUdeviceptr).cast(),
+                        (&mut lm_swiz as *mut i32).cast(),
+                    ];
+                    let grid_x = (MG_VOCAB as u32).div_ceil(4);
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.lm_head_softcap,
+                                grid_x,
+                                1,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_nvfp4_lm_head_softcap_f32",
+                        )?;
+                    }
                 }
             }
 

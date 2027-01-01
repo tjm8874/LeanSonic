@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13628,
-  "module_count": 248,
+  "theorem_count": 13662,
+  "module_count": 249,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1658,7 +1658,18 @@
     "Q38_MAX_CONCURRENT_SLOTS_1713_SSOT",
     "Q38_MIN_SLOT_CTX_1713_SSOT",
     "Q38_QSA_PTR_TABLE_STRIDE_1713_SSOT",
-    "Q38_BURST_COALESCE_MICROS_1713_SSOT"
+    "Q38_BURST_COALESCE_MICROS_1713_SSOT",
+    "FITQ2_TILE_DIM_1726_SSOT",
+    "FITQ2_TILE_VALS_1726_SSOT",
+    "FITQ2_A8_BLOCK_1726_SSOT",
+    "FITQ2_ALIGN_BYTES_1726_SSOT",
+    "FITQ2_SHARD_ALIGN_BYTES_1726_SSOT",
+    "FITQ2_NUM_CODES_1726_SSOT",
+    "FITQ2_MAX_ROT_IN_1726_SSOT",
+    "FITQ2_MAX_INLINE_ROT_OUT_1726_SSOT",
+    "FITQ2_IMMA_M16_TILE_1726_SSOT",
+    "FITQ2_IMMA_MT64_TILE_1726_SSOT",
+    "MG_FITQ2_CORE_WEIGHTS_1726_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
@@ -2044,6 +2055,10 @@
     "kQ38MaxConcurrentSlots1713",
     "kQ38Q4GemmB16TileGroups1713",
     "kQ38QsaPtrTableStride1713",
+    "kFitq2TileDim1726",
+    "kFitq2A8Block1726",
+    "kFitq2ImmaM16StrideU32_1726",
+    "kFitq2ImmaMt64StrideU32_1726",
     "kNcMoeDedupMaxGroupK1680",
     "kNcMoeDedupMaxGroupsB16_1680",
     "kNcNvfp4B16SmemTileSb1680"

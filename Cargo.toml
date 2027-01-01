@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/leansonic-fitq2",
     "crates/leansonic-core",
     "crates/leansonic-lean-ffi",
     "crates/leansonic-tuner",

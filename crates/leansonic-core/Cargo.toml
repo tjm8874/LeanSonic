@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Minimalist Lean 4-verified Blackwell LLM inference runtime core (Inkling-2 & Qwen3.8/4)"
 
 [dependencies]
+leansonic-fitq2 = { path = "../leansonic-fitq2" }
 
 [features]
 nvtx = []

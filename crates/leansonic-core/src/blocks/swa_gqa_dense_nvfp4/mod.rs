@@ -72,6 +72,7 @@ use crate::pattern_extrap::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+pub mod alt_linear_1726;
 pub mod dflash2_nvfp4;
 use crate::cublaslt_nvfp4::{swizzle_nvfp4_scales_host, CublasLtNvfp4};
 pub use crate::swa_checkpoints::{
@@ -1404,6 +1405,7 @@ pub struct SwaGqaDenseNvfp4Engine {
     pub(crate) final_norm: DeviceBuf,
     pub(crate) lm_head: Nvfp4WeightGpu,
     layers: Vec<MgLayerWeightLoc>,
+    pub(crate) alt_linear: Option<Box<alt_linear_1726::MgAltLinearBackend>>,
     resident_layers: usize,
     use_host_mapped: bool,
     offload_stager: Option<MgOffloadStager>,
@@ -1836,8 +1838,15 @@ impl SwaGqaDenseNvfp4Engine {
             .unwrap_or(0);
         let ctx = CudaContextHandle::init(device_ordinal)?;
         let fns = MgKernelFns::compile(&ctx, cuda_src)?;
-        let st = ShardedSafeTensors::open_dir(dir)
-            .map_err(|e| format!("ShardedSafeTensors::open_dir: {e}"))?;
+        let is_alt_1726 = alt_linear_1726::is_fitq2_mg_dir(dir);
+        let st_opt = if is_alt_1726 {
+            None
+        } else {
+            Some(
+                ShardedSafeTensors::open_dir(dir)
+                    .map_err(|e| format!("ShardedSafeTensors::open_dir: {e}"))?,
+            )
+        };
         let decimal_table_1675 = {
             let tok_path = dir.join("tokenizer.json");
             if tok_path.exists() {
@@ -1866,13 +1875,6 @@ impl SwaGqaDenseNvfp4Engine {
             Some("0") => false,
             _ => total_vram > 0 && total_vram < MG_16GB_TIER_THRESHOLD_BYTES_SSOT,
         };
-
-        let final_norm_tv = st
-            .get("model.language_model.norm.weight")
-            .ok_or("missing model.language_model.norm.weight")?;
-        let final_norm = DeviceBuf::from_host_bytes(&ctx, final_norm_tv.data)?;
-        let lm_head =
-            Nvfp4WeightGpu::load_with_swiz_unified(&ctx, &st, "lm_head", make_swiz, unified_swiz)?;
 
         // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, auto-ON on 16 GB recipe when `max_ctx > 4096`)
         // for 13 Global NoPE layers (#1241, #1293); computed up front so `#1661` knows exact `gpu_full_cap`.
@@ -1908,69 +1910,140 @@ impl SwaGqaDenseNvfp4Engine {
             None => max_ctx,
         };
 
-        // Plan A (#1293) + #1661: compute exact resident layers from real free VRAM AFTER `lm_head`,
-        // accounting for `want_dflash2` (`52/52` resident on 16 GB when `--spec 0`!) and `planned_slots`
-        // (`37/52` resident at `C = 16` + `DFlash-2` with `0 OOM`).
-        let free_after_lm_head = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
-        let layer_bytes_est = if unified_swiz {
-            MG_LAYER_UNIFIED_BYTES_SSOT
-        } else {
-            MG_LAYER_UNIFIED_BYTES_SSOT + 30_408_704
-        };
-        let reserve_1661 = crate::generated_low_ir::mg_16gb_reserve_bytes_1661_ir(
-            u64::from(want_dflash2),
-            planned_slots.max(1) as u64,
-            gpu_full_cap as u64,
-        );
-        let resident_layers = if let Ok(v) = std::env::var("LEANSONIC_MG_RESIDENT_LAYERS") {
-            v.parse::<usize>().unwrap_or(MG_LAYERS).min(MG_LAYERS)
-        } else if force_16gb_recipe {
-            mg_16gb_auto_resident_layers_1293_ir(
-                free_after_lm_head as u64,
-                layer_bytes_est as u64,
-                reserve_1661,
-                MG_LAYERS as u64,
-            ) as usize
-        } else {
-            MG_LAYERS
-        };
-        let use_host_mapped = match std::env::var("LEANSONIC_MG_HOST_MAPPED").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => mg_use_host_mapped_16gb_1293_ir(
-                total_vram as u64,
-                force_16gb_recipe,
-                resident_layers as u64,
-            ),
-        };
-        let embed_tokens = if use_host_mapped {
-            Nvfp4WeightGpu::load_mapped(&ctx, &st, "model.language_model.embed_tokens")?
-        } else {
-            Nvfp4WeightGpu::load(&ctx, &st, "model.language_model.embed_tokens")?
-        };
-
-        let mut layers = Vec::with_capacity(MG_LAYERS);
-        let mut weight_bytes =
-            embed_tokens.vram_bytes() + final_norm.byte_len + lm_head.vram_bytes();
-        let mut max_offload_blob_bytes = 0usize;
-        for l in 0..MG_LAYERS {
-            if l < resident_layers {
-                let lw = MgLayerWeightsGpu::load(&ctx, &st, l, make_swiz, unified_swiz)?;
-                weight_bytes += lw.vram_bytes();
-                layers.push(MgLayerWeightLoc::Resident(Box::new(lw)));
+        let (
+            embed_tokens,
+            final_norm,
+            lm_head,
+            layers,
+            alt_linear,
+            resident_layers,
+            use_host_mapped,
+            offload_stager,
+            weight_bytes,
+        ) = if is_alt_1726 {
+            let use_host_mapped = match std::env::var("LEANSONIC_MG_HOST_MAPPED").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => {
+                    force_16gb_recipe
+                        || alt_linear_1726::default_fitq2_host_mapped_embed(total_vram)
+                }
+            };
+            let alt_chunk_hint = if let Ok(v) = std::env::var("LEANSONIC_MG_MAX_CHUNK") {
+                (v.parse::<usize>().unwrap_or(512).clamp(MG_MAX_CHUNK, 2048) / 64) * 64
+            } else if force_16gb_recipe {
+                512
             } else {
-                let off = MgOffloadedLayerHost::load(&ctx, &st, l, make_swiz, unified_swiz)?;
-                weight_bytes += off.vram_bytes();
-                max_offload_blob_bytes = max_offload_blob_bytes.max(off.blob.byte_len);
-                layers.push(MgLayerWeightLoc::Offloaded(Box::new(off)));
-            }
-        }
-        let offload_stager = if resident_layers < MG_LAYERS {
-            let stager = MgOffloadStager::new(&ctx, max_offload_blob_bytes)?;
-            weight_bytes += stager.vram_bytes();
-            Some(stager)
+                2048
+            };
+            let (alt_be, emb, fn_buf, lm) = alt_linear_1726::MgAltLinearBackend::load(
+                &ctx,
+                dir,
+                alt_chunk_hint,
+                use_host_mapped,
+                make_swiz,
+                unified_swiz,
+            )?;
+            let wb = emb.vram_bytes()
+                + fn_buf.byte_len
+                + lm.vram_bytes()
+                + alt_be.core_weight_vram_bytes();
+            (
+                emb,
+                fn_buf,
+                lm,
+                Vec::new(),
+                Some(Box::new(alt_be)),
+                MG_LAYERS,
+                use_host_mapped,
+                None,
+                wb,
+            )
         } else {
-            None
+            let st = st_opt.as_ref().unwrap();
+            let final_norm_tv = st
+                .get("model.language_model.norm.weight")
+                .ok_or("missing model.language_model.norm.weight")?;
+            let final_norm = DeviceBuf::from_host_bytes(&ctx, final_norm_tv.data)?;
+            let lm_head = Nvfp4WeightGpu::load_with_swiz_unified(
+                &ctx,
+                st,
+                "lm_head",
+                make_swiz,
+                unified_swiz,
+            )?;
+            let free_after_lm_head = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+            let layer_bytes_est = if unified_swiz {
+                MG_LAYER_UNIFIED_BYTES_SSOT
+            } else {
+                MG_LAYER_UNIFIED_BYTES_SSOT + 30_408_704
+            };
+            let reserve_1661 = crate::generated_low_ir::mg_16gb_reserve_bytes_1661_ir(
+                u64::from(want_dflash2),
+                planned_slots.max(1) as u64,
+                gpu_full_cap as u64,
+            );
+            let resident_layers = if let Ok(v) = std::env::var("LEANSONIC_MG_RESIDENT_LAYERS") {
+                v.parse::<usize>().unwrap_or(MG_LAYERS).min(MG_LAYERS)
+            } else if force_16gb_recipe {
+                mg_16gb_auto_resident_layers_1293_ir(
+                    free_after_lm_head as u64,
+                    layer_bytes_est as u64,
+                    reserve_1661,
+                    MG_LAYERS as u64,
+                ) as usize
+            } else {
+                MG_LAYERS
+            };
+            let use_host_mapped = match std::env::var("LEANSONIC_MG_HOST_MAPPED").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => mg_use_host_mapped_16gb_1293_ir(
+                    total_vram as u64,
+                    force_16gb_recipe,
+                    resident_layers as u64,
+                ),
+            };
+            let embed_tokens = if use_host_mapped {
+                Nvfp4WeightGpu::load_mapped(&ctx, st, "model.language_model.embed_tokens")?
+            } else {
+                Nvfp4WeightGpu::load(&ctx, st, "model.language_model.embed_tokens")?
+            };
+
+            let mut layers = Vec::with_capacity(MG_LAYERS);
+            let mut weight_bytes =
+                embed_tokens.vram_bytes() + final_norm.byte_len + lm_head.vram_bytes();
+            let mut max_offload_blob_bytes = 0usize;
+            for l in 0..MG_LAYERS {
+                if l < resident_layers {
+                    let lw = MgLayerWeightsGpu::load(&ctx, st, l, make_swiz, unified_swiz)?;
+                    weight_bytes += lw.vram_bytes();
+                    layers.push(MgLayerWeightLoc::Resident(Box::new(lw)));
+                } else {
+                    let off = MgOffloadedLayerHost::load(&ctx, st, l, make_swiz, unified_swiz)?;
+                    weight_bytes += off.vram_bytes();
+                    max_offload_blob_bytes = max_offload_blob_bytes.max(off.blob.byte_len);
+                    layers.push(MgLayerWeightLoc::Offloaded(Box::new(off)));
+                }
+            }
+            let offload_stager = if resident_layers < MG_LAYERS {
+                let stager = MgOffloadStager::new(&ctx, max_offload_blob_bytes)?;
+                weight_bytes += stager.vram_bytes();
+                Some(stager)
+            } else {
+                None
+            };
+            (
+                embed_tokens,
+                final_norm,
+                lm_head,
+                layers,
+                None,
+                resident_layers,
+                use_host_mapped,
+                offload_stager,
+                weight_bytes,
+            )
         };
 
         let full_kv_bytes = gpu_full_cap * MG_KV_DIM * 2;
@@ -2281,6 +2354,7 @@ impl SwaGqaDenseNvfp4Engine {
             final_norm,
             lm_head,
             layers,
+            alt_linear,
             resident_layers,
             use_host_mapped,
             offload_stager,

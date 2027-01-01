@@ -885,6 +885,57 @@ impl SwaGqaDenseNvfp4Engine {
         self.prefill_slot(0, tokens)
     }
 
+    /// Runs a single teacher-forced / greedy `M = 1` forward step on `tok` (computing full
+    /// `MG_VOCAB = 202,048` logits into `self.logits_buf`) and returns the greedy next token (`#1726` `eval-kld`).
+    pub fn forward_greedy_token(&mut self, tok: u32) -> Result<u32, String> {
+        let _ = self.ctx.bind_current();
+        if !mg_pos_fits_ctx_1236_ir(self.pos as u64, 1, self.max_ctx as u64) {
+            return Err(format!(
+                "forward_greedy_token: pos {} + 1 exceeds max_ctx {}",
+                self.pos, self.max_ctx
+            ));
+        }
+        let seed = [tok as i32, self.pos as i32];
+        let seed_bytes = unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
+        self.step_meta.copy_from_host_bytes_fenced(seed_bytes)?;
+        if self.basin_cfg.is_some() {
+            let fseed = [tok as i32, self.full_pos as i32];
+            let fbytes = unsafe { core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8) };
+            self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+        }
+        if self.use_graph && self.decode_graph.is_none() {
+            let graph = CapturedGraphExec::capture(&self.ctx, |stream| {
+                self.record_forward_on_stream(stream, 1, -1, 0, true, 1)
+            })?;
+            self.decode_graph = Some(graph);
+        }
+        if let Some(ref graph) = self.decode_graph {
+            graph.replay()?;
+        } else {
+            self.record_forward_on_stream(self.ctx.compute_stream, 1, -1, 0, true, 1)?;
+        }
+        self.ctx.sync_compute()?;
+        self.pos += 1;
+        self.full_pos += 1;
+        self.written_high_water = self.written_high_water.max(self.pos);
+        if let Some(p0) = self.slot_pos.first_mut() {
+            *p0 = self.pos;
+        }
+        if let Some(fp0) = self.slot_full_pos.first_mut() {
+            *fp0 = self.full_pos;
+        }
+        let mut meta = [0i32; 2];
+        let meta_bytes =
+            unsafe { core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast::<u8>(), 8) };
+        self.step_meta.copy_to_host_bytes(meta_bytes)?;
+        Ok(meta[0] as u32)
+    }
+
+    /// Reads the last computed `[MG_VOCAB = 202,048]` `F32` logits vector to host (`#1726` `eval-kld`).
+    pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
+        self.read_slot0_logits_1685()
+    }
+
     #[allow(dead_code)]
     pub(super) fn _prefill_tokens_unused(&mut self, tokens: &[u32]) -> Result<u32, String> {
         if !mg_non_empty_1236_ir(tokens.len() as u64) {
