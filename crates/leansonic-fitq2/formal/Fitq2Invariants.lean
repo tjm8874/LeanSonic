@@ -241,4 +241,23 @@ theorem mg_fitq2_16gb_full_52_layer_residency_budget :
     12183 < 15384 := by
   decide
 
+/-- Issue `#1748`: Group compatibility predicate for sharing one input `RHT + A8` quantization pass.
+    Requires identical `k_cols`, identical `rot_in`, and (whenever `rot_in > 1`) matching input sign vectors. -/
+def fitq2GroupCompat (k0 r0 k1 r1 : Nat) (signsMatch : Bool) : Bool :=
+  (k1 == k0) && (r1 == r0) && (decide (r0 ≤ 1) || signsMatch)
+
+theorem fitq2_group_compat_rejects_sign_mismatch (k0 r0 k1 r1 : Nat) (hRot : 1 < r0) :
+    fitq2GroupCompat k0 r0 k1 r1 false = false := by
+  unfold fitq2GroupCompat
+  have hNotLe : ¬(r0 ≤ 1) := by omega
+  simp [hNotLe]
+
+theorem fitq2_group_compat_admits_matching (k0 r0 : Nat) (signsMatch : Bool)
+    (hOk : r0 ≤ 1 ∨ signsMatch = true) :
+    fitq2GroupCompat k0 r0 k0 r0 signsMatch = true := by
+  unfold fitq2GroupCompat
+  cases hOk with
+  | inl hle => simp [hle]
+  | inr hs => simp [hs]
+
 end Fitq2Formal

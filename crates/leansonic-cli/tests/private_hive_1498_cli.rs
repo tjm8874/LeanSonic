@@ -896,10 +896,31 @@ fn e2e_hive_phase2_multihost_distinct_boot_id_never_steals_active_lease() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+fn install_mock_df_shim(dir: &std::path::Path) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = dir.join("mock_df_bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir mock_df_bin");
+    let df_path = bin_dir.join("df");
+    fs::write(
+        &df_path,
+        "#!/bin/sh\nprintf 'Filesystem 1048576-blocks Used Available Capacity Mounted-on\\n/dev/mock 100000 95000 %s 95%% /\\n' \"${MOCK_DF_AVAIL_MIB:-4096}\"\n",
+    )
+    .expect("write mock df");
+    let mut perms = fs::metadata(&df_path).expect("meta df").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&df_path, perms).expect("chmod df");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let patched_path = format!("{}:{orig_path}", bin_dir.display());
+    (bin_dir, patched_path)
+}
+
 #[test]
 fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     let dir = fresh_tmp_dir("p3_idle_15m");
     let ledger = dir.join("ledger");
+    #[cfg(unix)]
+    let (_mock_bin, mock_path) = install_mock_df_shim(&dir);
 
     // 1. Plan Wave 2 (8 exact candidates) cleanly
     let plan = Command::new(leansonic_bin())
@@ -922,23 +943,29 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     let plan_out = String::from_utf8_lossy(&plan.stdout);
     assert!(plan_out.contains("candidates=8"), "got: {plan_out}");
 
-    // 2a. `#1525` Real Red->Green CLI repro: trigger=900s, interval=900s, max_cycles=1 MUST NOT bypass at t=0s!
-    let watch_900 = Command::new(leansonic_bin())
-        .args([
-            "hive",
-            "watch",
-            "--ledger",
-            ledger.to_str().unwrap(),
-            "--allow-gpus",
-            "0",
-            "--idle-trigger-secs",
-            "900",
-            "--interval-secs",
-            "900",
-            "--max-cycles",
-            "1",
-            "--dry-run",
-        ])
+    // 2a. `#1525` + `#1747` Real Red->Green CLI repro: pin deterministic free disk space (`4096 MiB`)
+    //     so host disk pressure never masks the idle-streak assertion.
+    let mut cmd_900 = Command::new(leansonic_bin());
+    cmd_900.args([
+        "hive",
+        "watch",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--allow-gpus",
+        "0",
+        "--idle-trigger-secs",
+        "900",
+        "--interval-secs",
+        "900",
+        "--max-cycles",
+        "1",
+        "--dry-run",
+    ]);
+    #[cfg(unix)]
+    cmd_900
+        .env("PATH", &mock_path)
+        .env("MOCK_DF_AVAIL_MIB", "4096");
+    let watch_900 = cmd_900
         .output()
         .expect("run hive watch --idle-trigger-secs 900 --interval-secs 900 --max-cycles 1");
     assert!(
@@ -957,22 +984,27 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     );
 
     // 2b. `#1525` Real wall-clock test: trigger=2s, interval=1s, max_cycles=2 (~1s elapsed) MUST reject
-    let watch_short = Command::new(leansonic_bin())
-        .args([
-            "hive",
-            "watch",
-            "--ledger",
-            ledger.to_str().unwrap(),
-            "--allow-gpus",
-            "0",
-            "--idle-trigger-secs",
-            "2",
-            "--interval-secs",
-            "1",
-            "--max-cycles",
-            "2",
-            "--dry-run",
-        ])
+    let mut cmd_short = Command::new(leansonic_bin());
+    cmd_short.args([
+        "hive",
+        "watch",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--allow-gpus",
+        "0",
+        "--idle-trigger-secs",
+        "2",
+        "--interval-secs",
+        "1",
+        "--max-cycles",
+        "2",
+        "--dry-run",
+    ]);
+    #[cfg(unix)]
+    cmd_short
+        .env("PATH", &mock_path)
+        .env("MOCK_DF_AVAIL_MIB", "4096");
+    let watch_short = cmd_short
         .output()
         .expect("run hive watch --idle-trigger-secs 2 --interval-secs 1 --max-cycles 2");
     assert!(
@@ -989,22 +1021,27 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     // 2c. Real wall-clock trigger: trigger=2s, interval=1s, max_cycles=4 (~3s elapsed):
     //     Cycle 1 (0s: 0/2s), Cycle 2 (1s: 1/2s), Cycle 3 (2s: 2/2s -> RELEASED PROBE + reset),
     //     Cycle 4 (3s: post-reset first sample 0/2s) => admitted=1, skipped_idle_streak=3!
-    let watch = Command::new(leansonic_bin())
-        .args([
-            "hive",
-            "watch",
-            "--ledger",
-            ledger.to_str().unwrap(),
-            "--allow-gpus",
-            "0",
-            "--idle-trigger-secs",
-            "2",
-            "--interval-secs",
-            "1",
-            "--max-cycles",
-            "4",
-            "--dry-run",
-        ])
+    let mut cmd_watch = Command::new(leansonic_bin());
+    cmd_watch.args([
+        "hive",
+        "watch",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--allow-gpus",
+        "0",
+        "--idle-trigger-secs",
+        "2",
+        "--interval-secs",
+        "1",
+        "--max-cycles",
+        "4",
+        "--dry-run",
+    ]);
+    #[cfg(unix)]
+    cmd_watch
+        .env("PATH", &mock_path)
+        .env("MOCK_DF_AVAIL_MIB", "4096");
+    let watch = cmd_watch
         .output()
         .expect("run hive watch --idle-trigger-secs 2 --interval-secs 1 --max-cycles 4");
     assert!(
@@ -1052,6 +1089,94 @@ fn e2e_hive_phase3_15min_idle_trigger_wave2_and_systemd_unit() {
     );
     assert!(unit_txt.contains("--forever"), "unit={unit_txt}");
     assert!(unit_txt.contains("--auto-replan wave2"), "unit={unit_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_hive_phase3_disk_floor_boundary_1747() {
+    let dir = fresh_tmp_dir("p3_disk_floor_1747");
+    let ledger = dir.join("ledger");
+    let (_mock_bin, mock_path) = install_mock_df_shim(&dir);
+
+    let plan = Command::new(leansonic_bin())
+        .args([
+            "hive",
+            "plan",
+            "--wave2",
+            "--sku",
+            "5060ti",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run hive plan --wave2");
+    assert!(plan.status.success());
+
+    // Below the 2048 MiB Lean floor (`1308` and `2047` MiB): guard rejects before idle streak.
+    for low_mib in ["1308", "2047"] {
+        let out = Command::new(leansonic_bin())
+            .args([
+                "hive",
+                "watch",
+                "--ledger",
+                ledger.to_str().unwrap(),
+                "--allow-gpus",
+                "0",
+                "--idle-trigger-secs",
+                "900",
+                "--interval-secs",
+                "900",
+                "--max-cycles",
+                "1",
+                "--dry-run",
+            ])
+            .env("PATH", &mock_path)
+            .env("MOCK_DF_AVAIL_MIB", low_mib)
+            .output()
+            .expect("run hive watch low disk");
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("skipped_guard=1")
+                && txt.contains("skipped_idle_streak=0")
+                && txt.contains("admitted=0"),
+            "expected disk guard rejection at {low_mib} MiB: {txt}"
+        );
+    }
+
+    // At and above the exact 2048 MiB Lean floor (`2048` and `4096` MiB): reaches idle-streak check.
+    for ok_mib in ["2048", "4096"] {
+        let out = Command::new(leansonic_bin())
+            .args([
+                "hive",
+                "watch",
+                "--ledger",
+                ledger.to_str().unwrap(),
+                "--allow-gpus",
+                "0",
+                "--idle-trigger-secs",
+                "900",
+                "--interval-secs",
+                "900",
+                "--max-cycles",
+                "1",
+                "--dry-run",
+            ])
+            .env("PATH", &mock_path)
+            .env("MOCK_DF_AVAIL_MIB", ok_mib)
+            .output()
+            .expect("run hive watch sufficient disk");
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains("skipped_guard=0")
+                && txt.contains("skipped_idle_streak=1")
+                && txt.contains("admitted=0"),
+            "expected idle-streak evaluation at {ok_mib} MiB: {txt}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

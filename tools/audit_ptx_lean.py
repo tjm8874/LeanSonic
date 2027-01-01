@@ -611,19 +611,76 @@ def is_ptx_source(label: str, raw_src: str) -> bool:
     return label.endswith(".ptx") or bool(RE_PTX_HEADER.search(raw_src)) or bool(RE_PTX_ENTRY.search(raw_src))
 
 
+def _mask_ptx_comments_and_strings(raw_src: str) -> str:
+    """Mask `//...`, `/*...*/`, and string literals with spaces while preserving exact length and newlines (`#1750`)."""
+    out = list(raw_src)
+    n = len(out)
+    i = 0
+    while i < n:
+        ch = out[i]
+        if ch == "/" and i + 1 < n and out[i + 1] == "/":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and out[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and out[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if out[i] == "*" and i + 1 < n and out[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                if out[i] != "\n":
+                    out[i] = " "
+                i += 1
+            continue
+        if ch == '"':
+            out[i] = " "
+            i += 1
+            while i < n:
+                if out[i] == "\\" and i + 1 < n:
+                    if out[i] != "\n":
+                        out[i] = " "
+                    if out[i + 1] != "\n":
+                        out[i + 1] = " "
+                    i += 2
+                    continue
+                if out[i] == '"':
+                    out[i] = " "
+                    i += 1
+                    break
+                if out[i] != "\n":
+                    out[i] = " "
+                i += 1
+            continue
+        i += 1
+    return "".join(out)
+
+
 def split_ptx_entries(raw_src: str) -> list[tuple[str, str]]:
-    """Split compiled PTX text into `(entry_name, raw_body)` chunks (preserving `// @map_writer` annotations)."""
+    """Split compiled PTX text into `(entry_name, raw_body)` chunks (preserving `// @map_writer` annotations).
+
+    Scans entry headers and `{`/`}` nesting on a comment/string-masked copy that preserves exact
+    offsets and newlines (`#1750`), then slices `raw_src` so inline annotations remain intact.
+    """
     entries: list[tuple[str, str]] = []
-    n = len(raw_src)
-    for m in RE_PTX_ENTRY.finditer(raw_src):
+    masked = _mask_ptx_comments_and_strings(raw_src)
+    n = len(masked)
+    for m in RE_PTX_ENTRY.finditer(masked):
         name = m.group(1)
-        brace_open = raw_src.find("{", m.end())
+        brace_open = masked.find("{", m.end())
         if brace_open < 0:
             continue
         depth = 0
         i = brace_open
         while i < n:
-            ch = raw_src[i]
+            ch = masked[i]
             if ch == "{":
                 depth += 1
             elif ch == "}":
@@ -3047,6 +3104,149 @@ def run_self_test_1729() -> int:
             print(f"[FAIL] #1729 mutant `{mname}` was NOT caught!", file=sys.stderr)
             return 1
     print(f"[PASS] Inline PTX volatile + memory clobber self-test (#1729): 1 clean + {len(mutants_1729)} mutants verified (100% kill rate).")
+    return run_self_test_1750()
+
+
+def run_self_test_1750() -> int:
+    """Issue #1750 self-test: comments and string literals with unbalanced `{`/`}` must never
+    truncate or drop PTX `.entry` blocks passed to `audit_ptx_text`."""
+    comment_cases = [
+        ("none", ""),
+        ("line_close", "// }"),
+        ("block_close", "/* } */"),
+        ("line_open", "// {"),
+        ("block_open", "/* { */"),
+        ("block_note", "/* note */"),
+        ("line_pair", "// {}"),
+        ("string_braces", '.section .debug_str { .b8 "} {"; }'),
+    ]
+    for label, prefix in comment_cases:
+        if label == "string_braces":
+            src = (
+                ".visible .entry first() { ret; }\n"
+                '.visible .entry k() {\n  // @map_writer w0\n  /* "{" */ bar.sync 0, 33;\n  ret;\n}\n'
+            )
+        else:
+            src = (
+                ".visible .entry first() { ret; }\n"
+                f".visible .entry k() {{\n  {prefix}\n  bar.sync 0, 33;\n  ret;\n}}\n"
+            )
+        entries = split_ptx_entries(src)
+        names = [e[0] for e in entries]
+        if names != ["first", "k"]:
+            print(
+                f"[FAIL] #1750 split_ptx_entries({label}) returned {names}, expected ['first', 'k']",
+                file=sys.stderr,
+            )
+            return 1
+        errs = audit_ptx_text(f"repro_1750_{label}.ptx", src)
+        if not any("invalid bar.sync thread count 33" in e for e in errs):
+            print(
+                f"[FAIL] #1750 audit_ptx_text({label}) missed bar.sync 0, 33 violation: {errs}",
+                file=sys.stderr,
+            )
+            return 1
+
+    # Also verify pre-brace comments containing `{` and preserved `// @map_writer = ...` annotations
+    annotated = (
+        ".visible .entry first() { ret; }\n"
+        ".visible .entry k() /* { */ {\n"
+        "  .shared .align 4 .b8 smem[64];\n"
+        "  // @map_writer = w0\n"
+        "  st.shared.u32 [smem + 0], %r1;\n"
+        "  // }\n"
+        "  // @map_writer = w1\n"
+        "  st.shared.u32 [smem + 0], %r2;\n"
+        "  ret;\n"
+        "}\n"
+    )
+    ann_errs = audit_ptx_text("repro_1750_annotated.ptx", annotated)
+    if not any("same-phase SMEM write race" in e for e in ann_errs):
+        print(
+            f"[FAIL] #1750 audit_ptx_text(annotated) lost // @map_writer race detection: {ann_errs}",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Exhaustive 2,800 length-1..4 cluster-sync sequences through `audit_ptx_text` under all 4
+    # unbalanced-brace comment prefixes (`// }`, `/* } */`, `// {`, `/* { */`) matching Lean `clusterTraceSafe`.
+    dsm_ops: list[tuple[str, str]] = [
+        ("remote_w", "st.shared::cluster.u32 [%rd0], %r0;"),
+        ("local_w", "st.shared::cta.u32 [%rd0], %r0;"),
+        ("remote_r", "ld.shared::cluster.u32 %r1, [%rd0];"),
+        ("arrive", "barrier.cluster.arrive;"),
+        ("wait", "barrier.cluster.wait;"),
+        ("full_f", "fence.release.cluster;"),
+        ("narrow_f", "fence.release.sync_restrict::shared::cta.cluster;"),
+    ]
+
+    def _lean_cluster_trace_safe_1750(seq: tuple[int, ...]) -> bool:
+        pending_remote = False
+        in_flight = False
+        for idx in seq:
+            kind = dsm_ops[idx][0]
+            if kind == "local_w":
+                if in_flight:
+                    return False
+            elif kind == "remote_w":
+                if in_flight:
+                    return False
+                pending_remote = True
+            elif kind == "full_f":
+                pending_remote = False
+            elif kind == "arrive":
+                if pending_remote:
+                    return False
+                in_flight = True
+            elif kind == "wait":
+                in_flight = False
+        return True
+
+    def _iter_seqs_1750():
+        for a in range(7):
+            yield (a,)
+            for b in range(7):
+                yield (a, b)
+                for c in range(7):
+                    yield (a, b, c)
+                    for d in range(7):
+                        yield (a, b, c, d)
+
+    unbalanced_prefixes = ["// }", "/* } */", "// {", "/* { */"]
+    allowed_cnt = 0
+    rejected_cnt = 0
+    for seq in _iter_seqs_1750():
+        lean_ok = _lean_cluster_trace_safe_1750(seq)
+        if lean_ok:
+            allowed_cnt += 1
+        else:
+            rejected_cnt += 1
+        body_ins = "\n  ".join(dsm_ops[i][1] for i in seq)
+        for pref in unbalanced_prefixes:
+            ptx_mod = (
+                ".visible .entry first() { ret; }\n"
+                f".visible .entry k() {{\n  .reg .u32 %r<4>;\n  .reg .u64 %rd<2>;\n  {pref}\n  {body_ins}\n  ret;\n}}\n"
+            )
+            py_ok = len(audit_ptx_text("repro_1750_seq.ptx", ptx_mod)) == 0
+            if py_ok != lean_ok:
+                print(
+                    f"[FAIL] #1750 audit_ptx_text drift on prefix={pref!r} seq={[dsm_ops[i][0] for i in seq]}: "
+                    f"py_ok={py_ok} lean_ok={lean_ok}",
+                    file=sys.stderr,
+                )
+                return 1
+    if (allowed_cnt, rejected_cnt) != (2202, 598):
+        print(
+            f"[FAIL] #1750 unexpected Lean trace counts: {(allowed_cnt, rejected_cnt)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"[PASS] PTX comment/string brace-masking self-test (#1750): "
+        f"{len(comment_cases)} comment/string variants + @map_writer race + "
+        f"2,800x{len(unbalanced_prefixes)} cluster-sync traces (2202 allow / 598 reject == Lean) verified."
+    )
     return 0
 
 

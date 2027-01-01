@@ -328,12 +328,79 @@ theorem fitq2_imma_tile_m_1741_ir_matches_spec (mTokens : Nat) (_hBound : mToken
         show Nat.min u64MaxNat 32 = 32 by decide,
         show Nat.min u64MaxNat 64 = 64 by decide]
 
+def fitq2GroupCompat1748Spec (k0 r0 k1 r1 : Nat) (signsMatch : Bool) : Bool :=
+  (k1 == k0) && (r1 == r0) && (decide (r0 ≤ 1) || signsMatch)
+
+/-- Issue `#1748`: LowRustIR SSOT predicate for `Fitq2GpuGroup` matrix compatibility —
+    requires identical `k_cols`, identical `rot_in`, AND (whenever `rot_in > 1`) matching
+    input RHT sign-vector bytes (`signs_match = true`). -/
+def irFitq2GroupCompat1748Fn : FnDecl :=
+  { name := "fitq2_group_compat_1748_ir"
+    doc := "Issue #1748: true iff a candidate matrix can share an input RHT+A8 group (k_cols and rot_in match, and when rot_in > 1 input sign vectors match)."
+    params :=
+      [ ("k0", .u64)
+      , ("r0", .u64)
+      , ("k1", .u64)
+      , ("r1", .u64)
+      , ("signs_match", .bool) ]
+    body := .retBool
+      (.and (.eq (.var "k1") (.var "k0"))
+        (.and (.eq (.var "r1") (.var "r0"))
+          (.or (.le (.var "r0") (.lit 1)) (.var "signs_match")))) }
+
+/-- Issue `#1748` soundness: when input rotation is enabled (`r0 > 1`) and input sign vectors
+    differ (`signsMatch = false`), grouping is strictly rejected (`false`). -/
+theorem fitq2_group_compat_rejects_sign_mismatch_1748
+    (k0 r0 k1 r1 : Nat) (hRot : 1 < r0) :
+    fitq2GroupCompat1748Spec k0 r0 k1 r1 false = false := by
+  unfold fitq2GroupCompat1748Spec
+  have hNotLe : ¬(r0 ≤ 1) := by omega
+  simp [hNotLe]
+
+/-- Issue `#1748` completeness: when `k1 = k0`, `r1 = r0`, and either `r0 <= 1` or `signsMatch = true`,
+    grouping is admitted (`true`). -/
+theorem fitq2_group_compat_admits_matching_1748
+    (k0 r0 : Nat) (signsMatch : Bool) (hOk : r0 ≤ 1 ∨ signsMatch = true) :
+    fitq2GroupCompat1748Spec k0 r0 k0 r0 signsMatch = true := by
+  unfold fitq2GroupCompat1748Spec
+  cases hOk with
+  | inl hle => simp [hle]
+  | inr hs => simp [hs]
+
+theorem fitq2_group_compat_1748_ir_matches_spec
+    (k0 r0 k1 r1 : Nat) (signsMatch : Bool) :
+    let env : Env :=
+      { u64Val := fun s => match s with
+          | "k0" => k0 | "r0" => r0 | "k1" => k1 | "r1" => r1 | _ => 0
+        boolVal := fun s => match s with
+          | "signs_match" => signsMatch | _ => false }
+    evalBool env
+      (.and (.eq (.var "k1") (.var "k0"))
+        (.and (.eq (.var "r1") (.var "r0"))
+          (.or (.le (.var "r0") (.lit 1)) (.var "signs_match")))) =
+      fitq2GroupCompat1748Spec k0 r0 k1 r1 signsMatch := by
+  unfold fitq2GroupCompat1748Spec
+  simp only [evalBool, evalU64, show Nat.min u64MaxNat 1 = 1 by decide]
+  by_cases hk : k1 = k0 <;> by_cases hr : r1 = r0 <;> by_cases hle : r0 ≤ 1 <;>
+    cases signsMatch <;> simp [hk, hr, hle]
+
+/-- Standalone LowRustIR subset emitted directly to `crates/leansonic-fitq2/src/generated_fitq2_ssot.rs`
+    so the standalone crate remains 100% zero-dependency (`#1748`). -/
+def fitq2StandaloneCrateFns1748 : List FnDecl :=
+  [ irFitq2ImmaTileM1726Fn
+  , irFitq2ImmaTileM1741Fn
+  , irFitq2NeedsXor80_1726Fn
+  , irFitq2InlineRotOut1726Fn
+  , irFitq2GroupCompat1748Fn
+  ]
+
 def fitq2Resident1726Fns : List FnDecl :=
   [ irFitq2ImmaTileM1726Fn
   , irFitq2ImmaTileM1741Fn
   , irFitq2NeedsXor80_1726Fn
   , irFitq2InlineRotOut1726Fn
   , irMgFitq2HostMappedEmbed1726Fn
+  , irFitq2GroupCompat1748Fn
   ]
 
 end LeanSonic.Proofs.Fitq2Resident1726

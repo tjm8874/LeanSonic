@@ -259,4 +259,101 @@ theorem fp4_sqErr_sign_invariant (fmt : Fp4Format) (x : Int) (b : BitVec 4) :
   rw [fp4_sign_flip_symmetry]
   exact sqErr_neg x (decodeFp4X14 fmt b)
 
+/-! ## Issue `#1749`: Register-Level Integer Shift-and-Add (`FPMA`) for `E2M1 × E4M3`
+    Clean-room adaptation of TensorBridge (`arXiv:2612.39491`, CC BY 4.0 / Apache-2.0):
+    models exact register-level decomposition of microscaled `E2M1 (BitVec 4) × E4M3 (BitVec 8)`
+    into pure integer shift-and-add significand + unbiased exponent addition (zero multiplier /
+    zero SMEM LUT) and proves exact equivalence to full product decoding over ALL `16 × 256` pairs. -/
+
+/-- Exact `2×` integer magnitude of `E2M1` (`{0, 0.5, 1, 1.5, 2, 3, 4, 6} × 2 = {0, 1, 2, 3, 4, 6, 8, 12}`). -/
+def decodeE2m1MagX2 (mag : BitVec 3) : Nat :=
+  match mag.toNat with
+  | 0 => 0
+  | 1 => 1
+  | 2 => 2
+  | 3 => 3
+  | 4 => 4
+  | 5 => 6
+  | 6 => 8
+  | _ => 12
+
+/-- Exact `8×` significand of finite `E4M3` (`BitVec 8`):
+    - Subnormal (`exp == 0`): significand `= mant` (`0..7`), effective biased exponent `= 1`.
+    - Normal (`exp > 0`): significand `= 8 + mant` (`8..15`), effective biased exponent `= exp`. -/
+def decodeE4m3SigX8 (s : BitVec 8) : Nat :=
+  let exp := (s.toNat / 8) % 16
+  let mant := s.toNat % 8
+  if exp == 0 then mant else 8 + mant
+
+/-- Effective biased exponent of `E4M3` (`1` for subnormal `exp == 0`, else `exp`). -/
+def decodeE4m3EffExp (s : BitVec 8) : Nat :=
+  let exp := (s.toNat / 8) % 16
+  if exp == 0 then 1 else exp
+
+/-- Reference exact signed significand product `(sign, |sig|, effExp)` for `E2M1 × E4M3`
+    on the `16×` integer significand grid (`2×` from `E2M1` × `8×` from `E4M3`). -/
+def refMulE2m1E4m3 (w : BitVec 4) (s : BitVec 8) : Bool × Nat × Nat :=
+  let sign := xor (w.getLsbD 3) (s.getLsbD 7)
+  let wMag := decodeE2m1MagX2 (w.setWidth 3)
+  let sSig := decodeE4m3SigX8 s
+  (sign, wMag * sSig, decodeE4m3EffExp s)
+
+/-- Register-level integer shift-and-add (`FPMA`) significand multiply for `E2M1 × E4M3`:
+    replaces arbitrary integer multiplication with at most ONE shift + ONE add (`<< 1`, `<< 2`,
+    `<< 3`, plus at most one shifted add for `{3, 6, 12}`), matching `TensorBridge` register lowering. -/
+def fpmaShiftAddMag (wMagCode : BitVec 3) (sSig : Nat) : Nat :=
+  match wMagCode.toNat with
+  | 0 => 0
+  | 1 => sSig
+  | 2 => sSig <<< 1
+  | 3 => (sSig <<< 1) + sSig
+  | 4 => sSig <<< 2
+  | 5 => (sSig <<< 2) + (sSig <<< 1)
+  | 6 => sSig <<< 3
+  | _ => (sSig <<< 3) + (sSig <<< 2)
+
+/-- Full register-level `FPMA` transform `(sign, sig, effExp)` for `E2M1 × E4M3`. -/
+def fpmaShiftAddE2m1E4m3 (w : BitVec 4) (s : BitVec 8) : Bool × Nat × Nat :=
+  let sign := xor (w.getLsbD 3) (s.getLsbD 7)
+  let sSig := decodeE4m3SigX8 s
+  (sign, fpmaShiftAddMag (w.setWidth 3) sSig, decodeE4m3EffExp s)
+
+private theorem fpmaShiftAddMag_eq_mul (m : BitVec 3) (sig : Nat) :
+    fpmaShiftAddMag m sig = decodeE2m1MagX2 m * sig := by
+  have hm : m.toNat < 8 := m.isLt
+  unfold fpmaShiftAddMag decodeE2m1MagX2
+  match h : m.toNat, hm with
+  | 0, _ => simp
+  | 1, _ => simp
+  | 2, _ => simp [Nat.shiftLeft_eq]; omega
+  | 3, _ => simp [Nat.shiftLeft_eq]; omega
+  | 4, _ => simp [Nat.shiftLeft_eq]; omega
+  | 5, _ => simp [Nat.shiftLeft_eq]; omega
+  | 6, _ => simp [Nat.shiftLeft_eq]; omega
+  | 7, _ => simp [Nat.shiftLeft_eq]; omega
+  | n + 8, hlt => omega
+
+/-- **Theorem 12 (`fpma_shift_add_e2m1_e4m3_exact_1749`)**:
+    For ALL `16` `BitVec 4` (`E2M1`) weight codes and ALL `256` `BitVec 8` (`E4M3`) scale codes
+    (`4,096` combinations), register-level shift-and-add `fpmaShiftAddE2m1E4m3` matches the
+    reference product `refMulE2m1E4m3` with strictly `0` error (`0-ULP` bit-exact). -/
+theorem fpma_shift_add_e2m1_e4m3_exact_1749 (w : BitVec 4) (s : BitVec 8) :
+    fpmaShiftAddE2m1E4m3 w s = refMulE2m1E4m3 w s := by
+  unfold fpmaShiftAddE2m1E4m3 refMulE2m1E4m3
+  dsimp only
+  rw [fpmaShiftAddMag_eq_mul]
+
+/-- **Theorem 13 (`fpma_shift_add_sig_bounded_1749`)**:
+    Every `E2M1 × E4M3` shift-and-add significand fits strictly within `0..=180` (`<= 255`, 8-bit). -/
+theorem fpma_shift_add_sig_bounded_1749 (w : BitVec 4) (s : BitVec 8) :
+    (fpmaShiftAddE2m1E4m3 w s).2.1 ≤ 180 := by
+  rw [fpma_shift_add_e2m1_e4m3_exact_1749]
+  unfold refMulE2m1E4m3 decodeE4m3SigX8
+  have hw : decodeE2m1MagX2 (w.setWidth 3) ≤ 12 := by
+    unfold decodeE2m1MagX2
+    split <;> omega
+  have hs : (if ((s.toNat / 8) % 16 == 0) then s.toNat % 8 else 8 + s.toNat % 8) ≤ 15 := by
+    split <;> omega
+  exact Nat.le_trans (Nat.mul_le_mul hw hs) (by decide)
+
 end LeanSonic.Proofs.Fp4FormatEquiv
