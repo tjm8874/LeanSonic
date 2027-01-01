@@ -24,7 +24,7 @@ __device__ __forceinline__ void ldmatrix_x2_b16(uint32_t& r0, uint32_t& r1, cons
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
         : "=r"(r0), "=r"(r1)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void ldmatrix_x4_b16(
@@ -33,7 +33,7 @@ __device__ __forceinline__ void ldmatrix_x4_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8(
@@ -5459,14 +5459,14 @@ __device__ __forceinline__ void dmtp_ldmatrix_x4_b16(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void dmtp_ldmatrix_x2_b16(
     uint32_t& r0, uint32_t& r1, const void* ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(r0), "=r"(r1) : "r"(addr));
+                 : "=r"(r0), "=r"(r1) : "r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void dmtp_mma_m16n8k32_s8(
@@ -7134,7 +7134,7 @@ static __device__ __forceinline__ void df_cp_async_cg_16b_zfill(
     int src_bytes = pred ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
 }
 
 static __device__ __forceinline__ void df_ldmatrix_x4(
@@ -7143,7 +7143,7 @@ static __device__ __forceinline__ void df_ldmatrix_x4(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 static __device__ __forceinline__ void df_ldmatrix_x4_trans(
@@ -7152,7 +7152,7 @@ static __device__ __forceinline__ void df_ldmatrix_x4_trans(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) mg_df2_bf16_gemm_splitk(

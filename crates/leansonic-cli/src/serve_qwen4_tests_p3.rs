@@ -698,6 +698,7 @@ pub(super) fn bench_ram_bypass_single_flight_1112_abba() {
                 script_filter: None,
                 tool_enforcer: None,
                 grammar: None,
+                rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
                 reasoning_budget_tokens: None,
                 cancel: Arc::clone(&cancel),
                 events: ev_tx,
@@ -1406,6 +1407,7 @@ pub(super) fn memcheck_ram_bypass_single_flight_1112() {
                 script_filter: None,
                 tool_enforcer: None,
                 grammar: None,
+                rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
                 reasoning_budget_tokens: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 events: ev_tx,
@@ -4542,6 +4544,7 @@ pub(super) fn red_green_1210_q4_spec_tail_stop_and_budget_close() {
             forbid_thinking: false,
             has_static_allow_bitset: false,
             grammar: None,
+            rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
             turn_pipe: ServingTurnPipeline::with_optional_controls(
                 QwenDialect::new(in_thinking, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
                 budget,

@@ -1,7 +1,7 @@
 //! Offline fit of expert-specific scale boundaries against the preceding frame's rANS tables.
-const EXPERTS: usize = 128;
-const CONTEXTS: usize = 64;
-const SYMBOLS: usize = 256;
+const EXPERTS: usize = leansonic_core::generated_spec::INK2_SCALE_COND_EXPERTS_1738_SSOT;
+const CONTEXTS: usize = leansonic_core::generated_spec::INK2_SCALE_COND_CONTEXTS_1738_SSOT;
+const SYMBOLS: usize = leansonic_core::generated_spec::INK2_SCALE_COND_SYMBOLS_1738_SSOT;
 
 // For each symbol store the estimated cost of the lower bank minus the upper bank,
 // in 1/256 bits. A missing symbol gets half a frequency count for fitting only.

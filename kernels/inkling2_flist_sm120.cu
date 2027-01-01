@@ -2819,7 +2819,7 @@ __device__ __forceinline__ void flist_ldsm_x4_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(flist_smem_u32_ptr(p)));
+        : "r"(flist_smem_u32_ptr(p)) : "memory");
 }
 
 // Kernel 17a: Contiguous Sorted-Activation Gather for Predecoded `M128 × N128` TC MoE (`0-ULP`, Issue #418)

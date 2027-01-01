@@ -45,25 +45,38 @@ pub(crate) fn quoted(b: &[u8], mut i: usize) -> io::Result<(String, usize)> {
                     b'u' => {
                         let hi = parse_hex4(b, i + 1)?;
                         i += 4;
-                        let scalar = if (0xD800..=0xDBFF).contains(&hi) {
-                            if !b[i + 1..].starts_with(br"\u") {
+                        let hi_u64 = u64::from(hi);
+                        let scalar =
+                            if crate::generated_low_ir::utf16_is_high_surrogate_1739_ir(hi_u64) {
+                                if !b[i + 1..].starts_with(br"\u") {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "missing low surrogate",
+                                    ));
+                                }
+                                let lo = parse_hex4(b, i + 3)?;
+                                let lo_u64 = u64::from(lo);
+                                if !crate::generated_low_ir::utf16_is_low_surrogate_1739_ir(lo_u64)
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "invalid low surrogate",
+                                    ));
+                                }
+                                i += 6;
+                                crate::generated_low_ir::utf16_decode_surrogate_pair_1739_ir(
+                                    hi_u64, lo_u64,
+                                ) as u32
+                            } else if crate::generated_low_ir::utf16_is_bmp_non_surrogate_1739_ir(
+                                hi_u64,
+                            ) {
+                                u32::from(hi)
+                            } else {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
-                                    "missing low surrogate",
+                                    "unpaired low surrogate",
                                 ));
-                            }
-                            let lo = parse_hex4(b, i + 3)?;
-                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid low surrogate",
-                                ));
-                            }
-                            i += 6;
-                            0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
-                        } else {
-                            u32::from(hi)
-                        };
+                            };
                         out.push(char::from_u32(scalar).ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "invalid Unicode scalar")
                         })?);

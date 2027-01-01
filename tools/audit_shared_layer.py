@@ -209,6 +209,24 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
     missing_pipeline: list[str] = []
     missing_budget_enforcement: list[str] = []
     standalone_budget_guard: list[str] = []
+    raw_response_format_compile_1730: list[str] = []
+
+    for p in sorted(cli_src.glob("serve_*.rs")):
+        if p.name.endswith("_tests.rs") or "_tests_" in p.name or p.name.endswith("_bench.rs"):
+            continue
+        lines = p.read_text(errors="replace").splitlines()
+        prod_end = len(lines)
+        for i, line in enumerate(lines):
+            if (
+                line.strip() == "#[cfg(test)]"
+                and i + 1 < len(lines)
+                and ("mod " in lines[i + 1] or (i + 2 < len(lines) and "mod " in lines[i + 2]))
+            ):
+                prod_end = i
+                break
+        prod_text = "\n".join(lines[:prod_end])
+        if "from_response_format_shared(" in prod_text:
+            raw_response_format_compile_1730.append(p.name)
 
     for name in EXPECTED_SERVING_BACKENDS:
         p = cli_src / name
@@ -242,6 +260,7 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
         "serving_missing_pipeline": missing_pipeline,
         "serving_missing_budget_enforcement": missing_budget_enforcement,
         "serving_standalone_budget_guard": standalone_budget_guard,
+        "serving_raw_response_format_compile_1730": raw_response_format_compile_1730,
     }
 
 
@@ -313,6 +332,12 @@ def evaluate_ratchet(report: dict[str, object]) -> list[str]:
             f"Serving backends with standalone ReasoningBudgetGuard::new in prod: "
             f"{report['serving_standalone_budget_guard']}"
         )
+    if report.get("serving_raw_response_format_compile_1730"):
+        errors.append(
+            f"Serving backends calling from_response_format_shared directly instead of "
+            f"compile_request_response_format_1730 (#1730): "
+            f"{report['serving_raw_response_format_compile_1730']}"
+        )
     return errors
 
 
@@ -331,6 +356,7 @@ def run_self_test() -> int:
         "serving_missing_pipeline": [],
         "serving_missing_budget_enforcement": [],
         "serving_standalone_budget_guard": [],
+        "serving_raw_response_format_compile_1730": [],
     }
     assert evaluate_ratchet(clean) == [], f"clean baseline unexpectedly failed: {evaluate_ratchet(clean)}"
 
@@ -356,6 +382,10 @@ def run_self_test() -> int:
         (
             "serving_standalone_budget_guard_mutant",
             {**clean, "serving_standalone_budget_guard": ["serve_muse_glimmer.rs"]},
+        ),
+        (
+            "serving_raw_response_format_compile_1730_mutant",
+            {**clean, "serving_raw_response_format_compile_1730": ["serve_nemochonk.rs"]},
         ),
     ]
     for name, mutated in mutants:

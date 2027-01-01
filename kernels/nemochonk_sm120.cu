@@ -4211,10 +4211,10 @@ extern "C" __global__ void nc_dsa_indexer_scores_hist_batch_int8(
             const void* pb = &s_k[k_row_base + (lane & 7)][ks + (((lane >> 3) & 1) * 8)];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))));
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))) : "memory");
             asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                 : "=r"(b0), "=r"(b1)
-                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))) : "memory");
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
@@ -4295,7 +4295,7 @@ extern "C" __global__ void nc_dsa_indexer_scores_hist_single_16x4_int8(
         const void* pb = &s_q[lane & 7][ks + (((lane >> 3) & 1) * 8)];
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
             : "=r"(qb0[k_step]), "=r"(qb1[k_step])
-            : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+            : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))) : "memory");
     }
     const float w0 = s_w[0];
     const float w1 = s_w[1];
@@ -5341,10 +5341,10 @@ extern "C" __global__ void nc_dsa_mqa_prefill_fused16_int8(
                 const void* pb = &s_kv[k_row_base + (lane & 7)][ks + (((lane >> 3) & 1) * 8)];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))));
+                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))) : "memory");
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                     : "=r"(b0), "=r"(b1)
-                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))) : "memory");
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
@@ -5411,14 +5411,14 @@ extern "C" __global__ void nc_dsa_mqa_prefill_fused16_int8(
             const void* pp = &s_p[lane & 15][ks + ((lane >> 4) * 8)];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(p0), "=r"(p1), "=r"(p2), "=r"(p3)
-                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pp))));
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pp))) : "memory");
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 unsigned v0, v1;
                 const void* pv = &s_kv[ks + (lane & 15)][d_warp_base + nt * 8];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
                     : "=r"(v0), "=r"(v1)
-                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pv))));
+                    : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pv))) : "memory");
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                     : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
                     : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(v0), "r"(v1));
@@ -5484,7 +5484,7 @@ __device__ __forceinline__ void nc_ldsm_x4_b16(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(nc_smem_u32_ptr(p)));
+        : "r"(nc_smem_u32_ptr(p)) : "memory");
 }
 
 __device__ __forceinline__ uint32_t nc_interleave_nvfp4_sub_sel(
@@ -9312,10 +9312,10 @@ extern "C" __global__ void nc_dsa_indexer_scores_hist_multislot_int8_1702(
             const void* pb = &s_k[k_row_base + (lane & 7)][ks + (((lane >> 3) & 1) * 8)];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))));
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pa))) : "memory");
             asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                 : "=r"(b0), "=r"(b1)
-                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))) : "memory");
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));

@@ -849,7 +849,7 @@ __device__ __forceinline__ void dory2_cp_async16_pred(
     int src_bytes = valid ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory"
     );
 }
 
@@ -934,7 +934,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dory2_w8a8_tc_gemm_bm64_bn1
         dory2_cp_async16_pred(&sm_a[0][ar][ac16], x_i8 + (size_t)gr_a_safe * K + ac16, valid_a);
         dory2_cp_async16_pred(&sm_b[0][ar][ac16], w_i8 + (size_t)gn_b0_safe * K + ac16, valid_b0);
         dory2_cp_async16_pred(&sm_b[0][ar + 64][ac16], w_i8 + (size_t)gn_b1_safe * K + ac16, valid_b1);
-        asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.commit_group;\n" :: : "memory");
         if (tid < 64) {
             if (xs_gr < B) {
                 float2 xv = *reinterpret_cast<const float2*>(x_scale + (size_t)xs_gr * n_blks);
@@ -965,7 +965,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dory2_w8a8_tc_gemm_bm64_bn1
             dory2_cp_async16_pred(&sm_a[nxt][ar][ac16], x_i8 + (size_t)gr_a_safe * K + k_nxt + ac16, valid_a);
             dory2_cp_async16_pred(&sm_b[nxt][ar][ac16], w_i8 + (size_t)gn_b0_safe * K + k_nxt + ac16, valid_b0);
             dory2_cp_async16_pred(&sm_b[nxt][ar + 64][ac16], w_i8 + (size_t)gn_b1_safe * K + k_nxt + ac16, valid_b1);
-            asm volatile("cp.async.commit_group;\n" ::);
+            asm volatile("cp.async.commit_group;\n" :: : "memory");
             if (tid < 64) {
                 if (xs_gr < B) {
                     float2 xv = *reinterpret_cast<const float2*>(x_scale + (size_t)xs_gr * n_blks + blk_nxt);
@@ -985,9 +985,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) dory2_w8a8_tc_gemm_bm64_bn1
                     sm_ws[nxt][ws_c][1] = 0.0f;
                 }
             }
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            asm volatile("cp.async.wait_group 1;\n" :: : "memory");
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
+            asm volatile("cp.async.wait_group 0;\n" :: : "memory");
         }
         __syncthreads();
 
@@ -5361,7 +5361,7 @@ __device__ __forceinline__ void dory2_w8a8_imma_0ulp_b16_impl_1714(
     }
     __syncthreads();
 
-    constexpr int BN = BN_TILES * 8;
+    constexpr int BN = BN_TILES * leansonic::verified::kDory2W8BnPerTile1738;
     if (tid < 16 * BN) {
         int b = tid / BN;
         int lc = tid - b * BN;

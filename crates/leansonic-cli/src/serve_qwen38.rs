@@ -39,6 +39,7 @@ enum Q38BatchEvent1713 {
 
 struct Q38BatchJob1713 {
     prompt_ids: Vec<u32>,
+    wait_rounds: usize,
     max_new: usize,
     thinking_on: bool,
     reasoning_budget: Option<usize>,
@@ -168,17 +169,27 @@ fn run_qwen38_batch_worker_1713(
         }
 
         // 2. Admit queued jobs into available slots (`active.len() < n_slots`).
-        //    Defer huge cold prefills (`> 2048` tokens) for one decode round when decode slots are
-        //    already streaming, unless idle or all slots are free.
+        //    Defer huge cold prefills (`> 2048` tokens) when decode slots are already streaming,
+        //    bounded by Lean 4 `multislot_defer_long_bounded_1739_ir` (`<= 3` wait rounds, `#1739`).
+        let mut admitted_long = false;
+        let mut aged_head_this_round = false;
         while active.len() < n_slots && !pending.is_empty() {
-            let defer_long = !active.is_empty()
-                && pending
-                    .front()
-                    .is_some_and(|j| j.prompt_ids.len() > 2048 && active.len() >= 2);
-            if defer_long {
+            let Some(mut job) =
+                leansonic_core::serving::prefill_yield::pop_next_starvation_bounded_multislot_job_1739(
+                    &mut pending,
+                    admitted_long,
+                    active.len() >= 2,
+                    !active.is_empty(),
+                    2048,
+                    leansonic_core::generated_spec::SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT,
+                    &mut aged_head_this_round,
+                    |j| j.prompt_ids.len(),
+                    |j| j.wait_rounds,
+                    |j| &mut j.wait_rounds,
+                )
+            else {
                 break;
-            }
-            let mut job = pending.pop_front().unwrap();
+            };
             if job.cancel.load(Ordering::Relaxed) {
                 continue;
             }
@@ -210,13 +221,19 @@ fn run_qwen38_batch_worker_1713(
                 }
                 0
             };
+            let is_long = job.prompt_ids.len() > 2048;
             let delta = &job.prompt_ids[reuse_len..];
             let _ = job.events.send(Q38BatchEvent1713::Started {
                 reuse_len,
                 delta_len: delta.len(),
             });
             let (mut first_tok, _) = match gpu.prefill_slot_tokens(slot, delta) {
-                Ok(v) => v,
+                Ok(v) => {
+                    if is_long {
+                        admitted_long = true;
+                    }
+                    v
+                }
                 Err(e) => {
                     slots.release_free(slot);
                     let _ = job.events.send(Q38BatchEvent1713::Error(e));
@@ -487,6 +504,7 @@ impl ServingBackend for Qwen38BatchServingBackend {
         let (ev_tx, ev_rx) = mpsc::channel::<Q38BatchEvent1713>();
         let job = Q38BatchJob1713 {
             prompt_ids: prompt_ids.clone(),
+            wait_rounds: 0,
             max_new,
             thinking_on: !thinking_off,
             reasoning_budget: req.reasoning_budget_tokens,

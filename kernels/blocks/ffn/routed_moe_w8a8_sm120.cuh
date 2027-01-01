@@ -3017,7 +3017,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ink2_stage_cold_nvfp4_w13_b
         pdl_trigger();
         return;
     }
-    constexpr uint32_t kExpU128 = 2304u * 72u; // 165,888 uint4s = 2,654,208 B
+    constexpr uint32_t kExpU128 = leansonic::verified::kInk2PoolExpU128_1738; // 165,888 uint4s = 2,654,208 B
     const uint4* src = host_w13 + static_cast<size_t>(ex) * kExpU128;
     uint4* dst = cold_stage + static_cast<size_t>(s) * kExpU128;
     const uint32_t stride = gridDim.x * 256u;
@@ -3066,7 +3066,7 @@ __device__ __forceinline__ void fused_gate_up_lut_q8_1711(
     const int slot = slot_lut[ex];
     const float alpha = a13[ex];
     const uint64_t evict_pol = make_l2_evict_first_policy();
-    constexpr size_t kExpU128 = 2304u * 72u;
+    constexpr size_t kExpU128 = leansonic::verified::kInk2PoolExpU128_1738;
     const uint4* exp_base = (slot >= 0)
         ? (pool_w13_u128 + static_cast<size_t>(slot) * kExpU128)
         : (cold_w13_u128 + static_cast<size_t>(k) * kExpU128);
@@ -3189,7 +3189,7 @@ __device__ __forceinline__ void verify_gate_up_lut_q8_1711(
     const bool tail8 = (index < 8);
 
     const int slot = slot_lut[ex];
-    constexpr size_t kExpU128 = 2304u * 72u;
+    constexpr size_t kExpU128 = leansonic::verified::kInk2PoolExpU128_1738;
     const uint4* exp_base = (slot >= 0)
         ? (pool_w13_u128 + static_cast<size_t>(slot) * kExpU128)
         : (cold_w13_u128 + static_cast<size_t>(s) * kExpU128);
@@ -4168,21 +4168,21 @@ __device__ __forceinline__ void ldsm_x2_b16(unsigned& r0, unsigned& r1, const vo
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
         : "=r"(r0), "=r"(r1)
-        : "r"(smem_u32_ptr(p)));
+        : "r"(smem_u32_ptr(p)) : "memory");
 }
 
 __device__ __forceinline__ void ldsm_x4_b16(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_u32_ptr(p)));
+        : "r"(smem_u32_ptr(p)) : "memory");
 }
 
 __device__ __forceinline__ void ldsm_x4_trans_b16(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_u32_ptr(p)));
+        : "r"(smem_u32_ptr(p)) : "memory");
 }
 
 __device__ __forceinline__ void mma_f16_m16n8k16(

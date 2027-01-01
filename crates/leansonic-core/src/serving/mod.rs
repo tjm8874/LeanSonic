@@ -4484,5 +4484,170 @@ pub use prefill_yield::*;
 pub use salt_admission::*;
 pub use turn_pipeline::*;
 
+/// Issue `#1730` (`TensorFold#12837`): Maps `Option<&ToolChoice>` to its Lean 4 SSOT code
+/// (`0 = None`, `1 = Auto`, `2 = Required`, `3 = NamedFunction`).
+#[inline]
+pub fn tool_choice_code_1730(tc: Option<&ToolChoice>) -> u64 {
+    match tc {
+        Some(ToolChoice::None) => crate::generated_spec::TOOL_CHOICE_NONE_1730_SSOT,
+        None | Some(ToolChoice::Auto) => crate::generated_spec::TOOL_CHOICE_AUTO_1730_SSOT,
+        Some(ToolChoice::Required) => crate::generated_spec::TOOL_CHOICE_REQUIRED_1730_SSOT,
+        Some(ToolChoice::NamedFunction(_)) => crate::generated_spec::TOOL_CHOICE_NAMED_1730_SSOT,
+    }
+}
+
+/// Issue `#1730` (`TensorFold#12837`): Lean 4 SSOT-governed 5-phase turn arbiter coordinating
+/// `tools` x `tool_choice` x `response_format` JSON grammar across all serving backends.
+///
+/// - When `!req.tools.is_empty()` and `tool_choice` is forced (`Required` / `NamedFunction`),
+///   top-level `response_format` JSON grammar is NOT compiled (`phase = Disabled`) and
+///   `ToolChoiceEnforcer` unconditionally takes precedence.
+/// - When `!req.tools.is_empty()` and `tool_choice` is `Auto`, `phase` starts in `AutoDecide` (`2`):
+///   the initial visible allow-bitset unions `grammar.allow_bitset()` with the dialect's
+///   `tool_openers` (`<tool_call>`, `[TOOL_CALLS]`, `<|call:`). Emitting a tool opener transitions
+///   to `AutoToolActive` (`3`) and suspends `response_format` grammar for the tool call; emitting
+///   a JSON starter locks `AutoJsonLocked` (`4`) for strict `response_format` compliance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseFormatToolArbiter1730 {
+    phase: u64,
+}
+
+impl ResponseFormatToolArbiter1730 {
+    #[inline]
+    pub const fn disabled() -> Self {
+        Self {
+            phase: crate::generated_spec::RF_TOOL_PHASE_DISABLED_1730_SSOT,
+        }
+    }
+
+    #[inline]
+    pub const fn strict_json() -> Self {
+        Self {
+            phase: crate::generated_spec::RF_TOOL_PHASE_STRICT_JSON_1730_SSOT,
+        }
+    }
+
+    pub fn for_request(req: &GenerationRequest, has_grammar: bool) -> Self {
+        let tc_code = tool_choice_code_1730(req.tool_choice.as_ref());
+        let phase = crate::generated_low_ir::serving_rf_tool_init_phase_1730_ir(
+            has_grammar,
+            !req.tools.is_empty(),
+            tc_code,
+        );
+        Self { phase }
+    }
+
+    #[inline]
+    pub const fn phase(&self) -> u64 {
+        self.phase
+    }
+
+    #[inline]
+    pub const fn grammar_masks_step(&self, in_thinking: bool, tool_forcing_active: bool) -> bool {
+        crate::generated_low_ir::serving_grammar_masks_step_1730_ir(
+            self.phase,
+            in_thinking,
+            tool_forcing_active,
+        )
+    }
+
+    #[inline]
+    pub const fn unions_tool_opener(&self, in_thinking: bool, tool_forcing_active: bool) -> bool {
+        crate::generated_low_ir::serving_grammar_union_tool_opener_1730_ir(
+            self.phase,
+            in_thinking,
+            tool_forcing_active,
+        )
+    }
+
+    /// Computes the effective `AllowBitset` when `grammar_masks_step` is `true`, unioning
+    /// `tool_openers` on the initial `AutoDecide` visible step (`#1730`).
+    pub fn effective_allow_bitset(
+        &self,
+        cg: &mut crate::grammar::CompiledGrammar,
+        in_thinking: bool,
+        tool_forcing_active: bool,
+        tool_openers: &[u32],
+    ) -> Option<crate::grammar::AllowBitset> {
+        if !self.grammar_masks_step(in_thinking, tool_forcing_active) {
+            return None;
+        }
+        let mut bs = cg.allow_bitset().clone();
+        if self.unions_tool_opener(in_thinking, tool_forcing_active) {
+            for &op in tool_openers {
+                bs.allow(op as usize);
+            }
+        }
+        Some(bs)
+    }
+
+    /// Advances the phase on committed `tok` and either drops `grammar` (if `AutoDecide` chose a
+    /// tool opener) or advances `cg.advance_token(tok)` (if in an active visible JSON phase).
+    pub fn observe_committed_token(
+        &mut self,
+        grammar: &mut Option<crate::grammar::CompiledGrammar>,
+        tok: u32,
+        in_thinking: bool,
+        tool_openers: &[u32],
+    ) {
+        let is_opener = tool_openers.contains(&tok);
+        let next_phase = crate::generated_low_ir::serving_rf_tool_next_phase_1730_ir(
+            self.phase,
+            in_thinking,
+            is_opener,
+        );
+        if self.phase == crate::generated_spec::RF_TOOL_PHASE_AUTO_DECIDE_1730_SSOT
+            && next_phase == crate::generated_spec::RF_TOOL_PHASE_AUTO_TOOL_ACTIVE_1730_SSOT
+        {
+            *grammar = None;
+            self.phase = next_phase;
+            return;
+        }
+        self.phase = next_phase;
+        if !in_thinking
+            && (self.phase == crate::generated_spec::RF_TOOL_PHASE_STRICT_JSON_1730_SSOT
+                || self.phase == crate::generated_spec::RF_TOOL_PHASE_AUTO_JSON_LOCKED_1730_SSOT)
+        {
+            if let Some(ref mut cg) = grammar {
+                let _ = cg.advance_token(tok);
+            }
+        }
+    }
+}
+
+/// Issue `#1730`: Canonical shared helper compiling `req.response_format` into
+/// `(Option<CompiledGrammar>, ResponseFormatToolArbiter1730)` under Lean 4 SSOT
+/// `serving_compile_response_format_1730_ir`.
+pub fn compile_request_response_format_1730(
+    req: &GenerationRequest,
+    grammar_vocab: &crate::grammar::SharedGrammarVocab,
+    stop_tokens: Vec<u32>,
+    max_cache_entries: usize,
+) -> (
+    Option<crate::grammar::CompiledGrammar>,
+    ResponseFormatToolArbiter1730,
+) {
+    let tc_code = tool_choice_code_1730(req.tool_choice.as_ref());
+    let should_compile = crate::generated_low_ir::serving_compile_response_format_1730_ir(
+        req.response_format.is_some(),
+        !req.tools.is_empty(),
+        tc_code,
+    );
+    let grammar = if should_compile {
+        req.response_format.as_ref().and_then(|rf| {
+            crate::grammar::CompiledGrammar::from_response_format_shared(
+                rf,
+                grammar_vocab,
+                stop_tokens,
+                max_cache_entries,
+            )
+        })
+    } else {
+        None
+    };
+    let arbiter = ResponseFormatToolArbiter1730::for_request(req, grammar.is_some());
+    (grammar, arbiter)
+}
+
 #[cfg(test)]
 mod tests;

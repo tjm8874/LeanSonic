@@ -885,6 +885,7 @@ pub(super) fn qwen4_serve_hardening_714_endoftext_cancel_budget_and_respell_clam
         forbid_thinking: false,
         has_static_allow_bitset: false,
         grammar: None,
+        rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
         turn_pipe: ServingTurnPipeline::with_optional_controls(
             QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
             None,
@@ -927,6 +928,7 @@ pub(super) fn qwen4_serve_hardening_714_endoftext_cancel_budget_and_respell_clam
         forbid_thinking: false,
         has_static_allow_bitset: false,
         grammar: None,
+        rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
         turn_pipe: ServingTurnPipeline::with_optional_controls(
             QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
             None,
@@ -955,6 +957,7 @@ pub(super) fn qwen4_serve_hardening_714_endoftext_cancel_budget_and_respell_clam
         forbid_thinking: false,
         has_static_allow_bitset: false,
         grammar: None,
+        rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
         turn_pipe: ServingTurnPipeline::with_optional_controls(
             QwenDialect::new(true, QWEN_TOK_THINK_OPEN, QWEN_TOK_THINK_CLOSE),
             Some(2),
@@ -5576,6 +5579,7 @@ pub(super) fn bench_single_flight_aligned_1058_abba() {
                 script_filter: None,
                 tool_enforcer: None,
                 grammar: None,
+                rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
                 reasoning_budget_tokens: None,
                 cancel: Arc::clone(&cancel),
                 events: ev_tx,

@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 
 use crate::json::{parse_json, JsonVal};
 
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_TILE_DIM: usize = 16;
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_TILE_VALS: usize = 256;
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_A8_BLOCK_SIZE: usize = 128;
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_ALIGN_BYTES: usize = 256;
+/// Lean theorem: fitq2_code_words_even_vec4_1738
 pub const FITQ2_SHARD_ALIGN_BYTES: usize = 16_384;
 
 pub const FITQ2_K0: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_4423];

@@ -449,6 +449,61 @@ pub struct PrefillYieldStats {
     pub unchunked_prefills: u64,
 }
 
+/// Issue `#1739` (`basalt#5774`): Shared starvation-bounded multi-slot pending-queue admission
+/// helper backed by Lean 4 `multislot_defer_long_bounded_1739_ir`.
+///
+/// Guarantees that a waiting long prompt (`prompt_len > long_tok_threshold`) at `pending[0]`
+/// can be deferred or bypassed by later short prompts for at most `max_wait_rounds`
+/// (`SHORT_FOLD_MAX_LONG_WAIT_ROUNDS = 3`) rounds, ageing `pending[0]` at most once per
+/// scheduler admission tick (`aged_head_this_round`).
+#[allow(clippy::too_many_arguments)]
+pub fn pop_next_starvation_bounded_multislot_job_1739<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    admitted_long: bool,
+    defer_first_long: bool,
+    active_nonempty: bool,
+    long_tok_threshold: usize,
+    max_wait_rounds: usize,
+    aged_head_this_round: &mut bool,
+    prompt_len_fn: impl Fn(&T) -> usize,
+    wait_rounds_fn: impl Fn(&T) -> usize,
+    wait_rounds_mut_fn: impl Fn(&mut T) -> &mut usize,
+) -> Option<T> {
+    let head = pending.front()?;
+    let head_len = prompt_len_fn(head);
+    let raw_wait = wait_rounds_fn(head);
+    let head_wait = if *aged_head_this_round {
+        raw_wait.saturating_sub(1)
+    } else {
+        raw_wait
+    };
+    if !crate::generated_low_ir::multislot_defer_long_bounded_1739_ir(
+        admitted_long,
+        defer_first_long,
+        active_nonempty,
+        head_len as u64,
+        head_wait as u64,
+        long_tok_threshold as u64,
+        max_wait_rounds as u64,
+    ) {
+        return pending.pop_front();
+    }
+    if !*aged_head_this_round {
+        if let Some(front_mut) = pending.front_mut() {
+            let w = wait_rounds_mut_fn(front_mut);
+            *w = w.saturating_add(1);
+        }
+        *aged_head_this_round = true;
+    }
+    if let Some(short_pos) = pending
+        .iter()
+        .position(|j| prompt_len_fn(j) <= long_tok_threshold)
+    {
+        return pending.remove(short_pos);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

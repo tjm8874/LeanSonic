@@ -73,6 +73,7 @@ struct Q4Job {
     script_filter: Option<leansonic_core::serving::TurnScriptFilter>,
     tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -284,6 +285,7 @@ struct Q4PendingPrefill {
     static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
     tool_enforcer: Option<leansonic_core::serving::ToolChoiceEnforcer>,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -331,6 +333,7 @@ struct Q4Active {
     forbid_thinking: bool,
     has_static_allow_bitset: bool,
     grammar: Option<leansonic_core::grammar::CompiledGrammar>,
+    rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730,
     turn_pipe: ServingTurnPipeline<QwenDialect>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -453,9 +456,12 @@ fn q4_consume_spec_block_1210(
             && !a.in_thinking
             && !serve_q4_u64_eq_1170_ir(nt as u64, QWEN_TOK_THINK_CLOSE as u64)
         {
-            if let Some(ref mut g) = a.grammar {
-                g.advance_token(nt);
-            }
+            a.rf_arbiter.observe_committed_token(
+                &mut a.grammar,
+                nt,
+                false,
+                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+            );
         }
         ti += 1;
     }
@@ -1362,6 +1368,7 @@ fn qwen4_scheduler_with_cache(
                         static_allow_bitset: job.static_allow_bitset,
                         tool_enforcer: job.tool_enforcer,
                         grammar: job.grammar,
+                        rf_arbiter: job.rf_arbiter,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
                         events: job.events,
@@ -1598,6 +1605,7 @@ fn qwen4_scheduler_with_cache(
                         static_allow_bitset: job.static_allow_bitset,
                         tool_enforcer: job.tool_enforcer,
                         grammar: job.grammar,
+                        rf_arbiter: job.rf_arbiter,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
                         events: job.events,
@@ -1714,6 +1722,7 @@ fn qwen4_scheduler_with_cache(
                         static_allow_bitset: job.static_allow_bitset,
                         tool_enforcer: job.tool_enforcer,
                         grammar: job.grammar,
+                        rf_arbiter: job.rf_arbiter,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
                         events: job.events,
@@ -1867,6 +1876,7 @@ fn qwen4_scheduler_with_cache(
                         forbid_thinking: p.forbid_thinking,
                         has_static_allow_bitset: p.static_allow_bitset.is_some(),
                         grammar: p.grammar,
+                        rf_arbiter: p.rf_arbiter,
                         turn_pipe,
                         cancel: p.cancel,
                         events: p.events,
@@ -1889,11 +1899,14 @@ fn qwen4_scheduler_with_cache(
                 for mut p in folded_batch {
                     gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
                     if p.slot < slot_sfs.len() {
-                        let g_bs = if !p.starts_in_thinking {
-                            p.grammar.as_mut().map(|g| g.allow_bitset().clone())
-                        } else {
-                            None
-                        };
+                        let g_bs = p.grammar.as_mut().and_then(|g| {
+                            p.rf_arbiter.effective_allow_bitset(
+                                g,
+                                p.starts_in_thinking,
+                                false,
+                                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                            )
+                        });
                         let base = g_bs.as_ref().or(p.static_allow_bitset.as_ref());
                         apply_q4_slot_effective_bitset_1685(
                             &mut gpu,
@@ -1917,9 +1930,12 @@ fn qwen4_scheduler_with_cache(
                                 );
                             }
                             if !p.starts_in_thinking {
-                                if let Some(ref mut g) = p.grammar {
-                                    g.advance_token(first_tok);
-                                }
+                                p.rf_arbiter.observe_committed_token(
+                                    &mut p.grammar,
+                                    first_tok,
+                                    false,
+                                    &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                                );
                             }
                             let turn_pipe = ServingTurnPipeline::with_optional_controls(
                                 QwenDialect::new(
@@ -1942,6 +1958,7 @@ fn qwen4_scheduler_with_cache(
                                 forbid_thinking: p.forbid_thinking,
                                 has_static_allow_bitset: p.static_allow_bitset.is_some(),
                                 grammar: p.grammar,
+                                rf_arbiter: p.rf_arbiter,
                                 turn_pipe,
                                 cancel: p.cancel,
                                 events: p.events,
@@ -2120,11 +2137,14 @@ fn qwen4_scheduler_with_cache(
             if is_last {
                 gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
                 if p.slot < slot_sfs.len() {
-                    let g_bs = if !p.starts_in_thinking {
-                        p.grammar.as_mut().map(|g| g.allow_bitset().clone())
-                    } else {
-                        None
-                    };
+                    let g_bs = p.grammar.as_mut().and_then(|g| {
+                        p.rf_arbiter.effective_allow_bitset(
+                            g,
+                            p.starts_in_thinking,
+                            false,
+                            &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                        )
+                    });
                     let base = g_bs.as_ref().or(p.static_allow_bitset.as_ref());
                     apply_q4_slot_effective_bitset_1685(&mut gpu, p.slot, base, &slot_sfs[p.slot]);
                 }
@@ -2197,9 +2217,12 @@ fn qwen4_scheduler_with_cache(
                         }
                         // Issue #672: Deliver the first SSE token BEFORE `save_prompt_end` D2H.
                         if !p.starts_in_thinking {
-                            if let Some(ref mut g) = p.grammar {
-                                g.advance_token(first_tok);
-                            }
+                            p.rf_arbiter.observe_committed_token(
+                                &mut p.grammar,
+                                first_tok,
+                                false,
+                                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                            );
                         }
                         let turn_pipe = ServingTurnPipeline::with_optional_controls(
                             QwenDialect::new(
@@ -2222,6 +2245,7 @@ fn qwen4_scheduler_with_cache(
                             forbid_thinking: p.forbid_thinking,
                             has_static_allow_bitset: p.static_allow_bitset.is_some(),
                             grammar: p.grammar,
+                            rf_arbiter: p.rf_arbiter,
                             turn_pipe,
                             cancel: p.cancel,
                             events: p.events,
@@ -2332,17 +2356,28 @@ fn qwen4_scheduler_with_cache(
             }
             if serve_q4_u64_eq_1170_ir(active.len() as u64, 1) && gpu.can_solo_spec_decode() {
                 let mut a = active.remove(0);
+                let auto_decide_vis = a
+                    .rf_arbiter
+                    .unions_tool_opener(a.in_thinking, a.turn_pipe.is_tool_forcing_active());
                 if a.slot < slot_sfs.len()
                     && (slot_sfs[a.slot].is_enabled()
                         || a.turn_pipe.tool_enforcer_ref().is_some()
-                        || a.has_static_allow_bitset)
+                        || a.has_static_allow_bitset
+                        || auto_decide_vis)
                 {
                     let enf_bs = a
                         .turn_pipe
                         .tool_enforcer_ref()
                         .and_then(|e| e.step_allow_bitset(leansonic_core::qwen4_gpu::Q4_VOCAB));
-                    let g_bs = if enf_bs.is_none() && !a.in_thinking {
-                        a.grammar.as_mut().map(|g| g.allow_bitset().clone())
+                    let g_bs = if enf_bs.is_none() {
+                        a.grammar.as_mut().and_then(|g| {
+                            a.rf_arbiter.effective_allow_bitset(
+                                g,
+                                a.in_thinking,
+                                a.turn_pipe.is_tool_forcing_active(),
+                                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                            )
+                        })
                     } else {
                         None
                     };
@@ -2354,17 +2389,20 @@ fn qwen4_scheduler_with_cache(
                 }
                 spec_mode = BatchSpecMode::Solo(a.slot);
                 let cap = q4_spec_draft_cap_1210(&a);
-                let solo_res = if cap == 0 {
-                    gpu.forward_batch_decode_slots(&[a.slot], &[a.cur])
-                } else if !a.in_thinking {
-                    if let Some(ref mut g) = a.grammar {
-                        gpu.spec_decode_slot_solo_guided(a.slot, &a.hist, a.cur, cap, g)
+                let auto_decide_phase = a.rf_arbiter.phase()
+                    == leansonic_core::generated_spec::RF_TOOL_PHASE_AUTO_DECIDE_1730_SSOT;
+                let solo_res =
+                    if cap == 0 || auto_decide_vis || (auto_decide_phase && a.in_thinking) {
+                        gpu.forward_batch_decode_slots(&[a.slot], &[a.cur])
+                    } else if !a.in_thinking {
+                        if let Some(ref mut g) = a.grammar {
+                            gpu.spec_decode_slot_solo_guided(a.slot, &a.hist, a.cur, cap, g)
+                        } else {
+                            gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, cap)
+                        }
                     } else {
                         gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, cap)
-                    }
-                } else {
-                    gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, cap)
-                };
+                    };
                 match solo_res {
                     Ok(emitted_toks) => {
                         if a.slot < slot_sfs.len() && slot_sfs[a.slot].is_enabled() {
@@ -2380,6 +2418,28 @@ fn qwen4_scheduler_with_cache(
                         let prev_block_forbid = a.forbid_thinking;
                         let (alive, closed_mid_block, stopped_mid_block) =
                             q4_consume_spec_block_1210(&mut a, &emitted_toks, was_thinking, true);
+                        if alive
+                            && auto_decide_vis
+                            && emitted_toks.len() == 1
+                            && !was_thinking
+                            && !a.in_thinking
+                        {
+                            a.rf_arbiter.observe_committed_token(
+                                &mut a.grammar,
+                                emitted_toks[0],
+                                false,
+                                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                            );
+                            if a.grammar.is_none() && a.slot < slot_sfs.len() {
+                                let base = slot_static_bs[a.slot].as_ref();
+                                apply_q4_slot_effective_bitset_1685(
+                                    &mut gpu,
+                                    a.slot,
+                                    base,
+                                    &slot_sfs[a.slot],
+                                );
+                            }
+                        }
                         if alive {
                             if !prev_block_forbid
                                 && a.forbid_thinking
@@ -2430,10 +2490,18 @@ fn qwen4_scheduler_with_cache(
             while serve_q4_cursor_has_pending_1170_ir(ai as u64, active.len() as u64) {
                 let a = &mut active[ai];
                 let sf_en = a.slot < slot_sfs.len() && slot_sfs[a.slot].is_enabled();
+                let forcing_now = a.turn_pipe.is_tool_forcing_active();
                 if let Some(enf) = a.turn_pipe.tool_enforcer_ref() {
                     let enf_bs = enf.step_allow_bitset(leansonic_core::qwen4_gpu::Q4_VOCAB);
-                    let g_bs = if enf_bs.is_none() && !a.in_thinking {
-                        a.grammar.as_mut().map(|g| g.allow_bitset().clone())
+                    let g_bs = if enf_bs.is_none() {
+                        a.grammar.as_mut().and_then(|g| {
+                            a.rf_arbiter.effective_allow_bitset(
+                                g,
+                                a.in_thinking,
+                                forcing_now,
+                                &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                            )
+                        })
                     } else {
                         None
                     };
@@ -2449,8 +2517,14 @@ fn qwen4_scheduler_with_cache(
                             &slot_sfs[a.slot],
                         );
                     }
-                } else if let Some(ref mut g) = a.grammar.as_mut().filter(|_| !a.in_thinking) {
-                    let bs = g.allow_bitset().clone();
+                } else if let Some(bs) = a.grammar.as_mut().and_then(|g| {
+                    a.rf_arbiter.effective_allow_bitset(
+                        g,
+                        a.in_thinking,
+                        forcing_now,
+                        &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                    )
+                }) {
                     if a.slot < slot_sfs.len() {
                         apply_q4_slot_effective_bitset_1685(
                             &mut gpu,
@@ -2589,8 +2663,23 @@ fn qwen4_scheduler_with_cache(
                                     }
                                 }
                                 if !was_thinking && !a.in_thinking {
-                                    if let Some(ref mut g) = a.grammar {
-                                        g.advance_token(nt);
+                                    let had_grammar = a.grammar.is_some();
+                                    a.rf_arbiter.observe_committed_token(
+                                        &mut a.grammar,
+                                        nt,
+                                        false,
+                                        &[leansonic_core::qwen_bpe::QWEN_TOK_TOOL_CALL_OPEN],
+                                    );
+                                    if had_grammar && a.grammar.is_none() && a.slot < slot_sfs.len()
+                                    {
+                                        let base =
+                                            slot_static_bs.get(a.slot).and_then(|o| o.as_ref());
+                                        apply_q4_slot_effective_bitset_1685(
+                                            &mut gpu,
+                                            a.slot,
+                                            base,
+                                            &slot_sfs[a.slot],
+                                        );
                                     }
                                 }
                                 if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
@@ -2754,14 +2843,12 @@ impl ServingBackend for Qwen4BatchServingBackend {
             None
         };
 
-        let grammar = req.response_format.as_ref().and_then(|rf| {
-            leansonic_core::grammar::CompiledGrammar::from_response_format_shared(
-                rf,
-                &self.grammar_vocab,
-                vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
-                256,
-            )
-        });
+        let (grammar, rf_arbiter) = leansonic_core::serving::compile_request_response_format_1730(
+            req,
+            &self.grammar_vocab,
+            vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+            256,
+        );
 
         let tool_enforcer = if !req.tools.is_empty()
             && matches!(
@@ -2821,6 +2908,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 script_filter: Some(script_filter),
                 tool_enforcer,
                 grammar,
+                rf_arbiter,
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 cancel: Arc::clone(&cancel),
                 events: ev_tx,

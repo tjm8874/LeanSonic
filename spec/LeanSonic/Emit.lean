@@ -168,6 +168,7 @@ import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
 import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
+import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -2736,6 +2737,55 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Fitq2Resident1726.fitq2ImmaMt64Tile1726 ++ ";"
     , "pub const MG_FITQ2_CORE_WEIGHTS_1726_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Fitq2Resident1726.mgFitq2CoreWeights1726 ++ ";"
+    , "// Issues `#1728`, `#1730`, `#1738`, `#1739`: Wave 6 Hardening & Self-SSOT % Audits #35/#36"
+    , "pub const TOOL_CHOICE_NONE_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.toolChoiceNone1730 ++ ";"
+    , "pub const TOOL_CHOICE_AUTO_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.toolChoiceAuto1730 ++ ";"
+    , "pub const TOOL_CHOICE_REQUIRED_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.toolChoiceRequired1730 ++ ";"
+    , "pub const TOOL_CHOICE_NAMED_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.toolChoiceNamed1730 ++ ";"
+    , "pub const RF_TOOL_PHASE_DISABLED_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.rfToolPhaseDisabled1730 ++ ";"
+    , "pub const RF_TOOL_PHASE_STRICT_JSON_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.rfToolPhaseStrictJson1730 ++ ";"
+    , "pub const RF_TOOL_PHASE_AUTO_DECIDE_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.rfToolPhaseAutoDecide1730 ++ ";"
+    , "pub const RF_TOOL_PHASE_AUTO_TOOL_ACTIVE_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.rfToolPhaseAutoToolActive1730 ++ ";"
+    , "pub const RF_TOOL_PHASE_AUTO_JSON_LOCKED_1730_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.rfToolPhaseAutoJsonLocked1730 ++ ";"
+    , "pub const REASONING_WATCH_SHINGLE_K_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchShingleK1739 ++ ";"
+    , "pub const REASONING_WATCH_RING_SLOTS_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchRingSlots1739 ++ ";"
+    , "pub const REASONING_WATCH_WARMUP_TOKS_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchWarmupToks1739 ++ ";"
+    , "pub const REASONING_WATCH_EXACT_HITS_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchExactHits1739 ++ ";"
+    , "pub const REASONING_WATCH_WINDOW_LEN_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchWindowLen1739 ++ ";"
+    , "pub const REASONING_WATCH_SHUFFLED_REPEATS_1739_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchShuffledRepeats1739 ++ ";"
+    , "pub const INK2_POOL_EXP_U128_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ ";"
+    , "pub const DORY2_W8_BN_PER_TILE_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.dory2W8BnPerTile1738 ++ ";"
+    , "pub const INK2_ARENA_SMALL_SPEC_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2ArenaSmallSpec1738 ++ ";"
+    , "pub const INK2_SCALE_COND_EXPERTS_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2ScaleCondExperts1738 ++ ";"
+    , "pub const INK2_SCALE_COND_CONTEXTS_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2ScaleCondContexts1738 ++ ";"
+    , "pub const INK2_SCALE_COND_SYMBOLS_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2ScaleCondSymbols1738 ++ ";"
+    , "pub const INK2_NEEDLE_EXAMPLE_MAX_NEW_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2NeedleExampleMaxNew1738 ++ ";"
+    , "pub const MG_ALT_LOGIT_SOFTCAP_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.mgAltLogitSoftcap1738 ++ ";"
+    , "pub const MG_ALT_OUT_MULT_DENOM_SQ_1738_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.mgAltOutMultDenomSq1738 ++ ";"
     , ""
     ]
 
@@ -3275,6 +3325,10 @@ def emitCudaHeader : String :=
     , "#define LS_SSOT_FEATURE_ENABLE_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotFeatureEnable1717
     , "#define LS_SSOT_SM120_BLOCKSCALE_ON_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotSm120BlockscaleOn1717
     , "#define LS_SSOT_SM120_BLOCKSCALE_OFF_1717 " ++ toString LeanSonic.Proofs.HardeningAndSsot34_1717_1718_1721.lsSsotSm120BlockscaleOff1717
+    , ""
+    , "// Issue `#1738`: Self-SSOT % Audit #36 CUDA Constants (`routed_moe_w8a8_sm120.cuh`, `dory2_sm120.cu`)"
+    , "static constexpr uint32_t kInk2PoolExpU128_1738 = " ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ "u;"
+    , "static constexpr int kDory2W8BnPerTile1738      = " ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.dory2W8BnPerTile1738 ++ ";"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -4278,6 +4332,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711.inkling2Wave4_1709_1710_1711Fns ++
         LeanSonic.Proofs.Qwen38Wave5_1712_1713.qwen38Wave5_1712_1713Fns ++
         LeanSonic.Proofs.Fitq2Resident1726.fitq2Resident1726Fns ++
+        LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.wave6HardeningAndSsot36_1728_1739Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

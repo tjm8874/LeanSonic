@@ -196,4 +196,5 @@ import LeanSonic.Proofs.Dory2Wave3_1706_1714_1720
 import LeanSonic.Proofs.Inkling2Wave4_1709_1710_1711
 import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
+import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Export.PlanFfi

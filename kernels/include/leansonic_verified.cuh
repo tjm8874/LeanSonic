@@ -500,6 +500,10 @@ static_assert(kNcMaxSeqSlots1680 == 16 && kNcGdpLayers1680 == 32 && kNcDsaLayers
 #define LS_SSOT_SM120_BLOCKSCALE_ON_1717 1
 #define LS_SSOT_SM120_BLOCKSCALE_OFF_1717 0
 
+// Issue `#1738`: Self-SSOT % Audit #36 CUDA Constants (`routed_moe_w8a8_sm120.cuh`, `dory2_sm120.cu`)
+static constexpr uint32_t kInk2PoolExpU128_1738 = 165888u;
+static constexpr int kDory2W8BnPerTile1738      = 8;
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

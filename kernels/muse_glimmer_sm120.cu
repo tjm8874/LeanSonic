@@ -1291,7 +1291,7 @@ static __device__ __forceinline__ void cp_async_cg_16b_zfill_fa(
     int src_bytes = pred ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
 }
 
 // ----------------------------------------------------------------------------
@@ -1308,7 +1308,7 @@ static __device__ __forceinline__ void ldmatrix_x4_mg(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 static __device__ __forceinline__ void ldmatrix_x4_trans_mg(
@@ -1317,7 +1317,7 @@ static __device__ __forceinline__ void ldmatrix_x4_trans_mg(
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+        : "r"(addr) : "memory");
 }
 
 // ----------------------------------------------------------------------------
@@ -2612,7 +2612,7 @@ static __device__ __forceinline__ void cp_async_cg_16b_zfill(
     int src_bytes = pred ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
 }
 
 static __device__ __forceinline__ void cp_async_ca_8b_zfill(
@@ -2623,7 +2623,7 @@ static __device__ __forceinline__ void cp_async_ca_8b_zfill(
     int src_bytes = pred ? 8 : 0;
     asm volatile(
         "cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
 }
 
 static __device__ __forceinline__ void cp_async_commit_group() {

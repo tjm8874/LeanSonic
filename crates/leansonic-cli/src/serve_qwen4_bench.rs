@@ -614,6 +614,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             script_filter: None,
             tool_enforcer: None,
             grammar: None,
+            rf_arbiter: leansonic_core::serving::ResponseFormatToolArbiter1730::disabled(),
             reasoning_budget_tokens: None,
             cancel: Arc::clone(&cancel),
             events: ev_tx,

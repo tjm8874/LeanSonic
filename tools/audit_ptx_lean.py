@@ -1490,6 +1490,121 @@ def audit_source_text(label: str, raw_src: str) -> list[str]:
                 )
             )
 
+    # 9. Issue #1729: Enforce `volatile` + `"memory"` clobber on every inline PTX statement
+    #    touching shared/cluster/async memory (`cp.async`, `ld.shared`, `st.shared`,
+    #    `ldmatrix`, `stmatrix`) or synchronization/fences (`bar.sync`, `barrier.`,
+    #    `mbarrier.`, `fence.`), matching `PtxInlineAsmMemSafety` in `PtxKernelSafety.lean`.
+    violations.extend(audit_inline_asm_memory_clobber_1729(label, raw_src))
+
+    return violations
+
+
+RE_PTX_MEM_OR_BARRIER_1729 = re.compile(
+    r"\b(?:cp\.async|ld(?:\.[a-z0-9_]+)*\.shared|st(?:\.[a-z0-9_]+)*\.shared|"
+    r"ldmatrix|stmatrix|bar\.sync|bar\.arrive|barrier\.|mbarrier\.|fence\.)"
+)
+RE_INLINE_ASM_KW_1729 = re.compile(r"\b(?:__asm__|asm)\b")
+
+
+def _strip_cpp_comments_preserve_lines_1729(src: str) -> str:
+    out = list(src)
+    i, n = 0, len(src)
+    in_str: str | None = None
+    while i < n:
+        ch = src[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if src[i : i + 2] == "//":
+            j = i
+            while j < n and src[j] != "\n":
+                out[j] = " "
+                j += 1
+            i = j
+            continue
+        if src[i : i + 2] == "/*":
+            j = i + 2
+            out[i] = out[i + 1] = " "
+            while j < n and src[j : j + 2] != "*/":
+                if out[j] != "\n":
+                    out[j] = " "
+                j += 1
+            if j < n:
+                out[j] = out[j + 1] = " "
+                j += 2
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+def audit_inline_asm_memory_clobber_1729(label: str, raw_src: str) -> list[str]:
+    """Gate 2 check for `PtxInlineAsmMemSafety` (#1729, tessera#5296/#5299)."""
+    clean = _strip_cpp_comments_preserve_lines_1729(raw_src)
+    violations: list[str] = []
+    for m in RE_INLINE_ASM_KW_1729.finditer(clean):
+        pos = m.end()
+        tail = clean[pos : pos + 48]
+        m_open = re.match(r"\s*(?:(?:volatile|__volatile__)\s*)?\(", tail)
+        if not m_open:
+            continue
+        has_vol = bool(re.match(r"\s*(?:volatile|__volatile__)\b", tail))
+        p_open = pos + m_open.end() - 1
+        depth = 0
+        in_s: str | None = None
+        k = p_open
+        colons_top: list[int] = []
+        while k < len(clean):
+            c = clean[k]
+            if in_s is not None:
+                if c == "\\" and k + 1 < len(clean):
+                    k += 2
+                    continue
+                if c == in_s:
+                    in_s = None
+                k += 1
+                continue
+            if c in ('"', "'"):
+                in_s = c
+                k += 1
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif c == ":" and depth == 1:
+                colons_top.append(k)
+            k += 1
+        if k >= len(clean):
+            continue
+        tmpl_part = clean[p_open + 1 : (colons_top[0] if colons_top else k)]
+        ptx_strs = " ".join(s.group(1) for s in re.finditer(r'"((?:\\.|[^"\\])*)"', tmpl_part))
+        op_m = RE_PTX_MEM_OR_BARRIER_1729.search(ptx_strs)
+        if not op_m:
+            continue
+        clobber_part = clean[colons_top[2] + 1 : k] if len(colons_top) >= 3 else ""
+        has_mem = '"memory"' in clobber_part
+        lineno = clean.count("\n", 0, m.start()) + 1
+        op_tok = op_m.group(0)
+        if not has_vol:
+            violations.append(
+                f"{label}:{lineno}: inline PTX `{op_tok}` missing `volatile` qualifier (#1729 PtxInlineAsmMemSafety)"
+            )
+        if not has_mem:
+            violations.append(
+                f"{label}:{lineno}: inline PTX `{op_tok}` missing `\"memory\"` clobber (#1729 PtxInlineAsmMemSafety)"
+            )
     return violations
 
 
@@ -1499,10 +1614,10 @@ def run_self_test() -> int:
     __global__ void clean_3stage_kernel() {
         __shared__ uint8_t raw_smem[65536];
         __shared__ uint4 sW[3][128][4];
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(0), "l"(0));
-        asm volatile("cp.async.commit_group;");
-        asm volatile("cp.async.wait_group 1;");
-        asm volatile("bar.sync 1, 128;");
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(0), "l"(0) : "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        asm volatile("bar.sync 1, 128;" ::: "memory");
     }
     """
     v_clean = audit_source_text("clean", clean_kernel)
@@ -2899,6 +3014,39 @@ def run_self_test_kernel_armor_1488() -> int:
         f"[PASS] KernelArmor packed/shuffle/cp.async self-test (#1488): "
         f"2 clean + {len(ptx_mutants) + len(cuda_mutants)} mutants verified (100% kill rate)."
     )
+    return run_self_test_1729()
+
+
+def run_self_test_1729() -> int:
+    clean_1729 = """
+    __device__ __forceinline__ void helpers_1729(uint32_t smem_u32, uint64_t gptr, uint32_t& out) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smem_u32), "l"(gptr) : "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        asm volatile("ld.shared::cluster.u32 %0, [%1];" : "=r"(out) : "r"(smem_u32) : "memory");
+        asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];" : "=r"(out) : "r"(smem_u32) : "memory");
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(*(float*)&out) : "f"(1.0f));
+    }
+    """
+    if audit_inline_asm_memory_clobber_1729("clean_1729.cuh", clean_1729):
+        print(
+            f"[FAIL] #1729 clean inline PTX helper rejected: {audit_inline_asm_memory_clobber_1729('clean_1729.cuh', clean_1729)}",
+            file=sys.stderr,
+        )
+        return 1
+    mutants_1729 = [
+        ("missing_mem_cp_async", 'asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(b));'),
+        ("missing_mem_commit", 'asm volatile("cp.async.commit_group;");'),
+        ("missing_mem_dsmem_ld", 'asm volatile("ld.shared::cluster.u32 %0, [%1];" : "=r"(v) : "r"(a));'),
+        ("missing_mem_ldmatrix", 'asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "r"(s));'),
+        ("missing_volatile_bar", 'asm("bar.sync 1, 128;" ::: "memory");'),
+    ]
+    for mname, msrc in mutants_1729:
+        errs = audit_inline_asm_memory_clobber_1729(mname, msrc)
+        if not errs:
+            print(f"[FAIL] #1729 mutant `{mname}` was NOT caught!", file=sys.stderr)
+            return 1
+    print(f"[PASS] Inline PTX volatile + memory clobber self-test (#1729): 1 clean + {len(mutants_1729)} mutants verified (100% kill rate).")
     return 0
 
 
@@ -2958,10 +3106,14 @@ def main() -> int:
         return 0
 
     kernels_dir = args.root / "kernels"
+    crate_kernels = sorted(
+        p for p in (args.root / "crates").rglob("*")
+        if p.is_file() and p.suffix in {".cu", ".cuh"} and "tests" not in p.parts
+    ) if (args.root / "crates").is_dir() else []
     files = sorted(
         p for p in kernels_dir.rglob("*")
         if p.is_file() and p.suffix in {".cu", ".cuh", ".ptx"} and "tests" not in p.parts
-    )
+    ) + crate_kernels
     if not files:
         print(f"[FAIL] No CUDA/PTX files found under {kernels_dir}", file=sys.stderr)
         return 1
