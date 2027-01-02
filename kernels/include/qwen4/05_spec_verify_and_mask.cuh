@@ -4207,8 +4207,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
     const int tree_mode = step_metas[36];
     const int n_gdn = (step_metas[120] > 0) ? step_metas[120] : 30;
     const int n_layers = (step_metas[121] > 0) ? step_metas[121] : 40;
-    const int ple_base = (n_layers + 1) * 4;
-    const size_t qkv_base = static_cast<size_t>(ple_base + 16);
+    const size_t ple_base = leansonic::verified::q4_rb_meta_ple_base_1771(n_layers);
     auto row_of = [&](int t) -> int {
         if (tree_mode != 0) return step_metas[85 + t];
         return (win_branch_m != 0 && t > split_parent) ? (split_m + (t - split_parent - 1)) : t;
@@ -4255,7 +4254,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
 
     if (y < n_layers) {
         const int qi = y - n_gdn;
-        const uint64_t* __restrict__ qkv_ptrs = rb_meta_u64 + qkv_base + static_cast<size_t>(qi) * 6u;
+        const uint64_t* __restrict__ qkv_ptrs = rb_meta_u64 + leansonic::verified::q4_rb_meta_qsa_entry_1771(n_layers, qi, 0);
         if (blockIdx.x == 0) {
             if (threadIdx.x >= 128) return;
             const uint64_t dst_u = rb_meta_u64[y * 4 + 2];

@@ -545,6 +545,52 @@ pub fn argmax_f32_det(logits: &[f32]) -> u32 {
     argmax_f32_det_or(logits, 0)
 }
 
+/// Zero-overhead token-`0` fail-closed guard (`#1765` Vuln 1, `basalt#5931`):
+/// - When `tok != 0`, returns `Ok(())` immediately without scanning `logits`.
+/// - When `tok == 0`, scans `logits` and fails closed if any entry is `NaN` or if all finite
+///   entries are degenerate/identical (including empty or all-`±inf` rows).
+#[inline]
+pub fn validate_selected_token_logits_1765(tok: u32, logits: &[f32]) -> Result<(), String> {
+    if tok != 0 {
+        debug_assert!(crate::generated_low_ir::logits_row_usable_check_1765_ir(
+            false, false, false
+        ));
+        return Ok(());
+    }
+    let mut has_nan = false;
+    let mut first_finite: Option<f32> = None;
+    let mut has_distinct_finite = false;
+    for &v in logits {
+        if v.is_nan() {
+            has_nan = true;
+            break;
+        }
+        if v.is_finite() {
+            match first_finite {
+                None => first_finite = Some(v),
+                Some(f) if f != v => has_distinct_finite = true,
+                Some(_) => {}
+            }
+        }
+    }
+    let all_equal = !has_distinct_finite;
+    if !crate::generated_low_ir::logits_row_usable_check_1765_ir(has_nan, all_equal, true) {
+        return Err(
+            "GPU numeric fault: degenerate all-NaN or constant logits produced token 0 (#1765)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Deterministic `argmax` with `#1765` Vuln 1 fail-closed guard when selected token is `0`.
+#[inline]
+pub fn argmax_f32_det_checked_1765(logits: &[f32]) -> Result<u32, String> {
+    let tok = argmax_f32_det(logits);
+    validate_selected_token_logits_1765(tok, logits)?;
+    Ok(tok)
+}
+
 /// Deterministic grammar-masked `argmax` over `logits` restricted to allowed token IDs in `allow`,
 /// falling back to `fallback_id` when no allowed entry exceeds `-inf`.
 #[inline]

@@ -1742,24 +1742,84 @@ pub fn find_tag_closer_outside_params_ci_1756(
     None
 }
 
+/// Locate the closing boundary of a Qwen4/Dory2 `<tool_call>` block starting at `after_open`
+/// (immediately after `<tool_call>`), returning `(block_end, advance_len)` (`#1765` Vuln 3,
+/// `basalt#5999`).
+///
+/// Outside `<parameter=...>...</parameter>` spans:
+/// - If a matching `</function>` appears before any explicit `</tool_call>` AND either:
+///   (a) the next non-whitespace token is another `<tool_call>` opener before any `</tool_call>`, OR
+///   (b) `allow_unclosed_eof` is true with no `</tool_call>` and only whitespace / partial
+///   `</tool_call>` prefix remaining at EOF,
+///   terminates the current call cleanly right after `</function>` without dropping sibling calls
+///   or leaking raw XML into `content`.
+/// - Otherwise uses the explicit `</tool_call>` closer outside `<parameter=...>` spans.
+pub fn find_xml_tool_call_end_1765(
+    after_open: &str,
+    allow_unclosed_eof: bool,
+) -> Option<(usize, usize)> {
+    let explicit_close = find_xml_closer_outside_params_1756(
+        after_open,
+        "<parameter=",
+        "</parameter>",
+        "</tool_call>",
+    );
+    let fn_close = find_xml_closer_outside_params_1756(
+        after_open,
+        "<parameter=",
+        "</parameter>",
+        "</function>",
+    );
+    let next_open = find_xml_closer_outside_params_1756(
+        after_open,
+        "<parameter=",
+        "</parameter>",
+        "<tool_call>",
+    );
+    if let Some(fc) = fn_close {
+        let fc_end = fc + "</function>".len();
+        let next_open_before_close = next_open.filter(|&no| {
+            fc_end <= no
+                && explicit_close.is_none_or(|ec| no < ec)
+                && after_open[fc_end..no]
+                    .bytes()
+                    .all(|b| is_ascii_ws_byte_1566_ir(b as u64))
+        });
+        let has_next_open = next_open_before_close.is_some();
+        let tail_ws_or_partial_closer = explicit_close.is_none() && next_open.is_none() && {
+            let tail = after_open[fc_end..].trim();
+            tail.is_empty() || "</tool_call>".starts_with(tail)
+        };
+        if crate::generated_low_ir::xml_missing_closer_recover_1765_ir(
+            true,
+            fc_end as u64,
+            next_open_before_close.unwrap_or(0) as u64,
+            has_next_open,
+            tail_ws_or_partial_closer,
+            allow_unclosed_eof,
+        ) {
+            if let Some(no) = next_open_before_close {
+                return Some((fc_end, no));
+            }
+            return Some((fc_end, after_open.len()));
+        }
+    }
+    explicit_close.map(|ec| (ec, ec + "</tool_call>".len()))
+}
+
 /// Extract `<tool_call>\n<function=NAME>\n<parameter=K>\nRAW\n</parameter>\n</function>\n</tool_call>`
 /// blocks from Qwen4 model output and identify any parameters whose written spelling differs from
-/// canonical JSON (`#943`, `Strata#9857`, `#1756` parameter-aware closer scan).
+/// canonical JSON (`#943`, `Strata#9857`, `#1756` parameter-aware closer scan, `#1765` missing-closer recovery).
 pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
     let mut out = Vec::new();
     let mut search = text;
     while let Some(open_idx) = search.find("<tool_call>") {
         let after_open = &search[open_idx + "<tool_call>".len()..];
-        let Some(close_idx) = find_xml_closer_outside_params_1756(
-            after_open,
-            "<parameter=",
-            "</parameter>",
-            "</tool_call>",
-        ) else {
+        let Some((close_idx, advance_len)) = find_xml_tool_call_end_1765(after_open, true) else {
             break;
         };
         let block = &after_open[..close_idx];
-        search = &after_open[close_idx + "</tool_call>".len()..];
+        search = &after_open[advance_len..];
 
         let Some(fn_idx) = block.find("<function=") else {
             continue;
@@ -2322,13 +2382,8 @@ fn strip_qwen4_tool_call_xml(text: &str) -> String {
     while let Some(start) = rest.find("<tool_call>") {
         out.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
-        if let Some(end) = find_xml_closer_outside_params_1756(
-            after,
-            "<parameter=",
-            "</parameter>",
-            "</tool_call>",
-        ) {
-            rest = &after[end + "</tool_call>".len()..];
+        if let Some((_end, advance_len)) = find_xml_tool_call_end_1765(after, true) {
+            rest = &after[advance_len..];
         } else {
             rest = "";
             break;

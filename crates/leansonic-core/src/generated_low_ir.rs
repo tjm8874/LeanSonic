@@ -14113,6 +14113,22 @@ pub const fn gdn_qsa_rb_meta_len_ir(n_layers: u64, n_qsa: u64) -> u64 {
     ((((n_layers).saturating_add(1u64)).saturating_mul(4u64)).saturating_add(16u64)).saturating_add((n_qsa).saturating_mul(6u64))
 }
 
+/// Issue #1771: exact u64 offset of the first QSA rollback entry in rb_meta_u64: (n_layers+1)*4 + 16 (180 for 40L, 212 for 48L).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_rb_meta_qkv_base_1771_ir(n_layers: u64) -> u64 {
+    (((n_layers).saturating_add(1u64)).saturating_mul(4u64)).saturating_add(16u64)
+}
+
+/// Issue #1771: exact u64 offset for QSA layer qi field j (0..5) in rb_meta_u64: (n_layers+1)*4 + 16 + qi*6 + j.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_rb_meta_qsa_entry_1771_ir(n_layers: u64, qi: u64, j: u64) -> u64 {
+    (((((n_layers).saturating_add(1u64)).saturating_mul(4u64)).saturating_add(16u64)).saturating_add((qi).saturating_mul(6u64))).saturating_add(j)
+}
+
 /// Validates compressed-tensors NVFP4 packed E2M1x2 and F8_E4M3 group-16 scale tensor byte lengths.
 #[inline]
 #[rustfmt::skip]
@@ -14135,6 +14151,62 @@ pub const fn can_alias_layer_weights_1773_ir(dedup_enabled: bool, layer_idx: u64
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn dedup_effective_moe_layers_1773_ir(num_layers: u64, unique_layers: u64) -> u64 {
     (if (((0u64) < (unique_layers)) && ((unique_layers) <= (num_layers))) { unique_layers } else { num_layers })
+}
+
+/// Issue #1769: structural config.json validator for Agnes-3.1-Flash (exact model_type, hidden_size=2048, num_hidden_layers=48, num_experts=256, ple_layer_ids=[2]).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn agnes31_exact_config_valid_1769_ir(is_agnes_model_type: bool, hidden_size: u64, num_layers: u64, num_experts: u64, ple_count: u64, ple_0: u64) -> bool {
+    (is_agnes_model_type && (((hidden_size) == (2048u64)) && (((num_layers) == (48u64)) && (((num_experts) == (256u64)) && (((ple_count) == (1u64)) && ((ple_0) == (2u64)))))))
+}
+
+/// Issue #1770: true iff a JSON const/enum literal of kind val_kind satisfies a sibling schema of kind schema_kind (including integer <= number).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_schema_const_matches_kind_1770_ir(val_kind: u64, schema_kind: u64) -> bool {
+    (((schema_kind) == (0u64)) || (((val_kind) == (schema_kind)) || (((schema_kind) == (3u64)) && ((val_kind) == (2u64)))))
+}
+
+/// Issue #1770: conjoining two JSON Schema const constraints succeeds iff both literal values are identical.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_schema_const_conjunction_ok_1770_ir(consts_equal: bool) -> bool {
+    consts_equal
+}
+
+/// Issue #1765 Vuln 1: when selected token == 0, fail closed iff row has NaN or all-equal degenerate logits; non-zero tokens bypass host readback.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn logits_row_usable_check_1765_ir(has_nan: bool, all_equal: bool, selected_tok_zero: bool) -> bool {
+    ((!(selected_tok_zero)) || ((!(has_nan)) && (!(all_equal))))
+}
+
+/// Issue #1765 Vuln 2: CommonMark run-length inline-backtick transition returning next open_ticks (0 = outside inline code), preserving .NET arity backticks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_inline_code_run_next_1765_ir(in_inline: bool, in_fenced: bool, open_ticks: u64, run_ch: u64, run_len: u64, is_arity: bool) -> u64 {
+    (if (in_fenced || (((run_ch) != (96u64)) || ((run_len) == (0u64)))) { (if in_inline { open_ticks } else { 0u64 }) } else { (if (!(in_inline)) { (if (((run_len) == (1u64)) && is_arity) { 0u64 } else { run_len }) } else { (if ((run_len) == (open_ticks)) { 0u64 } else { open_ticks }) }) })
+}
+
+/// Issue #1765 Vuln 3: permits terminating a <tool_call> block at </function> when followed directly by another <tool_call> or clean EOF tail.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn xml_missing_closer_recover_1765_ir(has_fn_close: bool, fn_close_end: u64, next_tool_open: u64, has_next_tool_open: bool, tail_ws_only_at_eof: bool, allow_unclosed_eof: bool) -> bool {
+    (has_fn_close && ((has_next_tool_open && ((fn_close_end) <= (next_tool_open))) || ((!(has_next_tool_open)) && (allow_unclosed_eof && tail_ws_only_at_eof))))
+}
+
+/// Issue #1765 Vuln 4: true iff Muse-Glimmer must mask ATEM openers and suppress declared tool markup while keeping tool_calls_json empty.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_tool_choice_none_suppressed_1765_ir(has_tools: bool, is_tool_choice_none: bool) -> bool {
+    (has_tools && is_tool_choice_none)
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

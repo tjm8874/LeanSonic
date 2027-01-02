@@ -25,8 +25,7 @@ use crate::generated_low_ir::{
     think_close_needs_lookahead_1129_ir, think_fence_toggle_1276_ir,
     think_finish_closes_tag_1129_ir, think_has_full_close_len_1129_ir,
     think_has_pending_bytes_1129_ir, think_has_trailing_visible_1129_ir,
-    think_inline_code_toggle_1276_ir, think_is_quote_delim_1129_ir,
-    think_prefix_keep_bound_1129_ir, think_quote_parity_next_1129_ir,
+    think_is_quote_delim_1129_ir, think_prefix_keep_bound_1129_ir, think_quote_parity_next_1129_ir,
     think_route_to_reasoning_1129_ir, think_single_quote_opens_1129_ir,
     think_text_close_allowed_1276_ir,
 };
@@ -241,8 +240,11 @@ pub struct ThinkTagStreamParser {
     in_fenced_code: bool,
     fence_char: u8,
     in_inline_code: bool,
+    open_inline_ticks: u8,
     fence_run_char: u8,
     fence_run_len: u8,
+    fence_run_prev_alnum: bool,
+    last_code_byte: u8,
 }
 
 impl ThinkTagStreamParser {
@@ -257,8 +259,11 @@ impl ThinkTagStreamParser {
             in_fenced_code: false,
             fence_char: 0,
             in_inline_code: false,
+            open_inline_ticks: 0,
             fence_run_char: 0,
             fence_run_len: 0,
+            fence_run_prev_alnum: false,
+            last_code_byte: 0,
         }
     }
 
@@ -276,12 +281,16 @@ impl ThinkTagStreamParser {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn commit_fence_run(
         in_fenced: &mut bool,
         fence_char: &mut u8,
         in_inline: &mut bool,
+        open_inline_ticks: &mut u8,
         run_char: &mut u8,
         run_len: &mut u8,
+        run_prev_alnum: &mut bool,
+        next_byte: Option<u8>,
     ) {
         if *run_len == 0 {
             return;
@@ -289,38 +298,81 @@ impl ThinkTagStreamParser {
         let rch = *run_char as u64;
         let rlen = *run_len as u64;
         let was_fenced = *in_fenced;
-        let next_fenced = think_fence_toggle_1276_ir(was_fenced, *fence_char as u64, rch, rlen);
+        // Outside inline code, `>= 3` backticks or tildes toggle fenced code blocks.
+        let next_fenced = if *in_inline && !was_fenced {
+            false
+        } else {
+            think_fence_toggle_1276_ir(was_fenced, *fence_char as u64, rch, rlen)
+        };
         if !was_fenced && next_fenced {
             *fence_char = *run_char;
         } else if was_fenced && !next_fenced {
             *fence_char = 0;
         }
         *in_fenced = next_fenced;
-        *in_inline = think_inline_code_toggle_1276_ir(*in_inline, *in_fenced, rch, rlen);
+        let is_arity = *run_char == b'`'
+            && *run_len == 1
+            && *run_prev_alnum
+            && next_byte.is_some_and(|nb| nb.is_ascii_digit());
+        let next_open = crate::generated_low_ir::think_inline_code_run_next_1765_ir(
+            *in_inline,
+            was_fenced || next_fenced,
+            *open_inline_ticks as u64,
+            rch,
+            rlen,
+            is_arity,
+        ) as u8;
+        *open_inline_ticks = next_open;
+        *in_inline = next_open > 0;
         *run_char = 0;
         *run_len = 0;
+        *run_prev_alnum = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_code_state_slice(
         bytes: &[u8],
         in_fenced: &mut bool,
         fence_char: &mut u8,
         in_inline: &mut bool,
+        open_inline_ticks: &mut u8,
         run_char: &mut u8,
         run_len: &mut u8,
+        run_prev_alnum: &mut bool,
+        last_byte: &mut u8,
     ) {
         for &b in bytes {
             if b == b'`' || b == b'~' {
                 if *run_len > 0 && *run_char == b {
-                    *run_len = (*run_len + 1).min(4);
+                    *run_len = (*run_len).saturating_add(1).min(64);
                 } else {
-                    Self::commit_fence_run(in_fenced, fence_char, in_inline, run_char, run_len);
+                    Self::commit_fence_run(
+                        in_fenced,
+                        fence_char,
+                        in_inline,
+                        open_inline_ticks,
+                        run_char,
+                        run_len,
+                        run_prev_alnum,
+                        Some(b),
+                    );
                     *run_char = b;
                     *run_len = 1;
+                    *run_prev_alnum = last_byte.is_ascii_alphanumeric();
                 }
             } else {
-                Self::commit_fence_run(in_fenced, fence_char, in_inline, run_char, run_len);
+                Self::commit_fence_run(
+                    in_fenced,
+                    fence_char,
+                    in_inline,
+                    open_inline_ticks,
+                    run_char,
+                    run_len,
+                    run_prev_alnum,
+                    Some(b),
+                );
             }
+            *last_byte = b;
         }
     }
 
@@ -328,23 +380,32 @@ impl ThinkTagStreamParser {
         let mut in_fenced = self.in_fenced_code;
         let mut fence_char = self.fence_char;
         let mut in_inline = self.in_inline_code;
+        let mut open_inline_ticks = self.open_inline_ticks;
         let mut run_char = self.fence_run_char;
         let mut run_len = self.fence_run_len;
+        let mut run_prev_alnum = self.fence_run_prev_alnum;
+        let mut last_byte = self.last_code_byte;
         Self::advance_code_state_slice(
             prefix,
             &mut in_fenced,
             &mut fence_char,
             &mut in_inline,
+            &mut open_inline_ticks,
             &mut run_char,
             &mut run_len,
+            &mut run_prev_alnum,
+            &mut last_byte,
         );
-        // The next byte is `<` of `</think>` (never a fence delimiter), so commit any pending run.
+        // The next byte is `<` of `</think>` (never a fence delimiter or digit), so commit any pending run.
         Self::commit_fence_run(
             &mut in_fenced,
             &mut fence_char,
             &mut in_inline,
+            &mut open_inline_ticks,
             &mut run_char,
             &mut run_len,
+            &mut run_prev_alnum,
+            Some(b'<'),
         );
         (in_fenced, in_inline)
     }
@@ -359,20 +420,17 @@ impl ThinkTagStreamParser {
             &mut self.in_fenced_code,
             &mut self.fence_char,
             &mut self.in_inline_code,
+            &mut self.open_inline_ticks,
             &mut self.fence_run_char,
             &mut self.fence_run_len,
+            &mut self.fence_run_prev_alnum,
+            &mut self.last_code_byte,
         );
     }
 
     fn is_inside_open_quote_at(&self, prefix: &[u8], q: u8) -> bool {
         match q {
-            b'`' => {
-                let mut open = self.backtick_open;
-                for &b in prefix {
-                    open = think_quote_parity_next_1129_ir(open, b == b'`');
-                }
-                open
-            }
+            b'`' => self.code_state_before_close_tag(prefix).1,
             b'"' => {
                 let mut open = self.dquote_open;
                 for &b in prefix {

@@ -168,8 +168,9 @@ fn red_green_1545_bug_b_bare_atem_invoke_extracted_across_all_chunk_boundaries()
         vec![r#"{"name":"lookup","arguments":{"city":"Osaka"}}"#]
     );
 
-    // Negative controls: tool_choice="none", markdown code fence, inline code, undeclared tool,
-    // and non-boundary prefix `<atem:invoker>` MUST stay visible verbatim with 0 tool calls.
+    // Negative controls: `tool_choice="none"` suppresses declared ATEM tool markup with 0 tool
+    // calls (`#1765` Vuln 4), while markdown code fence, inline code, undeclared tool, and
+    // non-boundary prefix `<atem:invoker>` MUST stay visible verbatim with 0 tool calls.
     let (vis_none, calls_none) = feed_chunked(
         &tools,
         Some(&ToolChoice::None),
@@ -178,7 +179,10 @@ fn red_green_1545_bug_b_bare_atem_invoke_extracted_across_all_chunk_boundaries()
         5,
         Some(MG_TOK_EOT),
     );
-    assert_eq!(vis_none, body);
+    assert!(
+        vis_none.is_empty(),
+        "#1765 Vuln 4: tool_choice=none must suppress declared bare ATEM invoke, got {vis_none:?}"
+    );
     assert!(calls_none.is_empty());
 
     let fenced = format!("```xml\n{body}\n```");

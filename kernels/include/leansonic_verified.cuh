@@ -510,6 +510,20 @@ static constexpr int kMgDf2TreeNodesPerStream1740 = 16;
 static constexpr int kMgDf2TreeMainCapWithAlt1740 = 12;
 static constexpr int kMgDf2TreeAltMarginMaxX100_1740 = 350;
 
+// Issue `#1771`: Unified Rust/CUDA QSA Rollback Table Layout SSOT (40L Qwen4 & 48L Agnes-3.1-Flash)
+static constexpr int kQ4RbPleWords1771 = 16;
+static constexpr int kQ4RbQsaStride1771 = 6;
+static __device__ __forceinline__ size_t q4_rb_meta_ple_base_1771(int n_layers) {
+    return static_cast<size_t>((n_layers + 1) * 4);
+}
+static __device__ __forceinline__ size_t q4_rb_meta_qkv_base_1771(int n_layers) {
+    return q4_rb_meta_ple_base_1771(n_layers) + static_cast<size_t>(kQ4RbPleWords1771);
+}
+static __device__ __forceinline__ size_t q4_rb_meta_qsa_entry_1771(int n_layers, int qi, int j) {
+    return q4_rb_meta_qkv_base_1771(n_layers) + static_cast<size_t>(qi) * static_cast<size_t>(kQ4RbQsaStride1771) + static_cast<size_t>(j);
+}
+static_assert(kQ4RbPleWords1771 == 16 && kQ4RbQsaStride1771 == 6, "#1771 Q4 rollback table SSOT");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

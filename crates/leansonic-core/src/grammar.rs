@@ -31,6 +31,7 @@ use crate::generated_low_ir::{
     grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
     grammar_schema_depth_exceeded_1238_ir, grammar_schema_merge_addl_props_1755_ir,
     grammar_token_admissible_1718_ir, grammar_within_limit_1153_ir,
+    json_schema_const_conjunction_ok_1770_ir, json_schema_const_matches_kind_1770_ir,
     json_schema_has_ref_siblings_1756_ir, rfc8259_num_is_accepting_1426_ir,
     rfc8259_num_step_1426_ir,
 };
@@ -853,7 +854,67 @@ impl JsonSchema {
     }
 }
 
-/// Deterministic JSON Schema Draft 2020-12 conjunction (`#1756`, `TensorFold#13109`) merging a
+fn json_literal_kind_1770(lit: &str) -> u64 {
+    let t = lit.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        1 // String
+    } else if t == "true" || t == "false" {
+        4 // Boolean
+    } else if t == "null" {
+        5 // Null
+    } else if t.starts_with('{') && t.ends_with('}') {
+        6 // Object
+    } else if t.starts_with('[') && t.ends_with(']') {
+        7 // Array
+    } else if !t.is_empty()
+        && (t.starts_with('-') || t.as_bytes()[0].is_ascii_digit())
+        && !t.contains('.')
+        && !t.contains('e')
+        && !t.contains('E')
+    {
+        2 // Integer
+    } else if !t.is_empty() && (t.starts_with('-') || t.as_bytes()[0].is_ascii_digit()) {
+        3 // Number
+    } else {
+        0 // Unknown/Any
+    }
+}
+
+fn json_schema_kind_1770(schema: &JsonSchema) -> u64 {
+    match schema {
+        JsonSchema::String => 1,
+        JsonSchema::Integer => 2,
+        JsonSchema::Number => 3,
+        JsonSchema::Boolean => 4,
+        JsonSchema::Null => 5,
+        JsonSchema::Object { .. } | JsonSchema::AnyJsonObject => 6,
+        JsonSchema::Array { .. } => 7,
+        JsonSchema::Const(_) | JsonSchema::Enum(_) | JsonSchema::Union(_) => 0,
+    }
+}
+
+/// Returns `true` iff canonical JSON literal `lit` satisfies `schema` (Issue `#1770`).
+fn json_literal_satisfies_schema_1770(lit: &str, schema: &JsonSchema) -> bool {
+    match schema {
+        JsonSchema::Const(c) => json_schema_const_conjunction_ok_1770_ir(lit == c),
+        JsonSchema::Enum(es) => es.iter().any(|e| e == lit),
+        JsonSchema::Union(brs) => brs
+            .iter()
+            .any(|b| json_literal_satisfies_schema_1770(lit, b)),
+        other => {
+            let vk = json_literal_kind_1770(lit);
+            let sk = json_schema_kind_1770(other);
+            if !json_schema_const_matches_kind_1770_ir(vk, sk) {
+                return false;
+            }
+            let st = GrammarState::from_json_schema(other.clone());
+            st.advance_bytes(lit.as_bytes())
+                .is_some_and(|next| next.is_accepting())
+        }
+    }
+}
+
+/// Deterministic JSON Schema Draft 2020-12 conjunction (`#1756`, `#1770`, `TensorFold#13109`) merging a
 /// resolved `$ref` target schema (`base`) with sibling constraint keywords (`sibling`).
 ///
 /// Governed by Lean 4 `json_schema_has_ref_siblings_1756_ir` and
@@ -906,6 +967,16 @@ fn conjoin_json_schemas_1756(base: JsonSchema, sibling: JsonSchema) -> Result<Js
             }
             Ok(JsonSchema::Enum(inter))
         }
+        (JsonSchema::Const(c1), JsonSchema::Const(c2)) => {
+            if json_schema_const_conjunction_ok_1770_ir(c1 == c2) {
+                Ok(JsonSchema::Const(c1))
+            } else {
+                Err(
+                    "JSON Schema `$ref` + sibling `const`/`const` conjunction is unsatisfiable"
+                        .into(),
+                )
+            }
+        }
         (JsonSchema::Const(c), JsonSchema::Enum(e))
         | (JsonSchema::Enum(e), JsonSchema::Const(c)) => {
             if e.contains(&c) {
@@ -917,8 +988,25 @@ fn conjoin_json_schemas_1756(base: JsonSchema, sibling: JsonSchema) -> Result<Js
                 )
             }
         }
-        (JsonSchema::Const(c), _) | (_, JsonSchema::Const(c)) => Ok(JsonSchema::Const(c)),
-        (JsonSchema::Enum(e), _) | (_, JsonSchema::Enum(e)) => Ok(JsonSchema::Enum(e)),
+        (JsonSchema::Const(c), other) | (other, JsonSchema::Const(c)) => {
+            if json_literal_satisfies_schema_1770(&c, &other) {
+                Ok(JsonSchema::Const(c))
+            } else {
+                Err("JSON Schema `$ref` + sibling `const` conjunction is unsatisfiable".into())
+            }
+        }
+        (JsonSchema::Enum(e), other) | (other, JsonSchema::Enum(e)) => {
+            let filtered: Vec<String> = e
+                .into_iter()
+                .filter(|x| json_literal_satisfies_schema_1770(x, &other))
+                .collect();
+            if !grammar_nonzero_len_1153_ir(filtered.len() as u64) {
+                return Err(
+                    "JSON Schema `$ref` + sibling `enum` conjunction is unsatisfiable".into(),
+                );
+            }
+            Ok(JsonSchema::Enum(filtered))
+        }
         (JsonSchema::Union(branches), other) | (other, JsonSchema::Union(branches)) => {
             let mut merged = Vec::new();
             for br in branches {

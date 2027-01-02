@@ -54,14 +54,20 @@ def gdnQsaSlotPtrRowsSpec (nGdn nQsa : Nat) : Nat :=
 def gdnQsaSlotPtrQsaBaseSpec (nGdn : Nat) : Nat :=
   1 + 2 * nGdn
 
+def gdnQsaRbPleWords1771 : Nat := 16
+def gdnQsaRbQsaStride1771 : Nat := 6
+
 def gdnQsaRbMetaPleBaseSpec (nLayers : Nat) : Nat :=
   (nLayers + 1) * 4
 
 def gdnQsaRbMetaQkvBaseSpec (nLayers : Nat) : Nat :=
-  (nLayers + 1) * 4 + 16
+  (nLayers + 1) * 4 + gdnQsaRbPleWords1771
+
+def gdnQsaRbMetaQsaEntrySpec (nLayers qi j : Nat) : Nat :=
+  gdnQsaRbMetaQkvBaseSpec nLayers + qi * gdnQsaRbQsaStride1771 + j
 
 def gdnQsaRbMetaLenSpec (nLayers nQsa : Nat) : Nat :=
-  (nLayers + 1) * 4 + 16 + nQsa * 6
+  (nLayers + 1) * 4 + gdnQsaRbPleWords1771 + nQsa * gdnQsaRbQsaStride1771
 
 theorem agnes31_layer_partition_exact :
     agnes31GdnLayers + agnes31QsaLayers = agnes31Layers ∧
@@ -101,7 +107,24 @@ theorem gdn_qsa_rb_meta_regions_disjoint (nGdn nQsa gi qi si : Nat)
     nLayers * 4 + 2 < gdnQsaRbMetaPleBaseSpec nLayers ∧
     gdnQsaRbMetaPleBaseSpec nLayers + si < gdnQsaRbMetaQkvBaseSpec nLayers ∧
     gdnQsaRbMetaQkvBaseSpec nLayers + qi * 6 + 5 < gdnQsaRbMetaLenSpec nLayers nQsa := by
-  dsimp [gdnQsaRbMetaPleBaseSpec, gdnQsaRbMetaQkvBaseSpec, gdnQsaRbMetaLenSpec]
+  dsimp [gdnQsaRbMetaPleBaseSpec, gdnQsaRbMetaQkvBaseSpec, gdnQsaRbMetaLenSpec,
+         gdnQsaRbPleWords1771, gdnQsaRbQsaStride1771]
+  omega
+
+/-- Issue `#1771`: every QSA rollback entry `(qi, j)` is strictly above the PLE snapshot
+    table and strictly within `rb_meta_u64` total length, and injective across `(qi, j)`. -/
+theorem gdn_qsa_rb_meta_entry_bounds_and_injective_1771
+    (nLayers nQsa qi1 qi2 j1 j2 : Nat)
+    (hQ1 : qi1 < nQsa) (hJ1 : j1 < gdnQsaRbQsaStride1771)
+    (hJ2 : j2 < gdnQsaRbQsaStride1771) :
+    gdnQsaRbMetaPleBaseSpec nLayers + gdnQsaRbPleWords1771 ≤ gdnQsaRbMetaQsaEntrySpec nLayers qi1 j1 ∧
+    gdnQsaRbMetaQsaEntrySpec nLayers qi1 j1 < gdnQsaRbMetaLenSpec nLayers nQsa ∧
+    (gdnQsaRbMetaQsaEntrySpec nLayers qi1 j1 = gdnQsaRbMetaQsaEntrySpec nLayers qi2 j2 →
+      qi1 = qi2 ∧ j1 = j2) := by
+  unfold gdnQsaRbMetaQsaEntrySpec gdnQsaRbMetaQkvBaseSpec gdnQsaRbMetaPleBaseSpec
+         gdnQsaRbMetaLenSpec gdnQsaRbPleWords1771 gdnQsaRbQsaStride1771 at *
+  refine ⟨by omega, by omega, ?_⟩
+  intro hEq
   omega
 
 theorem agnes31_pro4500_vram_residency_headroom :
@@ -222,18 +245,37 @@ def irDedupEffectiveMoeLayers1773Fn : FnDecl :=
       (.var "unique_layers")
       (.var "num_layers")) }
 
+def irGdnQsaRbMetaQkvBase1771Fn : FnDecl :=
+  { name := "gdn_qsa_rb_meta_qkv_base_1771_ir"
+    doc := "Issue #1771: exact u64 offset of the first QSA rollback entry in rb_meta_u64: (n_layers+1)*4 + 16 (180 for 40L, 212 for 48L)."
+    params := [("n_layers", .u64)]
+    body := .retU64 (.satAdd (.satMul (.satAdd (.var "n_layers") (.lit 1)) (.lit 4)) (.lit gdnQsaRbPleWords1771)) }
+
+def irGdnQsaRbMetaQsaEntry1771Fn : FnDecl :=
+  { name := "gdn_qsa_rb_meta_qsa_entry_1771_ir"
+    doc := "Issue #1771: exact u64 offset for QSA layer qi field j (0..5) in rb_meta_u64: (n_layers+1)*4 + 16 + qi*6 + j."
+    params := [("n_layers", .u64), ("qi", .u64), ("j", .u64)]
+    body := .retU64
+      (.satAdd
+        (.satAdd
+          (.satAdd (.satMul (.satAdd (.var "n_layers") (.lit 1)) (.lit 4)) (.lit gdnQsaRbPleWords1771))
+          (.satMul (.var "qi") (.lit gdnQsaRbQsaStride1771)))
+        (.var "j")) }
+
 def agnes31FlashSupportFns : List FnDecl :=
   [ irAgnes31IsFlashDimsFn
   , irGdnQsaLayerPartitionValidFn
   , irGdnQsaSlotPtrRowsFn
   , irGdnQsaSlotPtrQsaBaseFn
   , irGdnQsaRbMetaLenFn
+  , irGdnQsaRbMetaQkvBase1771Fn
+  , irGdnQsaRbMetaQsaEntry1771Fn
   , irCompressedNvfp4DimsValidFn
   , irCanAliasLayerWeights1773Fn
   , irDedupEffectiveMoeLayers1773Fn ]
 
 theorem agnes31_ir_fndecls_well_typed :
-    agnes31FlashSupportFns.length = 8 := by
+    agnes31FlashSupportFns.length = 10 := by
   decide
 
 end LeanSonic.Proofs.Agnes31FlashSupport
