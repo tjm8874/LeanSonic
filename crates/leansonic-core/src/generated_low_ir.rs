@@ -14121,6 +14121,22 @@ pub const fn compressed_nvfp4_dims_valid_ir(rows: u64, cols: u64, packed_bytes: 
     (((0u64) < (rows)) && (((0u64) < (cols)) && (((((match (cols).checked_div(16u64) { Some(v) => v, None => 0u64 })).saturating_mul(16u64)) == (cols)) && (((packed_bytes) == ((rows).saturating_mul((match (cols).checked_div(2u64) { Some(v) => v, None => 0u64 })))) && ((scale_bytes) == ((rows).saturating_mul((match (cols).checked_div(16u64) { Some(v) => v, None => 0u64 }))))))))
 }
 
+/// Admits zero-copy read-only weight aliasing from canon_idx < layer_idx iff dedup enabled, same GDN/QSA type, non-PLE, and byte-exact match (#1773).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_alias_layer_weights_1773_ir(dedup_enabled: bool, layer_idx: u64, canon_idx: u64, layer_is_qsa: bool, canon_is_qsa: bool, has_ple: bool, exact_bytes_match: bool) -> bool {
+    (dedup_enabled && (((canon_idx) < (layer_idx)) && (((layer_is_qsa && canon_is_qsa) || ((!(layer_is_qsa)) && (!(canon_is_qsa)))) && ((!(has_ple)) && exact_bytes_match))))
+}
+
+/// Effective unique physical MoE layer count for VRAM budgeting: unique_layers when 0 < unique_layers <= num_layers, else num_layers (#1773).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dedup_effective_moe_layers_1773_ir(num_layers: u64, unique_layers: u64) -> u64 {
+    (if (((0u64) < (unique_layers)) && ((unique_layers) <= (num_layers))) { unique_layers } else { num_layers })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

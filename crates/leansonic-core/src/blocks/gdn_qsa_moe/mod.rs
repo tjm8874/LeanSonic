@@ -129,10 +129,25 @@ pub fn is_qwen4_35b_dir(dir: &Path) -> bool {
         )
 }
 
+pub use weights::{compute_canonical_weight_layers_from_slices, LayerTensorSlice};
+
 pub(crate) enum DenseWeight {
     Bf16(DeviceBuf),
     Q8 { data: DeviceBuf, scales: DeviceBuf },
     BlockQuant(dense_quant::BlockQuantGpu),
+}
+
+impl DenseWeight {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        match self {
+            Self::Bf16(b) => Ok(Self::Bf16(b.alias_readonly_shared()?)),
+            Self::Q8 { data, scales } => Ok(Self::Q8 {
+                data: data.alias_readonly_shared()?,
+                scales: scales.alias_readonly_shared()?,
+            }),
+            Self::BlockQuant(bq) => Ok(Self::BlockQuant(bq.alias_readonly_shared()?)),
+        }
+    }
 }
 
 pub(crate) struct Q4Kernels {
@@ -838,6 +853,21 @@ pub(crate) struct HyperConnGpu {
     pub(crate) block_inj: Option<DeviceBuf>, // BF16 [4, 8192]
 }
 
+impl HyperConnGpu {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        let block_inj = match self.block_inj.as_mut() {
+            Some(b) => Some(b.alias_readonly_shared()?),
+            None => None,
+        };
+        Ok(Self {
+            hc_norm: self.hc_norm.alias_readonly_shared()?,
+            mix_down: self.mix_down.alias_readonly_shared()?,
+            mix_up: self.mix_up.alias_readonly_shared()?,
+            block_inj,
+        })
+    }
+}
+
 pub(crate) struct PleGpu {
     pub(crate) key_proj: DeviceBuf,   // BF16 [8192, 2048]
     pub(crate) value_proj: DeviceBuf, // BF16 [2048, 2048]
@@ -987,6 +1017,17 @@ pub(crate) struct Q4HcPfW8 {
     pub(crate) mu_sc: DeviceBuf,
 }
 
+impl Q4HcPfW8 {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        Ok(Self {
+            md_w: self.md_w.alias_readonly_shared()?,
+            md_sc: self.md_sc.alias_readonly_shared()?,
+            mu_w: self.mu_w.alias_readonly_shared()?,
+            mu_sc: self.mu_sc.alias_readonly_shared()?,
+        })
+    }
+}
+
 pub(crate) struct Q4SharedPfW8 {
     pub(crate) g_w: DeviceBuf,
     pub(crate) g_sc: DeviceBuf,
@@ -994,6 +1035,19 @@ pub(crate) struct Q4SharedPfW8 {
     pub(crate) u_sc: DeviceBuf,
     pub(crate) d_w: DeviceBuf,
     pub(crate) d_sc: DeviceBuf,
+}
+
+impl Q4SharedPfW8 {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        Ok(Self {
+            g_w: self.g_w.alias_readonly_shared()?,
+            g_sc: self.g_sc.alias_readonly_shared()?,
+            u_w: self.u_w.alias_readonly_shared()?,
+            u_sc: self.u_sc.alias_readonly_shared()?,
+            d_w: self.d_w.alias_readonly_shared()?,
+            d_sc: self.d_sc.alias_readonly_shared()?,
+        })
+    }
 }
 
 /// Selective Dense NVFP4 prefill mode (`--prefill-dense-nvfp4 <off|auto|1term|2term>`, Issue #630).
@@ -1045,6 +1099,16 @@ pub(crate) struct Q4Nvfp4Mat {
     pub(crate) gs: DeviceBuf,     // [N] f32 per-row global scale
 }
 
+impl Q4Nvfp4Mat {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        Ok(Self {
+            codes: self.codes.alias_readonly_shared()?,
+            scales: self.scales.alias_readonly_shared()?,
+            gs: self.gs.alias_readonly_shared()?,
+        })
+    }
+}
+
 pub(crate) struct Q4LayerPfNvfp4 {
     /// GDN only (`l % 4 != 3`): fused `[in_proj_v (4096); in_proj_z (4096)]` (`[8192, 2048]`).
     /// Protected Q+K (`in_proj_qkv[0..4096]`) is NEVER stored here and remains FP8.
@@ -1057,6 +1121,33 @@ pub(crate) struct Q4LayerPfNvfp4 {
     pub(crate) sh_d: Option<Q4Nvfp4Mat>,
 }
 
+impl Q4LayerPfNvfp4 {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        Ok(Self {
+            attn_in_vz: self
+                .attn_in_vz
+                .as_mut()
+                .map(Q4Nvfp4Mat::alias_readonly_shared)
+                .transpose()?,
+            attn_out: self
+                .attn_out
+                .as_mut()
+                .map(Q4Nvfp4Mat::alias_readonly_shared)
+                .transpose()?,
+            sh_gu: self
+                .sh_gu
+                .as_mut()
+                .map(Q4Nvfp4Mat::alias_readonly_shared)
+                .transpose()?,
+            sh_d: self
+                .sh_d
+                .as_mut()
+                .map(Q4Nvfp4Mat::alias_readonly_shared)
+                .transpose()?,
+        })
+    }
+}
+
 pub(crate) struct Q4LayerPfW8 {
     pub(crate) is_fp8: bool,
     pub(crate) attn_in_i8: DeviceBuf,
@@ -1066,6 +1157,37 @@ pub(crate) struct Q4LayerPfW8 {
     pub(crate) attn_hc: Option<Q4HcPfW8>,
     pub(crate) mlp_hc: Option<Q4HcPfW8>,
     pub(crate) shared: Option<Q4SharedPfW8>,
+}
+
+impl Q4LayerPfW8 {
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        let attn_out_i8 = match self.attn_out_i8.as_mut() {
+            Some((a, b)) => Some((a.alias_readonly_shared()?, b.alias_readonly_shared()?)),
+            None => None,
+        };
+        Ok(Self {
+            is_fp8: self.is_fp8,
+            attn_in_i8: self.attn_in_i8.alias_readonly_shared()?,
+            attn_in_sc: self.attn_in_sc.alias_readonly_shared()?,
+            attn_in_n: self.attn_in_n,
+            attn_out_i8,
+            attn_hc: self
+                .attn_hc
+                .as_mut()
+                .map(Q4HcPfW8::alias_readonly_shared)
+                .transpose()?,
+            mlp_hc: self
+                .mlp_hc
+                .as_mut()
+                .map(Q4HcPfW8::alias_readonly_shared)
+                .transpose()?,
+            shared: self
+                .shared
+                .as_mut()
+                .map(Q4SharedPfW8::alias_readonly_shared)
+                .transpose()?,
+        })
+    }
 }
 
 pub(crate) const Q4_PF_MAX_B: usize = gs::Q4_PF_MAX_B_1336_SSOT;
@@ -1333,6 +1455,9 @@ pub struct Qwen4GpuEngine {
     pub(crate) num_layers: usize,
     pub(crate) num_gdn_layers: usize,
     pub(crate) num_qsa_layers: usize,
+    #[allow(dead_code)]
+    pub(crate) canonical_weight_layer: Vec<usize>,
+    pub unique_weight_layers: usize,
     pub(crate) pf_layer_w8: Vec<Option<Q4LayerPfW8>>,
     pub(crate) pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>>,
     pub(crate) pf_final_hc_w8: Option<(bool, Q4HcPfW8)>,

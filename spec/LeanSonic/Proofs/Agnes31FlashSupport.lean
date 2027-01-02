@@ -29,6 +29,24 @@ def agnes31PleLayerId : Nat := 2
 def agnes31PleLayerIdx : Nat := 1
 def agnes31MtpLayers : Nat := 1
 def agnes31Nvfp4GroupSize : Nat := 16
+def agnes31UniqueWeightLayers : Nat := 40
+def agnes31ClonedWeightLayers : Nat := 8
+def agnes31CloneSrcStart : Nat := 16
+def agnes31CloneSrcSpan : Nat := 4
+def agnes31CloneRepeatCount : Nat := 3
+
+/-- Canonical read-only weight layer index for `Agnes-3.1-Flash` (`#1773`):
+    layers `20..23` and `24..27` are byte-identical clones of `16..19`. -/
+def agnes31CanonicalLayerSpec (l : Nat) : Nat :=
+  if 20 ≤ l ∧ l < 28 then agnes31CloneSrcStart + (l - agnes31CloneSrcStart) % agnes31CloneSrcSpan else l
+
+/-- Logical GDN state slot index (for `l % 4 ≠ 3`). -/
+def gdnLogicalStateIdx (l : Nat) : Nat :=
+  l - (l + 1) / 4
+
+/-- Logical QSA KV state slot index (for `l % 4 = 3`). -/
+def qsaLogicalStateIdx (l : Nat) : Nat :=
+  l / 4
 
 def gdnQsaSlotPtrRowsSpec (nGdn nQsa : Nat) : Nat :=
   1 + 2 * nGdn + 6 * nQsa
@@ -93,6 +111,43 @@ theorem agnes31_pro4500_vram_residency_headroom :
     textCoreMib + mtpBf16Mib + 6000 < pro4500Mib := by
   decide
 
+theorem agnes31_cloned_layers_count_exact :
+    agnes31UniqueWeightLayers + agnes31ClonedWeightLayers = agnes31Layers ∧
+    agnes31CloneSrcSpan * (agnes31CloneRepeatCount - 1) = agnes31ClonedWeightLayers := by
+  decide
+
+theorem agnes31_canonical_layer_idempotent (l : Nat) (hl : l < agnes31Layers) :
+    agnes31CanonicalLayerSpec l ≤ l ∧
+    agnes31CanonicalLayerSpec (agnes31CanonicalLayerSpec l) = agnes31CanonicalLayerSpec l := by
+  unfold agnes31CanonicalLayerSpec agnes31CloneSrcStart agnes31CloneSrcSpan agnes31Layers at *
+  split <;> (try split) <;> omega
+
+theorem agnes31_canonical_preserves_layer_type (l : Nat) (hl : l < agnes31Layers) :
+    agnes31CanonicalLayerSpec l % 4 = l % 4 := by
+  unfold agnes31CanonicalLayerSpec agnes31CloneSrcStart agnes31CloneSrcSpan agnes31Layers at *
+  split <;> omega
+
+theorem agnes31_canonical_never_aliases_ple (l : Nat) (hl : l < agnes31Layers) :
+    agnes31CanonicalLayerSpec l < l → l ≠ agnes31PleLayerIdx := by
+  unfold agnes31CanonicalLayerSpec agnes31CloneSrcStart agnes31CloneSrcSpan agnes31PleLayerIdx agnes31Layers at *
+  split <;> omega
+
+/-- State-Weight Non-Aliasing Theorem (`#1773`): even when read-only weights alias
+    (`canonical(l1) = canonical(l2)` for `l1 ≠ l2`), logical GDN & QSA mutable state
+    indices remain strictly injective across all layers. -/
+theorem gdn_qsa_logical_state_index_injective (l1 l2 : Nat) :
+    (l1 % 4 ≠ 3 → l2 % 4 ≠ 3 → gdnLogicalStateIdx l1 = gdnLogicalStateIdx l2 → l1 = l2) ∧
+    (l1 % 4 = 3 → l2 % 4 = 3 → qsaLogicalStateIdx l1 = qsaLogicalStateIdx l2 → l1 = l2) := by
+  unfold gdnLogicalStateIdx qsaLogicalStateIdx
+  omega
+
+theorem agnes31_dedup_pro4500_unlocks_pf_w8 :
+    let dedupTextCoreMib := 20600
+    let pfW8ReserveMib := 8192
+    let pro4500Mib := 32122
+    dedupTextCoreMib + pfW8ReserveMib < pro4500Mib := by
+  decide
+
 def irAgnes31IsFlashDimsFn : FnDecl :=
   { name := "agnes31_is_flash_dims_ir"
     doc := "Recognizes Agnes-3.1-Flash canonical text dimensions (D=2048, L=48, E=256, PLE=layer2)."
@@ -139,16 +194,46 @@ def irCompressedNvfp4DimsValidFn : FnDecl :=
       (.and (.eq (.var "packed_bytes") (.satMul (.var "rows") (.div (.var "cols") (.lit 2))))
             (.eq (.var "scale_bytes") (.satMul (.var "rows") (.div (.var "cols") (.lit agnes31Nvfp4GroupSize)))))))) }
 
+def irCanAliasLayerWeights1773Fn : FnDecl :=
+  { name := "can_alias_layer_weights_1773_ir"
+    doc := "Admits zero-copy read-only weight aliasing from canon_idx < layer_idx iff dedup enabled, same GDN/QSA type, non-PLE, and byte-exact match (#1773)."
+    params :=
+      [ ("dedup_enabled", .bool)
+      , ("layer_idx", .u64)
+      , ("canon_idx", .u64)
+      , ("layer_is_qsa", .bool)
+      , ("canon_is_qsa", .bool)
+      , ("has_ple", .bool)
+      , ("exact_bytes_match", .bool) ]
+    body := .retBool
+      (.and (.var "dedup_enabled")
+      (.and (.lt (.var "canon_idx") (.var "layer_idx"))
+      (.and (.or (.and (.var "layer_is_qsa") (.var "canon_is_qsa"))
+                 (.and (.not (.var "layer_is_qsa")) (.not (.var "canon_is_qsa"))))
+      (.and (.not (.var "has_ple"))
+            (.var "exact_bytes_match"))))) }
+
+def irDedupEffectiveMoeLayers1773Fn : FnDecl :=
+  { name := "dedup_effective_moe_layers_1773_ir"
+    doc := "Effective unique physical MoE layer count for VRAM budgeting: unique_layers when 0 < unique_layers <= num_layers, else num_layers (#1773)."
+    params := [("num_layers", .u64), ("unique_layers", .u64)]
+    body := .retU64 (.ite
+      (.and (.lt (.lit 0) (.var "unique_layers")) (.le (.var "unique_layers") (.var "num_layers")))
+      (.var "unique_layers")
+      (.var "num_layers")) }
+
 def agnes31FlashSupportFns : List FnDecl :=
   [ irAgnes31IsFlashDimsFn
   , irGdnQsaLayerPartitionValidFn
   , irGdnQsaSlotPtrRowsFn
   , irGdnQsaSlotPtrQsaBaseFn
   , irGdnQsaRbMetaLenFn
-  , irCompressedNvfp4DimsValidFn ]
+  , irCompressedNvfp4DimsValidFn
+  , irCanAliasLayerWeights1773Fn
+  , irDedupEffectiveMoeLayers1773Fn ]
 
 theorem agnes31_ir_fndecls_well_typed :
-    agnes31FlashSupportFns.length = 6 := by
+    agnes31FlashSupportFns.length = 8 := by
   decide
 
 end LeanSonic.Proofs.Agnes31FlashSupport

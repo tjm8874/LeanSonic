@@ -698,6 +698,10 @@ impl ShardedSafeTensors {
         self.shards[sidx].get(name)
     }
 
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.weight_map.keys().map(String::as_str)
+    }
+
     /// Evict OS page-cache pages (`POSIX_FADV_DONTNEED`) across all shards for tensors uploaded
     /// to VRAM, strictly excluding any tensor for which `keep_host(name)` returns `true` (#655).
     /// Returns `(total_evicted_bytes, total_syscalls)`.

@@ -379,6 +379,22 @@ pub struct BlockQuantGpu {
 }
 
 impl BlockQuantGpu {
+    pub fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        let main = self.main.alias_readonly_shared()?;
+        let aux = match self.aux.as_mut() {
+            Some(b) => Some(b.alias_readonly_shared()?),
+            None => None,
+        };
+        let scales_f16 = self.scales_f16.alias_readonly_shared()?;
+        Ok(Self {
+            shared_q6: self.shared_q6,
+            fmt: self.fmt,
+            main,
+            aux,
+            scales_f16,
+        })
+    }
+
     pub fn from_host(ctx: &Arc<CudaContextHandle>, h: &QuantizedPlaneHost) -> Result<Self, String> {
         let main = DeviceBuf::from_host_bytes(ctx, &h.main)?;
         let aux = if h.aux.is_empty() {
