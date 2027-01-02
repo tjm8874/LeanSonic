@@ -615,7 +615,16 @@ pub fn parse_atem_block_tool_calls(
     tools_active: bool,
     fallback_tool: Option<&OpenAiToolDef>,
 ) -> Vec<String> {
-    let effective_block = if let Some(fc_close) = find_ascii_ci(block, ATEM_CLOSE_TAG, 0) {
+    // Issue `#1756` (`tessera#5377`): scan for `</atem:function_calls>` outside closed
+    // `<atem:parameter ...>...</atem:parameter>` spans so literal closer tags in arguments
+    // cannot truncate or drop valid tool calls.
+    let effective_block = if let Some(fc_close) = super::find_tag_closer_outside_params_ci_1756(
+        block,
+        ATEM_PARAM_OPEN_TAG,
+        ATEM_PARAM_CLOSE_TAG,
+        ATEM_CLOSE_TAG,
+        0,
+    ) {
         &block[..fc_close]
     } else {
         block
@@ -634,8 +643,20 @@ pub fn parse_atem_block_tool_calls(
         let (body, next_cursor) = if self_closing {
             ("", open_end)
         } else {
-            let close_opt = find_ascii_ci(effective_block, ATEM_INVOKE_CLOSE_TAG, open_end);
-            let next_open_opt = find_ascii_ci(effective_block, ATEM_INVOKE_OPEN_TAG, open_end);
+            let close_opt = super::find_tag_closer_outside_params_ci_1756(
+                effective_block,
+                ATEM_PARAM_OPEN_TAG,
+                ATEM_PARAM_CLOSE_TAG,
+                ATEM_INVOKE_CLOSE_TAG,
+                open_end,
+            );
+            let next_open_opt = super::find_tag_closer_outside_params_ci_1756(
+                effective_block,
+                ATEM_PARAM_OPEN_TAG,
+                ATEM_PARAM_CLOSE_TAG,
+                ATEM_INVOKE_OPEN_TAG,
+                open_end,
+            );
             let body_end = mg_atem_invoke_body_end_1467_ir(
                 close_opt.unwrap_or(0) as u64,
                 close_opt.is_some(),
@@ -1002,28 +1023,28 @@ impl AtemLiveToolStreamer {
         }
     }
 
+    /// Returns `true` while streaming inside an open `<atem:parameter ...>` value span (`#1756`).
+    #[inline]
+    fn is_in_param_value_1756(&self) -> bool {
+        matches!(
+            self.state,
+            AtemLiveState::InParamStringVal { .. } | AtemLiveState::InParamBufferedVal { .. }
+        )
+    }
+
     fn match_param_val_delimiter(buf: &str) -> Option<(usize, u8)> {
         // Returns `(delimiter_len, kind)`:
-        // 1 = </atem:parameter>, 2 = </atem:invoke>, 3 = </atem:function_calls>,
-        // 4 = <atem:parameter<ws/gt> (omitted closing tag)
+        // 1 = </atem:parameter>, 4 = <atem:parameter<ws/gt> (omitted closing tag).
+        // Issue `#1756` (`tessera#5377`): literal `</atem:invoke>` and `</atem:function_calls>`
+        // inside an open parameter value are preserved as parameter payload rather than
+        // prematurely closing the invocation; omitted `</atem:parameter>` at true block end
+        // is still recovered cleanly in `finish_block` / `parse_atem_block_tool_calls`.
         let close_param = ATEM_PARAM_CLOSE_TAG;
-        let close_invoke = ATEM_INVOKE_CLOSE_TAG;
-        let close_fc = ATEM_CLOSE_TAG;
         let next_param = ATEM_PARAM_OPEN_TAG;
         if buf.len() >= close_param.len()
             && buf[buf.len() - close_param.len()..].eq_ignore_ascii_case(close_param)
         {
             return Some((close_param.len(), 1));
-        }
-        if buf.len() >= close_invoke.len()
-            && buf[buf.len() - close_invoke.len()..].eq_ignore_ascii_case(close_invoke)
-        {
-            return Some((close_invoke.len(), 2));
-        }
-        if buf.len() >= close_fc.len()
-            && buf[buf.len() - close_fc.len()..].eq_ignore_ascii_case(close_fc)
-        {
-            return Some((close_fc.len(), 3));
         }
         if buf.len() > next_param.len() {
             let last = buf.as_bytes()[buf.len() - 1];
@@ -1400,6 +1421,23 @@ impl AtemLiveToolStreamer {
         }
     }
 
+    fn strip_unclosed_param_trailing_closers_1756(raw: &str) -> &str {
+        let mut s = raw.trim_end();
+        loop {
+            let mut stripped = false;
+            for tag in [ATEM_CLOSE_TAG, ATEM_INVOKE_CLOSE_TAG] {
+                if s.len() >= tag.len() && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag) {
+                    s = s[..s.len() - tag.len()].trim_end();
+                    stripped = true;
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        s
+    }
+
     fn finish_block<F>(&mut self, allow_unclosed_recovery: bool, on_event: &mut F)
     where
         F: FnMut(StreamDelta<'_>),
@@ -1409,7 +1447,8 @@ impl AtemLiveToolStreamer {
             AtemLiveState::InParamStringVal { hold } => {
                 if allow_unclosed_recovery {
                     if let Some(idx) = self.active_index {
-                        let tail = format!("{}\"", json_escape(&hold));
+                        let cleaned = Self::strip_unclosed_param_trailing_closers_1756(&hold);
+                        let tail = format!("{}\"", json_escape(cleaned));
                         on_event(StreamDelta::ToolCallArgs {
                             index: idx,
                             arguments_delta: &tail,
@@ -1423,7 +1462,8 @@ impl AtemLiveToolStreamer {
             AtemLiveState::InParamBufferedVal { schema_type, buf } => {
                 if allow_unclosed_recovery {
                     if let Some(idx) = self.active_index {
-                        let coerced = coerce_atem_param_to_json(&buf, Some(&schema_type));
+                        let cleaned = Self::strip_unclosed_param_trailing_closers_1756(&buf);
+                        let coerced = coerce_atem_param_to_json(cleaned, Some(&schema_type));
                         on_event(StreamDelta::ToolCallArgs {
                             index: idx,
                             arguments_delta: &coerced,
@@ -2404,7 +2444,10 @@ impl MgChannelDecoder {
                 self.atem_hold.push(ch);
                 self.atem_streamer
                     .push_char(ch, &self.tools, self.tools_active, None, on_event);
-                let closed = if self.atem_bare_invoke {
+                let in_param_val = self.atem_streamer.is_in_param_value_1756();
+                let closed = if in_param_val {
+                    false
+                } else if self.atem_bare_invoke {
                     let close_tag_hit = mg_atem_close_tag_fits_1442_ir(
                         self.atem_hold.len() as u64,
                         ATEM_INVOKE_CLOSE_TAG.len() as u64,

@@ -167,7 +167,7 @@ def measure_rust(root: pathlib.Path) -> dict[str, object]:
         lines = p.read_text(errors="replace").splitlines()
         loc = len(lines)
         prod = loc
-        if p.name.endswith("_tests.rs") or p.name.startswith("tests"):
+        if p.name.endswith("_tests.rs") or "_tests_" in p.name or p.name.startswith("tests"):
             prod = 0
         else:
             for i, line in enumerate(lines):
@@ -246,9 +246,15 @@ def check_serving_pipeline_wiring(root: pathlib.Path) -> dict[str, object]:
         prod_text = "\n".join(lines[:prod_end])
         if "ServingTurnPipeline::" in prod_text:
             wired.append(name)
-            # Issue #1605: Constructing ServingTurnPipeline is insufficient unless the decode loop
-            # actually consumes thinking budget via observe_token(...) or accept_thinking_step(...).
-            if ".observe_token(" not in prod_text and ".accept_thinking_step(" not in prod_text:
+            # Issue #1605 / #1755: Constructing ServingTurnPipeline is insufficient unless the
+            # decode loop actually consumes thinking budget / reasoning watch via observe_token*,
+            # or accept_thinking_step*.
+            if (
+                ".observe_token(" not in prod_text
+                and ".observe_token_with_bytes(" not in prod_text
+                and ".accept_thinking_step(" not in prod_text
+                and ".accept_thinking_step_with_watch_1755(" not in prod_text
+            ):
                 missing_budget_enforcement.append(name)
         else:
             missing_pipeline.append(name)

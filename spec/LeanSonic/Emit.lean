@@ -170,6 +170,7 @@ import LeanSonic.Proofs.Qwen38Wave5_1712_1713
 import LeanSonic.Proofs.Fitq2Resident1726
 import LeanSonic.Proofs.SpeculativeRollbackEquiv
 import LeanSonic.Proofs.Wave7RivalOpt1753
+import LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 
@@ -2773,6 +2774,27 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchWindowLen1739 ++ ";"
     , "pub const REASONING_WATCH_SHUFFLED_REPEATS_1739_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.reasoningWatchShuffledRepeats1739 ++ ";"
+    , "// Issues `#1755`, `#1756`, `#1757`: Wave 8 Audit, Parser/Schema Hardening & Host-Perf SSOT"
+    , "pub const PARSER_TAG_STATE_OUTSIDE_1756_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.parserTagStateOutside1756 ++ ";"
+    , "pub const PARSER_TAG_STATE_IN_CALL_1756_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.parserTagStateInCall1756 ++ ";"
+    , "pub const PARSER_TAG_STATE_IN_PARAM_1756_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.parserTagStateInParam1756 ++ ";"
+    , "pub const POSIX_MADV_NOHUGEPAGE_1757_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.posixMadvNohugepage1757 ++ ";"
+    , "pub const HOST_PARK_PAGE_SIZE_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.hostParkPageSize1757 ++ ";"
+    , "pub const HOST_PARK_NOHUGEPAGE_MIN_BYTES_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.hostParkNohugepageMinBytes1757 ++ ";"
+    , "pub const BPE_PARALLEL_MIN_BYTES_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelMinBytes1757 ++ ";"
+    , "pub const BPE_PARALLEL_MIN_PIECES_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelMinPieces1757 ++ ";"
+    , "pub const BPE_PARALLEL_MAX_WORKERS_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelMaxWorkers1757 ++ ";"
+    , "pub const BPE_PARALLEL_TARGET_PIECES_PER_CHUNK_1757_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelTargetPiecesPerChunk1757 ++ ";"
     , "pub const INK2_POOL_EXP_U128_1738_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ ";"
     , "pub const DORY2_W8_BN_PER_TILE_1738_SSOT: usize = "
@@ -4361,6 +4383,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.multiSlotSuffixSkipAndTree1740Fns ++
         LeanSonic.Proofs.SpeculativeRollbackEquiv.speculativeRollbackEquiv1749Fns ++
         LeanSonic.Proofs.Wave7RivalOpt1753.wave7RivalOpt1753Fns ++
+        LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.wave8AuditHardeningPerf1755_1757Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

@@ -84,7 +84,8 @@ fn observe_mg_budget_token(
         && !turn_pipe.dialect.budget_closed()
         && !mg_is_control_tok_1236_ir(tok_id as u64)
     {
-        let (_take, close_now) = turn_pipe.accept_thinking_step();
+        let (_take, close_now) =
+            turn_pipe.accept_thinking_step_with_watch_1755(tok_id, tok.decode_token_bytes(tok_id));
         if close_now {
             turn_pipe.dialect.set_budget_closed(true);
             return true;
@@ -1291,7 +1292,11 @@ impl ServingBackend for MuseGlimmerServingBackend {
                                 && !dec.budget_closed()
                                 && !mg_is_control_tok_1236_ir(tok_id as u64)
                             {
-                                let (_take, close_now) = single_turn.accept_thinking_step();
+                                let (_take, close_now) = single_turn
+                                    .accept_thinking_step_with_watch_1755(
+                                        tok_id,
+                                        self.tok.decode_token_bytes(tok_id),
+                                    );
                                 if close_now {
                                     dec.set_budget_closed(true);
                                     need_force_close = true;

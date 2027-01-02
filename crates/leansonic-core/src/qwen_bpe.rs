@@ -7,20 +7,20 @@ use std::io;
 use std::path::Path;
 
 use crate::generated_low_ir::{
-    bpe_piece_cache_slots_1129_ir, prefix_cache_clamp_budget_1129_ir,
-    prefix_cache_clamp_max_entries_1129_ir, prefix_cache_entry_oversized_1129_ir,
-    prefix_cache_needs_evict_1129_ir, qwen4_is_control_token_1129_ir,
-    qwen_untrusted_token_allowed_1129_ir,
+    bpe_parallel_chunk_count_1757_ir, bpe_parallel_eligible_1757_ir, bpe_piece_cache_slots_1129_ir,
+    prefix_cache_clamp_budget_1129_ir, prefix_cache_clamp_max_entries_1129_ir,
+    prefix_cache_entry_oversized_1129_ir, prefix_cache_needs_evict_1129_ir,
+    qwen4_is_control_token_1129_ir, qwen_untrusted_token_allowed_1129_ir,
 };
 use crate::generated_spec::{
     BPE_LONG_PIECE_MAX_BYTES_SSOT, BPE_LONG_PIECE_THRESHOLD_BYTES_SSOT,
-    BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT, BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT,
-    BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT, BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT,
-    BPE_PIECE_CACHE_SLOTS_LARGE_SSOT, BPE_PIECE_CACHE_SLOTS_SSOT,
-    DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT, QWEN4_CONTROL_TOKEN_IDS, QWEN_TOK_ENDOFTEXT_SSOT,
-    QWEN_TOK_IM_END_SSOT, QWEN_TOK_IM_START_SSOT, QWEN_TOK_THINK_CLOSE_SSOT,
-    QWEN_TOK_THINK_OPEN_SSOT, QWEN_TOK_TOOL_CALL_CLOSE_SSOT, QWEN_TOK_TOOL_CALL_OPEN_SSOT,
-    QWEN_TOK_TOOL_RESP_CLOSE_SSOT, QWEN_TOK_TOOL_RESP_OPEN_SSOT,
+    BPE_PARALLEL_MIN_BYTES_1757_SSOT, BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT,
+    BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT, BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT,
+    BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT, BPE_PIECE_CACHE_SLOTS_LARGE_SSOT,
+    BPE_PIECE_CACHE_SLOTS_SSOT, DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT, QWEN4_CONTROL_TOKEN_IDS,
+    QWEN_TOK_ENDOFTEXT_SSOT, QWEN_TOK_IM_END_SSOT, QWEN_TOK_IM_START_SSOT,
+    QWEN_TOK_THINK_CLOSE_SSOT, QWEN_TOK_THINK_OPEN_SSOT, QWEN_TOK_TOOL_CALL_CLOSE_SSOT,
+    QWEN_TOK_TOOL_CALL_OPEN_SSOT, QWEN_TOK_TOOL_RESP_CLOSE_SSOT, QWEN_TOK_TOOL_RESP_OPEN_SSOT,
 };
 
 pub const QWEN_TOK_ENDOFTEXT: u32 = QWEN_TOK_ENDOFTEXT_SSOT;
@@ -712,7 +712,11 @@ impl QwenBpeTokenizer {
         };
         encode_prompt_segments(
             segments,
-            |s, out| self.encode_ordinary_with_state(s, out, &mut scratch, cache.as_mut()),
+            |s, out| {
+                if !self.try_encode_ordinary_parallel_1757(s, out) {
+                    self.encode_ordinary_with_state(s, out, &mut scratch, cache.as_mut());
+                }
+            },
             is_qwen4_control_token,
         )
     }
@@ -1005,6 +1009,9 @@ impl QwenBpeTokenizer {
     }
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
+        if self.try_encode_ordinary_parallel_1757(text, out) {
+            return;
+        }
         let mut scratch = BpeLongScratch::default();
         let mut cache = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
             Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
@@ -1014,7 +1021,21 @@ impl QwenBpeTokenizer {
         self.encode_ordinary_with_state(text, out, &mut scratch, cache.as_mut());
     }
 
-    fn encode_ordinary_with_state<'a>(
+    /// Sequential oracle for piece-boundary-aligned parallel BPE differential parity & ABBA timing
+    /// (`#1757`). Runs the exact single-threaded pretokenize + piece-cache path on `text`.
+    pub fn encode_ordinary_sequential_1757(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut scratch = BpeLongScratch::default();
+        let mut cache = if text.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES {
+            Some(BpePieceCache::new(choose_bpe_piece_cache_slots(text.len())))
+        } else {
+            None
+        };
+        self.encode_ordinary_seq_inner_1757(text, &mut out, &mut scratch, cache.as_mut());
+        out
+    }
+
+    fn encode_ordinary_seq_inner_1757<'a>(
         &self,
         text: &'a str,
         out: &mut Vec<u32>,
@@ -1062,6 +1083,147 @@ impl QwenBpeTokenizer {
                 emit(piece);
             }
         }
+    }
+
+    /// Locate a guaranteed exact piece boundary near `target` for both `QwenPretokenizeIter`
+    /// and `Llama3PretokenizeIter` (`#1757`):
+    /// - Condition A: `bytes[cut - 1] == b'\n' && bytes[cut].is_ascii_alphanumeric()`
+    /// - Condition B: `bytes[cut - 1].is_ascii_alphanumeric() && bytes[cut] == b' ' && bytes[cut + 1].is_ascii_alphabetic()`
+    ///
+    /// Neither iterator can ever merge across `cut`, enabling zero-allocation parallel
+    /// pretokenization + BPE encoding (`bpe_piece_homomorphism_1757`).
+    #[inline]
+    fn find_safe_bpe_split_boundary_1757(
+        text: &str,
+        target: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let start = lo.max(1);
+        let end = hi.min(len.saturating_sub(1));
+        if start >= end {
+            return None;
+        }
+        let max_delta = (target.saturating_sub(start)).max(end.saturating_sub(target));
+        let is_safe = |cut: usize| -> bool {
+            let prev = bytes[cut - 1];
+            let cur = bytes[cut];
+            (prev == b'\n' && cur.is_ascii_alphanumeric())
+                || (prev.is_ascii_alphanumeric()
+                    && cur == b' '
+                    && cut + 1 < len
+                    && bytes[cut + 1].is_ascii_alphabetic())
+        };
+        for d in 0..=max_delta {
+            if let Some(c) = target.checked_add(d) {
+                if c >= start && c < end && is_safe(c) {
+                    return Some(c);
+                }
+            }
+            if d > 0 {
+                if let Some(c) = target.checked_sub(d) {
+                    if c >= start && c < end && is_safe(c) {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn try_encode_ordinary_parallel_1757(&self, text: &str, out: &mut Vec<u32>) -> bool {
+        // Issue `#1757` (`tessera#5422`): zero-allocation piece-boundary-aligned parallel cold BPE
+        // encoding (parallelizing BOTH pretokenization AND BPE merges) for long text segments
+        // (`>= BPE_PARALLEL_MIN_BYTES_1757_SSOT = 8 KiB`), proved bit-exact identical to
+        // sequential encoding by Lean 4 theorem `bpe_piece_homomorphism_1757`.
+        if text.len() >= BPE_PARALLEL_MIN_BYTES_1757_SSOT {
+            let avail_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            // Approximate piece count conservatively (`len / 4`) to avoid sequential pretokenization
+            // overhead while still honoring Lean IR eligibility and chunk-count caps.
+            let est_pieces = text.len() / 4;
+            if bpe_parallel_eligible_1757_ir(
+                text.len() as u64,
+                est_pieces as u64,
+                avail_threads as u64,
+            ) {
+                let target_chunks =
+                    (bpe_parallel_chunk_count_1757_ir(est_pieces as u64, avail_threads as u64)
+                        as usize)
+                        .min((text.len() / 32_768).clamp(2, 8));
+                let mut cuts = Vec::with_capacity(target_chunks + 1);
+                cuts.push(0usize);
+                let step = text.len() / target_chunks;
+                for ci in 1..target_chunks {
+                    let prev_cut = *cuts.last().unwrap();
+                    let target = ci * step;
+                    let radius = (step / 2).max(256);
+                    let lo = prev_cut
+                        .saturating_add(1)
+                        .max(target.saturating_sub(radius));
+                    let hi = text
+                        .len()
+                        .saturating_sub(1)
+                        .min(target.saturating_add(radius));
+                    if let Some(cut) = Self::find_safe_bpe_split_boundary_1757(text, target, lo, hi)
+                    {
+                        if cut > prev_cut && cut < text.len() {
+                            cuts.push(cut);
+                        }
+                    }
+                }
+                cuts.push(text.len());
+                if cuts.len() >= 3 {
+                    let chunk_outputs: Vec<Vec<u32>> = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(cuts.len() - 1);
+                        for w in cuts.windows(2) {
+                            let sub = &text[w[0]..w[1]];
+                            handles.push(scope.spawn(move || {
+                                let mut local_out = Vec::with_capacity(sub.len() / 3 + 16);
+                                let mut local_scratch = BpeLongScratch::default();
+                                let mut local_cache = if sub.len() >= BPE_PIECE_CACHE_MIN_TEXT_BYTES
+                                {
+                                    Some(BpePieceCache::new(choose_bpe_piece_cache_slots(
+                                        sub.len(),
+                                    )))
+                                } else {
+                                    None
+                                };
+                                self.encode_ordinary_seq_inner_1757(
+                                    sub,
+                                    &mut local_out,
+                                    &mut local_scratch,
+                                    local_cache.as_mut(),
+                                );
+                                local_out
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("parallel BPE worker thread panicked"))
+                            .collect()
+                    });
+                    for part in chunk_outputs {
+                        out.extend_from_slice(&part);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn encode_ordinary_with_state<'a>(
+        &self,
+        text: &'a str,
+        out: &mut Vec<u32>,
+        scratch: &mut BpeLongScratch,
+        cache: Option<&mut BpePieceCache<'a>>,
+    ) {
+        self.encode_ordinary_seq_inner_1757(text, out, scratch, cache);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

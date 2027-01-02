@@ -371,7 +371,7 @@ fn emit_q4(a: &mut Q4Active) -> bool {
     } else if a.in_thinking {
         // Issue #714 / #1554 (`ServingTurnPipeline` wiring): enforce exact thinking-token budget
         // and inject `</think>` at the exact boundary so visible answer generation begins cleanly.
-        let (take, close_now) = a.turn_pipe.accept_thinking_step();
+        let (take, close_now) = a.turn_pipe.accept_thinking_step_with_watch_1755(a.cur, &[]);
         if close_now {
             if serve_q4_u64_eq_1170_ir(take as u64, 1) {
                 a.turn_pipe.observe_tool_token(a.cur);

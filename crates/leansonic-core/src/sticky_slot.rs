@@ -2654,10 +2654,20 @@ impl ParkedPromptSnapshot {
             }
             GdnRestQuantMode::RestingInt8ValueAxis => quantize_gdn_state_vaxis_i8(gdn_fp32, cols),
         };
-        Self {
+        let snap = Self {
             kv_bytes,
             recurrent_bytes,
-        }
+        };
+        snap.apply_nohugepage_hint_1757();
+        snap
+    }
+
+    /// Issue `#1757` (`Strata#13067`): advise Linux `MADV_NOHUGEPAGE` on large (`>= 1 MiB`)
+    /// parked host snapshot buffers to prevent synchronous kernel THP compaction stalls.
+    #[inline]
+    pub fn apply_nohugepage_hint_1757(&self) {
+        let _ = crate::host_ram::advise_nohugepage_slice_1757(&self.kv_bytes);
+        let _ = crate::host_ram::advise_nohugepage_slice_1757(&self.recurrent_bytes);
     }
 
     /// Restore a resting snapshot's GDN state back into exact FP32 Running Slot memory.
@@ -3253,6 +3263,7 @@ impl PromptParkPool {
         tokens: Vec<u32>,
         snapshot: ParkedPromptSnapshot,
     ) -> bool {
+        snapshot.apply_nohugepage_hint_1757();
         self.park_with_checkpoints(key, tokens, snapshot, &[])
     }
 

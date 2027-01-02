@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::generated_low_ir::{
-    reasoning_watch_should_close_1739_ir, serving_turn_pause_spec_1554_ir,
-    serving_turn_step_decision_1554_ir, spec_effective_draft_cap_1210_ir,
+    reasoning_watch_should_close_1739_ir, serving_live_reasoning_watch_active_1755_ir,
+    serving_turn_pause_spec_1554_ir, serving_turn_step_decision_1554_ir,
+    spec_effective_draft_cap_1210_ir,
 };
 use crate::generated_spec::{
     FNV1A_64_PRIME_1633_SSOT, REASONING_WATCH_RING_SLOTS_1739_SSOT,
@@ -401,6 +402,31 @@ impl<D: ChannelDialect> ServingTurnPipeline<D> {
         if let Some(ref mut enf) = self.tool_enforcer {
             enf.observe_token(token_id as usize);
         }
+    }
+
+    /// Advances `ReasoningBudgetGuard` AND `ReasoningNgramWatch1739` (`#1739`, `#1755`) for a
+    /// live thinking token, returning `(take_count, should_close_thinking)`.
+    #[inline]
+    pub fn accept_thinking_step_with_watch_1755(
+        &mut self,
+        token_id: u32,
+        raw_bytes: &[u8],
+    ) -> (usize, bool) {
+        let (take, budget_close) = self.accept_thinking_step();
+        let loop_close = if serving_live_reasoning_watch_active_1755_ir(
+            true,
+            self.dialect.is_stop_token(token_id) || self.dialect.is_think_close_token(token_id),
+            budget_close,
+        ) {
+            self.reasoning_watch
+                .observe_thinking_token(token_id, raw_bytes)
+        } else {
+            false
+        };
+        if loop_close {
+            self.forbid_thinking = true;
+        }
+        (take, budget_close || loop_close)
     }
 
     /// Observes a committed token ID (without decoded byte inspection), delegating to

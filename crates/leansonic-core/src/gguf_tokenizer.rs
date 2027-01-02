@@ -545,7 +545,12 @@ fn parse_dory2_xml_tool_calls_inner(
     while let Some(start) = rest.find("<tool_call>") {
         cleaned.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
+        let Some(end) = crate::serving::find_xml_closer_outside_params_1756(
+            after,
+            "<parameter=",
+            "</parameter>",
+            "</tool_call>",
+        ) else {
             // Unclosed tag: leave in cleaned text fail-closed
             cleaned.push_str(&rest[start..]);
             rest = "";
@@ -559,10 +564,14 @@ fn parse_dory2_xml_tool_calls_inner(
             if let Some(gt) = fn_after.find('>') {
                 let fn_name = fn_after[..gt].trim();
                 let fn_body_all = &fn_after[gt + 1..];
-                let fn_body = fn_body_all
-                    .find("</function>")
-                    .map(|e| &fn_body_all[..e])
-                    .unwrap_or(fn_body_all);
+                let fn_body = crate::serving::find_xml_closer_outside_params_1756(
+                    fn_body_all,
+                    "<parameter=",
+                    "</parameter>",
+                    "</function>",
+                )
+                .map(|e| &fn_body_all[..e])
+                .unwrap_or(fn_body_all);
                 let mut params: Vec<(String, String)> = Vec::new();
                 let mut p_rest = fn_body;
                 while let Some(ps) = p_rest.find("<parameter=") {
