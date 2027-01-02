@@ -733,6 +733,8 @@ pub struct MarkdownFenceTracker {
     line_fence_run: usize,
     line_only_fence_and_ws: bool,
     pending_inline_ticks: usize,
+    prev_ch: char,
+    pending_prev_was_alnum: bool,
 }
 
 impl MarkdownFenceTracker {
@@ -752,35 +754,42 @@ impl MarkdownFenceTracker {
         self.line_only_fence_and_ws = true;
     }
 
-    pub fn flush_pending_inline_ticks(&mut self) {
+    fn flush_pending_inline_ticks_before(&mut self, next_ch: Option<char>) {
         if self.pending_inline_ticks == 0 {
             return;
         }
         let n = self.pending_inline_ticks;
+        let prev_alnum = self.pending_prev_was_alnum;
         self.pending_inline_ticks = 0;
-        if self.in_code_fence {
-            return;
-        }
-        if !self.in_inline_code {
-            self.in_inline_code = true;
-            self.open_inline_ticks = n;
-        } else if n == self.open_inline_ticks {
-            self.in_inline_code = false;
-            self.open_inline_ticks = 0;
-        }
+        self.pending_prev_was_alnum = false;
+        let is_arity = n == 1 && prev_alnum && next_ch.is_some_and(|c| c.is_ascii_digit());
+        let next_open = crate::generated_low_ir::think_inline_code_run_next_1765_ir(
+            self.in_inline_code,
+            self.in_code_fence,
+            self.open_inline_ticks as u64,
+            b'`' as u64,
+            n as u64,
+            is_arity,
+        ) as usize;
+        self.open_inline_ticks = next_open;
+        self.in_inline_code = next_open > 0;
+    }
+
+    pub fn flush_pending_inline_ticks(&mut self) {
+        self.flush_pending_inline_ticks_before(None);
     }
 
     /// Returns whether the NEXT character `ch` sits inside a fenced code block or inline code span.
     pub fn is_inside_code_before(&mut self, ch: char) -> bool {
         if ch != '`' {
-            self.flush_pending_inline_ticks();
+            self.flush_pending_inline_ticks_before(Some(ch));
         }
         self.in_code_fence || self.in_inline_code
     }
 
     pub fn step_char(&mut self, ch: char) {
         if ch == '\n' {
-            self.flush_pending_inline_ticks();
+            self.flush_pending_inline_ticks_before(Some('\n'));
             if self.in_code_fence
                 && self.line_only_fence_and_ws
                 && self.line_fence_char == self.open_fence_char
@@ -791,6 +800,7 @@ impl MarkdownFenceTracker {
                 self.open_fence_len = 0;
             }
             self.reset_line();
+            self.prev_ch = '\n';
             return;
         }
         if ch == '\r' {
@@ -799,6 +809,7 @@ impl MarkdownFenceTracker {
         if self.at_line_start {
             if ch == ' ' && self.line_fence_run == 0 && self.line_lead_spaces < 3 {
                 self.line_lead_spaces += 1;
+                self.prev_ch = ch;
                 return;
             }
             if (ch == '`' || ch == '~')
@@ -807,6 +818,9 @@ impl MarkdownFenceTracker {
                 self.line_fence_char = ch as u8;
                 self.line_fence_run += 1;
                 if ch == '`' && !self.in_code_fence {
+                    if self.pending_inline_ticks == 0 {
+                        self.pending_prev_was_alnum = self.prev_ch.is_ascii_alphanumeric();
+                    }
                     self.pending_inline_ticks += 1;
                 }
                 if !self.in_code_fence && self.line_fence_run >= 3 {
@@ -814,6 +828,7 @@ impl MarkdownFenceTracker {
                     self.open_fence_char = self.line_fence_char;
                     self.open_fence_len = self.line_fence_run;
                     self.pending_inline_ticks = 0;
+                    self.pending_prev_was_alnum = false;
                     self.in_inline_code = false;
                     self.open_inline_ticks = 0;
                     self.line_only_fence_and_ws = false; // opener line cannot also close itself
@@ -827,6 +842,7 @@ impl MarkdownFenceTracker {
                         self.open_fence_len = self.line_fence_run;
                     }
                 }
+                self.prev_ch = ch;
                 return;
             }
             // End of leading spaces / fence-char run on this line
@@ -835,23 +851,29 @@ impl MarkdownFenceTracker {
                 if ch != ' ' && ch != '\t' {
                     self.line_only_fence_and_ws = false;
                 }
+                self.prev_ch = ch;
                 return;
             }
-            self.flush_pending_inline_ticks();
+            self.flush_pending_inline_ticks_before(Some(ch));
         }
 
         if self.in_code_fence {
             if ch != ' ' && ch != '\t' {
                 self.line_only_fence_and_ws = false;
             }
+            self.prev_ch = ch;
             return;
         }
 
         if ch == '`' {
+            if self.pending_inline_ticks == 0 {
+                self.pending_prev_was_alnum = self.prev_ch.is_ascii_alphanumeric();
+            }
             self.pending_inline_ticks += 1;
         } else {
-            self.flush_pending_inline_ticks();
+            self.flush_pending_inline_ticks_before(Some(ch));
         }
+        self.prev_ch = ch;
     }
 
     pub fn step_str(&mut self, s: &str) {
@@ -2143,6 +2165,7 @@ pub struct MgChannelDecoder {
     pending_utf8: Vec<u8>,
     tools: Vec<OpenAiToolDef>,
     tools_active: bool,
+    suppress_declared_tools: bool,
     active_tool: Option<OpenAiToolDef>,
     tool_payload_buf: String,
     fence: MarkdownFenceTracker,
@@ -2167,10 +2190,13 @@ impl MgChannelDecoder {
     }
 
     pub fn with_tools(tools: &[OpenAiToolDef], tool_choice: Option<&ToolChoice>) -> Self {
-        let tools_active = serving_tools_allow_call_1443_ir(
-            !tools.is_empty(),
-            matches!(tool_choice, Some(ToolChoice::None)),
-        );
+        let is_none = matches!(tool_choice, Some(ToolChoice::None));
+        let tools_active = serving_tools_allow_call_1443_ir(!tools.is_empty(), is_none);
+        let suppress_declared_tools =
+            crate::generated_low_ir::mg_tool_choice_none_suppressed_1765_ir(
+                !tools.is_empty(),
+                is_none,
+            );
         Self {
             state: MgChannelState::Header,
             budget_closed: false,
@@ -2180,6 +2206,7 @@ impl MgChannelDecoder {
             pending_utf8: Vec::new(),
             tools: tools.to_vec(),
             tools_active,
+            suppress_declared_tools,
             active_tool: None,
             tool_payload_buf: String::new(),
             fence: MarkdownFenceTracker::new(),
@@ -2402,9 +2429,18 @@ impl MgChannelDecoder {
                 return;
             }
         }
-        if was_in_atem_block && self.tools_active {
-            let extracted =
-                parse_atem_block_tool_calls(&held, &self.tools, self.tools_active, None);
+        if was_in_atem_block && (self.tools_active || self.suppress_declared_tools) {
+            let extracted = parse_atem_block_tool_calls(
+                &held,
+                &self.tools,
+                self.tools_active || self.suppress_declared_tools,
+                None,
+            );
+            if self.suppress_declared_tools && !extracted.is_empty() {
+                // Issue `#1765` Vuln 4: suppress declared ATEM tool markup under `tool_choice="none"`
+                // without emitting to `visible` or `tool_calls_json`.
+                return;
+            }
             if mg_atem_eof_should_recover_1467_ir(
                 was_in_atem_block,
                 self.tools_active,
@@ -2434,7 +2470,7 @@ impl MgChannelDecoder {
     where
         F: FnMut(StreamDelta<'_>),
     {
-        if !self.tools_active {
+        if !self.tools_active && !self.suppress_declared_tools {
             self.emit_visible_raw(text, on_event);
             return;
         }
@@ -2442,9 +2478,16 @@ impl MgChannelDecoder {
         for ch in text.chars() {
             if self.in_atem_block {
                 self.atem_hold.push(ch);
-                self.atem_streamer
-                    .push_char(ch, &self.tools, self.tools_active, None, on_event);
-                let in_param_val = self.atem_streamer.is_in_param_value_1756();
+                if self.tools_active {
+                    self.atem_streamer.push_char(
+                        ch,
+                        &self.tools,
+                        self.tools_active,
+                        None,
+                        on_event,
+                    );
+                }
+                let in_param_val = self.tools_active && self.atem_streamer.is_in_param_value_1756();
                 let closed = if in_param_val {
                     false
                 } else if self.atem_bare_invoke {
@@ -2472,14 +2515,21 @@ impl MgChannelDecoder {
                         .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
                 };
                 if closed {
-                    self.atem_streamer.finish_block(true, on_event);
+                    if self.tools_active {
+                        self.atem_streamer.finish_block(true, on_event);
+                    }
                     let block = std::mem::take(&mut self.atem_hold);
                     self.in_atem_block = false;
                     self.atem_bare_invoke = false;
+                    let check_active = self.tools_active || self.suppress_declared_tools;
                     let extracted =
-                        parse_atem_block_tool_calls(&block, &self.tools, self.tools_active, None);
+                        parse_atem_block_tool_calls(&block, &self.tools, check_active, None);
                     if !extracted.is_empty() {
-                        self.tool_calls_json.extend(extracted);
+                        if self.tools_active {
+                            self.tool_calls_json.extend(extracted);
+                        }
+                        // Under `tool_choice="none"` (`suppress_declared_tools`), drop the
+                        // declared ATEM call cleanly so raw tool markup never leaks into `visible`.
                     } else {
                         // Undeclared tool inside ATEM block: preserve verbatim as visible text
                         self.fence.step_str(&block);
@@ -2523,7 +2573,7 @@ impl MgChannelDecoder {
                     let boundary_ok =
                         (ch.is_ascii() && is_mg_ws_byte(ch as u8)) || ch == '>' || ch == '/';
                     if mg_atem_bare_invoke_open_ok_1545_ir(
-                        self.tools_active,
+                        self.tools_active || self.suppress_declared_tools,
                         false,
                         match_invoke_tag,
                         boundary_ok,
@@ -2534,14 +2584,16 @@ impl MgChannelDecoder {
                         }
                         self.in_atem_block = true;
                         self.atem_bare_invoke = true;
-                        let seed = self.atem_hold.clone();
-                        self.atem_streamer.push_str(
-                            &seed,
-                            &self.tools,
-                            self.tools_active,
-                            None,
-                            on_event,
-                        );
+                        if self.tools_active {
+                            let seed = self.atem_hold.clone();
+                            self.atem_streamer.push_str(
+                                &seed,
+                                &self.tools,
+                                self.tools_active,
+                                None,
+                                on_event,
+                            );
+                        }
                         continue;
                     }
                 }
@@ -2663,11 +2715,24 @@ impl MgChannelDecoder {
                 if r.eq_ignore_ascii_case("self") || r.eq_ignore_ascii_case("user") {
                     None
                 } else {
-                    resolve_declared_tool_name(r, &self.tools, self.tools_active, false).cloned()
+                    resolve_declared_tool_name(
+                        r,
+                        &self.tools,
+                        self.tools_active || self.suppress_declared_tools,
+                        false,
+                    )
+                    .cloned()
                 }
             });
             if let Some(tool_def) = matched_tool {
-                self.active_tool = Some(tool_def);
+                // Issue `#1765` Vuln 4: under `tool_choice="none"`, route `to=<declared_tool>`
+                // into ToolCall state with `active_tool = None` so payload is absorbed & dropped
+                // rather than leaking into `visible` (and `tool_calls_json` stays empty).
+                self.active_tool = if self.tools_active {
+                    Some(tool_def)
+                } else {
+                    None
+                };
                 self.tool_payload_buf.clear();
                 self.state = MgChannelState::ToolCall;
             } else {

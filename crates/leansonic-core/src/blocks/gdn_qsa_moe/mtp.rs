@@ -159,7 +159,6 @@ impl Q4VerifySnap {
             .filter(|l| matches!(l.attn, AttnLayerGpu::Gdn { .. }))
             .count();
         let n_qsa = n_layers.saturating_sub(n_gdn);
-        let qkv_base = (n_layers + 1) * 4 + Q4_VERIFY_MAX_B_SSOT;
         let rb_meta_len = low_ir::gdn_qsa_rb_meta_len_ir(n_layers as u64, n_qsa as u64) as usize;
         let mut gdn_conv0 = Vec::with_capacity(n_gdn);
         let mut gdn_ssm0 = Vec::with_capacity(n_gdn);
@@ -235,17 +234,20 @@ impl Q4VerifySnap {
                         Some(_) if k_cache.byte_len == max_ctx * 2 * 128 => 2u64,
                         Some(_) => 1u64,
                     };
-                    let qbase = qkv_base + qi * 6;
-                    rb_meta_host[qbase] = k_cache.ptr;
-                    rb_meta_host[qbase + 1] = v_cache.ptr;
-                    rb_meta_host[qbase + 2] = k_scales.as_ref().map_or(0, |b| b.ptr);
-                    rb_meta_host[qbase + 3] = v_scales.as_ref().map_or(0, |b| b.ptr);
-                    rb_meta_host[qbase + 4] = low_ir::q4_vf_select_u64_1366_ir(
+                    let q_ent = |j: u64| {
+                        low_ir::gdn_qsa_rb_meta_qsa_entry_1771_ir(n_layers as u64, qi as u64, j)
+                            as usize
+                    };
+                    rb_meta_host[q_ent(0)] = k_cache.ptr;
+                    rb_meta_host[q_ent(1)] = v_cache.ptr;
+                    rb_meta_host[q_ent(2)] = k_scales.as_ref().map_or(0, |b| b.ptr);
+                    rb_meta_host[q_ent(3)] = v_scales.as_ref().map_or(0, |b| b.ptr);
+                    rb_meta_host[q_ent(4)] = low_ir::q4_vf_select_u64_1366_ir(
                         index_qk_proj.is_some(),
                         idx_block_k.ptr,
                         0,
                     );
-                    rb_meta_host[qbase + 5] = ab.ptr;
+                    rb_meta_host[q_ent(5)] = ab.ptr;
                     qsa_idx_ring0.push(r0);
                     saved_idx_proj.push(ip);
                     alt_idx_block_k.push(ab);

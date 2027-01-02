@@ -172,6 +172,7 @@ import LeanSonic.Proofs.SpeculativeRollbackEquiv
 import LeanSonic.Proofs.Wave7RivalOpt1753
 import LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757
 import LeanSonic.Proofs.Agnes31FlashSupport
+import LeanSonic.Proofs.Wave9aAuditHardening1765_1769_1771
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 
@@ -2811,6 +2812,10 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31MtpLayers ++ ";"
     , "pub const AGNES31_NVFP4_GROUP_SIZE_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31Nvfp4GroupSize ++ ";"
+    , "pub const Q4_RB_PLE_WORDS_1771_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.gdnQsaRbPleWords1771 ++ ";"
+    , "pub const Q4_RB_QSA_STRIDE_1771_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.gdnQsaRbQsaStride1771 ++ ";"
     , "pub const INK2_POOL_EXP_U128_1738_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ ";"
     , "pub const DORY2_W8_BN_PER_TILE_1738_SSOT: usize = "
@@ -3392,6 +3397,20 @@ def emitCudaHeader : String :=
     , "static constexpr int kMgDf2TreeNodesPerStream1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeNodesPerStream1740 ++ ";"
     , "static constexpr int kMgDf2TreeMainCapWithAlt1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeMainCapWithAlt1740 ++ ";"
     , "static constexpr int kMgDf2TreeAltMarginMaxX100_1740 = " ++ toString LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740.mgDf2TreeAltMarginMaxX100_1740 ++ ";"
+    , ""
+    , "// Issue `#1771`: Unified Rust/CUDA QSA Rollback Table Layout SSOT (40L Qwen4 & 48L Agnes-3.1-Flash)"
+    , "static constexpr int kQ4RbPleWords1771 = " ++ toString LeanSonic.Proofs.Agnes31FlashSupport.gdnQsaRbPleWords1771 ++ ";"
+    , "static constexpr int kQ4RbQsaStride1771 = " ++ toString LeanSonic.Proofs.Agnes31FlashSupport.gdnQsaRbQsaStride1771 ++ ";"
+    , "static __device__ __forceinline__ size_t q4_rb_meta_ple_base_1771(int n_layers) {"
+    , "    return static_cast<size_t>((n_layers + 1) * 4);"
+    , "}"
+    , "static __device__ __forceinline__ size_t q4_rb_meta_qkv_base_1771(int n_layers) {"
+    , "    return q4_rb_meta_ple_base_1771(n_layers) + static_cast<size_t>(kQ4RbPleWords1771);"
+    , "}"
+    , "static __device__ __forceinline__ size_t q4_rb_meta_qsa_entry_1771(int n_layers, int qi, int j) {"
+    , "    return q4_rb_meta_qkv_base_1771(n_layers) + static_cast<size_t>(qi) * static_cast<size_t>(kQ4RbQsaStride1771) + static_cast<size_t>(j);"
+    , "}"
+    , "static_assert(kQ4RbPleWords1771 == 16 && kQ4RbQsaStride1771 == 6, \"#1771 Q4 rollback table SSOT\");"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -4401,6 +4420,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Wave7RivalOpt1753.wave7RivalOpt1753Fns ++
         LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.wave8AuditHardeningPerf1755_1757Fns ++
         LeanSonic.Proofs.Agnes31FlashSupport.agnes31FlashSupportFns ++
+        LeanSonic.Proofs.Wave9aAuditHardening1765_1769_1771.wave9aAuditHardening1765_1769_1771Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

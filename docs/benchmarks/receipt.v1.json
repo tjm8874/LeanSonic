@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 13868,
-  "module_count": 255,
+  "theorem_count": 13883,
+  "module_count": 256,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1703,6 +1703,8 @@
     "AGNES31_PLE_LAYER_ID_SSOT",
     "AGNES31_MTP_LAYERS_SSOT",
     "AGNES31_NVFP4_GROUP_SIZE_SSOT",
+    "Q4_RB_PLE_WORDS_1771_SSOT",
+    "Q4_RB_QSA_STRIDE_1771_SSOT",
     "INK2_POOL_EXP_U128_1738_SSOT",
     "DORY2_W8_BN_PER_TILE_1738_SSOT",
     "INK2_ARENA_SMALL_SPEC_1738_SSOT",
@@ -2115,7 +2117,9 @@
     "kDory2W8BnPerTile1738",
     "kMgDf2TreeNodesPerStream1740",
     "kMgDf2TreeMainCapWithAlt1740",
-    "kMgDf2TreeAltMarginMaxX100_1740"
+    "kMgDf2TreeAltMarginMaxX100_1740",
+    "kQ4RbPleWords1771",
+    "kQ4RbQsaStride1771"
   ],
   "assumed_unproved_optimizations": [
     "cuda_driver_runtime_ffi",

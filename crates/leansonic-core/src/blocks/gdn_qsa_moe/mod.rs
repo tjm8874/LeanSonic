@@ -77,29 +77,95 @@ pub const Q4_PLE_EOS_ID: i64 = gs::Q4_PLE_EOS_ID_1336_SSOT;
 
 // CUDA sources injected by thin Blueprint adapter (`#1555`).
 
-/// Returns `true` when `dir/config.json` describes `Agnes-3.1-Flash`
+fn json_obj_get<'a>(
+    val: &'a crate::config::JsonVal,
+    key: &str,
+) -> Option<&'a crate::config::JsonVal> {
+    match val {
+        crate::config::JsonVal::Object(entries) => {
+            entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+        _ => None,
+    }
+}
+
+fn json_as_str(val: &crate::config::JsonVal) -> Option<&str> {
+    match val {
+        crate::config::JsonVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn json_as_u64(val: &crate::config::JsonVal) -> Option<u64> {
+    match val {
+        crate::config::JsonVal::Int(i) if *i >= 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
+fn parse_q4_family_config_fields_1769(dir: &Path) -> Option<(String, u64, u64, u64, u64, u64)> {
+    let cfg = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let root = crate::config::parse_json(&cfg).ok()?;
+    let text_cfg = json_obj_get(&root, "text_config").unwrap_or(&root);
+    let model_type = json_obj_get(&root, "model_type")
+        .and_then(json_as_str)
+        .or_else(|| json_obj_get(text_cfg, "model_type").and_then(json_as_str))?
+        .to_string();
+    let get_u64 = |k: &str| {
+        json_obj_get(text_cfg, k)
+            .and_then(json_as_u64)
+            .or_else(|| json_obj_get(&root, k).and_then(json_as_u64))
+            .unwrap_or(0)
+    };
+    let hidden_size = get_u64("hidden_size");
+    let num_layers = get_u64("num_hidden_layers");
+    let num_experts = get_u64("num_experts");
+    let ple_arr = json_obj_get(text_cfg, "ple_layer_ids")
+        .or_else(|| json_obj_get(&root, "ple_layer_ids"))
+        .and_then(|v| match v {
+            crate::config::JsonVal::Array(xs) => Some(xs.as_slice()),
+            _ => None,
+        });
+    let (ple_count, ple_0) = match ple_arr {
+        Some(xs) => (
+            xs.len() as u64,
+            xs.first().and_then(json_as_u64).unwrap_or(0),
+        ),
+        None => (0, 0),
+    };
+    Some((
+        model_type,
+        hidden_size,
+        num_layers,
+        num_experts,
+        ple_count,
+        ple_0,
+    ))
+}
+
+/// Returns `true` when `dir/config.json` structurally describes `Agnes-3.1-Flash`
 /// (`model_type = agnes_moe` / `qwen4_exp`, `hidden_size = 2048`, `num_hidden_layers = 48`,
-/// `num_experts = 256`, `ple_layer_ids = [2]`).
+/// `num_experts = 256`, `ple_layer_ids = [2]`; Issue `#1769`).
 pub fn is_agnes_31_flash_dir(dir: &Path) -> bool {
-    let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
+    let Some((model_type, hidden_size, num_layers, num_experts, ple_count, ple_0)) =
+        parse_q4_family_config_fields_1769(dir)
+    else {
         return false;
     };
-    let has_model = cfg.contains("\"agnes_moe\"") || cfg.contains("\"qwen4_exp\"");
-    let m = |p, v| if cfg.contains(p) { v as u64 } else { 0 };
-    let ple2 = if cfg.contains("\"ple_layer_ids\"")
-        && (cfg.contains("[\n      2") || cfg.contains("[2]") || cfg.contains("[ 2 ]"))
-    {
-        gs::AGNES31_PLE_LAYER_ID_SSOT as u64
-    } else {
-        0
-    };
-    has_model
-        && crate::generated_low_ir::agnes31_is_flash_dims_ir(
-            m("\"hidden_size\": 2048", Q4_D),
-            m("\"num_hidden_layers\": 48", AGNES31_LAYERS),
-            m("\"num_experts\": 256", Q4_EXP),
-            ple2,
-        )
+    let is_agnes_mt = model_type == "agnes_moe" || model_type == "qwen4_exp";
+    crate::generated_low_ir::agnes31_exact_config_valid_1769_ir(
+        is_agnes_mt,
+        hidden_size,
+        num_layers,
+        num_experts,
+        ple_count,
+        ple_0,
+    ) && crate::generated_low_ir::agnes31_is_flash_dims_ir(
+        hidden_size,
+        num_layers,
+        num_experts,
+        ple_0,
+    )
 }
 
 /// Returns `48` for `Agnes-3.1-Flash` (`agnes_moe` / `qwen4_exp`) or `40` for `Qwen4-35B-A3B`.
@@ -111,22 +177,18 @@ pub fn detect_q4_family_num_layers(dir: &Path) -> usize {
     }
 }
 
-/// Returns `true` when `dir/config.json` describes `Qwen/Qwen4-35B-A3B` (`40` layers) OR
+/// Returns `true` when `dir/config.json` structurally describes `Qwen/Qwen4-35B-A3B` (`40` layers) OR
 /// `Agnes-3.1-Flash` (`agnes_moe` / `qwen4_exp`, `48` layers sharing the exact GDN+QSA+MoE+PLE architecture).
 pub fn is_qwen4_35b_dir(dir: &Path) -> bool {
     if is_agnes_31_flash_dir(dir) {
         return true;
     }
-    let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
+    let Some((model_type, hidden_size, num_layers, num_experts, _, _)) =
+        parse_q4_family_config_fields_1769(dir)
+    else {
         return false;
     };
-    let m = |p, v| if cfg.contains(p) { v as u64 } else { 0 };
-    cfg.contains("\"qwen4_moe\"")
-        && q4_is_qwen4_35b_dims_1336_ir(
-            m("\"hidden_size\": 2048", Q4_D),
-            m("\"num_hidden_layers\": 40", Q4_LAYERS),
-            m("\"num_experts\": 256", Q4_EXP),
-        )
+    model_type == "qwen4_moe" && q4_is_qwen4_35b_dims_1336_ir(hidden_size, num_layers, num_experts)
 }
 
 pub use weights::{compute_canonical_weight_layers_from_slices, LayerTensorSlice};

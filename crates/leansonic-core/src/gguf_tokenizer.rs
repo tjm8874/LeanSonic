@@ -545,18 +545,14 @@ fn parse_dory2_xml_tool_calls_inner(
     while let Some(start) = rest.find("<tool_call>") {
         cleaned.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = crate::serving::find_xml_closer_outside_params_1756(
-            after,
-            "<parameter=",
-            "</parameter>",
-            "</tool_call>",
-        ) else {
-            // Unclosed tag: leave in cleaned text fail-closed
+        let Some((end, advance_len)) = crate::serving::find_xml_tool_call_end_1765(after, true)
+        else {
+            // Unclosed tag without valid `</function>`: leave in cleaned text fail-closed
             cleaned.push_str(&rest[start..]);
             rest = "";
             break;
         };
-        let block_full = &rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()];
+        let block_full = &rest[start..start + "<tool_call>".len() + advance_len];
         let body = &after[..end];
         let mut accepted = false;
         if let Some(fn_start) = body.find("<function=") {
@@ -615,7 +611,7 @@ fn parse_dory2_xml_tool_calls_inner(
         if !accepted && allowed_tools.is_some() {
             cleaned.push_str(block_full);
         }
-        rest = &after[end + "</tool_call>".len()..];
+        rest = &after[advance_len..];
     }
     cleaned.push_str(rest);
     (cleaned.trim().to_string(), calls)

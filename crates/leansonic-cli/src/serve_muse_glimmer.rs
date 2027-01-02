@@ -1153,17 +1153,46 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     None
                 };
-                let tool_enforcer_1502 = forced_tool_prefix_1502.as_ref().map(|pfx| {
+                let tool_enforcer_1502 = if let Some(pfx) = forced_tool_prefix_1502.as_ref() {
                     let pfx_usize: Vec<usize> = pfx.iter().map(|&t| t as usize).collect();
-                    leansonic_core::serving::ToolChoiceEnforcer::new(
-                        req.tool_choice.clone(),
-                        pfx_usize.first().copied().into_iter().collect(),
-                        false,
-                        Some(MG_TOK_EOM as usize),
-                        pfx_usize,
+                    Some(
+                        leansonic_core::serving::ToolChoiceEnforcer::new(
+                            req.tool_choice.clone(),
+                            pfx_usize.first().copied().into_iter().collect(),
+                            false,
+                            Some(MG_TOK_EOM as usize),
+                            pfx_usize,
+                        )
+                        .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize]),
                     )
-                    .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize])
-                });
+                } else if leansonic_core::generated_low_ir::mg_tool_choice_none_suppressed_1765_ir(
+                    !req.tools.is_empty(),
+                    matches!(req.tool_choice, Some(ToolChoice::None)),
+                ) {
+                    // Issue `#1765` Vuln 4 (`Strata#13303`): mask ATEM function-call opener tokens
+                    // when `tool_choice: "none"` while keeping the system prompt prefix untouched.
+                    let mut banned_ids: Vec<usize> = Vec::new();
+                    for pat in ["<atem:function_calls>", "<atem:invoke"] {
+                        if let Some(&id) = self.tok.encode(pat).first() {
+                            let u = id as usize;
+                            if !banned_ids.contains(&u) {
+                                banned_ids.push(u);
+                            }
+                        }
+                    }
+                    Some(
+                        leansonic_core::serving::ToolChoiceEnforcer::new(
+                            Some(ToolChoice::None),
+                            banned_ids,
+                            false,
+                            Some(MG_TOK_EOM as usize),
+                            Vec::new(),
+                        )
+                        .with_thinking_guard(req.thinking_disabled(), vec![MG_TOK_START as usize]),
+                    )
+                } else {
+                    None
+                };
                 let mut single_turn = ServingTurnPipeline::with_optional_controls(
                     MuseAtemDialect::new(),
                     req.reasoning_budget_tokens,
@@ -1953,11 +1982,13 @@ mod tests {
         assert_eq!(vis_b, vis);
         assert_eq!(calls_b, calls);
 
-        // 2. `tool_choice: "none"` disables all ATEM extraction
+        // 2. `tool_choice: "none"` disables all ATEM extraction AND suppresses declared tool
+        //    markup outside code fences (`#1765` Vuln 4) while keeping fenced examples visible.
         let (vis_none, _, calls_none) =
             run_stream_with_tools(&seq, &tools, Some(&ToolChoice::None));
         assert!(calls_none.is_empty());
-        assert!(vis_none.contains("echo real"));
+        assert!(vis_none.contains("echo fake"));
+        assert!(!vis_none.contains("echo real"));
 
         // 3. Asymmetric `a.c` does NOT match `a.b`, and Lean IR double-split checks
         assert!(resolve_declared_tool_name("run.run", &tools, true, false).is_some());
@@ -2200,6 +2231,9 @@ mod tests {
         let (v_none, _, c_none) =
             run_stream_with_tools(&seq_unclosed, &tools, Some(&ToolChoice::None));
         assert!(c_none.is_empty(), "tool_choice=none must never extract");
-        assert!(v_none.contains("src/main.rs"));
+        assert!(
+            !v_none.contains("src/main.rs"),
+            "#1765 Vuln 4: tool_choice=none must suppress declared ATEM markup"
+        );
     }
 }
