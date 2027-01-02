@@ -282,8 +282,13 @@ pub(crate) fn cmd_collect_calib(args: &[String]) -> Result<(), String> {
     };
 
     let mut ids: Vec<u32> = if is_qwen4 {
-        let tok = QwenBpeTokenizer::load_from_file(Path::new(&weights_dir).join("tokenizer.json"))
-            .map_err(|e| e.to_string())?;
+        let dir_p = Path::new(&weights_dir);
+        let tok_path = if dir_p.join("tokenizer.json").exists() {
+            dir_p.join("tokenizer.json")
+        } else {
+            dir_p.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).map_err(|e| e.to_string())?;
         tok.encode(&corpus)
     } else {
         let tok =

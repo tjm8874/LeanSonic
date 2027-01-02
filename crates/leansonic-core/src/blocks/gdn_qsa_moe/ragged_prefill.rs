@@ -1072,7 +1072,7 @@ pub(crate) struct RaggedWaveRuntime<'a> {
     pub d_hc_ptrs: CUdeviceptr,
     pub d_chunk_meta: CUdeviceptr,
     pub d_tile16_meta: CUdeviceptr,
-    pub layer_attn_idx: [usize; Q4_LAYERS],
+    pub layer_attn_idx: Vec<usize>,
     pub ple_conv_ptrs: [CUdeviceptr; RAGGED_META_MAX_SLOTS],
     pub qsa_slot_ptrs: Vec<[[CUdeviceptr; 6]; RAGGED_META_MAX_SLOTS]>,
     pub compute_logits: &'a [bool],
@@ -1600,13 +1600,23 @@ impl Qwen4GpuEngine {
         }
 
         // 2. Populate per-slot GPU pointer table (`d_slot_ptrs`) + ragged metadata (`d_ragged_meta`).
-        let mut layer_attn_idx = [0usize; Q4_LAYERS];
+        let mut layer_attn_idx = vec![0usize; self.num_layers];
         let mut ple_conv_ptrs = [0u64; RAGGED_META_MAX_SLOTS];
-        let mut qsa_slot_ptrs = Vec::with_capacity(10);
+        let mut qsa_slot_ptrs = Vec::with_capacity(self.num_qsa_layers);
+        let slot_ptr_rows = crate::generated_low_ir::gdn_qsa_slot_ptr_rows_ir(
+            self.num_gdn_layers as u64,
+            self.num_qsa_layers as u64,
+        ) as usize;
+        let qsa_ptr_base =
+            crate::generated_low_ir::gdn_qsa_slot_ptr_qsa_base_ir(self.num_gdn_layers as u64)
+                as usize;
         let (d_slot_ptrs, d_ragged_meta) = {
             let ms_scr = self.ms_decode_scratch.as_ref().unwrap();
             let h_ptrs = unsafe {
-                core::slice::from_raw_parts_mut(ms_scr.h_slot_ptrs.host_ptr as *mut u64, 121 * 32)
+                core::slice::from_raw_parts_mut(
+                    ms_scr.h_slot_ptrs.host_ptr as *mut u64,
+                    slot_ptr_rows * 32,
+                )
             };
             if let Some(ple) = &self.layers[1].ple {
                 for (s, &sl) in plan.slot_ids.iter().enumerate() {
@@ -1654,7 +1664,7 @@ impl Qwen4GpuEngine {
                         ..
                     } => {
                         layer_attn_idx[l] = qi_p;
-                        let base = (61 + qi_p * 6) * 32;
+                        let base = (qsa_ptr_base + qi_p * 6) * 32;
                         let mut q_arr = [[0u64; 6]; RAGGED_META_MAX_SLOTS];
                         for (s, &sl) in plan.slot_ids.iter().enumerate() {
                             let ptrs6 = if sl == 0 {
@@ -1733,7 +1743,7 @@ impl Qwen4GpuEngine {
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         ms_scr.d_slot_ptrs.ptr,
                         ms_scr.h_slot_ptrs.host_ptr.cast(),
-                        121 * 32 * 8,
+                        slot_ptr_rows * 32 * 8,
                         self.ctx.compute_stream,
                     ),
                     "cuMemcpyHtoDAsync(ragged_slot_ptrs)",

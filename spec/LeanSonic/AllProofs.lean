@@ -201,4 +201,5 @@ import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 import LeanSonic.Proofs.SpeculativeRollbackEquiv
 import LeanSonic.Proofs.Wave7RivalOpt1753
 import LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757
+import LeanSonic.Proofs.Agnes31FlashSupport
 import LeanSonic.Export.PlanFfi

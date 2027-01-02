@@ -62,8 +62,8 @@ pub(crate) struct Q4BoundedKvRuntime {
     pub(crate) eff_pos: usize,
     /// Number of compaction cycles completed.
     pub(crate) compactions: usize,
-    /// Map from layer index `0..40` -> QSA index `0..10`.
-    pub(crate) layer_to_qsa: [Option<usize>; super::Q4_LAYERS],
+    /// Map from layer index `0..num_layers` -> QSA index `0..num_qsa_layers`.
+    pub(crate) layer_to_qsa: Vec<Option<usize>>,
     /// Per-QSA-layer multiplicity `w_j` (`[phys_cap, 2]` FP32, initialized to `1.0`).
     pub(crate) slot_weight: Vec<DeviceBuf>,
     /// Per-QSA-layer attention logit bias `ln(w_j)` (`[phys_cap, 2]` FP32, initialized to `0.0`).
@@ -100,7 +100,7 @@ impl Q4BoundedKvRuntime {
                 i32::MAX
             ));
         }
-        let mut layer_to_qsa = [None; super::Q4_LAYERS];
+        let mut layer_to_qsa = vec![None; layers.len()];
         let mut qsa_idx = 0usize;
         for (l, ly) in layers.iter().enumerate() {
             if matches!(ly.attn, AttnLayerGpu::Qsa { .. }) {
@@ -108,7 +108,7 @@ impl Q4BoundedKvRuntime {
                 qsa_idx += 1;
             }
         }
-        debug_assert_eq!(qsa_idx, crate::generated_spec::Q4_QSA_LAYERS_1336_SSOT);
+        debug_assert_eq!(qsa_idx, layers.len() / 4);
 
         let meta_elems = phys_cap
             .checked_mul(2)

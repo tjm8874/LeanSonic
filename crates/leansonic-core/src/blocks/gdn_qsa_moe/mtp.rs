@@ -14,9 +14,7 @@ use std::path::Path;
 use super::*;
 use crate::blocks::spec::dflash2_w8_host::{find_qwen4_dflash2, DFlash2W8Drafter, Q4TargetHeadRef};
 use crate::generated_low_ir as low_ir;
-use crate::generated_spec::{
-    Q4_LAYERS_1336_SSOT, Q4_MTP_COMMIT_CHUNK_SSOT, Q4_VERIFY_MAX_B_SSOT, Q4_VOCAB_1336_SSOT,
-};
+use crate::generated_spec::{Q4_MTP_COMMIT_CHUNK_SSOT, Q4_VERIFY_MAX_B_SSOT, Q4_VOCAB_1336_SSOT};
 use crate::spec_curvek::SuffixDrafter;
 use crate::weights::f32_to_e4m3_pos;
 
@@ -155,21 +153,29 @@ impl Q4VerifySnap {
         for _ in 0..Q4_VERIFY_MAX_B_SSOT {
             ple_snaps.push(DeviceBuf::alloc_zeroed(ctx, 4 * Q4_HC_D * 4)?);
         }
-        let mut gdn_conv0 = Vec::with_capacity(30);
-        let mut gdn_ssm0 = Vec::with_capacity(30);
-        let mut saved_qkv_in = Vec::with_capacity(30);
-        let mut saved_qkv_norm = Vec::with_capacity(30);
-        let mut saved_a = Vec::with_capacity(30);
-        let mut saved_b = Vec::with_capacity(30);
-        let mut qsa_idx_ring0 = Vec::with_capacity(10);
-        let mut saved_idx_proj = Vec::with_capacity(10);
-        let mut alt_idx_block_k = Vec::with_capacity(10);
-        let mut rb_meta_host = vec![0u64; 180 + 10 * 6];
-        let mut rb_gdn0_host = vec![0u64; 30 * 6];
-        let mut rb_gdn1_host = vec![0u64; 30 * 6];
+        let n_layers = layers.len();
+        let n_gdn = layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnLayerGpu::Gdn { .. }))
+            .count();
+        let n_qsa = n_layers.saturating_sub(n_gdn);
+        let qkv_base = (n_layers + 1) * 4 + Q4_VERIFY_MAX_B_SSOT;
+        let rb_meta_len = low_ir::gdn_qsa_rb_meta_len_ir(n_layers as u64, n_qsa as u64) as usize;
+        let mut gdn_conv0 = Vec::with_capacity(n_gdn);
+        let mut gdn_ssm0 = Vec::with_capacity(n_gdn);
+        let mut saved_qkv_in = Vec::with_capacity(n_gdn);
+        let mut saved_qkv_norm = Vec::with_capacity(n_gdn);
+        let mut saved_a = Vec::with_capacity(n_gdn);
+        let mut saved_b = Vec::with_capacity(n_gdn);
+        let mut qsa_idx_ring0 = Vec::with_capacity(n_qsa);
+        let mut saved_idx_proj = Vec::with_capacity(n_qsa);
+        let mut alt_idx_block_k = Vec::with_capacity(n_qsa);
+        let mut rb_meta_host = vec![0u64; rb_meta_len];
+        let mut rb_gdn0_host = vec![0u64; n_gdn * 6];
+        let mut rb_gdn1_host = vec![0u64; n_gdn * 6];
         let mut gi = 0usize;
         let mut qi = 0usize;
-        for l in layers.iter().take(Q4_LAYERS_1336_SSOT) {
+        for l in layers.iter() {
             match &l.attn {
                 AttnLayerGpu::Gdn {
                     a_log,
@@ -217,19 +223,19 @@ impl Q4VerifySnap {
                     let r0 = DeviceBuf::alloc_zeroed(ctx, 4 * 128 * 4)?;
                     let ip = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 640 * 4)?;
                     let ab = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 128 * 2)?;
-                    rb_meta_host[(30 + qi) * 4] = ip.ptr;
-                    rb_meta_host[(30 + qi) * 4 + 1] = r0.ptr;
-                    rb_meta_host[(30 + qi) * 4 + 2] = low_ir::q4_vf_select_u64_1366_ir(
+                    rb_meta_host[(n_gdn + qi) * 4] = ip.ptr;
+                    rb_meta_host[(n_gdn + qi) * 4 + 1] = r0.ptr;
+                    rb_meta_host[(n_gdn + qi) * 4 + 2] = low_ir::q4_vf_select_u64_1366_ir(
                         index_qk_proj.is_some(),
                         idx_raw_k_ring.ptr,
                         0,
                     );
-                    rb_meta_host[(30 + qi) * 4 + 3] = match k_scales.as_ref() {
+                    rb_meta_host[(n_gdn + qi) * 4 + 3] = match k_scales.as_ref() {
                         None => 0u64,
                         Some(_) if k_cache.byte_len == max_ctx * 2 * 128 => 2u64,
                         Some(_) => 1u64,
                     };
-                    let qbase = 180 + qi * 6;
+                    let qbase = qkv_base + qi * 6;
                     rb_meta_host[qbase] = k_cache.ptr;
                     rb_meta_host[qbase + 1] = v_cache.ptr;
                     rb_meta_host[qbase + 2] = k_scales.as_ref().map_or(0, |b| b.ptr);
@@ -247,12 +253,12 @@ impl Q4VerifySnap {
                 }
             }
         }
-        rb_meta_host[40 * 4 + 2] = layers
+        rb_meta_host[n_layers * 4 + 2] = layers
             .get(1)
             .and_then(|l| l.ple.as_ref())
             .map_or(0, |p| p.conv_hist4.ptr);
         for (si, ps) in ple_snaps.iter().take(Q4_VERIFY_MAX_B_SSOT).enumerate() {
-            rb_meta_host[41 * 4 + si] = ps.ptr;
+            rb_meta_host[(n_layers + 1) * 4 + si] = ps.ptr;
         }
         let u64_bytes = |v: &[u64]| -> &[u8] {
             unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 8) }
@@ -267,7 +273,12 @@ impl Q4VerifySnap {
         let h_meta_toks =
             PinnedHostBuf::alloc_zeroed(ctx, (VERIFY_FORWARD_WORDS + VERIFY_COMMIT_WORDS) * 4)?;
         let h_preds_pinned = PinnedHostBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 4)?;
-        let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, 128 * 4)?;
+        let mut metas_init = [0i32; 128];
+        metas_init[120] = n_gdn as i32;
+        metas_init[121] = n_layers as i32;
+        let metas_init_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(metas_init.as_ptr().cast::<u8>(), 128 * 4) };
+        let d_metas_packed = DeviceBuf::from_host_bytes(ctx, metas_init_bytes)?;
         let max_blocks = (max_ctx >> 2) + 16;
         let d_qsa_split_out_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 256 * 4)?;
         let d_qsa_split_ml_b = DeviceBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 32 * 16 * 2 * 4)?;
@@ -417,6 +428,9 @@ impl Qwen4GpuEngine {
         df2_cuda_src: &str,
     ) -> Result<bool, String> {
         if explicit_path == Some(Path::new("none")) {
+            return Ok(false);
+        }
+        if explicit_path.is_none() && self.num_layers != Q4_LAYERS {
             return Ok(false);
         }
         if self.dflash2.is_some() {

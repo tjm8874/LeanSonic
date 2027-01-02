@@ -171,6 +171,7 @@ import LeanSonic.Proofs.Fitq2Resident1726
 import LeanSonic.Proofs.SpeculativeRollbackEquiv
 import LeanSonic.Proofs.Wave7RivalOpt1753
 import LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757
+import LeanSonic.Proofs.Agnes31FlashSupport
 import LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739
 import LeanSonic.Proofs.MultiSlotSuffixSkipAndTree1740
 
@@ -2795,6 +2796,21 @@ private def emitRustSpecPart3 : List String :=
       ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelMaxWorkers1757 ++ ";"
     , "pub const BPE_PARALLEL_TARGET_PIECES_PER_CHUNK_1757_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.bpeParallelTargetPiecesPerChunk1757 ++ ";"
+    , "// Agnes-3.1-Flash-NVFP4 (qwen4_exp 48L + Host-RAM FP8-E4M3 PLE + Native MTP) SSOT"
+    , "pub const AGNES31_LAYERS_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31Layers ++ ";"
+    , "pub const AGNES31_GDN_LAYERS_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31GdnLayers ++ ";"
+    , "pub const AGNES31_QSA_LAYERS_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31QsaLayers ++ ";"
+    , "pub const AGNES31_MAX_LAYERS_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31MaxLayers ++ ";"
+    , "pub const AGNES31_PLE_LAYER_ID_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31PleLayerId ++ ";"
+    , "pub const AGNES31_MTP_LAYERS_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31MtpLayers ++ ";"
+    , "pub const AGNES31_NVFP4_GROUP_SIZE_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Agnes31FlashSupport.agnes31Nvfp4GroupSize ++ ";"
     , "pub const INK2_POOL_EXP_U128_1738_SSOT: usize = "
       ++ toString LeanSonic.Proofs.Wave6HardeningAndSsot36_1728_1739.ink2PoolExpU128_1738 ++ ";"
     , "pub const DORY2_W8_BN_PER_TILE_1738_SSOT: usize = "
@@ -4384,6 +4400,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SpeculativeRollbackEquiv.speculativeRollbackEquiv1749Fns ++
         LeanSonic.Proofs.Wave7RivalOpt1753.wave7RivalOpt1753Fns ++
         LeanSonic.Proofs.Wave8AuditHardeningPerf1755_1757.wave8AuditHardeningPerf1755_1757Fns ++
+        LeanSonic.Proofs.Agnes31FlashSupport.agnes31FlashSupportFns ++
         LeanSonic.Proofs.servingSpecTail1210Fns)
   -- Issue `#1572`: fail-closed pre-codegen ASCII identifier hygiene guard on ALL emitted LowRustIR fns.
   for f in allLowIrFns do

@@ -135,19 +135,15 @@ impl Qwen4GpuEngine {
         }
         let need_extra = n_slots - 1;
         while low_ir::ms_lt_u64_1403_ir(self.extra_slots.len() as u64, need_extra as u64) {
-            let mut gdn_conv =
-                Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
-            let mut gdn_ssm = Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
-            let mut qsa_k = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_v = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_ks = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_vs = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_idx_ring =
-                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_idx_blk =
-                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
-            let mut qsa_idx_q8_1567 =
-                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut gdn_conv = Vec::with_capacity(self.num_gdn_layers);
+            let mut gdn_ssm = Vec::with_capacity(self.num_gdn_layers);
+            let mut qsa_k = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_v = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_ks = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_vs = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_idx_ring = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_idx_blk = Vec::with_capacity(self.num_qsa_layers);
+            let mut qsa_idx_q8_1567 = Vec::with_capacity(self.num_qsa_layers);
             let q8_layer_bytes = self
                 .qsa_idx_q8_1567
                 .as_ref()
@@ -257,9 +253,11 @@ impl Qwen4GpuEngine {
                 self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_argmax_bytes)?);
             }
             if self.ms_decode_scratch.is_none() {
-                let ptr_bytes = crate::generated_spec::MS_Q4_SLOT_PTRS_STRIDE_1403_SSOT
-                    * crate::generated_spec::MS_MAX_SLOTS_1403_SSOT
-                    * 8;
+                let slot_ptr_rows = low_ir::gdn_qsa_slot_ptr_rows_ir(
+                    self.num_gdn_layers as u64,
+                    self.num_qsa_layers as u64,
+                ) as usize;
+                let ptr_bytes = slot_ptr_rows * crate::generated_spec::MS_MAX_SLOTS_1403_SSOT * 8;
                 let max_blocks = low_ir::ms_kv_idx_blocks_1115_ir(self.max_ctx as u64) as usize;
                 let split_rows = low_ir::ms_split_rows_for_slots_1403_ir(n_slots as u64) as usize;
                 self.ms_decode_scratch = Some(Q4MsDecodeScratch {
@@ -718,9 +716,18 @@ impl Qwen4GpuEngine {
             .as_ref()
             .ok_or("missing ms_decode_scratch")?;
         let d_slot_ptrs = ms_scr.d_slot_ptrs.ptr;
+        let slot_ptr_rows = low_ir::gdn_qsa_slot_ptr_rows_ir(
+            self.num_gdn_layers as u64,
+            self.num_qsa_layers as u64,
+        ) as usize;
+        let qsa_ptr_base =
+            low_ir::gdn_qsa_slot_ptr_qsa_base_ir(self.num_gdn_layers as u64) as usize;
         {
             let h_ptrs = unsafe {
-                core::slice::from_raw_parts_mut(ms_scr.h_slot_ptrs.host_ptr as *mut u64, 121 * 32)
+                core::slice::from_raw_parts_mut(
+                    ms_scr.h_slot_ptrs.host_ptr as *mut u64,
+                    slot_ptr_rows * 32,
+                )
             };
             if let Some(ple) = &self.layers[1].ple {
                 let mut s = 0usize;
@@ -773,7 +780,7 @@ impl Qwen4GpuEngine {
                         idx_block_k,
                         ..
                     } => {
-                        let base = (61 + qi_p * 6) * 32;
+                        let base = (qsa_ptr_base + qi_p * 6) * 32;
                         let mut s = 0usize;
                         while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
                             let sl = slots[s];
@@ -821,7 +828,7 @@ impl Qwen4GpuEngine {
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     d_slot_ptrs,
                     ms_scr.h_slot_ptrs.host_ptr.cast(),
-                    121 * 32 * 8,
+                    slot_ptr_rows * 32 * 8,
                     self.ctx.compute_stream,
                 ),
                 "cuMemcpyHtoDAsync(multiseq_slot_ptrs)",
@@ -945,7 +952,7 @@ impl Qwen4GpuEngine {
         let max_tile_slots = (c * Q4_TOP_K).min(Q4_EXP) as u32;
         let mut gi = 0usize;
         let mut qi = 0usize;
-        for l in 0..Q4_LAYERS {
+        for l in 0..self.num_layers {
             let fold_here = l > 0 && self.layers[l].ple.is_some();
             if fold_here {
                 self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, c as i32)?;
@@ -1219,7 +1226,7 @@ impl Qwen4GpuEngine {
                         idx_raw_k_ring,
                         idx_block_k,
                     );
-                    let qbase = d_slot_ptrs + ((61 + qi * 6) * 32 * 8) as u64;
+                    let qbase = d_slot_ptrs + ((qsa_ptr_base + qi * 6) * 32 * 8) as u64;
                     let mut kc_ptrs = qbase;
                     let mut vc_ptrs = qbase + (32 * 8) as u64;
                     let mut ks_ptrs = qbase + (64 * 8) as u64;

@@ -2799,7 +2799,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_idx_ring_commit_a
     const int k_keep = commit_keeps[sl];
     if (k_keep <= 0) return;
     const int pos0 = slot_pos0[sl];
-    float* idx_raw_k_ring = reinterpret_cast<float*>(d_slot_ptrs[(61 + qi * 6 + 4) * 32 + sl]);
+    const int qsa_base = 1 + 2 * (static_cast<int>(gridDim.z) * 3);
+    float* idx_raw_k_ring = reinterpret_cast<float*>(d_slot_ptrs[(qsa_base + qi * 6 + 4) * 32 + sl]);
     const float* layer_snap = qsa_idx_k_snap + (static_cast<size_t>(qi) * static_cast<size_t>(snap_max_b)) * 128u;
     const int t0 = (k_keep > 4) ? (k_keep - 4) : 0;
     const int row_base = sl * m_per_slot;

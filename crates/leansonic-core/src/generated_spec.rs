@@ -2149,6 +2149,14 @@ pub const BPE_PARALLEL_MIN_BYTES_1757_SSOT: usize = 8192;
 pub const BPE_PARALLEL_MIN_PIECES_1757_SSOT: usize = 256;
 pub const BPE_PARALLEL_MAX_WORKERS_1757_SSOT: usize = 16;
 pub const BPE_PARALLEL_TARGET_PIECES_PER_CHUNK_1757_SSOT: usize = 256;
+// Agnes-3.1-Flash-NVFP4 (qwen4_exp 48L + Host-RAM FP8-E4M3 PLE + Native MTP) SSOT
+pub const AGNES31_LAYERS_SSOT: usize = 48;
+pub const AGNES31_GDN_LAYERS_SSOT: usize = 36;
+pub const AGNES31_QSA_LAYERS_SSOT: usize = 12;
+pub const AGNES31_MAX_LAYERS_SSOT: usize = 48;
+pub const AGNES31_PLE_LAYER_ID_SSOT: usize = 2;
+pub const AGNES31_MTP_LAYERS_SSOT: usize = 1;
+pub const AGNES31_NVFP4_GROUP_SIZE_SSOT: usize = 16;
 pub const INK2_POOL_EXP_U128_1738_SSOT: usize = 165888;
 pub const DORY2_W8_BN_PER_TILE_1738_SSOT: usize = 8;
 pub const INK2_ARENA_SMALL_SPEC_1738_SSOT: usize = 16;

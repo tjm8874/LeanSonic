@@ -14073,6 +14073,54 @@ pub const fn serving_live_reasoning_watch_active_1755_ir(in_thinking: bool, is_c
     (in_thinking && ((!(is_control)) && (!(budget_closed))))
 }
 
+/// Recognizes Agnes-3.1-Flash canonical text dimensions (D=2048, L=48, E=256, PLE=layer2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn agnes31_is_flash_dims_ir(hidden: u64, layers: u64, experts: u64, ple_layer_id: u64) -> bool {
+    (((hidden) == (2048u64)) && (((layers) == (48u64)) && (((experts) == (256u64)) && ((ple_layer_id) == (2u64)))))
+}
+
+/// Admits valid 4-layer-periodic GDN+QSA partitions: Qwen4-35B (40=30+10) or Agnes-3.1-Flash (48=36+12).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_layer_partition_valid_ir(num_layers: u64, num_gdn: u64, num_qsa: u64) -> bool {
+    ((((num_layers) == (40u64)) && (((num_gdn) == (30u64)) && ((num_qsa) == (10u64)))) || (((num_layers) == (48u64)) && (((num_gdn) == (36u64)) && ((num_qsa) == (12u64)))))
+}
+
+/// Exact row count of multi-slot d_slot_ptrs table: 1 (PLE) + 2*n_gdn + 6*n_qsa (121 for 40L, 145 for 48L).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_slot_ptr_rows_ir(n_gdn: u64, n_qsa: u64) -> u64 {
+    (1u64).saturating_add(((2u64).saturating_mul(n_gdn)).saturating_add((6u64).saturating_mul(n_qsa)))
+}
+
+/// First QSA row in multi-slot d_slot_ptrs table: 1 + 2*n_gdn (61 for 40L, 73 for 48L).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_slot_ptr_qsa_base_ir(n_gdn: u64) -> u64 {
+    (1u64).saturating_add((2u64).saturating_mul(n_gdn))
+}
+
+/// Exact u64 count of speculative rollback rb_meta_u64 buffer: (n_layers+1)*4 + 16 + n_qsa*6 (240 for 40L, 284 for 48L).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_qsa_rb_meta_len_ir(n_layers: u64, n_qsa: u64) -> u64 {
+    ((((n_layers).saturating_add(1u64)).saturating_mul(4u64)).saturating_add(16u64)).saturating_add((n_qsa).saturating_mul(6u64))
+}
+
+/// Validates compressed-tensors NVFP4 packed E2M1x2 and F8_E4M3 group-16 scale tensor byte lengths.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn compressed_nvfp4_dims_valid_ir(rows: u64, cols: u64, packed_bytes: u64, scale_bytes: u64) -> bool {
+    (((0u64) < (rows)) && (((0u64) < (cols)) && (((((match (cols).checked_div(16u64) { Some(v) => v, None => 0u64 })).saturating_mul(16u64)) == (cols)) && (((packed_bytes) == ((rows).saturating_mul((match (cols).checked_div(2u64) { Some(v) => v, None => 0u64 })))) && ((scale_bytes) == ((rows).saturating_mul((match (cols).checked_div(16u64) { Some(v) => v, None => 0u64 }))))))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

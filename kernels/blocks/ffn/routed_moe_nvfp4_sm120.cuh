@@ -2744,8 +2744,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all(
     float* S_head = reinterpret_cast<float*>(d_slot_ptrs[(2 + gi * 2) * 32 + sl])
         + static_cast<size_t>(hv) * 128u * 128u;
 
+    const int n_gdn = static_cast<int>(gridDim.z);
     const uint16_t* a_log = reinterpret_cast<const uint16_t*>(gdn_meta_u64[gi]);
-    const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[30 + gi]);
+    const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[n_gdn + gi]);
     const float al = ptx_exp(bf16_to_f32(a_log[hv]));
     const float db = bf16_to_f32(dt_bias[hv]);
 
@@ -2810,7 +2811,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all_pe
     const int* __restrict__ commit_keeps,     // [C] in 1..=M
     int M,
     int B_stride,
-    int C) {
+    int C_raw) {
+    const int n_gdn = ((C_raw >> 16) > 0) ? (C_raw >> 16) : 30;
+    const int C = C_raw & 0xFFFF;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
 
@@ -2819,7 +2822,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all_pe
     __shared__ float s_dec[8];
     __shared__ float s_bet[8];
 
-    const int total_tasks = 30 * C * 32;
+    const int total_tasks = n_gdn * C * 32;
     for (int task = static_cast<int>(blockIdx.x); task < total_tasks;
          task += static_cast<int>(gridDim.x)) {
         const int hv = task & 31;
@@ -2833,7 +2836,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_gdn_ssm_commit_all_pe
             + static_cast<size_t>(hv) * 128u * 128u;
 
         const uint16_t* a_log = reinterpret_cast<const uint16_t*>(gdn_meta_u64[gi]);
-        const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[30 + gi]);
+        const uint16_t* dt_bias = reinterpret_cast<const uint16_t*>(gdn_meta_u64[n_gdn + gi]);
         const float al = ptx_exp(bf16_to_f32(a_log[hv]));
         const float db = bf16_to_f32(dt_bias[hv]);
 
@@ -4157,11 +4160,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_ms_qsa_attn_decode_m_nvf
 
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_bcast_small_regions_884(
     const uint64_t* __restrict__ ptr_table,
-    int n_dst) {
+    int n_dst_raw) {
+    const int n_dst = n_dst_raw & 0xFF;
+    const int n_gdn = (((n_dst_raw >> 8) & 0xFF) > 0) ? ((n_dst_raw >> 8) & 0xFF) : 30;
     const int tile = static_cast<int>(blockIdx.x);   // 0..7
-    const int reg = static_cast<int>(blockIdx.y);    // 0..41
+    const int reg = static_cast<int>(blockIdx.y);    // 0..(1 + n_gdn + n_qsa)
     const int grp = static_cast<int>(blockIdx.z);    // 0..ceil(n_dst/4)-1
-    const int n_u4 = (reg == 0) ? 2048 : ((reg < 32) ? 8192 : 128);
+    const int n_u4 = (reg == 0) ? 2048 : ((reg < (2 + n_gdn)) ? 8192 : 128);
     const int base = tile * 1024;
     if (base >= n_u4) return;
     const int d0 = grp * 4;
@@ -4188,9 +4193,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_bcast_small_regions_8
 
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_bcast_ssm_regions_884(
     const uint64_t* __restrict__ ptr_table,
-    int n_dst) {
+    int n_dst_raw) {
+    const int n_dst = n_dst_raw & 0xFF;
+    const int n_gdn = (((n_dst_raw >> 8) & 0xFF) > 0) ? ((n_dst_raw >> 8) & 0xFF) : 30;
+    const int n_qsa = (((n_dst_raw >> 16) & 0xFF) > 0) ? ((n_dst_raw >> 16) & 0xFF) : 10;
     const int tile = static_cast<int>(blockIdx.x);   // 0..63 (2048 uint4 = 32 KiB / tile)
-    const int reg = 42 + static_cast<int>(blockIdx.y); // 42..71 (30 GDN FP32 SSM layers)
+    const int reg = (2 + n_gdn + n_qsa) + static_cast<int>(blockIdx.y); // SSM rows after small regions
     const int grp = static_cast<int>(blockIdx.z);    // 0..ceil(n_dst/4)-1
     const int d0 = grp * 4;
     if (d0 >= n_dst) return;

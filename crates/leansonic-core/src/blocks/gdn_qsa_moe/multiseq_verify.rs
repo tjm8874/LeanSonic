@@ -475,12 +475,9 @@ impl Qwen4GpuEngine {
                     st.ple_conv_hist4.ptr,
                 )
             };
-        let mut owner_gdn_conv =
-            Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
-        let mut owner_gdn_ssm =
-            Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
-        let mut owner_qsa_ring =
-            Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+        let mut owner_gdn_conv = Vec::with_capacity(self.num_gdn_layers);
+        let mut owner_gdn_ssm = Vec::with_capacity(self.num_gdn_layers);
+        let mut owner_qsa_ring = Vec::with_capacity(self.num_qsa_layers);
         if !low_ir::ms_slot_is_extra_1115_ir(owner as u64) {
             for layer in &self.layers {
                 match &layer.attn {
@@ -771,17 +768,20 @@ impl Qwen4GpuEngine {
         }
         let max_b =
             low_ir::ms_spilled_verify_snap_max_b_1660_ir(self.spilled_layers as u64) as usize;
-        let mut gdn_meta = [0u64; 60];
+        let n_gdn = self.num_gdn_layers;
+        let n_qsa = self.num_qsa_layers;
+        let mut gdn_meta = vec![0u64; 2 * n_gdn];
         let mut gi = 0usize;
         for layer in &self.layers {
             if let AttnLayerGpu::Gdn { a_log, dt_bias, .. } = &layer.attn {
                 gdn_meta[gi] = a_log.ptr;
-                gdn_meta[30 + gi] = dt_bias.ptr;
+                gdn_meta[n_gdn + gi] = dt_bias.ptr;
                 gi += 1;
             }
         }
-        let meta_bytes: &[u8] =
-            unsafe { core::slice::from_raw_parts(gdn_meta.as_ptr().cast::<u8>(), 60 * 8) };
+        let meta_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(gdn_meta.as_ptr().cast::<u8>(), gdn_meta.len() * 8)
+        };
         let d_gdn_meta_u64 = DeviceBuf::from_host_bytes(&self.ctx, meta_bytes)?;
         let mut commit_stream: CUstream = core::ptr::null_mut();
         let mut ev_verify_done: CUevent = core::ptr::null_mut();
@@ -803,16 +803,16 @@ impl Qwen4GpuEngine {
         self.ms_verify_snap = Some(Q4MsVerifySnap {
             ctx: Arc::clone(&self.ctx),
             max_b,
-            gdn_qkv_raw: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 8192 * 4)?,
-            gdn_kv_norm: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 6144 * 4)?,
-            gdn_a: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 32 * 4)?,
-            gdn_b: DeviceBuf::alloc_zeroed(&self.ctx, 30 * max_b * 32 * 4)?,
+            gdn_qkv_raw: DeviceBuf::alloc_zeroed(&self.ctx, n_gdn * max_b * 8192 * 4)?,
+            gdn_kv_norm: DeviceBuf::alloc_zeroed(&self.ctx, n_gdn * max_b * 6144 * 4)?,
+            gdn_a: DeviceBuf::alloc_zeroed(&self.ctx, n_gdn * max_b * 32 * 4)?,
+            gdn_b: DeviceBuf::alloc_zeroed(&self.ctx, n_gdn * max_b * 32 * 4)?,
             d_gdn_meta_u64,
             h_slot_meta: PinnedHostBuf::alloc_zeroed(&self.ctx, 64 * 4)?,
             d_slot_pos0: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
             d_commit_keeps: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4)?,
             ple_key_snap: DeviceBuf::alloc_zeroed(&self.ctx, max_b * Q4_HC_D * 4)?,
-            qsa_idx_k_snap: DeviceBuf::alloc_zeroed(&self.ctx, 10 * max_b * 128 * 4)?,
+            qsa_idx_k_snap: DeviceBuf::alloc_zeroed(&self.ctx, n_qsa * max_b * 128 * 4)?,
             qsa_idx_q_b: DeviceBuf::alloc_zeroed(&self.ctx, max_b * 4 * 128 * 4)?,
             verify_graphs: std::collections::HashMap::new(),
             graph_failed: false,
@@ -1213,9 +1213,18 @@ impl Qwen4GpuEngine {
             .as_ref()
             .ok_or("missing ms_decode_scratch")?;
         let d_slot_ptrs = ms_scr.d_slot_ptrs.ptr;
+        let slot_ptr_rows = low_ir::gdn_qsa_slot_ptr_rows_ir(
+            self.num_gdn_layers as u64,
+            self.num_qsa_layers as u64,
+        ) as usize;
+        let qsa_ptr_base =
+            low_ir::gdn_qsa_slot_ptr_qsa_base_ir(self.num_gdn_layers as u64) as usize;
         {
             let h_ptrs = unsafe {
-                core::slice::from_raw_parts_mut(ms_scr.h_slot_ptrs.host_ptr as *mut u64, 121 * 32)
+                core::slice::from_raw_parts_mut(
+                    ms_scr.h_slot_ptrs.host_ptr as *mut u64,
+                    slot_ptr_rows * 32,
+                )
             };
             if let Some(ple) = &self.layers[1].ple {
                 let mut s = 0usize;
@@ -1268,7 +1277,7 @@ impl Qwen4GpuEngine {
                         idx_block_k,
                         ..
                     } => {
-                        let base = (61 + qi_p * 6) * 32;
+                        let base = (qsa_ptr_base + qi_p * 6) * 32;
                         let mut s = 0usize;
                         while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
                             let sl = slots[s];
@@ -1339,7 +1348,7 @@ impl Qwen4GpuEngine {
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     d_slot_ptrs,
                     ms_scr.h_slot_ptrs.host_ptr.cast(),
-                    121 * 32 * 8,
+                    slot_ptr_rows * 32 * 8,
                     self.ctx.compute_stream,
                 ),
                 "cuMemcpyHtoDAsync(ms_vf_slot_ptrs)",
@@ -1538,7 +1547,7 @@ impl Qwen4GpuEngine {
                 let mut gi = 0usize;
                 let mut qi = 0usize;
                 let mut df2_aux_forked = false;
-                for l in 0..Q4_LAYERS {
+                for l in 0..self.num_layers {
                     let fold_here = l > 0 && self.layers[l].ple.is_some();
                     if fold_here {
                         self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, b as i32)?;
@@ -1875,7 +1884,7 @@ impl Qwen4GpuEngine {
                                     )?;
                                 }
                             }
-                            let qbase = d_slot_ptrs + ((61 + qi * 6) * 32 * 8) as u64;
+                            let qbase = d_slot_ptrs + ((qsa_ptr_base + qi * 6) * 32 * 8) as u64;
                             let mut kc_ptrs = qbase;
                             let mut vc_ptrs = qbase + (32 * 8) as u64;
                             let mut ks_ptrs = qbase + (64 * 8) as u64;
@@ -2971,8 +2980,9 @@ impl Qwen4GpuEngine {
                 (&mut mm as *mut i32).cast(),
                 (&mut bs as *mut i32).cast(),
             ];
+            let n_qsa_u32 = self.num_qsa_layers as u32;
             let _contract = self.fns.ms_qsa_idx_ring_commit_all.build_contract(
-                (1, c as u32, 10),
+                (1, c as u32, n_qsa_u32),
                 128,
                 0,
                 false,
@@ -2983,7 +2993,7 @@ impl Qwen4GpuEngine {
                         self.fns.ms_qsa_idx_ring_commit_all.func,
                         1,
                         c as u32,
-                        10,
+                        n_qsa_u32,
                         128,
                         1,
                         1,
@@ -3011,8 +3021,9 @@ impl Qwen4GpuEngine {
                 (&mut mm as *mut i32).cast(),
                 (&mut bs as *mut i32).cast(),
             ];
+            let n_gdn_u32 = self.num_gdn_layers as u32;
             let _contract = self.fns.ms_gdn_conv_commit_all.build_contract(
-                (64, c as u32, 30),
+                (64, c as u32, n_gdn_u32),
                 128,
                 0,
                 false,
@@ -3023,7 +3034,7 @@ impl Qwen4GpuEngine {
                         self.fns.ms_gdn_conv_commit_all.func,
                         64,
                         c as u32,
-                        30,
+                        n_gdn_u32,
                         128,
                         1,
                         1,
@@ -3051,8 +3062,13 @@ impl Qwen4GpuEngine {
                 0
             };
             if persist_ctas > 0 {
-                let mut cc = c as i32;
-                let total_tasks = (30 * c * 32) as u32;
+                let n_gdn = self.num_gdn_layers;
+                let mut cc = if n_gdn == 30 {
+                    c as i32
+                } else {
+                    ((n_gdn << 16) | (c & 0xFFFF)) as i32
+                };
+                let total_tasks = (n_gdn * c * 32) as u32;
                 let grid_x = persist_ctas.min(total_tasks).max(1);
                 let mut a: [*mut c_void; 9] = [
                     (&mut kvn as *mut CUdeviceptr).cast(),
@@ -3100,8 +3116,9 @@ impl Qwen4GpuEngine {
                     (&mut mm as *mut i32).cast(),
                     (&mut bs as *mut i32).cast(),
                 ];
+                let n_gdn_u32 = self.num_gdn_layers as u32;
                 let _contract = self.fns.ms_gdn_ssm_commit_all.build_contract(
-                    (32, c as u32, 30),
+                    (32, c as u32, n_gdn_u32),
                     256,
                     0,
                     false,
@@ -3112,7 +3129,7 @@ impl Qwen4GpuEngine {
                             self.fns.ms_gdn_ssm_commit_all.func,
                             32,
                             c as u32,
-                            30,
+                            n_gdn_u32,
                             256,
                             1,
                             1,
