@@ -1,6 +1,6 @@
 [package]
 name = "leansonic-fitq2"
-version = "3.16.1"
+version = "3.16.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
