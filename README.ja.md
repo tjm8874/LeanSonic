@@ -2,13 +2,13 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代 6 モデル（**`Mistral-5-Nano`**・**`Qwen4-35B-A3B`**・**`Muse-Glimmer-1.5-30B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**・**`Dory2.0-4B`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.16.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.16.0)** | **[`v3.14` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.16.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.16.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.16.1)** | **[`v3.14` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.16.1`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
 ## 最新 Blackwell 実測ベンチマーク（`v3.14.1`, `sm_120a`）
 
-`v3.16.0`（**`13,854` 本の Lean 4 定理 / `255` モジュール**；`Muse-Glimmer` 16 GB 全層常駐 `FITQ 2.0` `96.0 tok/s` / `C=2` `540.9`・`Qwen3.8` `FLIST` `551.1` / `C=16` `353.5`・`Inkling-2` `C=16` `818.9` / 16 GB `147.9`・`Mistral-5` `C=16` `865.2`・`Dory2` `C=16` `862.6` 等の詳細は [`v3.16.0` リリースレポート](./docs/releases/v3.16.0_report.ja.md) を参照）まで検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `11`・Critical Domain 全 4 軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `135/135` 撃墜）、全 6 モデル × 4 実機 Blackwell GPU で **`100% 0-ULP` 一致** を確認済み（[`v3.14.1` 6 モデル × 3 GPU レシート](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1 コマンド再現](./docs/benchmarks/README.md)）。
+`v3.16.1`（**`13,854` 本の Lean 4 定理 / `255` モジュール**；ネイティブ **`Agnes-3.1-Flash-NVFP4`** 対応および [`Qwen4-35B` vs `Agnes-3.1-Flash` コーディング/エージェント＆2 機種速度比較](./docs/benchmarks/qwen4_vs_agnes31_coding_agent_20270102.md)・`Muse-Glimmer` Solo `76.4`＆16 GB `FITQ 2.0` `96.0` / `C=2` `540.9`・`Qwen4` 16 GB `C=16` `651.9–876.4`・`3.03×` 並列コールド BPE の詳細は [`v3.16.1` リリースレポート](./docs/releases/v3.16.1_report.ja.md) を参照）まで検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `11`・Critical Domain 全 4 軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `135/135` 撃墜）、全モデル × 4 実機 Blackwell GPU で **`100% 0-ULP` 一致** を確認済み（[`v3.14.1` 6 モデル × 3 GPU レシート](./docs/benchmarks/v3141_6model_3gpu_benchmark_20261229.md) · [1 コマンド再現](./docs/benchmarks/README.md)）。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散ドラフター · **MTP/DMTP**＝内蔵/拡散マルチトークンドラフター · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`RTX PRO 5000 72 GB` ＆ `RTX PRO 4500 32 GB`）
@@ -140,6 +140,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 | :--- | :--- | :--- | :---: |
 | **Mistral-5-Nano (95B-A7B)** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | `MXFP4→NVFP4`・512 MoE・内蔵 MTP・Elastic VMM | 16〜72 GB |
 | **Qwen4-35B-A3B-NVFP4** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | ModelOpt NVFP4 MoE・Bevy Spill・1M 文脈 (`--kv nvfp4`) | 16〜32 GB+ |
+| **Agnes-3.1-Flash-NVFP4** | [IteraCompute/Agnes-3.1-Flash-NVFP4](https://huggingface.co/IteraCompute/Agnes-3.1-Flash-NVFP4) | `48L` `compressed-tensors` `W4A16` NVFP4・RAM `19.1 GiB` Engram・同梱 `1L MTP` | 32〜72 GB+ |
 | **Qwen4-35B-A3B-Dflash2** | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 層ブロック拡散ドラフター（`C=1..32`・`0-ULP`） | +0.8 GB |
 | **Qwen4-35B-A3B-FP8 / BF16** | [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 公式 FP8 MoE（48 GB+）または FLIST 3–5 bpw 元重み | 16〜96 GB |
 | **Muse-Glimmer-1.5-30B** | [本体](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · [DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | 52 層 SWA+NoPE NVFP4・`C=1..16`・[16 GB レシピ](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md) | 16〜32 GB+ |
@@ -202,15 +203,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v3.16.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v3.16.1`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v3.16.1`** | `2027-01-02` | **`Agnes-3.1-Flash-NVFP4` ネイティブ対応（`48L`＋`19.07 GiB` RAM Engram＋同梱 `1L NVFP4 MTP`）＆ `Qwen4-35B` vs `Agnes-3.1-Flash` コーディング/エージェント＋2 機種速度比較**（`effort=off` `Agnes 16/24` vs `Qwen4 15/24`・Coding `8/12` vs `7/12`、`effort=medium` `Qwen4 7/12` vs `Agnes 3/12`；`PRO 4500` MTP Prose `339.9` vs `345.0`・`C=16` `1,123.4` vs `1,125.1`、`PRO 5000` `16K` `23,264` vs `26,546`・MTP `596.3` vs `701.7`）、`Muse-Glimmer` Solo `76.4`（`+10.09%`, Basalt `75.1` 逆転）、`Qwen4` 16 GB `C=16` `651.9–876.4`（`2.97×–4.00×`）、`3.03×` 並列 BPE ＆ 共通 Rust PROD `93.43%` — **`13,854` 証明済** | [JA](./docs/releases/v3.16.1_report.ja.md) / [EN](./docs/releases/v3.16.1_report.md) |
 | **`v3.16.0`** | `2027-01-01` | **独立 `FITQ 2.0` (`3.24 bpw`) ＆ `Muse-Glimmer` 16 GB `52/52` 全層常駐＋`MT32`（`5060 Ti` `67.4` `5.81×` / `C=2` `344.6`、`5070 Ti` `96.0` `3.36×` / `C=2` `540.9`）**、マルチスロット Suffix-Skip＆`0-ULP` `C=2` 32 行ツリー（`+20.71%`）、`Qwen3.8` 広幅 `B<=32`（`551.1`）＆`C=16`（`353.5` `+103.4%`）、`Inkling-2` `C=16`（`818.9`）＆ 16 GB（`147.9`）、`Dory2` `C=16`（`862.6` / 16 GB JSON `742.8`）、`Mistral-5` `C=16` DSA（`865.2`）＆ 16 GB（`196.8` / `334.2`）、PTX `volatile+"memory"`＆CUDA 定数 `100.0%` — **`13,735` 証明済** | [JA](./docs/releases/v3.16.0_report.ja.md) / [EN](./docs/releases/v3.16.0_report.md) |
 | **`v3.15.0`** | `2026-12-31` | **`Mistral-5`＆`Dory2` `C=2..16` 高並列化（`750.1` / `742.1 tok/s`）**、`Mistral-5` `Fp8Head`（`-5.1 GiB`・Solo `244.2`）＆`B<=32`（`655.0`）、`Qwen4` 16 GB 2 階層プール（`18,603` PF / `763.8` DF2）、`Muse-Glimmer` 16 GB `52/52`（`5.16×`）＆`B=32`/4周期（`1,172.6`）、対称 3 変種 CJK `ScriptGuard`（`#1685`）、CUDA FFI 形式契約＆共通 `blocks/`（`89.66%` PROD）— **`13,535` 証明済** | [JA](./docs/releases/v3.15.0_report.ja.md) / [EN](./docs/releases/v3.15.0_report.md) |
 | **`v3.14.1`** | `2026-12-29` | **全 6 モデル × 3 GPU 実機再計測＆SVG 刷新**、`Qwen3.8` Sampled MTP（`#1627`/`#1637`/`#1646`：AVX2 `7.15×`・Radix Sort `-34.6%`・`sum_all` `-2.3%`）、`Qwen4` JSON `ObjectFields` 共有（`#1630`：`+368.8%`）、`BasinKV` NVMe 階層（`#1628`：RAM `-96.1%`）、`#1387` `8192` タイル修正、SSOT #30（`95.6%`）— **`12,713` 証明済** | [JA](./docs/releases/v3.14.1_report.ja.md) / [EN](./docs/releases/v3.14.1_report.md) |
 | **`v3.14.0`** | `2026-12-28` | **全 7 層 `cache_salt` 隔離（`#1616`）**、増分ゼロ D2H 再パーク（`#1617`：`17.52×`）、形式 Grammar EOS＆高速マスク（`#1584`/`#1595`/`#1609`：`+431%`）、統一 BF16 TC CertHead（`#1602`）、Qwen4 融合 INT8 QSA（`#1598`）＆ Batch Think Cut（`#1601`）、Live Tool SSE（`#1583`）、SSOT #27〜#29 — **`12,423` 証明済** | [JA](./docs/releases/v3.14.0_report.ja.md) / [EN](./docs/releases/v3.14.0_report.md) |
-| **`v3.13.0`** | `2026-12-27` | **Wave 2A/2B 全 6 モデル共通層統合（`#1554`/`#1555`：`6/6` Blueprint・共通 CUDA `39.4%` / Rust `78.4%`）**、`Qwen4` `INT8-g16` QSA（VRAM `-37.5%`）＆ `LiteralUnion`（`+81.4%`）、`NemoChonk` Live GDP（TTFT `-99.98%`）、`Qwen3.8` MTP（`4,736×`）、`Muse-Glimmer` SWA（`4,096×`）— **`11,913` 証明済** | [JA](./docs/releases/v3.13.0_report.ja.md) / [EN](./docs/releases/v3.13.0_report.md) |
 
 ---
 
