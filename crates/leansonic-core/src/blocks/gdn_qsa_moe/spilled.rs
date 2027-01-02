@@ -15,7 +15,7 @@ use super::MoeWeightsGpu;
 
 pub(crate) enum TierBuf {
     Vram(DeviceBuf),
-    HostPinned(PinnedHostBuf),
+    HostPinned(Arc<PinnedHostBuf>),
 }
 
 impl TierBuf {
@@ -31,6 +31,13 @@ impl TierBuf {
     pub(crate) fn is_vram(&self) -> bool {
         matches!(self, Self::Vram(_))
     }
+
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        match self {
+            Self::Vram(b) => Ok(Self::Vram(b.alias_readonly_shared()?)),
+            Self::HostPinned(b) => Ok(Self::HostPinned(Arc::clone(b))),
+        }
+    }
 }
 
 impl MoeWeightsGpu {
@@ -42,6 +49,63 @@ impl MoeWeightsGpu {
             | Self::Fp8 { gate_up, .. }
             | Self::Nvfp4 { gate_up, .. } => gate_up.is_vram(),
             Self::Flist { w13_codes, .. } => w13_codes.is_vram(),
+        }
+    }
+
+    /// Creates a zero-copy `Arc`-backed read-only alias to all routed MoE expert weight buffers (`#1773`).
+    pub(crate) fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        match self {
+            Self::Bf16 { gate_up, down } => Ok(Self::Bf16 {
+                gate_up: gate_up.alias_readonly_shared()?,
+                down: down.alias_readonly_shared()?,
+            }),
+            Self::Fp8 {
+                gate_up,
+                gate_up_sc,
+                down,
+                down_sc,
+            } => Ok(Self::Fp8 {
+                gate_up: gate_up.alias_readonly_shared()?,
+                gate_up_sc: gate_up_sc.alias_readonly_shared()?,
+                down: down.alias_readonly_shared()?,
+                down_sc: down_sc.alias_readonly_shared()?,
+            }),
+            Self::Nvfp4 {
+                gate_up,
+                gate_up_sc,
+                gate_up_sc2,
+                down,
+                down_sc,
+                down_sc2,
+            } => Ok(Self::Nvfp4 {
+                gate_up: gate_up.alias_readonly_shared()?,
+                gate_up_sc: gate_up_sc.alias_readonly_shared()?,
+                gate_up_sc2: gate_up_sc2.alias_readonly_shared()?,
+                down: down.alias_readonly_shared()?,
+                down_sc: down_sc.alias_readonly_shared()?,
+                down_sc2: down_sc2.alias_readonly_shared()?,
+            }),
+            Self::Flist {
+                w13_codes,
+                w13_u8_scales,
+                w13_row_scales,
+                w13_offsets,
+                w2_codes,
+                w2_u8_scales,
+                w2_row_scales,
+                w2_offsets,
+                half_bpws,
+            } => Ok(Self::Flist {
+                w13_codes: w13_codes.alias_readonly_shared()?,
+                w13_u8_scales: w13_u8_scales.alias_readonly_shared()?,
+                w13_row_scales: w13_row_scales.alias_readonly_shared()?,
+                w13_offsets: w13_offsets.alias_readonly_shared()?,
+                w2_codes: w2_codes.alias_readonly_shared()?,
+                w2_u8_scales: w2_u8_scales.alias_readonly_shared()?,
+                w2_row_scales: w2_row_scales.alias_readonly_shared()?,
+                w2_offsets: w2_offsets.alias_readonly_shared()?,
+                half_bpws: half_bpws.alias_readonly_shared()?,
+            }),
         }
     }
 }
@@ -58,7 +122,7 @@ pub(crate) fn load_tier_buf(
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), pb.host_ptr, bytes.len());
         }
-        Ok(TierBuf::HostPinned(pb))
+        Ok(TierBuf::HostPinned(Arc::new(pb)))
     }
 }
 

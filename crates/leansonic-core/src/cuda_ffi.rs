@@ -1850,6 +1850,37 @@ impl DeviceBuf {
         Ok(0)
     }
 
+    /// Promotes a standalone read-only GPU buffer in-place to an `Arc`-backed shared owner
+    /// and returns a zero-copy alias pointing to the exact same `CUdeviceptr` (`#1773`).
+    /// Safe under `Drop`: `cuMemFree_v2` executes exactly once when the final alias drops.
+    /// Fails closed on mutable `VmmCow` buffers.
+    pub fn alias_readonly_shared(&mut self) -> Result<Self, String> {
+        if matches!(self.backing.as_deref(), Some(DeviceBufBacking::VmmCow(_))) {
+            return Err("cannot alias mutable VmmCow DeviceBuf as read-only weight".to_string());
+        }
+        if !matches!(
+            self.backing.as_deref(),
+            Some(DeviceBufBacking::ArenaSlice(_))
+        ) {
+            let owned = Self {
+                ctx: Arc::clone(&self.ctx),
+                ptr: self.ptr,
+                byte_len: self.byte_len,
+                backing: self.backing.take(),
+            };
+            self.backing = Some(Box::new(DeviceBufBacking::ArenaSlice(Arc::new(owned))));
+        }
+        let Some(DeviceBufBacking::ArenaSlice(owner)) = self.backing.as_deref() else {
+            unreachable!();
+        };
+        Ok(Self {
+            ctx: Arc::clone(&self.ctx),
+            ptr: self.ptr,
+            byte_len: self.byte_len,
+            backing: Some(Box::new(DeviceBufBacking::ArenaSlice(Arc::clone(owner)))),
+        })
+    }
+
     /// Unmaps shared read-only granules on `pos = 0` reset (`#808`, zero CoW copies).
     pub fn vmm_drop_shared(&mut self) -> Result<usize, String> {
         if let Some(vmm) = self.vmm_mut() {

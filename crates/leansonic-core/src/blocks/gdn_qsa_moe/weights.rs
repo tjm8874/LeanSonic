@@ -17,6 +17,154 @@ use super::dense_quant::{
 };
 use super::*;
 
+/// Borrowed `(suffix, dtype, shape, raw_bytes)` view of a single decoder-layer tensor (`#1773`).
+pub type LayerTensorSlice<'a> = (&'a str, &'a str, &'a [usize], &'a [u8]);
+
+/// Two-stage exact content-addressed layer weight deduplication (`#1773`):
+/// - Stage 1 (`< 1 ms` on non-cloned checkpoints): groups layers by `(is_qsa, has_ple, tensor_count)`
+///   and per-tensor `(suffix, dtype, shape, byte_len, edge_samples)` (first/mid/last 64 bytes).
+/// - Stage 2 (only on Stage-1 collisions): verifies `100%` byte-for-byte equality across EVERY
+///   sorted tensor of layer `l` vs earlier canonical layer `c < l`, gated by Lean 4
+///   `can_alias_layer_weights_1773_ir`.
+pub fn compute_canonical_weight_layers_from_slices(
+    layer_tensors: &[Vec<LayerTensorSlice<'_>>],
+    ple_layer_idx: Option<usize>,
+    dedup_enabled: bool,
+) -> Vec<usize> {
+    let n = layer_tensors.len();
+    let mut canon: Vec<usize> = (0..n).collect();
+    if !dedup_enabled {
+        return canon;
+    }
+
+    type EdgeSample = ([u8; 64], [u8; 64], [u8; 64]);
+    let sample_edges = |data: &[u8]| -> EdgeSample {
+        let mut first = [0u8; 64];
+        let mut mid = [0u8; 64];
+        let mut last = [0u8; 64];
+        let len = data.len();
+        if len > 0 {
+            let f = len.min(64);
+            first[..f].copy_from_slice(&data[..f]);
+            let mid_start = (len / 2).saturating_sub(32);
+            let m = (len - mid_start).min(64);
+            mid[..m].copy_from_slice(&data[mid_start..mid_start + m]);
+            let last_start = len.saturating_sub(64);
+            let la = len - last_start;
+            last[..la].copy_from_slice(&data[last_start..]);
+        }
+        (first, mid, last)
+    };
+
+    #[derive(PartialEq, Eq)]
+    struct LayerStage1Sig<'a> {
+        is_qsa: bool,
+        has_ple: bool,
+        entries: Vec<(&'a str, &'a str, &'a [usize], usize, EdgeSample)>,
+    }
+
+    let mut canonical_sigs: Vec<(usize, LayerStage1Sig<'_>)> = Vec::with_capacity(n);
+    for (l, tensors) in layer_tensors.iter().enumerate() {
+        let is_qsa = l % 4 == 3;
+        let has_ple = ple_layer_idx == Some(l);
+        if tensors.is_empty() || has_ple {
+            continue;
+        }
+        let sig = LayerStage1Sig {
+            is_qsa,
+            has_ple,
+            entries: tensors
+                .iter()
+                .map(|&(suf, dt, sh, data)| (suf, dt, sh, data.len(), sample_edges(data)))
+                .collect(),
+        };
+        let mut matched_canon: Option<usize> = None;
+        for &(c, ref csig) in &canonical_sigs {
+            if *csig != sig {
+                continue;
+            }
+            let exact_bytes_match = layer_tensors[c].len() == tensors.len()
+                && layer_tensors[c]
+                    .iter()
+                    .zip(tensors.iter())
+                    .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3);
+            if crate::generated_low_ir::can_alias_layer_weights_1773_ir(
+                dedup_enabled,
+                l as u64,
+                c as u64,
+                is_qsa,
+                c % 4 == 3,
+                has_ple,
+                exact_bytes_match,
+            ) {
+                matched_canon = Some(c);
+                break;
+            }
+        }
+        if let Some(c) = matched_canon {
+            canon[l] = c;
+        } else {
+            canonical_sigs.push((l, sig));
+        }
+    }
+    canon
+}
+
+fn detect_canonical_weight_layers_1773(
+    sharded: &ShardedSafeTensors,
+    num_layers: usize,
+    dedup_enabled: bool,
+) -> Vec<usize> {
+    if !dedup_enabled {
+        return (0..num_layers).collect();
+    }
+    let mut per_layer_names: Vec<Vec<(String, String)>> = vec![Vec::new(); num_layers];
+    for name in sharded.tensor_names() {
+        if name.contains("visual") || name.starts_with("mtp.") {
+            continue;
+        }
+        let rest = if let Some(r) = name.strip_prefix("model.language_model.layers.") {
+            r
+        } else if let Some(r) = name.strip_prefix("language_model.model.layers.") {
+            r
+        } else {
+            continue;
+        };
+        let Some((idx_str, suffix)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(li) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        if li < num_layers {
+            per_layer_names[li].push((suffix.to_string(), name.to_string()));
+        }
+    }
+    for v in &mut per_layer_names {
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut views_storage: Vec<Vec<(&str, crate::safetensors::TensorView<'_>)>> =
+        Vec::with_capacity(num_layers);
+    for names in &per_layer_names {
+        let mut lv = Vec::with_capacity(names.len());
+        for (suf, full) in names {
+            if let Some(tv) = sharded.get(full) {
+                lv.push((suf.as_str(), tv));
+            }
+        }
+        views_storage.push(lv);
+    }
+    let slices: Vec<Vec<LayerTensorSlice<'_>>> = views_storage
+        .iter()
+        .map(|lv| {
+            lv.iter()
+                .map(|(suf, tv)| (*suf, tv.dtype, tv.shape, tv.data))
+                .collect()
+        })
+        .collect();
+    compute_canonical_weight_layers_from_slices(&slices, Some(1), dedup_enabled)
+}
+
 /// Adopted Pareto-optimal default Dense/Shared/HC quantization profile (`#510`, `v2.8.0`):
 /// `Preset A` (`Q8_128` GDN+QSA+Shared + `FP8_128` HC: `3.617 -> 1.886 GB/tok` `-47.8%`, `-1.62 GiB` VRAM,
 /// `Mean KLD = 0.1334` [`+0.0030` vs BF16, `Top-1 = 83.07% == BF16`], `193.2 tok/s` Solo `+14.8%`,
@@ -271,6 +419,17 @@ impl Qwen4GpuEngine {
         let zero_centered = if mean_probe < 0.5 { 1 } else { 0 };
 
         let num_layers = detect_q4_family_num_layers(dir);
+        let dedup_enabled = std::env::var("LEANSONIC_Q4_DEDUP_LAYERS")
+            .ok()
+            .is_none_or(|v| {
+                let s = v.trim();
+                !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+            });
+        let canonical_weight_layer =
+            detect_canonical_weight_layers_1773(&sharded, num_layers, dedup_enabled);
+        let unique_weight_layers = (0..num_layers)
+            .filter(|&l| canonical_weight_layer[l] == l)
+            .count();
         let num_qsa_layers = num_layers / 4;
         let num_gdn_layers = num_layers - num_qsa_layers;
         if !crate::generated_low_ir::gdn_qsa_layer_partition_valid_ir(
@@ -487,6 +646,9 @@ impl Qwen4GpuEngine {
             if !vmm_idx_block_k && !qsa_q8_1567_active {
                 qsa_idx_ids.push(qsa_idx_plan.reserve(idx_block_k_bytes)?);
             }
+            if canonical_weight_layer[l] < l {
+                continue;
+            }
             let idx_proj_name =
                 format!("model.language_model.layers.{l}.self_attn.indexer.index_qk_proj.weight");
             if share_ids.contains_key(&idx_proj_name) {
@@ -517,17 +679,142 @@ impl Qwen4GpuEngine {
         let mut qsa_idx_arena = qsa_idx_plan.build_zeroed(&ctx)?;
         let mut qsa_idx_iter = qsa_idx_ids.into_iter();
 
-        let mut attn_hcs = Vec::with_capacity(num_layers);
-        let mut mlp_hcs = Vec::with_capacity(num_layers);
-        let mut ples = Vec::with_capacity(num_layers);
-        let mut attns = Vec::with_capacity(num_layers);
-        let mut routers = Vec::with_capacity(num_layers);
-        let mut sh_gs = Vec::with_capacity(num_layers);
-        let mut sh_us = Vec::with_capacity(num_layers);
-        let mut sh_ds = Vec::with_capacity(num_layers);
-        let mut sh_gates = Vec::with_capacity(num_layers);
+        let mut attn_hcs: Vec<HyperConnGpu> = Vec::with_capacity(num_layers);
+        let mut mlp_hcs: Vec<HyperConnGpu> = Vec::with_capacity(num_layers);
+        let mut ples: Vec<Option<PleGpu>> = Vec::with_capacity(num_layers);
+        let mut attns: Vec<AttnLayerGpu> = Vec::with_capacity(num_layers);
+        let mut routers: Vec<DeviceBuf> = Vec::with_capacity(num_layers);
+        let mut sh_gs: Vec<DenseWeight> = Vec::with_capacity(num_layers);
+        let mut sh_us: Vec<DenseWeight> = Vec::with_capacity(num_layers);
+        let mut sh_ds: Vec<DenseWeight> = Vec::with_capacity(num_layers);
+        let mut sh_gates: Vec<DeviceBuf> = Vec::with_capacity(num_layers);
 
         for (l, qsa_proj_slot) in qsa_idx_proj_ids.iter_mut().enumerate() {
+            let c = canonical_weight_layer[l];
+            if c < l {
+                // Issue `#1773`: Zero-copy read-only weight aliasing from canonical layer `c < l`
+                // while allocating strictly disjoint mutable recurrent/KV states for logical layer `l`!
+                let ahc = attn_hcs[c].alias_readonly_shared()?;
+                attn_hcs.push(ahc);
+                let mhc = mlp_hcs[c].alias_readonly_shared()?;
+                mlp_hcs.push(mhc);
+                ples.push(None);
+                if l % 4 != 3 {
+                    let AttnLayerGpu::Gdn {
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_a,
+                        in_proj_b,
+                        conv_w,
+                        a_log,
+                        dt_bias,
+                        norm_w,
+                        out_proj,
+                        ..
+                    } = &mut attns[c]
+                    else {
+                        return Err(format!("layer dedup GDN/QSA mismatch: l={l}, c={c}"));
+                    };
+                    let gdn_alias = AttnLayerGpu::Gdn {
+                        in_proj_qkv: in_proj_qkv.alias_readonly_shared()?,
+                        in_proj_z: in_proj_z.alias_readonly_shared()?,
+                        in_proj_a: in_proj_a.alias_readonly_shared()?,
+                        in_proj_b: in_proj_b.alias_readonly_shared()?,
+                        conv_w: conv_w.alias_readonly_shared()?,
+                        a_log: a_log.alias_readonly_shared()?,
+                        dt_bias: dt_bias.alias_readonly_shared()?,
+                        norm_w: norm_w.alias_readonly_shared()?,
+                        out_proj: out_proj.alias_readonly_shared()?,
+                        conv_state: static_pool.alloc_zeroed(4 * 8192 * 4)?,
+                        ssm_state: static_pool.alloc_zeroed(32 * 128 * 128 * 4)?,
+                    };
+                    attns.push(gdn_alias);
+                } else {
+                    let kv_bytes = match kv_mode {
+                        2 => qsa_kv_cap * 2 * 128,
+                        1 => qsa_kv_cap * 2 * 256,
+                        _ => qsa_kv_cap * 2 * 256 * 2,
+                    };
+                    let alloc_qsa_kv =
+                        |pool: &mut DeviceArenaPool, bytes: usize| -> Result<DeviceBuf, String> {
+                            if use_vmm_cow && vmm_gran.is_some_and(|g| bytes >= g) {
+                                DeviceBuf::alloc_vmm_cow_reserved(&ctx, bytes)
+                            } else {
+                                pool.alloc_zeroed(bytes)
+                            }
+                        };
+                    let (k_scales, v_scales) = match kv_mode {
+                        2 => (
+                            Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 8 * 2)?),
+                            Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 8 * 2)?),
+                        ),
+                        1 => (
+                            Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 2)?),
+                            Some(alloc_qsa_kv(&mut static_pool, qsa_kv_cap * 2 * 2)?),
+                        ),
+                        _ => (None, None),
+                    };
+                    let AttnLayerGpu::Qsa {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                        index_qk_proj,
+                        idx_q_norm,
+                        idx_k_norm,
+                        ..
+                    } = &mut attns[c]
+                    else {
+                        return Err(format!("layer dedup QSA/GDN mismatch: l={l}, c={c}"));
+                    };
+                    let qsa_alias = AttnLayerGpu::Qsa {
+                        q_proj: q_proj.alias_readonly_shared()?,
+                        k_proj: k_proj.alias_readonly_shared()?,
+                        v_proj: v_proj.alias_readonly_shared()?,
+                        q_norm: q_norm.alias_readonly_shared()?,
+                        k_norm: k_norm.alias_readonly_shared()?,
+                        o_proj: o_proj.alias_readonly_shared()?,
+                        k_cache: alloc_qsa_kv(&mut static_pool, kv_bytes)?,
+                        v_cache: alloc_qsa_kv(&mut static_pool, kv_bytes)?,
+                        k_scales,
+                        v_scales,
+                        index_qk_proj: index_qk_proj
+                            .as_mut()
+                            .map(DenseWeight::alias_readonly_shared)
+                            .transpose()?,
+                        idx_q_norm: idx_q_norm
+                            .as_mut()
+                            .map(DeviceBuf::alias_readonly_shared)
+                            .transpose()?,
+                        idx_k_norm: idx_k_norm
+                            .as_mut()
+                            .map(DeviceBuf::alias_readonly_shared)
+                            .transpose()?,
+                        idx_raw_k_ring: static_pool.alloc_zeroed(4 * 128 * 4)?,
+                        idx_block_k: if qsa_q8_1567_active {
+                            DeviceBuf::alloc_host_mapped_zeroed(&ctx, idx_block_k_bytes)?
+                        } else if vmm_idx_block_k {
+                            DeviceBuf::alloc_vmm_cow_reserved(&ctx, idx_block_k_bytes)?
+                        } else {
+                            qsa_idx_arena.take(qsa_idx_iter.next().expect("QSA layers"))
+                        },
+                    };
+                    attns.push(qsa_alias);
+                }
+                let r = routers[c].alias_readonly_shared()?;
+                routers.push(r);
+                let sg = sh_gs[c].alias_readonly_shared()?;
+                sh_gs.push(sg);
+                let su = sh_us[c].alias_readonly_shared()?;
+                sh_us.push(su);
+                let sd = sh_ds[c].alias_readonly_shared()?;
+                sh_ds.push(sd);
+                let sgt = sh_gates[c].alias_readonly_shared()?;
+                sh_gates.push(sgt);
+                continue;
+            }
             let lp = format!("model.language_model.layers.{l}");
             attn_hcs.push(load_hc(
                 &mut static_pool,
@@ -1083,18 +1370,23 @@ impl Qwen4GpuEngine {
             kv_mode.max(0) as u64,
             u64::from(want_drafter),
         ) as usize;
+        let eff_moe_layers = crate::generated_low_ir::dedup_effective_moe_layers_1773_ir(
+            num_layers as u64,
+            unique_weight_layers as u64,
+        ) as usize;
         let target_resident = solve_qwen4_moe_residency(
             free_vram,
             reserve,
             avg_moe_bytes,
             is_flist,
             kv_mode,
-            num_layers,
+            eff_moe_layers,
         );
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
 
-        let mut layers = Vec::with_capacity(num_layers);
+        let mut layers: Vec<Q4LayerGpu> = Vec::with_capacity(num_layers);
         let mut resident_layers = 0usize;
+        let mut unique_resident_layers = 0usize;
         let mut spilled_layers = 0usize;
 
         // Pre-decide VRAM residency per layer via `VramBudgetLedger` so VRAM-resident FLIST
@@ -1132,13 +1424,22 @@ impl Qwen4GpuEngine {
             spilled_layers = num_layers;
         } else {
             for l in 0..num_layers {
-                let use_vram = resident_layers < target_resident
-                    && ledger
-                        .try_reserve("q4_moe_layer", layer_moe_bytes[l])
-                        .is_ok();
+                let c = canonical_weight_layer[l];
+                let use_vram = if c < l {
+                    // Cloned layer aliases canonical layer `c` at 0 B marginal VRAM cost (#1773).
+                    layer_use_vram[c]
+                } else {
+                    unique_resident_layers < target_resident
+                        && ledger
+                            .try_reserve("q4_moe_layer", layer_moe_bytes[l])
+                            .is_ok()
+                };
                 layer_use_vram[l] = use_vram;
                 if use_vram {
                     resident_layers += 1;
+                    if c == l {
+                        unique_resident_layers += 1;
+                    }
                 } else {
                     spilled_layers += 1;
                 }
@@ -1217,8 +1518,12 @@ impl Qwen4GpuEngine {
             .enumerate()
         {
             let use_vram = layer_use_vram[l];
+            let canon_l = canonical_weight_layer[l];
 
-            let moe = if is_flist {
+            let moe = if canon_l < l {
+                // Zero-copy read-only alias to canonical layer MoE weights (0 B VRAM, #1773).
+                layers[canon_l].moe.alias_readonly_shared()?
+            } else if is_flist {
                 let p = format!("language_model.model.layers.{l}.mlp.switch_mlp");
                 let req = |suf: &str| -> Result<&[u8], String> {
                     Ok(sharded
@@ -1968,7 +2273,7 @@ impl Qwen4GpuEngine {
             let mut pf_qsa_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
             let mut pf_qsa_ids: Vec<Option<crate::cuda_ffi::ArenaSliceId>> = vec![None; num_layers];
             for (l, layer) in layers.iter().enumerate() {
-                if l % 4 != 3 {
+                if l % 4 != 3 || canonical_weight_layer[l] < l {
                     continue;
                 }
                 let lp = format!("model.language_model.layers.{l}");
@@ -2006,6 +2311,20 @@ impl Qwen4GpuEngine {
             }
             let mut pf_qsa_arena = pf_qsa_plan.build_zeroed(&ctx)?;
             for (l, layer) in layers.iter().enumerate() {
+                let c = canonical_weight_layer[l];
+                if c < l {
+                    let nv_alias = pf_layer_nvfp4[c]
+                        .as_mut()
+                        .map(Q4LayerPfNvfp4::alias_readonly_shared)
+                        .transpose()?;
+                    let w8_alias = pf_layer_w8[c]
+                        .as_mut()
+                        .map(Q4LayerPfW8::alias_readonly_shared)
+                        .transpose()?;
+                    pf_layer_nvfp4.push(nv_alias);
+                    pf_layer_w8.push(w8_alias);
+                    continue;
+                }
                 let lp = format!("model.language_model.layers.{l}");
                 let nvfp4_entry = if want_pf_nvfp4 {
                     let attn_in_vz = if l % 4 != 3 {
@@ -2438,8 +2757,18 @@ impl Qwen4GpuEngine {
         } else {
             "BF16-Ref"
         };
+        let dedup_note = if unique_weight_layers < num_layers {
+            format!(
+                " | Dedup: {}/{} unique (-{} cloned)",
+                unique_weight_layers,
+                num_layers,
+                num_layers - unique_weight_layers
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[Qwen4GpuEngine] Loaded {} (mode={}, dense_hc={} [{:.3} GB/tok, cache_hit={}, {:.2}s], kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/{} VRAM + {}/{} HostPinned",
+            "[Qwen4GpuEngine] Loaded {} (mode={}, dense_hc={} [{:.3} GB/tok, cache_hit={}, {:.2}s], kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/{} VRAM + {}/{} HostPinned{}",
             dir.display(),
             mode_str,
             dense_quant_profile.short_name(),
@@ -2461,6 +2790,7 @@ impl Qwen4GpuEngine {
             num_layers,
             spilled_layers,
             num_layers,
+            dedup_note,
         );
 
         let use_wy_fp8_prefill = gdn_wy_fp8_allowed(
@@ -2773,6 +3103,8 @@ impl Qwen4GpuEngine {
             num_layers,
             num_gdn_layers,
             num_qsa_layers,
+            canonical_weight_layer,
+            unique_weight_layers,
             zero_centered,
             kv_mode,
             max_ctx,
