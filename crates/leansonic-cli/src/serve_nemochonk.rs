@@ -1119,9 +1119,11 @@ impl ServingBackend for NemoChonkServingBackend {
                 if nc_serve_budget_check_active_1387_ir(
                     ch_dec.in_reasoning(),
                     cur as u64,
-                    req.reasoning_budget_tokens.is_some(),
+                    req.reasoning_budget_tokens.is_some() || turn_pipe.reasoning_watch.is_enabled(),
                 ) {
-                    let (take, close_now) = turn_pipe.accept_thinking_step();
+                    let cur_bytes = tok_ref.decode_token_bytes(cur);
+                    let (take, close_now) =
+                        turn_pipe.accept_thinking_step_with_watch_1755(cur, cur_bytes);
                     if close_now {
                         if nc_serve_take_one_1387_ir(take as u64) {
                             ch_dec.push_tok(cur, tok_ref, &mut all_generated, on_event);
@@ -1610,8 +1612,14 @@ fn commit_nc_active_slot_token_1680(
         && slot_pos_after_prev + 2 < slot_max_ctx
     {
         slot_st.pending_forced_tok = Some(TOK_THINK_END);
-    } else if nc_serve_budget_check_active_1387_ir(in_reasoning, tok as u64, slot_st.has_budget) {
-        let (take, close_now) = slot_st.turn_pipe.accept_thinking_step();
+    } else if nc_serve_budget_check_active_1387_ir(
+        in_reasoning,
+        tok as u64,
+        slot_st.has_budget || slot_st.turn_pipe.reasoning_watch.is_enabled(),
+    ) {
+        let (take, close_now) = slot_st
+            .turn_pipe
+            .accept_thinking_step_with_watch_1755(tok, &[]);
         if close_now {
             if nc_serve_take_one_1387_ir(take as u64) {
                 slot_st.pending_forced_tok = Some(TOK_THINK_END);

@@ -31,7 +31,8 @@ use crate::generated_low_ir::{
     stream_include_usage_effective_1129_ir, tool_choice_is_satisfied_1502_ir,
     tool_choice_next_thinking_active_1502_ir, tool_choice_step_mode_1502_ir,
     written_cache_should_evict_1129_ir, written_cache_tc_eligible_1129_ir,
-    written_cache_triple_valid_1129_ir,
+    written_cache_triple_valid_1129_ir, xml_closer_masked_by_open_param_1756_ir,
+    xml_closer_scan_next_cursor_1756_ir,
 };
 use crate::generated_spec::{
     DECODE_ROUNDS_PER_PREFILL_CHUNK, MAX_CONCURRENT_SLOTS, PREFILL_CHUNK_TOKENS,
@@ -1644,15 +1645,117 @@ pub struct ParsedQwenToolCall {
     pub non_canonical_params: Vec<(String, String)>,
 }
 
+/// Find the earliest byte offset of `close_call_tag` in `text` that lies strictly OUTSIDE any
+/// closed `<parameter=...>` / `</parameter>` span (`#1756`, `tessera#5377`).
+///
+/// Governed by Lean 4 `xml_closer_masked_by_open_param_1756_ir` and
+/// `xml_closer_scan_next_cursor_1756_ir` (`Wave8AuditHardeningPerf1755_1757.lean`):
+/// - When `open_param_tag` opens strictly before a candidate `close_call_tag`, and a matching
+///   `close_param_tag` exists after the parameter tag header `'>'`, any closer inside that
+///   parameter value is treated strictly as literal parameter payload and skipped past
+///   `close_param_tag`.
+/// - When no matching `close_param_tag` exists (unclosed parameter at true end-of-call), returns
+///   the candidate closer fail-closed so omitted-tag recovery (`#1467`) remains intact.
+pub fn find_xml_closer_outside_params_1756(
+    text: &str,
+    open_param_tag: &str,
+    close_param_tag: &str,
+    close_call_tag: &str,
+) -> Option<usize> {
+    let mut cursor = 0usize;
+    let text_len = text.len();
+    while cursor < text_len {
+        let closer = text[cursor..].find(close_call_tag).map(|i| cursor + i)?;
+        let param_open = text[cursor..].find(open_param_tag).map(|i| cursor + i);
+        if xml_closer_masked_by_open_param_1756_ir(
+            param_open.is_some(),
+            param_open.unwrap_or(0) as u64,
+            closer as u64,
+        ) {
+            let p_after_open = param_open.unwrap() + open_param_tag.len();
+            if let Some(gt_rel) = text[p_after_open..].find('>') {
+                let val_start = p_after_open + gt_rel + 1;
+                if let Some(pc_rel) = text[val_start..].find(close_param_tag) {
+                    let param_close_end = val_start + pc_rel + close_param_tag.len();
+                    cursor = xml_closer_scan_next_cursor_1756_ir(
+                        cursor as u64,
+                        param_close_end as u64,
+                        text_len as u64,
+                    ) as usize;
+                    continue;
+                }
+            }
+        }
+        return Some(closer);
+    }
+    None
+}
+
+/// ASCII case-insensitive variant of [`find_xml_closer_outside_params_1756`] for ATEM tags
+/// (`<atem:parameter ...>` / `</atem:parameter>` / `</atem:invoke>` / `</atem:function_calls>`).
+pub fn find_tag_closer_outside_params_ci_1756(
+    text: &str,
+    open_param_tag: &str,
+    close_param_tag: &str,
+    close_call_tag: &str,
+    start: usize,
+) -> Option<usize> {
+    fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.is_empty() || from >= h.len() || h.len() - from < n.len() {
+            return None;
+        }
+        for i in from..=(h.len() - n.len()) {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return Some(i);
+            }
+        }
+        None
+    }
+    let mut cursor = start;
+    let text_len = text.len();
+    while cursor < text_len {
+        let closer = find_ci(text, close_call_tag, cursor)?;
+        let param_open = find_ci(text, open_param_tag, cursor);
+        if xml_closer_masked_by_open_param_1756_ir(
+            param_open.is_some(),
+            param_open.unwrap_or(0) as u64,
+            closer as u64,
+        ) {
+            let p_after_open = param_open.unwrap() + open_param_tag.len();
+            if let Some(gt_rel) = text[p_after_open..].find('>') {
+                let val_start = p_after_open + gt_rel + 1;
+                if let Some(pc_abs) = find_ci(text, close_param_tag, val_start) {
+                    let param_close_end = pc_abs + close_param_tag.len();
+                    cursor = xml_closer_scan_next_cursor_1756_ir(
+                        cursor as u64,
+                        param_close_end as u64,
+                        text_len as u64,
+                    ) as usize;
+                    continue;
+                }
+            }
+        }
+        return Some(closer);
+    }
+    None
+}
+
 /// Extract `<tool_call>\n<function=NAME>\n<parameter=K>\nRAW\n</parameter>\n</function>\n</tool_call>`
 /// blocks from Qwen4 model output and identify any parameters whose written spelling differs from
-/// canonical JSON (`#943`, `Strata#9857`).
+/// canonical JSON (`#943`, `Strata#9857`, `#1756` parameter-aware closer scan).
 pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
     let mut out = Vec::new();
     let mut search = text;
     while let Some(open_idx) = search.find("<tool_call>") {
         let after_open = &search[open_idx + "<tool_call>".len()..];
-        let Some(close_idx) = after_open.find("</tool_call>") else {
+        let Some(close_idx) = find_xml_closer_outside_params_1756(
+            after_open,
+            "<parameter=",
+            "</parameter>",
+            "</tool_call>",
+        ) else {
             break;
         };
         let block = &after_open[..close_idx];
@@ -1670,10 +1773,14 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
             continue;
         }
         let body_after_fn = &after_fn[fn_end + 1..];
-        let body = body_after_fn
-            .find("</function>")
-            .map(|end| &body_after_fn[..end])
-            .unwrap_or(body_after_fn);
+        let body = find_xml_closer_outside_params_1756(
+            body_after_fn,
+            "<parameter=",
+            "</parameter>",
+            "</function>",
+        )
+        .map(|end| &body_after_fn[..end])
+        .unwrap_or(body_after_fn);
 
         let mut raw_params = Vec::new();
         let mut p_cursor = body;
@@ -2215,7 +2322,12 @@ fn strip_qwen4_tool_call_xml(text: &str) -> String {
     while let Some(start) = rest.find("<tool_call>") {
         out.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
-        if let Some(end) = after.find("</tool_call>") {
+        if let Some(end) = find_xml_closer_outside_params_1756(
+            after,
+            "<parameter=",
+            "</parameter>",
+            "</tool_call>",
+        ) {
             rest = &after[end + "</tool_call>".len()..];
         } else {
             rest = "";

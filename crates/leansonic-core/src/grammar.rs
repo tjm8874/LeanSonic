@@ -29,8 +29,10 @@ use crate::generated_low_ir::{
     grammar_num_step_is_local_1584_ir, grammar_opt_fields_close_allowed_1595_ir,
     grammar_opt_fields_direct_eligible_1595_ir, grammar_opt_fields_key_first_byte_1595_ir,
     grammar_reached_limit_1153_ir, grammar_reject_unsupported_constraint_1337_ir,
-    grammar_schema_depth_exceeded_1238_ir, grammar_token_admissible_1718_ir,
-    grammar_within_limit_1153_ir, rfc8259_num_is_accepting_1426_ir, rfc8259_num_step_1426_ir,
+    grammar_schema_depth_exceeded_1238_ir, grammar_schema_merge_addl_props_1755_ir,
+    grammar_token_admissible_1718_ir, grammar_within_limit_1153_ir,
+    json_schema_has_ref_siblings_1756_ir, rfc8259_num_is_accepting_1426_ir,
+    rfc8259_num_step_1426_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -696,9 +698,92 @@ impl JsonSchema {
             }
             let target = resolve_json_pointer(root, &segments)?;
             active_refs.push(segments);
-            let res = Self::from_jval_in_root(target, root, strict_mode, active_refs, depth + 1);
+            let base_res =
+                Self::from_jval_in_root(target, root, strict_mode, active_refs, depth + 1);
             active_refs.pop();
-            return res;
+            let base_schema = base_res?;
+            // Issue `#1756` (JSON Schema Draft 2020-12, `TensorFold#13109`):
+            // Preserve sibling constraint keywords alongside `$ref` by deterministically
+            // conjoining `base_schema` with the compiled sibling schema.
+            if let JVal::Obj(kvs) = val {
+                let mut meta_keys = 0u64;
+                let mut sibling_kvs = Vec::new();
+                for (k, v) in kvs {
+                    if k == "$ref" {
+                        continue;
+                    }
+                    if matches!(
+                        k.as_str(),
+                        "title"
+                            | "description"
+                            | "default"
+                            | "examples"
+                            | "$comment"
+                            | "$defs"
+                            | "definitions"
+                            | "$id"
+                            | "$schema"
+                            | "readOnly"
+                            | "writeOnly"
+                            | "deprecated"
+                    ) {
+                        meta_keys += 1;
+                    } else {
+                        sibling_kvs.push((k.clone(), v.clone()));
+                    }
+                }
+                if json_schema_has_ref_siblings_1756_ir(kvs.len() as u64, 1, meta_keys) {
+                    let sibling_val = JVal::Obj(sibling_kvs);
+                    // Handle object-refinement siblings that only narrow `required` and/or
+                    // `additionalProperties` without re-declaring `properties` (`#1756`).
+                    let has_only_obj_refinements = sibling_val.get("properties").is_none()
+                        && sibling_val.get("type").is_none()
+                        && sibling_val.get("const").is_none()
+                        && sibling_val.get("enum").is_none()
+                        && sibling_val.get("anyOf").is_none()
+                        && sibling_val.get("oneOf").is_none()
+                        && (sibling_val.get("required").is_some()
+                            || sibling_val.get("additionalProperties").is_some());
+                    if has_only_obj_refinements {
+                        if let JsonSchema::Object {
+                            mut properties,
+                            mut additional_properties,
+                        } = base_schema
+                        {
+                            if let Some(JVal::Arr(req)) = sibling_val.get("required") {
+                                for r in req {
+                                    if let Some(rname) = r.as_str() {
+                                        if let Some(p) =
+                                            properties.iter_mut().find(|(k, _, _)| k == rname)
+                                        {
+                                            p.2 = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(JVal::Bool(sa)) = sibling_val.get("additionalProperties") {
+                                additional_properties = grammar_schema_merge_addl_props_1755_ir(
+                                    additional_properties,
+                                    *sa,
+                                );
+                            }
+                            return Ok(JsonSchema::Object {
+                                properties,
+                                additional_properties,
+                            });
+                        }
+                    }
+                    let sibling_schema = Self::from_jval_in_root(
+                        &sibling_val,
+                        root,
+                        strict_mode,
+                        active_refs,
+                        depth + 1,
+                    )?;
+                    return conjoin_json_schemas_1756(base_schema, sibling_schema);
+                }
+            }
+            return Ok(base_schema);
         }
         if let Some(c) = val.get("const") {
             return Ok(JsonSchema::Const(c.to_canonical_json()));
@@ -766,7 +851,102 @@ impl JsonSchema {
         let ty = val.get("type").and_then(JVal::as_str).unwrap_or("object");
         Self::from_typed_jval(ty, val, root, strict_mode, active_refs, depth)
     }
+}
 
+/// Deterministic JSON Schema Draft 2020-12 conjunction (`#1756`, `TensorFold#13109`) merging a
+/// resolved `$ref` target schema (`base`) with sibling constraint keywords (`sibling`).
+///
+/// Governed by Lean 4 `json_schema_has_ref_siblings_1756_ir` and
+/// `grammar_schema_merge_addl_props_1755_ir` (`Wave8AuditHardeningPerf1755_1757.lean`):
+/// - For `Object ∩ Object`: preserves field order, merges overlapping property schemas
+///   recursively, unions `required` flags (`base_req || sibling_req`), and conjoins
+///   `additional_properties = base_addl && sibling_addl`.
+/// - For `Enum ∩ Enum`: computes exact literal intersection (rejecting empty intersection).
+/// - For `Union ∩ X` / `X ∩ Union`: distributes conjunction across compatible branches.
+fn conjoin_json_schemas_1756(base: JsonSchema, sibling: JsonSchema) -> Result<JsonSchema, String> {
+    if base == sibling {
+        return Ok(base);
+    }
+    match (base, sibling) {
+        (
+            JsonSchema::Object {
+                properties: mut bp,
+                additional_properties: ba,
+            },
+            JsonSchema::Object {
+                properties: sp,
+                additional_properties: sa,
+            },
+        ) => {
+            for (k, s_sch, s_req) in sp {
+                if let Some(existing) = bp.iter_mut().find(|(ek, _, _)| ek == &k) {
+                    let prev = std::mem::replace(&mut existing.1, JsonSchema::AnyJsonObject);
+                    existing.1 = conjoin_json_schemas_1756(prev, s_sch)?;
+                    existing.2 = existing.2 || s_req;
+                } else {
+                    bp.push((k, s_sch, s_req));
+                }
+            }
+            Ok(JsonSchema::Object {
+                properties: bp,
+                additional_properties: grammar_schema_merge_addl_props_1755_ir(ba, sa),
+            })
+        }
+        (JsonSchema::AnyJsonObject, obj @ JsonSchema::Object { .. })
+        | (obj @ JsonSchema::Object { .. }, JsonSchema::AnyJsonObject) => Ok(obj),
+        (JsonSchema::Array { items: bi }, JsonSchema::Array { items: si }) => {
+            Ok(JsonSchema::Array {
+                items: Box::new(conjoin_json_schemas_1756(*bi, *si)?),
+            })
+        }
+        (JsonSchema::Enum(be), JsonSchema::Enum(se)) => {
+            let inter: Vec<String> = be.into_iter().filter(|x| se.contains(x)).collect();
+            if !grammar_nonzero_len_1153_ir(inter.len() as u64) {
+                return Err("JSON Schema `$ref` + sibling `enum` intersection is empty".into());
+            }
+            Ok(JsonSchema::Enum(inter))
+        }
+        (JsonSchema::Const(c), JsonSchema::Enum(e))
+        | (JsonSchema::Enum(e), JsonSchema::Const(c)) => {
+            if e.contains(&c) {
+                Ok(JsonSchema::Const(c))
+            } else {
+                Err(
+                    "JSON Schema `$ref` + sibling `const`/`enum` conjunction is unsatisfiable"
+                        .into(),
+                )
+            }
+        }
+        (JsonSchema::Const(c), _) | (_, JsonSchema::Const(c)) => Ok(JsonSchema::Const(c)),
+        (JsonSchema::Enum(e), _) | (_, JsonSchema::Enum(e)) => Ok(JsonSchema::Enum(e)),
+        (JsonSchema::Union(branches), other) | (other, JsonSchema::Union(branches)) => {
+            let mut merged = Vec::new();
+            for br in branches {
+                if let Ok(m) = conjoin_json_schemas_1756(br, other.clone()) {
+                    if !merged.contains(&m) {
+                        merged.push(m);
+                    }
+                }
+            }
+            if !grammar_nonzero_len_1153_ir(merged.len() as u64) {
+                return Err("JSON Schema `$ref` + sibling `Union` conjunction is empty".into());
+            }
+            Ok(if merged.len() == 1 {
+                merged.pop().unwrap()
+            } else {
+                JsonSchema::Union(merged)
+            })
+        }
+        (JsonSchema::Number, JsonSchema::Integer) | (JsonSchema::Integer, JsonSchema::Number) => {
+            Ok(JsonSchema::Integer)
+        }
+        (a, b) => Err(format!(
+            "incompatible JSON Schema `$ref` + sibling conjunction: {a:?} vs {b:?}"
+        )),
+    }
+}
+
+impl JsonSchema {
     fn from_typed_jval(
         ty: &str,
         val: &JVal,

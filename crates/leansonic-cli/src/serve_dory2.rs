@@ -2586,7 +2586,7 @@ fn dory2_observe_committed_token_1605(
 ) -> (TurnStepDecision, bool) {
     turn_pipe.dialect.in_thinking = *in_think;
     let prev_emitted = turn_pipe.budget_guard.emitted_thinking_tokens();
-    let dec = turn_pipe.observe_token(tok);
+    let dec = turn_pipe.observe_token_with_bytes(tok, &[]);
     if matches!(dec, TurnStepDecision::Cancelled | TurnStepDecision::StopEos) {
         return (dec, false);
     }

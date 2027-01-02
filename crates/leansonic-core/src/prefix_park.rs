@@ -34,6 +34,11 @@ pub trait ParkedSnapshot {
     /// `true` iff this snapshot was captured at a pure-prefill boundary with zero
     /// post-decode KV/SWA contamination (`#1582`, `TensorFold#12252`).
     fn is_pure_prefill(&self) -> bool;
+
+    /// Issue `#1757` (`Strata#13067`): optional hook to advise `MADV_NOHUGEPAGE` on large
+    /// (`>= 1 MiB`) host-memory snapshot backing buffers before long-lived parking.
+    #[inline]
+    fn apply_nohugepage_hint_1757(&self) {}
 }
 
 /// Returns whether reversible `0-ULP` `ExpPack` BF16 KV exponent/mantissa compression is enabled
@@ -413,6 +418,7 @@ impl<S: ParkedSnapshot> UnifiedPrefixParkPool<S> {
         pinned_restore_bytes: usize,
     ) -> bool {
         let entry_bytes = snapshot.stored_bytes();
+        snapshot.apply_nohugepage_hint_1757();
         if !park_snapshot_pos_invariant_1582_ir(
             tokens.len() as u64,
             snapshot.snap_pos() as u64,

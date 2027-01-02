@@ -391,7 +391,7 @@ fn emit(a: &mut Active) -> bool {
         a.in_thinking = false;
         a.turn_pipe.dialect.in_thinking = false;
     } else if a.in_thinking {
-        let (take, close_now) = a.turn_pipe.accept_thinking_step();
+        let (take, close_now) = a.turn_pipe.accept_thinking_step_with_watch_1755(a.cur, &[]);
         if close_now {
             if take == 1 {
                 // Issue `#1502`: Enforce Lean-governed `ToolChoice::Required`/`NamedFunction` once thinking

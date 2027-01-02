@@ -5,10 +5,13 @@
 
 use crate::generated_low_ir::{
     cgroup_avail_bytes_ir, cgroup_parent_min_step_1444_ir, cgroup_v1_limit_is_bounded_ir,
-    effective_host_ram_bytes_ir, should_trim_heap_ir,
+    effective_host_ram_bytes_ir, host_park_madvise_disjoint_1757_ir,
+    host_park_page_align_up_1757_ir, host_park_use_nohugepage_1757_ir, should_trim_heap_ir,
 };
 use crate::generated_spec::{
     CGROUP_V1_UNLIMITED_THRESHOLD_SSOT, HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT,
+    HOST_PARK_NOHUGEPAGE_MIN_BYTES_1757_SSOT, HOST_PARK_PAGE_SIZE_1757_SSOT,
+    POSIX_MADV_HUGEPAGE_1615_SSOT, POSIX_MADV_NOHUGEPAGE_1757_SSOT,
 };
 use std::path::{Path, PathBuf};
 
@@ -281,6 +284,262 @@ pub fn parse_proc_smaps_heap_rss_bytes(smaps_txt: &str) -> Option<usize> {
 pub fn probe_proc_self_heap_rss_bytes() -> Option<usize> {
     let txt = std::fs::read_to_string("/proc/self/smaps").ok()?;
     parse_proc_smaps_heap_rss_bytes(&txt)
+}
+
+/// Page-aligned anonymous host-memory slab backed by `MADV_NOHUGEPAGE` on Linux (`#1757`,
+/// `Strata#13067`) so large parked conversation/KV snapshots never trigger synchronous kernel
+/// Transparent Hugepage (THP) compaction stalls against pinned GPU staging memory.
+///
+/// Governed by Lean 4 SSOT (`Wave8AuditHardeningPerf1755_1757.lean`):
+/// - Uses anonymous `mmap` + `madvise(MADV_NOHUGEPAGE = 15)` before first touch whenever
+///   `host_park_use_nohugepage_1757_ir(len)` (`len >= 1 MiB`), with exact 4096-byte page alignment
+///   (`host_park_page_align_up_1757_ir`) and mutual-exclusion check against `MADV_HUGEPAGE (14)`
+///   (`host_park_madvise_disjoint_1757_ir`).
+/// - Falls back safely to ordinary `Vec<u8>` for buffers `< 1 MiB`, on non-Unix platforms, or if
+///   `mmap` fails. Releases mapped pages immediately on `Drop` via `munmap` (`0` leaks).
+#[derive(Debug)]
+pub struct NoHugepageHostBuf {
+    inner: NoHugepageBacking,
+    len: usize,
+    madvise_applied: bool,
+}
+
+#[derive(Debug)]
+enum NoHugepageBacking {
+    Heap(Vec<u8>),
+    #[cfg(unix)]
+    Mmap {
+        ptr: *mut u8,
+        mapped_len: usize,
+    },
+}
+
+// SAFETY: `NoHugepageHostBuf` owns its heap or private anonymous `mmap` allocation exclusively
+// with no interior mutability or shared aliasing.
+unsafe impl Send for NoHugepageHostBuf {}
+unsafe impl Sync for NoHugepageHostBuf {}
+
+impl Clone for NoHugepageHostBuf {
+    fn clone(&self) -> Self {
+        Self::from_slice(self.as_slice())
+    }
+}
+
+impl PartialEq for NoHugepageHostBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for NoHugepageHostBuf {}
+
+impl Drop for NoHugepageHostBuf {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let NoHugepageBacking::Mmap { ptr, mapped_len } = self.inner {
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> std::ffi::c_int;
+            }
+            if !ptr.is_null() && mapped_len > 0 {
+                // SAFETY: `ptr` and `mapped_len` come strictly from a successful `mmap` in
+                // `NoHugepageHostBuf::alloc_zeroed`, and `Drop` runs at most once.
+                unsafe {
+                    let _ = munmap(ptr.cast(), mapped_len);
+                }
+            }
+        }
+    }
+}
+
+impl NoHugepageHostBuf {
+    /// Allocate a zero-initialized host buffer of exact logical `len` bytes.
+    /// For `len >= HOST_PARK_NOHUGEPAGE_MIN_BYTES_1757_SSOT` (`1 MiB`) on Unix, allocates a
+    /// page-aligned private anonymous `mmap` region and issues `madvise(MADV_NOHUGEPAGE)` on Linux
+    /// **before first touch**.
+    pub fn alloc_zeroed(len: usize) -> Self {
+        if !host_park_use_nohugepage_1757_ir(len as u64) {
+            return Self {
+                inner: NoHugepageBacking::Heap(vec![0u8; len]),
+                len,
+                madvise_applied: false,
+            };
+        }
+        #[cfg(unix)]
+        {
+            let aligned_len = host_park_page_align_up_1757_ir(len as u64) as usize;
+            if aligned_len >= HOST_PARK_PAGE_SIZE_1757_SSOT {
+                extern "C" {
+                    fn mmap(
+                        addr: *mut std::ffi::c_void,
+                        length: usize,
+                        prot: std::ffi::c_int,
+                        flags: std::ffi::c_int,
+                        fd: std::ffi::c_int,
+                        offset: i64,
+                    ) -> *mut std::ffi::c_void;
+                    #[cfg(target_os = "linux")]
+                    fn madvise(
+                        addr: *mut std::ffi::c_void,
+                        length: usize,
+                        advice: std::ffi::c_int,
+                    ) -> std::ffi::c_int;
+                }
+                let prot_read_write: std::ffi::c_int = 0x1 | 0x2;
+                #[cfg(target_os = "linux")]
+                let map_private_anon: std::ffi::c_int = 0x02 | 0x20;
+                #[cfg(target_os = "macos")]
+                let map_private_anon: std::ffi::c_int = 0x02 | 0x1000;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let map_private_anon: std::ffi::c_int = 0x02 | 0x20;
+
+                // SAFETY: Anonymous private mapping with `fd = -1, offset = 0` and page-aligned
+                // positive `aligned_len` (`host_park_page_align_up_bounds_1757`).
+                let raw = unsafe {
+                    mmap(
+                        std::ptr::null_mut(),
+                        aligned_len,
+                        prot_read_write,
+                        map_private_anon,
+                        -1,
+                        0,
+                    )
+                };
+                if !raw.is_null() && (raw as usize) != usize::MAX {
+                    #[cfg(target_os = "linux")]
+                    let madv_ok = {
+                        debug_assert!(host_park_madvise_disjoint_1757_ir(
+                            POSIX_MADV_HUGEPAGE_1615_SSOT as u64,
+                            POSIX_MADV_NOHUGEPAGE_1757_SSOT as u64,
+                        ));
+                        // SAFETY: `raw..raw+aligned_len` is a valid page-aligned mapping just
+                        // returned by `mmap`; applying `MADV_NOHUGEPAGE` before first touch.
+                        let rc =
+                            unsafe { madvise(raw, aligned_len, POSIX_MADV_NOHUGEPAGE_1757_SSOT) };
+                        rc == 0
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let madv_ok = false;
+                    return Self {
+                        inner: NoHugepageBacking::Mmap {
+                            ptr: raw.cast::<u8>(),
+                            mapped_len: aligned_len,
+                        },
+                        len,
+                        madvise_applied: madv_ok,
+                    };
+                }
+            }
+        }
+        Self {
+            inner: NoHugepageBacking::Heap(vec![0u8; len]),
+            len,
+            madvise_applied: false,
+        }
+    }
+
+    /// Construct a `NoHugepageHostBuf` copying `data` into a THP-exempt slab when `>= 1 MiB`.
+    pub fn from_slice(data: &[u8]) -> Self {
+        let mut buf = Self::alloc_zeroed(data.len());
+        buf.as_mut_slice().copy_from_slice(data);
+        buf
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn is_mmap_backed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            matches!(self.inner, NoHugepageBacking::Mmap { .. })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn madvise_applied(&self) -> bool {
+        self.madvise_applied
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.inner {
+            NoHugepageBacking::Heap(v) => v.as_slice(),
+            #[cfg(unix)]
+            NoHugepageBacking::Mmap { ptr, .. } => {
+                // SAFETY: `ptr` is valid for at least `self.len` bytes (`aligned_len >= self.len`).
+                unsafe { std::slice::from_raw_parts(*ptr, self.len) }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.inner {
+            NoHugepageBacking::Heap(v) => v.as_mut_slice(),
+            #[cfg(unix)]
+            NoHugepageBacking::Mmap { ptr, .. } => {
+                // SAFETY: Exclusive `&mut self` owns `ptr` for at least `self.len` bytes.
+                unsafe { std::slice::from_raw_parts_mut(*ptr, self.len) }
+            }
+        }
+    }
+}
+
+/// Issue a best-effort Linux `madvise(MADV_NOHUGEPAGE)` hint over the page-aligned interior of an
+/// existing large host slice (`>= HOST_PARK_NOHUGEPAGE_MIN_BYTES_1757_SSOT`, `#1757`).
+#[inline]
+pub fn advise_nohugepage_slice_1757(buf: &[u8]) -> bool {
+    let _ = (
+        HOST_PARK_NOHUGEPAGE_MIN_BYTES_1757_SSOT,
+        POSIX_MADV_HUGEPAGE_1615_SSOT,
+        POSIX_MADV_NOHUGEPAGE_1757_SSOT,
+    );
+    if !host_park_use_nohugepage_1757_ir(buf.len() as u64)
+        || !host_park_madvise_disjoint_1757_ir(
+            POSIX_MADV_HUGEPAGE_1615_SSOT as u64,
+            POSIX_MADV_NOHUGEPAGE_1757_SSOT as u64,
+        )
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        let page = HOST_PARK_PAGE_SIZE_1757_SSOT;
+        let start = buf.as_ptr() as usize;
+        let end = start.saturating_add(buf.len());
+        let aligned_start = host_park_page_align_up_1757_ir(start as u64) as usize;
+        let aligned_end = end & !(page - 1);
+        if aligned_end > aligned_start {
+            // SAFETY: `[aligned_start, aligned_end)` lies strictly inside the live `buf` slice
+            // and is page-aligned for `madvise(MADV_NOHUGEPAGE)`.
+            return unsafe {
+                madvise(
+                    aligned_start as *mut std::ffi::c_void,
+                    aligned_end - aligned_start,
+                    POSIX_MADV_NOHUGEPAGE_1757_SSOT,
+                )
+            } == 0;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -13993,6 +13993,86 @@ pub const fn ms_spilled_cap_k_draft_1753_ir(spilled_layers: u64, active_slots: u
     ({ let k_clamped: u64 = ({ let _a = k_draft; let _b = 7u64; if _a <= _b { _a } else { _b } }); (if ((spilled_layers) == (0u64)) { k_clamped } else { (if ((active_slots) == (0u64)) { 0u64 } else { ({ let snap_cap: u64 = ((match (64u64).checked_div(active_slots) { Some(v) => v, None => 0u64 })).saturating_sub(1u64); (if ((8u64) <= (active_slots)) { ({ let _a = k_clamped; let _b = ({ let _a = 1u64; let _b = snap_cap; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) } else { ({ let _a = k_clamped; let _b = snap_cap; if _a <= _b { _a } else { _b } }) }) }) }) }) })
 }
 
+/// Issue #1756: true iff an open <parameter=...>/<atem:parameter> precedes a candidate call closer, masking literal closer tags inside parameter payloads.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn xml_closer_masked_by_open_param_1756_ir(has_param_open: bool, param_open: u64, closer: u64) -> bool {
+    (has_param_open && ((param_open) < (closer)))
+}
+
+/// Issue #1756: strictly monotonic cursor advance past a closed parameter span bounded by text_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn xml_closer_scan_next_cursor_1756_ir(cursor: u64, param_close_end: u64, text_len: u64) -> u64 {
+    ({ let bounded: u64 = ({ let _a = param_close_end; let _b = text_len; if _a <= _b { _a } else { _b } }); (if ((cursor) < (bounded)) { bounded } else { ({ let _a = (cursor).saturating_add(1u64); let _b = text_len; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// Issue #1756: true iff a JSON Schema $ref object carries non-metadata sibling constraint keywords to conjoin (Draft 2020-12).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_schema_has_ref_siblings_1756_ir(total_keys: u64, ref_keys: u64, meta_keys: u64) -> bool {
+    (((ref_keys).saturating_add(meta_keys)) < (total_keys))
+}
+
+/// Issues #1755/#1756: object schema conjunction permits additionalProperties iff BOTH base ($ref target) and sibling schema permit them.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_schema_merge_addl_props_1755_ir(base_addl: bool, sibling_addl: bool) -> bool {
+    (base_addl && sibling_addl)
+}
+
+/// Issue #1757: admits page-aligned MADV_NOHUGEPAGE anonymous slab backing when parked snapshot byte_len >= 1 MiB.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn host_park_use_nohugepage_1757_ir(byte_len: u64) -> bool {
+    ((1048576u64) <= (byte_len))
+}
+
+/// Issue #1757: rounds host park slab size up to 4096-byte OS page boundary.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn host_park_page_align_up_1757_ir(byte_len: u64) -> u64 {
+    ((match ((byte_len).saturating_add(4095u64)).checked_div(4096u64) { Some(v) => v, None => 0u64 })).saturating_mul(4096u64)
+}
+
+/// Issue #1757: checks two madvise flags are mutually disjoint (e.g. MADV_HUGEPAGE=14 vs MADV_NOHUGEPAGE=15).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn host_park_madvise_disjoint_1757_ir(flag_a: u64, flag_b: u64) -> bool {
+    (((flag_a) < (flag_b)) || ((flag_b) < (flag_a)))
+}
+
+/// Issue #1757: enables piece-boundary-aligned parallel BPE encoding when text >= 8 KiB, pieces >= 256, and threads >= 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_parallel_eligible_1757_ir(text_bytes: u64, piece_count: u64, avail_threads: u64) -> bool {
+    (((8192u64) <= (text_bytes)) && (((256u64) <= (piece_count)) && ((2u64) <= (avail_threads))))
+}
+
+/// Issue #1757: chooses deterministic worker chunk count in [1, 16] for piece-aligned parallel BPE encoding.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_parallel_chunk_count_1757_ir(piece_count: u64, avail_threads: u64) -> u64 {
+    ({ let workers: u64 = ({ let _a = avail_threads; let _b = 16u64; if _a <= _b { _a } else { _b } }); ({ let by_pieces: u64 = ({ let _a = 1u64; let _b = (match (piece_count).checked_div(256u64) { Some(v) => v, None => 0u64 }); if _a >= _b { _a } else { _b } }); ({ let _a = 1u64; let _b = ({ let _a = workers; let _b = by_pieces; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }) }) })
+}
+
+/// Issue #1755: live serving loop guard determining whether a committed token feeds ReasoningNgramWatch1739 via observe_token_with_bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_live_reasoning_watch_active_1755_ir(in_thinking: bool, is_control: bool, budget_closed: bool) -> bool {
+    (in_thinking && ((!(is_control)) && (!(budget_closed))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
