@@ -155,7 +155,7 @@ impl Qwen4GpuEngine {
                     && tokens.len() > pf.max_b
                     && (pf.max_b < 2048
                         || (nvfp4_compact_16gb
-                            && self.spilled_layers == Q4_LAYERS
+                            && self.spilled_layers == self.num_layers
                             && (eff_free_pf >= (4usize << 30)
                                 || (self.hot_env.pf_pool_coop
                                     && self.bevy_cache.borrow().as_ref().is_some_and(|bc| {
@@ -256,7 +256,7 @@ impl Qwen4GpuEngine {
         } else {
             None
         };
-        let mut spilled_layer_pos = [None::<usize>; Q4_LAYERS];
+        let mut spilled_layer_pos = vec![None::<usize>; self.num_layers];
         for (idx, &li) in spilled_nvfp4_layers.iter().enumerate() {
             spilled_layer_pos[li] = Some(idx);
         }
@@ -371,7 +371,7 @@ impl Qwen4GpuEngine {
         } else {
             0
         };
-        let mut gdn_layer_idx_map = [None::<usize>; Q4_LAYERS];
+        let mut gdn_layer_idx_map = vec![None::<usize>; self.num_layers];
         {
             let mut gi = 0usize;
             for (li, ly) in self.layers.iter().enumerate() {
@@ -1324,11 +1324,13 @@ impl Qwen4GpuEngine {
             let mut prev_moe_fused = false;
             let mut prev_md_flags = 0;
             let mut prev_sh_out_bf16 = false;
-            let schedule = crate::loop_adapter::q4::build_q4_loop_schedule(if loop_on {
-                active_passes
+            let schedule = if loop_on {
+                crate::loop_adapter::q4::build_q4_loop_schedule(active_passes)
+            } else if self.num_layers == Q4_LAYERS {
+                crate::loop_adapter::q4::build_q4_loop_schedule(1)
             } else {
-                1
-            });
+                crate::loop_adapter::q4::build_q4_linear_schedule(self.num_layers)
+            };
             let (lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_u, lp_mid128) = if loop_on {
                 let ps = self
                     .loop_adapter

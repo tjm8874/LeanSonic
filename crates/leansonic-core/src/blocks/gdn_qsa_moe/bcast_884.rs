@@ -214,25 +214,29 @@ impl Qwen4GpuEngine {
                 }
             }
         } else {
-            // Fused Arm B (mode=1) / Arm C (mode=2): stage `[72, 32]` pointer table on stack
-            // (`18,432 B` pageable -> driver stages synchronously on HtoDAsync, ZERO race with
-            // `ms_decode_scratch.h_slot_ptrs`, ZERO extra device alloc by reusing `d_slot_ptrs`!).
+            // Fused Arm B (mode=1) / Arm C (mode=2): stage `[total_rows, 32]` pointer table
+            // (`72` rows for 40L, `86` rows for 48L, reusing `d_slot_ptrs`).
             let d_ptrs = self
                 .ms_decode_scratch
                 .as_ref()
                 .ok_or("missing ms_decode_scratch for fused broadcast")?
                 .d_slot_ptrs
                 .ptr;
-            let mut h_tbl = [0u64; 72 * 32];
+            let n_gdn = self.num_gdn_layers;
+            let n_qsa = self.num_qsa_layers;
+            let qsa_row0 = 2 + n_gdn;
+            let ssm_row0 = qsa_row0 + n_qsa;
+            let total_rows = ssm_row0 + n_gdn;
+            let mut h_tbl = vec![0u64; total_rows * 32];
             // Column 0 = owner (read-only)
             h_tbl[0] = owner_hc;
             h_tbl[32] = owner_ple_conv;
-            for gi in 0..30 {
+            for gi in 0..n_gdn {
                 h_tbl[(2 + gi) * 32] = owner_gdn_conv[gi];
-                h_tbl[(42 + gi) * 32] = owner_gdn_ssm[gi];
+                h_tbl[(ssm_row0 + gi) * 32] = owner_gdn_ssm[gi];
             }
-            for qi in 0..10 {
-                h_tbl[(32 + qi) * 32] = owner_qsa_ring[qi];
+            for qi in 0..n_qsa {
+                h_tbl[(qsa_row0 + qi) * 32] = owner_qsa_ring[qi];
             }
             // Columns 1..=n_dst = unique destinations
             let n_dst = slots.len() - 1;
@@ -256,11 +260,11 @@ impl Qwen4GpuEngine {
                                 ..
                             } => {
                                 h_tbl[(2 + gi) * 32 + col] = conv_state.ptr;
-                                h_tbl[(42 + gi) * 32 + col] = ssm_state.ptr;
+                                h_tbl[(ssm_row0 + gi) * 32 + col] = ssm_state.ptr;
                                 gi += 1;
                             }
                             AttnLayerGpu::Qsa { idx_raw_k_ring, .. } => {
-                                h_tbl[(32 + qi) * 32 + col] = idx_raw_k_ring.ptr;
+                                h_tbl[(qsa_row0 + qi) * 32 + col] = idx_raw_k_ring.ptr;
                                 qi += 1;
                             }
                         }
@@ -269,19 +273,19 @@ impl Qwen4GpuEngine {
                     let st = &self.extra_slots[dst - 1];
                     h_tbl[col] = st.d_hc.ptr;
                     h_tbl[32 + col] = st.ple_conv_hist4.ptr;
-                    for gi in 0..30 {
+                    for gi in 0..n_gdn {
                         h_tbl[(2 + gi) * 32 + col] = st.gdn_conv[gi].ptr;
-                        h_tbl[(42 + gi) * 32 + col] = st.gdn_ssm[gi].ptr;
+                        h_tbl[(ssm_row0 + gi) * 32 + col] = st.gdn_ssm[gi].ptr;
                     }
-                    for qi in 0..10 {
-                        h_tbl[(32 + qi) * 32 + col] = st.qsa_idx_ring[qi].ptr;
+                    for qi in 0..n_qsa {
+                        h_tbl[(qsa_row0 + qi) * 32 + col] = st.qsa_idx_ring[qi].ptr;
                     }
                 }
             }
             let copy_bytes = if bcast_mode == 1 {
-                42 * 32 * 8
+                ssm_row0 * 32 * 8
             } else {
-                72 * 32 * 8
+                total_rows * 32 * 8
             };
             unsafe {
                 check_cu(
@@ -296,13 +300,17 @@ impl Qwen4GpuEngine {
             }
             let n_groups = (n_dst as u32).div_ceil(4);
             let mut p_tbl = d_ptrs;
-            let mut n_dst_i = n_dst as i32;
+            let mut n_dst_i = if n_gdn == 30 && n_qsa == 10 {
+                n_dst as i32
+            } else {
+                (n_dst | (n_gdn << 8) | (n_qsa << 16)) as i32
+            };
             let mut args: [*mut c_void; 2] = [
                 (&mut p_tbl as *mut CUdeviceptr).cast(),
                 (&mut n_dst_i as *mut i32).cast(),
             ];
             let _contract = self.fns.ms_bcast_small_regions_884.build_contract(
-                (8, 42, n_groups),
+                (8, ssm_row0 as u32, n_groups),
                 256,
                 0,
                 false,
@@ -312,7 +320,7 @@ impl Qwen4GpuEngine {
                     (self.ctx.api.cuLaunchKernel)(
                         self.fns.ms_bcast_small_regions_884.func,
                         8,
-                        42,
+                        ssm_row0 as u32,
                         n_groups,
                         256,
                         1,
@@ -347,7 +355,7 @@ impl Qwen4GpuEngine {
                         }
                     } else {
                         let st = &self.extra_slots[dst - 1];
-                        for (gi, &src_ssm) in owner_gdn_ssm.iter().enumerate().take(30) {
+                        for (gi, &src_ssm) in owner_gdn_ssm.iter().enumerate().take(n_gdn) {
                             unsafe {
                                 check_cu(
                                     d2d(st.gdn_ssm[gi].ptr, src_ssm, 32 * 128 * 128 * 4, stream),
@@ -359,7 +367,7 @@ impl Qwen4GpuEngine {
                 }
             } else {
                 let _contract = self.fns.ms_bcast_ssm_regions_884.build_contract(
-                    (64, 30, n_groups),
+                    (64, n_gdn as u32, n_groups),
                     256,
                     0,
                     false,
@@ -369,7 +377,7 @@ impl Qwen4GpuEngine {
                         (self.ctx.api.cuLaunchKernel)(
                             self.fns.ms_bcast_ssm_regions_884.func,
                             64,
-                            30,
+                            n_gdn as u32,
                             n_groups,
                             256,
                             1,

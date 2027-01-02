@@ -1892,6 +1892,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_ple_gate_conv_batch(
     const int split_parent = step_metas[32];
     const int split_m = step_metas[33];
     const int tree_mode = step_metas[36];
+    const int n_layers = (step_metas[121] > 0) ? step_metas[121] : 40;
+    const int ple_base = (n_layers + 1) * 4;
     #pragma unroll 1
     for (int t = 0; t < B; ++t) {
         const int reload_src = (tree_mode != 0)
@@ -1899,7 +1901,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_ple_gate_conv_batch(
             : ((t == split_m) ? split_parent : -1);
         if (reload_src >= 0) {
             const float* __restrict__ fork_src =
-                reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + reload_src]);
+                reinterpret_cast<const float*>(rb_meta_u64[ple_base + reload_src]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int d = off + tid + i * 256;
@@ -1918,7 +1920,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_ple_gate_conv_batch(
             step_metas[t * 2 + 1], zero_centered);
         __syncthreads();
         float* __restrict__ snap_dst =
-            reinterpret_cast<float*>(rb_meta_u64[41 * 4 + t]);
+            reinterpret_cast<float*>(rb_meta_u64[ple_base + t]);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int d = off + tid + i * 256;

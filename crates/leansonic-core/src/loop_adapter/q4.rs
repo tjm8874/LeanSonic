@@ -120,6 +120,18 @@ pub struct Q4LoopScheduleStep {
     pub state_slot: usize,
 }
 
+/// Build a single-pass (`T=1`) linear schedule for arbitrary `num_layers` (e.g., `48` for `Agnes-3.1-Flash`).
+pub fn build_q4_linear_schedule(num_layers: usize) -> Vec<Q4LoopScheduleStep> {
+    (0..num_layers)
+        .map(|l| Q4LoopScheduleStep {
+            step_idx: l,
+            physical_layer: l,
+            pass_idx: 0,
+            state_slot: l,
+        })
+        .collect()
+}
+
 /// Build the canonical `Qwen4` execution schedule for `passes ∈ {1, 2, 3}`.
 /// Directly driven by Lean 4 `LowRustIR` (`ir_q4_loop_matches_proof_1259`).
 pub fn build_q4_loop_schedule(passes: u32) -> Vec<Q4LoopScheduleStep> {

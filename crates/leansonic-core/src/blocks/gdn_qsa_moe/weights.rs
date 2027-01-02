@@ -41,15 +41,25 @@ pub(crate) fn load_dense(
     name: &str,
     use_q8: bool,
 ) -> Result<DenseWeight, String> {
-    let tv = st
-        .get(name)
-        .ok_or_else(|| format!("missing tensor {name}"))?;
+    let owned_bf16: Option<(usize, usize, Vec<u16>)> = if st.get(name).is_some() {
+        None
+    } else {
+        super::dense_quant::try_read_compressed_nvfp4_as_bf16(st, name)?
+    };
+    let (rows, cols, u16s, raw_bytes): (usize, usize, &[u16], &[u8]) = if let Some((r, c, ref v)) =
+        owned_bf16
+    {
+        let bytes = unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2) };
+        (r, c, v.as_slice(), bytes)
+    } else {
+        let tv = st
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        (tv.shape[0], tv.shape[1], tv.as_u16_slice(), tv.data)
+    };
     if !crate::generated_low_ir::gdn_qsa_dense_q8_enabled_1650_ir(use_q8) {
-        return Ok(DenseWeight::Bf16(pool.from_host_bytes(tv.data)?));
+        return Ok(DenseWeight::Bf16(pool.from_host_bytes(raw_bytes)?));
     }
-    let rows = tv.shape[0];
-    let cols = tv.shape[1];
-    let u16s = tv.as_u16_slice();
     let mut i8_buf = vec![0u8; rows * cols];
     let mut scales = vec![0.0f32; rows];
     let mut r = 0usize;
@@ -260,13 +270,31 @@ impl Qwen4GpuEngine {
             / (probe_u16.len().max(1) as f32);
         let zero_centered = if mean_probe < 0.5 { 1 } else { 0 };
 
+        let num_layers = detect_q4_family_num_layers(dir);
+        let num_qsa_layers = num_layers / 4;
+        let num_gdn_layers = num_layers - num_qsa_layers;
+        if !crate::generated_low_ir::gdn_qsa_layer_partition_valid_ir(
+            num_layers as u64,
+            num_gdn_layers as u64,
+            num_qsa_layers as u64,
+        ) {
+            return Err(format!(
+                "unsupported GDN+QSA layer partition: layers={num_layers} gdn={num_gdn_layers} qsa={num_qsa_layers}"
+            ));
+        }
+
         let is_flist = sharded
             .get("language_model.model.layers.0.mlp.switch_mlp.w13_weight.flist_v1.codes")
             .is_some();
-        let is_nvfp4 = !is_flist
+        let is_compressed_nvfp4 = !is_flist
             && sharded
-                .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2")
+                .get("model.language_model.layers.0.mlp.experts.gate_up_proj.weight_packed")
                 .is_some();
+        let is_nvfp4 = is_compressed_nvfp4
+            || (!is_flist
+                && sharded
+                    .get("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2")
+                    .is_some());
         let is_fp8 = !is_flist
             && !is_nvfp4
             && sharded
@@ -275,7 +303,7 @@ impl Qwen4GpuEngine {
         let is_flist_3bpw = is_flist && {
             let mut sum_w13 = 0usize;
             let mut cnt_w13 = 0usize;
-            for l in 0..Q4_LAYERS {
+            for l in 0..num_layers {
                 if let Some(tv) = sharded.get(&format!(
                     "language_model.model.layers.{l}.mlp.switch_mlp.w13_weight.flist_v1.codes"
                 )) {
@@ -305,7 +333,7 @@ impl Qwen4GpuEngine {
             .unwrap_or((is_16gb_tier && is_nvfp4) || (is_flist && (is_flist_3bpw || is_16gb_tier)));
         let t_quant = Instant::now();
         let (bq_cache, bq_cache_hit) =
-            load_or_build_quant_cache(dir, &sharded, dense_quant_profile, Q4_LAYERS)?;
+            load_or_build_quant_cache(dir, &sharded, dense_quant_profile, num_layers)?;
         let quant_secs = t_quant.elapsed().as_secs_f64();
 
         // Place embed_tokens (~970 MiB) in VRAM on >= 30 GiB GPUs (cutting Host RSS by -0.95 GiB
@@ -340,7 +368,7 @@ impl Qwen4GpuEngine {
         // Compute exact per-layer MoE sizes (FLIST layers 0..3 are ~318 MiB while layers 4..39 are ~292 MiB;
         // using L0 for all 40 layers over-estimated VRAM by ~820 MiB and falsely spilled 1-2 layers on 16 GB GPUs!).
         let layer_moe_bytes: Vec<usize> = if is_flist {
-            (0..Q4_LAYERS)
+            (0..num_layers)
                 .map(|l| {
                     let p = format!("language_model.model.layers.{l}.mlp.switch_mlp");
                     sharded
@@ -374,12 +402,12 @@ impl Qwen4GpuEngine {
             let per = Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 2) + Q4_D * (Q4_MOE_FF / 2))
                 + Q4_EXP * (2 * Q4_MOE_FF * (Q4_D / 16) + Q4_D * (Q4_MOE_FF / 16))
                 + Q4_EXP * 3 * 4;
-            vec![per; Q4_LAYERS]
+            vec![per; num_layers]
         } else if is_fp8 {
             // 256 experts x (1024x2048 + 2048x512) U8 E4M3 + F32 128x128 block scales
             let per =
                 Q4_EXP * (2 * Q4_MOE_FF * Q4_D + Q4_D * Q4_MOE_FF) + Q4_EXP * (8 * 16 + 16 * 4) * 4;
-            vec![per; Q4_LAYERS]
+            vec![per; num_layers]
         } else {
             let p = "model.language_model.layers.0.mlp.experts";
             let per = sharded
@@ -390,13 +418,13 @@ impl Qwen4GpuEngine {
                     .get(&format!("{p}.down_proj"))
                     .map(|v| v.data.len())
                     .unwrap_or(0);
-            vec![per; Q4_LAYERS]
+            vec![per; num_layers]
         };
         let avg_moe_bytes = layer_moe_bytes
             .iter()
             .copied()
             .sum::<usize>()
-            .div_ceil(Q4_LAYERS);
+            .div_ceil(num_layers);
 
         // Load non-MoE layer weights + KV caches first so `free_vram` reflects exact remaining VRAM.
         // Pre-plan all 10 QSA `idx_block_k` (`1.004 MiB` at `16K` ctx) + any `> 1 MiB` non-2MiB
@@ -437,9 +465,9 @@ impl Qwen4GpuEngine {
         }
         let mut share_arena = share_plan.build_zeroed(&ctx)?;
         let mut qsa_idx_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
-        let mut qsa_idx_ids = Vec::with_capacity(Q4_LAYERS / 4);
-        let mut qsa_idx_proj_ids: [Option<crate::cuda_ffi::ArenaSliceId>; Q4_LAYERS] =
-            [None; Q4_LAYERS];
+        let mut qsa_idx_ids = Vec::with_capacity(num_qsa_layers);
+        let mut qsa_idx_proj_ids: Vec<Option<crate::cuda_ffi::ArenaSliceId>> =
+            vec![None; num_layers];
         let use_vmm_cow = bkv_cfg.is_none()
             && std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
             && ctx.vmm_granule_bytes().is_some();
@@ -489,15 +517,15 @@ impl Qwen4GpuEngine {
         let mut qsa_idx_arena = qsa_idx_plan.build_zeroed(&ctx)?;
         let mut qsa_idx_iter = qsa_idx_ids.into_iter();
 
-        let mut attn_hcs = Vec::with_capacity(Q4_LAYERS);
-        let mut mlp_hcs = Vec::with_capacity(Q4_LAYERS);
-        let mut ples = Vec::with_capacity(Q4_LAYERS);
-        let mut attns = Vec::with_capacity(Q4_LAYERS);
-        let mut routers = Vec::with_capacity(Q4_LAYERS);
-        let mut sh_gs = Vec::with_capacity(Q4_LAYERS);
-        let mut sh_us = Vec::with_capacity(Q4_LAYERS);
-        let mut sh_ds = Vec::with_capacity(Q4_LAYERS);
-        let mut sh_gates = Vec::with_capacity(Q4_LAYERS);
+        let mut attn_hcs = Vec::with_capacity(num_layers);
+        let mut mlp_hcs = Vec::with_capacity(num_layers);
+        let mut ples = Vec::with_capacity(num_layers);
+        let mut attns = Vec::with_capacity(num_layers);
+        let mut routers = Vec::with_capacity(num_layers);
+        let mut sh_gs = Vec::with_capacity(num_layers);
+        let mut sh_us = Vec::with_capacity(num_layers);
+        let mut sh_ds = Vec::with_capacity(num_layers);
+        let mut sh_gates = Vec::with_capacity(num_layers);
 
         for (l, qsa_proj_slot) in qsa_idx_proj_ids.iter_mut().enumerate() {
             let lp = format!("model.language_model.layers.{l}");
@@ -1055,18 +1083,24 @@ impl Qwen4GpuEngine {
             kv_mode.max(0) as u64,
             u64::from(want_drafter),
         ) as usize;
-        let target_resident =
-            solve_qwen4_moe_residency(free_vram, reserve, avg_moe_bytes, is_flist, kv_mode);
+        let target_resident = solve_qwen4_moe_residency(
+            free_vram,
+            reserve,
+            avg_moe_bytes,
+            is_flist,
+            kv_mode,
+            num_layers,
+        );
         let mut ledger = VramBudgetLedger::new(free_vram.saturating_sub(reserve));
 
-        let mut layers = Vec::with_capacity(Q4_LAYERS);
+        let mut layers = Vec::with_capacity(num_layers);
         let mut resident_layers = 0usize;
         let mut spilled_layers = 0usize;
 
         // Pre-decide VRAM residency per layer via `VramBudgetLedger` so VRAM-resident FLIST
         // layers can be packed into contiguous 10-layer exact `DeviceArenaPlan` groups (#772),
         // eliminating per-tensor AND per-layer CUDA 2 MiB physical granule rounding waste!
-        let mut layer_use_vram = [false; Q4_LAYERS];
+        let mut layer_use_vram = vec![false; num_layers];
         let unified_env_mode: u64 = match std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -1095,9 +1129,9 @@ impl Qwen4GpuEngine {
             host_avail_mib,
         );
         if unified_nvfp4_opt {
-            spilled_layers = Q4_LAYERS;
+            spilled_layers = num_layers;
         } else {
-            for l in 0..Q4_LAYERS {
+            for l in 0..num_layers {
                 let use_vram = resident_layers < target_resident
                     && ledger
                         .try_reserve("q4_moe_layer", layer_moe_bytes[l])
@@ -1119,10 +1153,10 @@ impl Qwen4GpuEngine {
         > = Vec::new();
         if is_flist {
             const FLIST_ARENA_GROUP: usize = crate::generated_spec::Q4_FLIST_ARENA_GROUP_1336_SSOT;
-            for g0 in (0..Q4_LAYERS).step_by(FLIST_ARENA_GROUP) {
+            for g0 in (0..num_layers).step_by(FLIST_ARENA_GROUP) {
                 let g1 = crate::generated_low_ir::q4_weights_flist_group_end_1336_ir(
                     g0 as u64,
-                    Q4_LAYERS as u64,
+                    num_layers as u64,
                 ) as usize;
                 let res_in_group: Vec<usize> = (g0..g1).filter(|&l| layer_use_vram[l]).collect();
                 if res_in_group.is_empty() {
@@ -1236,6 +1270,93 @@ impl Qwen4GpuEngine {
                         w2_offsets: static_pool.from_host_bytes(b_w2_off)?,
                         half_bpws: static_pool.from_host_bytes(b_hbpw)?,
                     }
+                }
+            } else if is_compressed_nvfp4 {
+                // `compressed-tensors` fused 3D NVFP4 MoE layout (`Agnes-3.1-Flash-NVFP4`):
+                // `gate_up_proj.weight_packed` `[256, 1024, 1024]`, `weight_scale` `[256, 1024, 128]`,
+                // `weight_global_scale` `[256, 2]` (reciprocal: `scale_2 = 1.0 / global_scale`);
+                // `down_proj.weight_packed` `[256, 2048, 256]`, `weight_scale` `[256, 2048, 32]`,
+                // `weight_global_scale` `[256]`. Zero-copy direct upload!
+                let ep = format!("model.language_model.layers.{l}.mlp.experts");
+                let gu_w = sharded
+                    .get(&format!("{ep}.gate_up_proj.weight_packed"))
+                    .ok_or("missing compressed nvfp4 gate_up_proj.weight_packed")?
+                    .data;
+                let gu_s = sharded
+                    .get(&format!("{ep}.gate_up_proj.weight_scale"))
+                    .ok_or("missing compressed nvfp4 gate_up_proj.weight_scale")?
+                    .data;
+                let gu_gs = sharded
+                    .get(&format!("{ep}.gate_up_proj.weight_global_scale"))
+                    .ok_or("missing compressed nvfp4 gate_up_proj.weight_global_scale")?
+                    .as_f32_slice();
+                let dn_w = sharded
+                    .get(&format!("{ep}.down_proj.weight_packed"))
+                    .ok_or("missing compressed nvfp4 down_proj.weight_packed")?
+                    .data;
+                let dn_s = sharded
+                    .get(&format!("{ep}.down_proj.weight_scale"))
+                    .ok_or("missing compressed nvfp4 down_proj.weight_scale")?
+                    .data;
+                let dn_gs = sharded
+                    .get(&format!("{ep}.down_proj.weight_global_scale"))
+                    .ok_or("missing compressed nvfp4 down_proj.weight_global_scale")?
+                    .as_f32_slice();
+                if !crate::generated_low_ir::compressed_nvfp4_dims_valid_ir(
+                    (Q4_EXP * 2 * Q4_MOE_FF) as u64,
+                    Q4_D as u64,
+                    gu_w.len() as u64,
+                    gu_s.len() as u64,
+                ) || !crate::generated_low_ir::compressed_nvfp4_dims_valid_ir(
+                    (Q4_EXP * Q4_D) as u64,
+                    Q4_MOE_FF as u64,
+                    dn_w.len() as u64,
+                    dn_s.len() as u64,
+                ) {
+                    return Err(format!(
+                        "compressed nvfp4 MoE shape mismatch at layer {l}: gu=({},{}) dn=({},{})",
+                        gu_w.len(),
+                        gu_s.len(),
+                        dn_w.len(),
+                        dn_s.len()
+                    ));
+                }
+                let mut gu_sc2 = vec![0.0f32; Q4_EXP * 2];
+                for e in 0..Q4_EXP {
+                    if gu_gs.len() == Q4_EXP * 2 {
+                        gu_sc2[e * 2] = 1.0f32 / gu_gs[e * 2];
+                        gu_sc2[e * 2 + 1] = 1.0f32 / gu_gs[e * 2 + 1];
+                    } else {
+                        let s2 = 1.0f32 / gu_gs[e.min(gu_gs.len() - 1)];
+                        gu_sc2[e * 2] = s2;
+                        gu_sc2[e * 2 + 1] = s2;
+                    }
+                }
+                let mut dn_sc2 = vec![0.0f32; Q4_EXP];
+                for e in 0..Q4_EXP {
+                    dn_sc2[e] = 1.0f32 / dn_gs[e.min(dn_gs.len() - 1)];
+                }
+                let gu_sc2_b = unsafe {
+                    core::slice::from_raw_parts(gu_sc2.as_ptr().cast(), gu_sc2.len() * 4)
+                };
+                let dn_sc2_b = unsafe {
+                    core::slice::from_raw_parts(dn_sc2.as_ptr().cast(), dn_sc2.len() * 4)
+                };
+                MoeWeightsGpu::Nvfp4 {
+                    gate_up: load_tier_buf(&ctx, gu_w, use_vram)?,
+                    gate_up_sc: load_tier_buf(&ctx, gu_s, use_vram)?,
+                    gate_up_sc2: if use_vram {
+                        TierBuf::Vram(static_pool.from_host_bytes(gu_sc2_b)?)
+                    } else {
+                        load_tier_buf(&ctx, gu_sc2_b, false)?
+                    },
+                    down: load_tier_buf(&ctx, dn_w, use_vram)?,
+                    down_sc: load_tier_buf(&ctx, dn_s, use_vram)?,
+                    down_sc2: if use_vram {
+                        TierBuf::Vram(static_pool.from_host_bytes(dn_sc2_b)?)
+                    } else {
+                        load_tier_buf(&ctx, dn_sc2_b, false)?
+                    },
                 }
             } else if is_nvfp4 {
                 let mut gu_bytes = vec![0u8; Q4_EXP * 2 * Q4_MOE_FF * (Q4_D / 2)];
@@ -1428,8 +1549,8 @@ impl Qwen4GpuEngine {
         // Materialize fused `W8A8` (`FP8 mxf8f6f4` `581.8 TOP/s` default on `sm_120+`, or `INT8` fallback)
         // prefill planes (`~1.66 GiB`) when >= 8 GiB VRAM remains free (`0 B` on 16 GB Spilled tier!).
         let prefill_dense_nvfp4 = PrefillDenseNvfp4Mode::from_env();
-        let mut pf_layer_w8: Vec<Option<Q4LayerPfW8>> = Vec::with_capacity(Q4_LAYERS);
-        let mut pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>> = Vec::with_capacity(Q4_LAYERS);
+        let mut pf_layer_w8: Vec<Option<Q4LayerPfW8>> = Vec::with_capacity(num_layers);
+        let mut pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>> = Vec::with_capacity(num_layers);
         let mut pf_final_hc_w8: Option<(bool, Q4HcPfW8)> = None;
         let exact_cross_sku_parity = std::env::var("LEANSONIC_EXACT_CROSS_SKU_PARITY")
             .ok()
@@ -1512,6 +1633,29 @@ impl Qwen4GpuEngine {
             } else {
                 None
             };
+            let has_dense_mat_for_fp8 = |key: &str, rows: usize, cols: usize| -> bool {
+                if sharded
+                    .get(key)
+                    .is_some_and(|t| t.dtype == "BF16" && t.data.len() == rows * cols * 2)
+                {
+                    return true;
+                }
+                if let Some(base) = key.strip_suffix(".weight") {
+                    if let (Some(pk), Some(sc), Some(_gs)) = (
+                        sharded.get(&format!("{base}.weight_packed")),
+                        sharded.get(&format!("{base}.weight_scale")),
+                        sharded.get(&format!("{base}.weight_global_scale")),
+                    ) {
+                        return crate::generated_low_ir::compressed_nvfp4_dims_valid_ir(
+                            rows as u64,
+                            cols as u64,
+                            pk.data.len() as u64,
+                            sc.data.len() as u64,
+                        );
+                    }
+                }
+                false
+            };
             let quant_sharded_e4m3 = |key: &str,
                                       dst_w: CUdeviceptr,
                                       dst_sc: CUdeviceptr,
@@ -1522,22 +1666,41 @@ impl Qwen4GpuEngine {
                 let Some(stg) = tmp_bf16.as_ref() else {
                     return Ok(false);
                 };
-                let Some(tv) = sharded.get(key) else {
+                if let Some(tv) = sharded.get(key) {
+                    if tv.dtype != "BF16" || tv.data.len() != rows * cols * 2 {
+                        return Ok(false);
+                    }
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuMemcpyHtoDAsync_v2)(
+                                stg.ptr,
+                                tv.data.as_ptr().cast(),
+                                tv.data.len(),
+                                ctx.compute_stream,
+                            ),
+                            "cuMemcpyHtoDAsync(pf_fp8_stg)",
+                        )?;
+                    }
+                } else if let Some((r, c, bf16)) =
+                    super::dense_quant::try_read_compressed_nvfp4_as_bf16(&sharded, key)?
+                {
+                    if r != rows || c != cols {
+                        return Ok(false);
+                    }
+                    unsafe {
+                        check_cu(
+                            (ctx.api.cuMemcpyHtoDAsync_v2)(
+                                stg.ptr,
+                                bf16.as_ptr().cast(),
+                                bf16.len() * 2,
+                                ctx.compute_stream,
+                            ),
+                            "cuMemcpyHtoDAsync(pf_fp8_stg_cnvfp4)",
+                        )?;
+                    }
+                    ctx.sync_compute()?;
+                } else {
                     return Ok(false);
-                };
-                if tv.dtype != "BF16" || tv.data.len() != rows * cols * 2 {
-                    return Ok(false);
-                }
-                unsafe {
-                    check_cu(
-                        (ctx.api.cuMemcpyHtoDAsync_v2)(
-                            stg.ptr,
-                            tv.data.as_ptr().cast(),
-                            tv.data.len(),
-                            ctx.compute_stream,
-                        ),
-                        "cuMemcpyHtoDAsync(pf_fp8_stg)",
-                    )?;
                 }
                 let mut wb = stg.ptr;
                 let mut we = dst_w;
@@ -1803,8 +1966,7 @@ impl Qwen4GpuEngine {
             // Pre-plan all 10 QSA `attn_in_i8` (`19.25 MiB` each when indexer present -> wastes
             // `0.75 MiB × 10 = 7.5 MiB` individually!) in ONE exact 2-pass `DeviceArenaPlan` (#772).
             let mut pf_qsa_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
-            let mut pf_qsa_ids: [Option<crate::cuda_ffi::ArenaSliceId>; Q4_LAYERS] =
-                [None; Q4_LAYERS];
+            let mut pf_qsa_ids: Vec<Option<crate::cuda_ffi::ArenaSliceId>> = vec![None; num_layers];
             for (l, layer) in layers.iter().enumerate() {
                 if l % 4 != 3 {
                     continue;
@@ -1833,8 +1995,8 @@ impl Qwen4GpuEngine {
                     pf_qsa_ids[l] = Some(pf_qsa_plan.reserve((8192 + 512 + 512 + n3) * Q4_D)?);
                 }
             }
-            let mut pf_scale_ids = [None; Q4_LAYERS];
-            if shared_q6 && want_pf_fp8 && pf_qsa_ids.iter().flatten().count() == 10 {
+            let mut pf_scale_ids = vec![None; num_layers];
+            if shared_q6 && want_pf_fp8 && pf_qsa_ids.iter().flatten().count() == num_qsa_layers {
                 // 10 * 19.25 MiB rounded to 194 MiB. Ten 128 KiB scale planes fit the tail.
                 for (l, id) in pf_qsa_ids.iter().enumerate() {
                     if id.is_some() {
@@ -1934,158 +2096,148 @@ impl Qwen4GpuEngine {
                     None
                 };
                 pf_layer_nvfp4.push(nvfp4_entry);
-                let fp8_entry =
-                    if want_pf_fp8 {
-                        if l % 4 != 3 {
-                            let ap = format!("{lp}.linear_attn");
-                            let k_qkv = format!("{ap}.in_proj_qkv.weight");
-                            let k_z = format!("{ap}.in_proj_z.weight");
-                            let k_out = format!("{ap}.out_proj.weight");
-                            let has_bf16 = sharded.get(&k_qkv).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 8192 * Q4_D * 2
-                            }) && sharded.get(&k_z).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 4096 * Q4_D * 2
-                            }) && sharded.get(&k_out).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == Q4_D * 4096 * 2
-                            });
-                            if has_bf16 {
-                                let n_in = 8192usize + 4096usize;
-                                let attn_in_i8 = static_pool.alloc_zeroed(n_in * Q4_D)?;
-                                let attn_in_sc = static_pool.alloc_zeroed(n_in * 16 * 2)?;
-                                quant_sharded_e4m3(
-                                    &k_qkv,
-                                    attn_in_i8.ptr,
-                                    attn_in_sc.ptr,
-                                    8192,
-                                    Q4_D,
-                                    16,
-                                )?;
-                                quant_sharded_e4m3(
-                                    &k_z,
-                                    attn_in_i8.ptr + (8192 * Q4_D) as u64,
-                                    attn_in_sc.ptr + (8192 * 16 * 2) as u64,
-                                    4096,
-                                    Q4_D,
-                                    16,
-                                )?;
-                                let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
-                                let os = if let Some(id) = pf_scale_ids[l].take() {
-                                    pf_qsa_arena.take(id)
-                                } else {
-                                    static_pool.alloc_zeroed(Q4_D * 32 * 2)?
-                                };
-                                quant_sharded_e4m3(&k_out, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
-                                Some(Q4LayerPfW8 {
-                                    is_fp8: true,
-                                    attn_in_i8,
-                                    attn_in_sc,
-                                    attn_in_n: (8192, 4096, 0, 0),
-                                    attn_out_i8: Some((oi, os)),
-                                    attn_hc: build_hc_fp8(
-                                        &mut static_pool,
-                                        &format!("{lp}.attn_hyper_connection"),
-                                    )?,
-                                    mlp_hc: build_hc_fp8(
-                                        &mut static_pool,
-                                        &format!("{lp}.mlp_hyper_connection"),
-                                    )?,
-                                    shared: build_shared_fp8(&mut static_pool, &lp)?,
-                                })
+                let fp8_entry = if want_pf_fp8 {
+                    if l % 4 != 3 {
+                        let ap = format!("{lp}.linear_attn");
+                        let k_qkv = format!("{ap}.in_proj_qkv.weight");
+                        let k_z = format!("{ap}.in_proj_z.weight");
+                        let k_out = format!("{ap}.out_proj.weight");
+                        let has_bf16 = has_dense_mat_for_fp8(&k_qkv, 8192, Q4_D)
+                            && has_dense_mat_for_fp8(&k_z, 4096, Q4_D)
+                            && has_dense_mat_for_fp8(&k_out, Q4_D, 4096);
+                        if has_bf16 {
+                            let n_in = 8192usize + 4096usize;
+                            let attn_in_i8 = static_pool.alloc_zeroed(n_in * Q4_D)?;
+                            let attn_in_sc = static_pool.alloc_zeroed(n_in * 16 * 2)?;
+                            quant_sharded_e4m3(
+                                &k_qkv,
+                                attn_in_i8.ptr,
+                                attn_in_sc.ptr,
+                                8192,
+                                Q4_D,
+                                16,
+                            )?;
+                            quant_sharded_e4m3(
+                                &k_z,
+                                attn_in_i8.ptr + (8192 * Q4_D) as u64,
+                                attn_in_sc.ptr + (8192 * 16 * 2) as u64,
+                                4096,
+                                Q4_D,
+                                16,
+                            )?;
+                            let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
+                            let os = if let Some(id) = pf_scale_ids[l].take() {
+                                pf_qsa_arena.take(id)
                             } else {
-                                None
-                            }
+                                static_pool.alloc_zeroed(Q4_D * 32 * 2)?
+                            };
+                            quant_sharded_e4m3(&k_out, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
+                            Some(Q4LayerPfW8 {
+                                is_fp8: true,
+                                attn_in_i8,
+                                attn_in_sc,
+                                attn_in_n: (8192, 4096, 0, 0),
+                                attn_out_i8: Some((oi, os)),
+                                attn_hc: build_hc_fp8(
+                                    &mut static_pool,
+                                    &format!("{lp}.attn_hyper_connection"),
+                                )?,
+                                mlp_hc: build_hc_fp8(
+                                    &mut static_pool,
+                                    &format!("{lp}.mlp_hyper_connection"),
+                                )?,
+                                shared: build_shared_fp8(&mut static_pool, &lp)?,
+                            })
                         } else {
-                            let sp = format!("{lp}.self_attn");
-                            let k_q = format!("{sp}.q_proj.weight");
-                            let k_k = format!("{sp}.k_proj.weight");
-                            let k_v = format!("{sp}.v_proj.weight");
-                            let k_o = format!("{sp}.o_proj.weight");
-                            let k_idx = format!("{sp}.indexer.index_qk_proj.weight");
-                            let has_idx = sharded.get(&k_idx).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 640 * Q4_D * 2
-                            });
-                            let has_bf16 = sharded.get(&k_q).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 8192 * Q4_D * 2
-                            }) && sharded.get(&k_k).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 512 * Q4_D * 2
-                            }) && sharded.get(&k_v).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == 512 * Q4_D * 2
-                            }) && sharded.get(&k_o).is_some_and(|t| {
-                                t.dtype == "BF16" && t.data.len() == Q4_D * 4096 * 2
-                            });
-                            if has_bf16 {
-                                let n3 = if has_idx { 640usize } else { 0usize };
-                                let n_in = 8192 + 512 + 512 + n3;
-                                let attn_in_i8 = if let Some(id) = pf_qsa_ids[l].take() {
-                                    pf_qsa_arena.take(id)
-                                } else {
-                                    static_pool.alloc_zeroed(n_in * Q4_D)?
-                                };
-                                let attn_in_sc = static_pool.alloc_zeroed(n_in * 16 * 2)?;
-                                quant_sharded_e4m3(
-                                    &k_q,
-                                    attn_in_i8.ptr,
-                                    attn_in_sc.ptr,
-                                    8192,
-                                    Q4_D,
-                                    16,
-                                )?;
-                                quant_sharded_e4m3(
-                                    &k_k,
-                                    attn_in_i8.ptr + (8192 * Q4_D) as u64,
-                                    attn_in_sc.ptr + (8192 * 16 * 2) as u64,
-                                    512,
-                                    Q4_D,
-                                    16,
-                                )?;
-                                quant_sharded_e4m3(
-                                    &k_v,
-                                    attn_in_i8.ptr + (8704 * Q4_D) as u64,
-                                    attn_in_sc.ptr + (8704 * 16 * 2) as u64,
-                                    512,
-                                    Q4_D,
-                                    16,
-                                )?;
-                                if has_idx {
-                                    quant_sharded_e4m3(
-                                        &k_idx,
-                                        attn_in_i8.ptr + (9216 * Q4_D) as u64,
-                                        attn_in_sc.ptr + (9216 * 16 * 2) as u64,
-                                        640,
-                                        Q4_D,
-                                        16,
-                                    )?;
-                                }
-                                let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
-                                let os = if let Some(id) = pf_scale_ids[l].take() {
-                                    pf_qsa_arena.take(id)
-                                } else {
-                                    static_pool.alloc_zeroed(Q4_D * 32 * 2)?
-                                };
-                                quant_sharded_e4m3(&k_o, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
-                                Some(Q4LayerPfW8 {
-                                    is_fp8: true,
-                                    attn_in_i8,
-                                    attn_in_sc,
-                                    attn_in_n: (8192, 512, 512, n3 as i32),
-                                    attn_out_i8: Some((oi, os)),
-                                    attn_hc: build_hc_fp8(
-                                        &mut static_pool,
-                                        &format!("{lp}.attn_hyper_connection"),
-                                    )?,
-                                    mlp_hc: build_hc_fp8(
-                                        &mut static_pool,
-                                        &format!("{lp}.mlp_hyper_connection"),
-                                    )?,
-                                    shared: build_shared_fp8(&mut static_pool, &lp)?,
-                                })
-                            } else {
-                                None
-                            }
+                            None
                         }
                     } else {
-                        None
-                    };
+                        let sp = format!("{lp}.self_attn");
+                        let k_q = format!("{sp}.q_proj.weight");
+                        let k_k = format!("{sp}.k_proj.weight");
+                        let k_v = format!("{sp}.v_proj.weight");
+                        let k_o = format!("{sp}.o_proj.weight");
+                        let k_idx = format!("{sp}.indexer.index_qk_proj.weight");
+                        let has_idx = sharded
+                            .get(&k_idx)
+                            .is_some_and(|t| t.dtype == "BF16" && t.data.len() == 640 * Q4_D * 2);
+                        let has_bf16 = has_dense_mat_for_fp8(&k_q, 8192, Q4_D)
+                            && has_dense_mat_for_fp8(&k_k, 512, Q4_D)
+                            && has_dense_mat_for_fp8(&k_v, 512, Q4_D)
+                            && has_dense_mat_for_fp8(&k_o, Q4_D, 4096);
+                        if has_bf16 {
+                            let n3 = if has_idx { 640usize } else { 0usize };
+                            let n_in = 8192 + 512 + 512 + n3;
+                            let attn_in_i8 = if let Some(id) = pf_qsa_ids[l].take() {
+                                pf_qsa_arena.take(id)
+                            } else {
+                                static_pool.alloc_zeroed(n_in * Q4_D)?
+                            };
+                            let attn_in_sc = static_pool.alloc_zeroed(n_in * 16 * 2)?;
+                            quant_sharded_e4m3(
+                                &k_q,
+                                attn_in_i8.ptr,
+                                attn_in_sc.ptr,
+                                8192,
+                                Q4_D,
+                                16,
+                            )?;
+                            quant_sharded_e4m3(
+                                &k_k,
+                                attn_in_i8.ptr + (8192 * Q4_D) as u64,
+                                attn_in_sc.ptr + (8192 * 16 * 2) as u64,
+                                512,
+                                Q4_D,
+                                16,
+                            )?;
+                            quant_sharded_e4m3(
+                                &k_v,
+                                attn_in_i8.ptr + (8704 * Q4_D) as u64,
+                                attn_in_sc.ptr + (8704 * 16 * 2) as u64,
+                                512,
+                                Q4_D,
+                                16,
+                            )?;
+                            if has_idx {
+                                quant_sharded_e4m3(
+                                    &k_idx,
+                                    attn_in_i8.ptr + (9216 * Q4_D) as u64,
+                                    attn_in_sc.ptr + (9216 * 16 * 2) as u64,
+                                    640,
+                                    Q4_D,
+                                    16,
+                                )?;
+                            }
+                            let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
+                            let os = if let Some(id) = pf_scale_ids[l].take() {
+                                pf_qsa_arena.take(id)
+                            } else {
+                                static_pool.alloc_zeroed(Q4_D * 32 * 2)?
+                            };
+                            quant_sharded_e4m3(&k_o, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
+                            Some(Q4LayerPfW8 {
+                                is_fp8: true,
+                                attn_in_i8,
+                                attn_in_sc,
+                                attn_in_n: (8192, 512, 512, n3 as i32),
+                                attn_out_i8: Some((oi, os)),
+                                attn_hc: build_hc_fp8(
+                                    &mut static_pool,
+                                    &format!("{lp}.attn_hyper_connection"),
+                                )?,
+                                mlp_hc: build_hc_fp8(
+                                    &mut static_pool,
+                                    &format!("{lp}.mlp_hyper_connection"),
+                                )?,
+                                shared: build_shared_fp8(&mut static_pool, &lp)?,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(e) = fp8_entry {
                     pf_layer_w8.push(Some(e));
                     continue;
@@ -2207,13 +2359,13 @@ impl Qwen4GpuEngine {
             ctx.sync_compute()?;
             drop(tmp_bf16);
         } else {
-            for _ in 0..Q4_LAYERS {
+            for _ in 0..num_layers {
                 pf_layer_w8.push(None);
                 pf_layer_nvfp4.push(None);
             }
         }
         if shared_q6
-            && (pf_layer_w8.iter().flatten().filter(|w| w.is_fp8).count() != Q4_LAYERS
+            && (pf_layer_w8.iter().flatten().filter(|w| w.is_fp8).count() != num_layers
                 || pf_layer_nvfp4.iter().any(Option::is_some))
         {
             return Err("adaptive Q6 requires resident FP8 prefill for every layer".into());
@@ -2287,7 +2439,7 @@ impl Qwen4GpuEngine {
             "BF16-Ref"
         };
         eprintln!(
-            "[Qwen4GpuEngine] Loaded {} (mode={}, dense_hc={} [{:.3} GB/tok, cache_hit={}, {:.2}s], kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/40 VRAM + {}/40 HostPinned",
+            "[Qwen4GpuEngine] Loaded {} (mode={}, dense_hc={} [{:.3} GB/tok, cache_hit={}, {:.2}s], kv={}, max_ctx={}, zero_norm={}) on {} in {:.2}s | VRAM {:.2}/{:.2} GiB | MoE: {}/{} VRAM + {}/{} HostPinned",
             dir.display(),
             mode_str,
             dense_quant_profile.short_name(),
@@ -2306,7 +2458,9 @@ impl Qwen4GpuEngine {
             used_gib,
             tot_gib,
             resident_layers,
+            num_layers,
             spilled_layers,
+            num_layers,
         );
 
         let use_wy_fp8_prefill = gdn_wy_fp8_allowed(
@@ -2574,7 +2728,12 @@ impl Qwen4GpuEngine {
             decode_sparse_active: false,
             decode_qsa_cluster_active: false,
             qsa_idx_q8_1567: if qsa_q8_1567_active {
-                Some(QsaIdxQ8State1567::alloc(&ctx, max_idx_blocks_qsa, 1)?)
+                Some(QsaIdxQ8State1567::alloc(
+                    &ctx,
+                    max_idx_blocks_qsa,
+                    1,
+                    num_qsa_layers,
+                )?)
             } else {
                 None
             },
@@ -2611,6 +2770,9 @@ impl Qwen4GpuEngine {
             inv_freq32,
             flist_lut,
             layers,
+            num_layers,
+            num_gdn_layers,
+            num_qsa_layers,
             zero_centered,
             kv_mode,
             max_ctx,

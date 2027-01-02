@@ -725,7 +725,7 @@ impl Qwen4GpuEngine {
                     match self.record_verify_forward_range_with_head(
                         b,
                         self.resident_layers,
-                        Q4_LAYERS,
+                        self.num_layers,
                         false,
                         true,
                         Some(row_masks),
@@ -747,7 +747,7 @@ impl Qwen4GpuEngine {
                     match self.record_verify_forward_range_with_head(
                         b,
                         self.resident_layers,
-                        Q4_LAYERS,
+                        self.num_layers,
                         false,
                         true,
                         Some(row_masks),
@@ -765,7 +765,7 @@ impl Qwen4GpuEngine {
                 match self.record_verify_forward_range_with_head(
                     b,
                     0,
-                    Q4_LAYERS,
+                    self.num_layers,
                     true,
                     true,
                     Some(row_masks),
@@ -784,7 +784,13 @@ impl Qwen4GpuEngine {
                 .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
             {
                 g.replay()?;
-                self.record_verify_forward_range(b, self.resident_layers, Q4_LAYERS, false, true)?;
+                self.record_verify_forward_range(
+                    b,
+                    self.resident_layers,
+                    self.num_layers,
+                    false,
+                    true,
+                )?;
             } else {
                 self.record_verify_forward(b)?;
             }
@@ -1328,7 +1334,13 @@ impl Qwen4GpuEngine {
                 (&mut sm as *mut CUdeviceptr).cast(),
                 (&mut kk as *mut i32).cast(),
             ];
-            self.launch(self.fns.rb_conv_qsa_all, 32, 41, 256, &mut a_cq)?;
+            self.launch(
+                self.fns.rb_conv_qsa_all,
+                32,
+                (self.num_layers + 1) as u32,
+                256,
+                &mut a_cq,
+            )?;
 
             let mut rbg = vsnap.d_rb_gdn[par].ptr;
             let mut sm2 = d_metas_base;
@@ -1337,7 +1349,13 @@ impl Qwen4GpuEngine {
                 (&mut sm2 as *mut CUdeviceptr).cast(),
                 (&mut kk as *mut i32).cast(),
             ];
-            return self.launch(self.fns.rb_gdn_ssm_all, 64, 30, 256, &mut a_ssm);
+            return self.launch(
+                self.fns.rb_gdn_ssm_all,
+                64,
+                self.num_gdn_layers as u32,
+                256,
+                &mut a_ssm,
+            );
         }
         if let Some(ple) = &self.layers[1].ple {
             unsafe {
@@ -1454,7 +1472,7 @@ impl Qwen4GpuEngine {
     /// Position-independent 40-layer speculative forward verification pass (`b` tokens),
     /// safe for per-bucket CUDA Graph capture (`b in {2, 3, 5, 8, ...}`).
     pub(crate) fn record_verify_forward(&self, b: usize) -> Result<(), String> {
-        self.record_verify_forward_range(b, 0, Q4_LAYERS, true, true)
+        self.record_verify_forward_range(b, 0, self.num_layers, true, true)
     }
 
     pub(crate) fn record_verify_forward_range(
@@ -1663,7 +1681,7 @@ impl Qwen4GpuEngine {
             .count();
         let mut df2_aux_forked = false;
 
-        for l in l_start..l_end.min(Q4_LAYERS_1336_SSOT) {
+        for l in l_start..l_end.min(self.num_layers) {
             let fold_here = l > 0 && self.layers[l].ple.is_some();
             if fold_here {
                 self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, b as i32)?;

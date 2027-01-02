@@ -236,7 +236,7 @@ impl Qwen4GpuEngine {
     }
 
     pub(crate) fn record_forward_token(&self, compute_logits: bool) -> Result<(), String> {
-        self.record_forward_token_range(0, Q4_LAYERS, true, true, compute_logits)
+        self.record_forward_token_range(0, self.num_layers, true, true, compute_logits)
     }
 
     pub(crate) fn record_forward_token_range(
@@ -263,11 +263,13 @@ impl Qwen4GpuEngine {
 
         let mut has_prev_branch = !include_embed;
         let loop_on = self.loop_active();
-        let schedule = crate::loop_adapter::q4::build_q4_loop_schedule(if loop_on {
-            self.active_loop_passes()
+        let schedule = if loop_on {
+            crate::loop_adapter::q4::build_q4_loop_schedule(self.active_loop_passes())
+        } else if self.num_layers == Q4_LAYERS {
+            crate::loop_adapter::q4::build_q4_loop_schedule(1)
         } else {
-            1
-        });
+            crate::loop_adapter::q4::build_q4_linear_schedule(self.num_layers)
+        };
 
         for step in &schedule {
             let l = step.physical_layer;
@@ -1270,7 +1272,7 @@ impl Qwen4GpuEngine {
                 graph.replay()?;
                 self.record_forward_token_range(
                     self.resident_layers,
-                    Q4_LAYERS,
+                    self.num_layers,
                     false,
                     true,
                     compute_logits,

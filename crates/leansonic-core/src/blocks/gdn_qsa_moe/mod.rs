@@ -63,6 +63,10 @@ pub const Q4_D: usize = gs::Q4_D_1336_SSOT;
 pub const Q4_HC_D: usize = gs::Q4_HC_D_1336_SSOT;
 pub const Q4_HC_LOW: usize = gs::Q4_HC_LOW_1336_SSOT;
 pub const Q4_LAYERS: usize = gs::Q4_LAYERS_1336_SSOT;
+pub const AGNES31_LAYERS: usize = gs::AGNES31_LAYERS_SSOT;
+pub const AGNES31_GDN_LAYERS: usize = gs::AGNES31_GDN_LAYERS_SSOT;
+pub const AGNES31_QSA_LAYERS: usize = gs::AGNES31_QSA_LAYERS_SSOT;
+pub const Q4_MAX_LAYERS: usize = gs::AGNES31_MAX_LAYERS_SSOT;
 pub const Q4_VOCAB: usize = gs::Q4_VOCAB_1336_SSOT;
 pub const Q4_EXP: usize = gs::Q4_EXP_1336_SSOT;
 pub const Q4_TOP_K: usize = gs::Q4_TOP_K_1336_SSOT;
@@ -73,9 +77,46 @@ pub const Q4_PLE_EOS_ID: i64 = gs::Q4_PLE_EOS_ID_1336_SSOT;
 
 // CUDA sources injected by thin Blueprint adapter (`#1555`).
 
-/// Returns `true` when `dir/config.json` describes `Qwen/Qwen4-35B-A3B`
-/// (`model_type = qwen4_moe`, `hidden_size = 2048`, `num_hidden_layers = 40`, `num_experts = 256`).
+/// Returns `true` when `dir/config.json` describes `Agnes-3.1-Flash`
+/// (`model_type = agnes_moe` / `qwen4_exp`, `hidden_size = 2048`, `num_hidden_layers = 48`,
+/// `num_experts = 256`, `ple_layer_ids = [2]`).
+pub fn is_agnes_31_flash_dir(dir: &Path) -> bool {
+    let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let has_model = cfg.contains("\"agnes_moe\"") || cfg.contains("\"qwen4_exp\"");
+    let m = |p, v| if cfg.contains(p) { v as u64 } else { 0 };
+    let ple2 = if cfg.contains("\"ple_layer_ids\"")
+        && (cfg.contains("[\n      2") || cfg.contains("[2]") || cfg.contains("[ 2 ]"))
+    {
+        gs::AGNES31_PLE_LAYER_ID_SSOT as u64
+    } else {
+        0
+    };
+    has_model
+        && crate::generated_low_ir::agnes31_is_flash_dims_ir(
+            m("\"hidden_size\": 2048", Q4_D),
+            m("\"num_hidden_layers\": 48", AGNES31_LAYERS),
+            m("\"num_experts\": 256", Q4_EXP),
+            ple2,
+        )
+}
+
+/// Returns `48` for `Agnes-3.1-Flash` (`agnes_moe` / `qwen4_exp`) or `40` for `Qwen4-35B-A3B`.
+pub fn detect_q4_family_num_layers(dir: &Path) -> usize {
+    if is_agnes_31_flash_dir(dir) {
+        AGNES31_LAYERS
+    } else {
+        Q4_LAYERS
+    }
+}
+
+/// Returns `true` when `dir/config.json` describes `Qwen/Qwen4-35B-A3B` (`40` layers) OR
+/// `Agnes-3.1-Flash` (`agnes_moe` / `qwen4_exp`, `48` layers sharing the exact GDN+QSA+MoE+PLE architecture).
 pub fn is_qwen4_35b_dir(dir: &Path) -> bool {
+    if is_agnes_31_flash_dir(dir) {
+        return true;
+    }
     let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
         return false;
     };
@@ -1226,12 +1267,13 @@ impl QsaIdxQ8State1567 {
         ctx: &Arc<CudaContextHandle>,
         max_idx_blocks: usize,
         max_slots: usize,
+        num_qsa_layers: usize,
     ) -> Result<Self, String> {
         let max_chunks =
             max_idx_blocks.div_ceil(crate::generated_spec::QSA_DEC_Q8_CHUNK_BLOCKS_1567_SSOT);
         let layer_bytes = max_chunks * crate::generated_spec::QSA_DEC_Q8_CHUNK_BYTES_1567_SSOT;
-        let mut layers = Vec::with_capacity(Q4_LAYERS / 4);
-        for _ in 0..(Q4_LAYERS / 4) {
+        let mut layers = Vec::with_capacity(num_qsa_layers);
+        for _ in 0..num_qsa_layers {
             layers.push(DeviceBuf::alloc_zeroed(ctx, layer_bytes)?);
         }
         let slots = max_slots.max(1);
@@ -1288,6 +1330,9 @@ pub struct Qwen4GpuEngine {
     pub(crate) inv_freq32: DeviceBuf,
     pub(crate) flist_lut: DeviceBuf,
     pub(crate) layers: Vec<Q4LayerGpu>,
+    pub(crate) num_layers: usize,
+    pub(crate) num_gdn_layers: usize,
+    pub(crate) num_qsa_layers: usize,
     pub(crate) pf_layer_w8: Vec<Option<Q4LayerPfW8>>,
     pub(crate) pf_layer_nvfp4: Vec<Option<Q4LayerPfNvfp4>>,
     pub(crate) pf_final_hc_w8: Option<(bool, Q4HcPfW8)>,

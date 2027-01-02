@@ -4205,12 +4205,16 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
     const int win_branch_m = step_metas[34];
     const int last_row = step_metas[35];
     const int tree_mode = step_metas[36];
+    const int n_gdn = (step_metas[120] > 0) ? step_metas[120] : 30;
+    const int n_layers = (step_metas[121] > 0) ? step_metas[121] : 40;
+    const int ple_base = (n_layers + 1) * 4;
+    const size_t qkv_base = static_cast<size_t>(ple_base + 16);
     auto row_of = [&](int t) -> int {
         if (tree_mode != 0) return step_metas[85 + t];
         return (win_branch_m != 0 && t > split_parent) ? (split_m + (t - split_parent - 1)) : t;
     };
 
-    if (y < 30) {
+    if (y < n_gdn) {
         const float* __restrict__ qkv_in = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 0]);
         const float* __restrict__ conv0  = reinterpret_cast<const float*>(rb_meta_u64[y * 4 + 1]);
         float* __restrict__ conv_state   = reinterpret_cast<float*>(rb_meta_u64[y * 4 + 2]);
@@ -4249,9 +4253,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
         return;
     }
 
-    if (y < 40) {
-        const int qi = y - 30;
-        const uint64_t* __restrict__ qkv_ptrs = rb_meta_u64 + 180u + static_cast<size_t>(qi) * 6u;
+    if (y < n_layers) {
+        const int qi = y - n_gdn;
+        const uint64_t* __restrict__ qkv_ptrs = rb_meta_u64 + qkv_base + static_cast<size_t>(qi) * 6u;
         if (blockIdx.x == 0) {
             if (threadIdx.x >= 128) return;
             const uint64_t dst_u = rb_meta_u64[y * 4 + 2];
@@ -4383,9 +4387,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_rb_conv_qsa_all(
         return;
     }
 
-    const uint64_t ple_dst_u = rb_meta_u64[40 * 4 + 2];
+    const uint64_t ple_dst_u = rb_meta_u64[n_layers * 4 + 2];
     if (ple_dst_u == 0ULL || last_row < 0 || last_row >= 16) return;
-    const float* __restrict__ ple_src = reinterpret_cast<const float*>(rb_meta_u64[41 * 4 + last_row]);
+    const float* __restrict__ ple_src = reinterpret_cast<const float*>(rb_meta_u64[ple_base + last_row]);
     float* __restrict__ ple_dst       = reinterpret_cast<float*>(ple_dst_u);
     const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     ple_dst[0 * 8192 + ch] = ple_src[0 * 8192 + ch];

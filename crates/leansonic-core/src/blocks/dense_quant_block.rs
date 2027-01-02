@@ -763,6 +763,136 @@ pub fn quantize_bf16_matrix(
     })
 }
 
+fn fp4_e2m1_nibble_to_f32(n: u8) -> f32 {
+    let mag = match n & 0x7 {
+        0 => 0.0f32,
+        1 => 0.5,
+        2 => 1.0,
+        3 => 1.5,
+        4 => 2.0,
+        5 => 3.0,
+        6 => 4.0,
+        _ => 6.0,
+    };
+    if (n & 0x8) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+#[inline]
+fn fp8_e4m3_byte_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant / 8.0) * 2.0f32.powi(-6)
+    } else if exp == 15 && (b & 0x07) == 7 {
+        0.0
+    } else {
+        sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+#[inline]
+fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let round_bias = 0x7FFFu32 + ((bits >> 16) & 1);
+    ((bits.wrapping_add(round_bias)) >> 16) as u16
+}
+
+/// Dequantize a `compressed-tensors` `NVFP4` (`group_size = 16`, `U8` E2M1x2 + `F8_E4M3` block scale
+/// + `F32` `weight_global_scale` reciprocal) matrix into exact BF16 (`Vec<u16>`).
+pub fn dequant_compressed_nvfp4_to_bf16(
+    rows: usize,
+    cols: usize,
+    packed: &[u8],
+    scales_e4m3: &[u8],
+    weight_global_scale: f32,
+) -> Result<Vec<u16>, String> {
+    if !crate::generated_low_ir::compressed_nvfp4_dims_valid_ir(
+        rows as u64,
+        cols as u64,
+        packed.len() as u64,
+        scales_e4m3.len() as u64,
+    ) {
+        return Err(format!(
+            "compressed-tensors NVFP4 invalid dims: rows={rows}, cols={cols}, packed={}, scales={}",
+            packed.len(),
+            scales_e4m3.len()
+        ));
+    }
+    let scale_2 = if weight_global_scale.is_finite() && weight_global_scale != 0.0 {
+        1.0f32 / weight_global_scale
+    } else {
+        return Err(format!(
+            "compressed-tensors NVFP4 invalid weight_global_scale={weight_global_scale}"
+        ));
+    };
+    let mut e4m3_lut = [0.0f32; 256];
+    for (b, slot) in e4m3_lut.iter_mut().enumerate() {
+        *slot = fp8_e4m3_byte_to_f32(b as u8) * scale_2;
+    }
+    let mut fp4_lut = [0.0f32; 16];
+    for (n, slot) in fp4_lut.iter_mut().enumerate() {
+        *slot = fp4_e2m1_nibble_to_f32(n as u8);
+    }
+    let packed_row = cols / 2;
+    let scale_row = cols / 16;
+    let mut out = vec![0u16; rows * cols];
+    for r in 0..rows {
+        let p_row = &packed[r * packed_row..(r + 1) * packed_row];
+        let s_row = &scales_e4m3[r * scale_row..(r + 1) * scale_row];
+        let d_row = &mut out[r * cols..(r + 1) * cols];
+        for (g, &sb) in s_row.iter().enumerate() {
+            let eff_scale = e4m3_lut[sb as usize];
+            let p_base = g * 8;
+            let d_base = g * 16;
+            for j in 0..8 {
+                let byte = p_row[p_base + j];
+                let v0 = fp4_lut[(byte & 0x0F) as usize] * eff_scale;
+                let v1 = fp4_lut[(byte >> 4) as usize] * eff_scale;
+                d_row[d_base + 2 * j] = f32_to_bf16_rne(v0);
+                d_row[d_base + 2 * j + 1] = f32_to_bf16_rne(v1);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// If `weight_name` (`*.weight`) is missing from `st`, checks for `compressed-tensors` NVFP4 trio
+/// (`*.weight_packed`, `*.weight_scale`, `*.weight_global_scale`) and dequantizes to BF16.
+pub fn try_read_compressed_nvfp4_as_bf16(
+    st: &ShardedSafeTensors,
+    weight_name: &str,
+) -> Result<Option<(usize, usize, Vec<u16>)>, String> {
+    let Some(base) = weight_name.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let packed_name = format!("{base}.weight_packed");
+    let Some(pk) = st.get(&packed_name) else {
+        return Ok(None);
+    };
+    let sc = st
+        .get(&format!("{base}.weight_scale"))
+        .ok_or_else(|| format!("missing {base}.weight_scale for {packed_name}"))?;
+    let gs = st
+        .get(&format!("{base}.weight_global_scale"))
+        .ok_or_else(|| format!("missing {base}.weight_global_scale for {packed_name}"))?;
+    if pk.shape.len() != 2 {
+        return Err(format!(
+            "compressed NVFP4 {packed_name} expected 2D shape, got {:?}",
+            pk.shape
+        ));
+    }
+    let rows = pk.shape[0];
+    let cols = pk.shape[1] * 2;
+    let gscale = gs.as_f32_slice()[0];
+    let bf16 = dequant_compressed_nvfp4_to_bf16(rows, cols, pk.data, sc.data, gscale)?;
+    Ok(Some((rows, cols, bf16)))
+}
+
 const CACHE_MAGIC: &[u8; 8] = crate::generated_spec::Q4_DENSE_QUANT_CACHE_MAGIC_1717_SSOT;
 
 fn compute_checkpoint_quant_fingerprint(
@@ -781,7 +911,11 @@ fn compute_checkpoint_quant_fingerprint(
         if fmt == Q4DenseFmt::Bf16 {
             continue;
         }
-        if let Some(tv) = st.get(name) {
+        let tv_opt = st.get(name).or_else(|| {
+            name.strip_suffix(".weight")
+                .and_then(|base| st.get(&format!("{base}.weight_packed")))
+        });
+        if let Some(tv) = tv_opt {
             meta.push(b';');
             meta.extend_from_slice(name.as_bytes());
             meta.push(b':');
@@ -987,14 +1121,16 @@ pub fn load_or_build_quant_cache(
         if fmt == Q4DenseFmt::Bf16 {
             continue;
         }
-        let Some(tv) = st.get(name) else {
-            continue;
-        };
-        if tv.dtype != "BF16" || tv.shape.len() != 2 {
-            continue;
+        if let Some(tv) = st.get(name) {
+            if tv.dtype != "BF16" || tv.shape.len() != 2 {
+                continue;
+            }
+            let q = quantize_bf16_matrix(tv.as_u16_slice(), tv.shape[0], tv.shape[1], fmt)?;
+            built.insert(name.clone(), q);
+        } else if let Some((rows, cols, bf16)) = try_read_compressed_nvfp4_as_bf16(st, name)? {
+            let q = quantize_bf16_matrix(&bf16, rows, cols, fmt)?;
+            built.insert(name.clone(), q);
         }
-        let q = quantize_bf16_matrix(tv.as_u16_slice(), tv.shape[0], tv.shape[1], fmt)?;
-        built.insert(name.clone(), q);
     }
 
     let serialized = serialize_quant_cache(&built);

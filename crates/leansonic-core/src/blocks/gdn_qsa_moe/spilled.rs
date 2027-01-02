@@ -11,7 +11,7 @@ use crate::cuda_ffi::{
 };
 use crate::vram_admission::{self, AdmissionResult, KvMode, ModelFootprint};
 
-use super::{MoeWeightsGpu, Q4_LAYERS};
+use super::MoeWeightsGpu;
 
 pub(crate) enum TierBuf {
     Vram(DeviceBuf),
@@ -68,15 +68,17 @@ pub(crate) fn solve_qwen4_moe_residency(
     l0_moe_bytes: usize,
     is_flist: bool,
     kv_mode: i32,
+    expert_layers: usize,
 ) -> usize {
+    let qsa_layers = expert_layers / 4;
     let fp = ModelFootprint {
         fixed_weights_bytes: 0,
-        expert_layers: Q4_LAYERS,
+        expert_layers,
         bytes_per_expert_layer: l0_moe_bytes,
         unembed_bytes: 0,
         cert_head_proxy_bytes: 0,
-        kv_bytes_per_token_fp16: 20_480,
-        kv_bytes_per_token_int8: 10_320,
+        kv_bytes_per_token_fp16: qsa_layers * 2048,
+        kv_bytes_per_token_int8: qsa_layers * 1032,
         kv_bytes_per_token_nvfp4: crate::basin_kv::Nvfp4QsaBasinStore::BYTES_PER_TOKEN_Q4,
         basin_kv_bytes_per_seq: crate::basin_kv::Nvfp4QsaBasinStore::HOT_BASIN_BYTES_PER_SEQ_Q4,
         peak_scratch_bytes: 0,

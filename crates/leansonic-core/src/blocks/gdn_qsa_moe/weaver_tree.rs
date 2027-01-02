@@ -1504,7 +1504,13 @@ impl Qwen4GpuEngine {
                 (&mut sm as *mut CUdeviceptr).cast(),
                 (&mut kk as *mut i32).cast(),
             ];
-            self.launch(self.fns.rb_conv_qsa_all, 32, 41, 256, &mut a_cq)?;
+            self.launch(
+                self.fns.rb_conv_qsa_all,
+                32,
+                (self.num_layers + 1) as u32,
+                256,
+                &mut a_cq,
+            )?;
         } else {
             let par = self.ssm_parity as usize;
             let use_state_graph = crate::generated_low_ir::q4_dual_lut_graph_allowed_1664_ir(
